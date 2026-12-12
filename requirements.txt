@@ -1,0 +1,6 @@
+numpy>=1.26
+opencv-python-headless>=4.8
+mss>=9.0
+sounddevice>=0.4.6
+soundfile>=0.12
+pynput>=1.7.6

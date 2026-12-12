@@ -1,0 +1,38 @@
+name: Build Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Dépendances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+      - name: Tests
+        run: python -m pytest -q
+      - name: Compilation
+        run: pyinstaller --noconfirm --onefile --windowed --name WTSoundboard run.py
+      - name: Vérifie que l'exe contient les modules
+        shell: pwsh
+        run: |
+          python -c "import sounddevice, soundfile, cv2, mss, pynput; print('imports OK')"
+          if (-not (Test-Path dist/WTSoundboard.exe)) { exit 1 }
+      - name: Paquet
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package/sounds | Out-Null
+          Copy-Item dist/WTSoundboard.exe package/
+          Copy-Item README.md package/
+          Copy-Item sounds/README.txt package/sounds/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WTSoundboard-windows
+          path: package/

@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.spec
+config.json
+config.tmp
+calibration/
+sounds/*/*/*
+!sounds/README.txt
+.pytest_cache/
