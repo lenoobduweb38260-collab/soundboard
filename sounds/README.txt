@@ -1,17 +1,13 @@
-Rangez vos sons ici (wav, ogg, mp3, flac) :
+LES SONS
 
-  sounds/usa/reload/        États-Unis
-  sounds/germany/reload/    Allemagne
-  sounds/ussr/reload/       URSS
-  sounds/uk/reload/         Royaume-Uni
-  sounds/japan/reload/      Japon
-  sounds/china/reload/      Chine
-  sounds/italy/reload/      Italie
-  sounds/france/reload/     France
-  sounds/sweden/reload/     Suède
-  sounds/israel/reload/     Israël
-  sounds/common/reload/     secours si la nation n'a aucun son
+Mets tes sons (mp3, wav, ogg, flac) dans le dossier de la nation :
 
-Les dossiers sont créés automatiquement au premier lancement.
-Autres événements : sounds/<nation>/<événement>/ (ex. kill, hit) + un modèle
-« apparaît » avec ce nom d'événement dans l'onglet Détection.
+  usa       = États-Unis        germany = Allemagne      ussr   = URSS
+  uk        = Royaume-Uni       japan   = Japon          china  = Chine
+  italy     = Italie            france  = France         sweden = Suède
+  israel    = Israël            common  = pour toutes les nations (secours)
+
+Exemple : sounds/germany/reload/mon_son.mp3
+
+Le plus simple : mets-les sur GitHub (bouton « Ajouter des sons sur GitHub »
+dans l'appli). L'appli les récupère toute seule à chaque démarrage.

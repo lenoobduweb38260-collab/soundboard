@@ -35,7 +35,8 @@ DEFAULTS: dict[str, Any] = {
     "ptt_key": "",  # touche push-to-talk à maintenir pendant le son (vide = aucune)
     "one_at_a_time": True,
     # --- déclenchement ---
-    "reload_mode": "screen",  # screen | fire_key | both
+    "reload_mode": "fire_key",  # fire_key | screen | both
+    "battle_detect": "auto",  # auto (API, modèle, ou souris cachée) | off
     "fire_key": "mouse_left",
     "fire_delay": 0.25,  # secondes entre le tir et le son
     "cooldown": 5.0,  # délai minimum entre deux sons
@@ -49,6 +50,10 @@ DEFAULTS: dict[str, Any] = {
     "nation_mode": "auto",  # auto | api | screen | manual
     "manual_nation": "usa",
     "api_url": "http://127.0.0.1:8111",
+    # --- sons sur GitHub ---
+    "github_repo": "lenoobduweb38260-collab/soundboard",
+    "github_branch": "",  # vide = branche par défaut du dépôt
+    "auto_sync": True,  # télécharger les nouveaux sons au démarrage
     # --- raccourcis ---
     "hotkeys": {
         "capture": "f7",

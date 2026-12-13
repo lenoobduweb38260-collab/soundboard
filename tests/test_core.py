@@ -189,6 +189,7 @@ def _engine(tmp_path):
     cfg["sounds_dir"] = str(tmp_path / "sounds")
     cfg["cooldown"] = 0
     cfg["nation_mode"] = "screen"
+    cfg["reload_mode"] = "screen"
     eng = Engine(cfg)
     eng.audio = FakeAudio()
     eng.api_status = {"reachable": False, "in_vehicle": False, "type": None, "nation": None}
@@ -311,3 +312,82 @@ def test_virtual_cable_names():
     assert is_virtual_cable("CABLE Output (VB-Audio Virtual Cable)")
     assert is_virtual_cable("VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)")
     assert not is_virtual_cable("Microphone (Realtek(R) Audio)")
+
+
+def test_auto_device_choice(monkeypatch):
+    from wt_soundboard import audio
+
+    devs = [
+        {"index": 0, "name": "Mappeur de sons Microsoft - Input", "api": "MME", "in": 2, "out": 0},
+        {"index": 1, "name": "CABLE Output (VB-Audio Virtual C", "api": "MME", "in": 2, "out": 0},
+        {"index": 2, "name": "Microphone (Realtek(R) Audio)", "api": "MME", "in": 2, "out": 0},
+        {"index": 3, "name": "CABLE Input (VB-Audio Virtual C", "api": "MME", "in": 0, "out": 2},
+        {"index": 4, "name": "Haut-parleurs (Realtek(R) Audio)", "api": "MME", "in": 0, "out": 2},
+        {"index": 5, "name": "CABLE Input (VB-Audio Virtual Cable)", "api": "Windows WASAPI",
+         "in": 0, "out": 2},
+        {"index": 6, "name": "Microphone (Realtek(R) Audio)", "api": "Windows WASAPI", "in": 2, "out": 0},
+        {"index": 7, "name": "CABLE Output (VB-Audio Virtual Cable)", "api": "Windows WASAPI",
+         "in": 2, "out": 0},
+    ]
+    assert audio.auto_cable(devs) == 3
+
+    class FakeSD:
+        class default:
+            device = [0, 4]
+
+        def __init__(self, wasapi_default):
+            self.wasapi_default = wasapi_default
+
+        def query_hostapis(self):
+            return [{"name": "MME", "default_input_device": 0},
+                    {"name": "Windows WASAPI", "default_input_device": self.wasapi_default}]
+
+    # micro par défaut de Windows = le vrai micro
+    monkeypatch.setattr(audio, "sd", FakeSD(6))
+    assert audio.auto_mic(devs) == 2
+    # micro par défaut de Windows = le câble (cas GeForce Now) : on ne le prend pas
+    monkeypatch.setattr(audio, "sd", FakeSD(7))
+    assert audio.auto_mic(devs) == 2
+
+
+def test_github_sync(tmp_path):
+    import json as _json
+
+    from wt_soundboard import sync
+
+    remote = {"usa/reload/a.wav": b"AAAA", "germany/reload/b.ogg": b"BBBB"}
+    calls = []
+
+    def fake_fetch(url):
+        calls.append(url)
+        if url.endswith("/repos/me/sb"):
+            return _json.dumps({"default_branch": "main"}).encode()
+        if "/git/trees/" in url:
+            tree = [{"path": "sounds/" + k, "type": "blob", "sha": sync.git_blob_sha(v)}
+                    for k, v in remote.items()]
+            tree += [{"path": "sounds/usa/reload/.gitkeep", "type": "blob", "sha": "x"},
+                     {"path": "README.md", "type": "blob", "sha": "y"}]
+            return _json.dumps({"tree": tree}).encode()
+        rel = url.split("/main/sounds/", 1)[1]
+        return remote[rel]
+
+    dest = tmp_path / "sounds"
+    stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
+    assert stats["downloaded"] == 2
+    assert (dest / "usa/reload/a.wav").read_bytes() == b"AAAA"
+
+    # 2e fois : rien à télécharger
+    calls.clear()
+    stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
+    assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2}
+    assert not any("raw.githubusercontent" in c for c in calls)
+
+    # un son modifié et un supprimé sur GitHub ; un son perso local est conservé
+    remote["usa/reload/a.wav"] = b"NEW"
+    del remote["germany/reload/b.ogg"]
+    (dest / "usa/reload/perso.wav").write_bytes(b"mine")
+    stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
+    assert stats["downloaded"] == 1 and stats["removed"] == 1
+    assert (dest / "usa/reload/a.wav").read_bytes() == b"NEW"
+    assert not (dest / "germany/reload/b.ogg").exists()
+    assert (dest / "usa/reload/perso.wav").exists()

@@ -7,13 +7,15 @@ import os
 import queue
 import subprocess
 import sys
+import threading
 import time
+import webbrowser
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import cv2
 
-from wt_soundboard import __version__, screen
+from wt_soundboard import __version__, screen, sync
 from wt_soundboard.audio import list_devices
 from wt_soundboard.config import TEMPLATE_KINDS, Config, new_template
 from wt_soundboard.engine import Engine
@@ -22,19 +24,14 @@ from wt_soundboard.nations import NATIONS, nation_label
 
 log = logging.getLogger(__name__)
 
-NATION_MODES = {
-    "auto": "Auto (API du jeu, sinon écran)",
-    "api": "API du jeu uniquement (jeu sur ce PC)",
-    "screen": "Écran uniquement (GeForce Now)",
-    "manual": "Manuel",
-}
 RELOAD_MODES = {
-    "screen": "Détection à l'écran",
-    "fire_key": "Touche de tir (le rechargement suit chaque tir)",
+    "fire_key": "Quand je tire (simple, rien à régler)",
+    "screen": "Quand l'indicateur de rechargement apparaît (à calibrer)",
     "both": "Les deux",
 }
 EVENTS = ["reload", "kill", "hit", "crit", "destroyed", "spotted"]
-DEFAULT_DEVICE = "(par défaut)"
+DEFAULT_DEVICE = "(automatique)"
+VBCABLE_URL = "https://vb-audio.com/Cable/"
 
 
 def open_folder(path) -> None:
@@ -51,7 +48,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"WT Soundboard Auto {__version__}")
-        self.geometry("920x720")
+        self.geometry("940x780")
         self.minsize(820, 600)
         self.cfg = Config()
         self.cfg.ensure_sound_folders()
@@ -60,6 +57,10 @@ class App(tk.Tk):
         self.ui_queue: queue.Queue = queue.Queue()
         self._save_job = None
         self._vars: dict[str, tk.Variable] = {}
+        self._syncing = False
+        self._sound_total = 0
+        self._github_branch = ""
+        self._btn_bg = tk.Button(self).cget("bg")
 
         style = ttk.Style(self)
         if "vista" in style.theme_names():
@@ -70,6 +71,7 @@ class App(tk.Tk):
         style.configure("On.TLabel", font=("Segoe UI", 14, "bold"), foreground="#1a7f37")
         style.configure("Off.TLabel", font=("Segoe UI", 14, "bold"), foreground="#b42318")
         style.configure("Hint.TLabel", foreground="#555")
+        style.configure("Step.TLabel", font=("Segoe UI", 12, "bold"))
 
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=8, pady=8)
@@ -86,10 +88,10 @@ class App(tk.Tk):
         self._refresh_library()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
-        self.log("Prêt. " + ("" if self.inputs.available else
-                             "(Raccourcis globaux indisponibles sur ce système)"))
-        if not self.cfg["output_device"]:
-            self.log("⚠ Choisissez la sortie « micro virtuel » dans l'onglet Sons & audio.")
+        self.log("Prêt." + ("" if self.inputs.available else
+                            " (Raccourcis clavier indisponibles sur ce système)"))
+        if self.cfg["auto_sync"]:
+            self.after(500, lambda: self._sync_sounds(quiet=True))
 
     # ================================================================ outils
     def var(self, key: str, kind=tk.StringVar, on_change=None, transform=None) -> tk.Variable:
@@ -151,9 +153,10 @@ class App(tk.Tk):
 
     # ================================================================ onglets
     def _build_dashboard(self, nb: ttk.Notebook) -> None:
-        tab = ttk.Frame(nb, padding=12)
-        nb.add(tab, text="Tableau de bord")
+        tab = ttk.Frame(nb, padding=(14, 10))
+        nb.add(tab, text="🏠 Accueil")
 
+        # --- en-tête : marche / arrêt ---
         top = ttk.Frame(tab)
         top.pack(fill="x")
         self.state_label = ttk.Label(top, text="", style="On.TLabel")
@@ -163,36 +166,69 @@ class App(tk.Tk):
         ttk.Button(top, text="▶ Tester un son", command=self._test_sound).pack(side="right")
         ttk.Button(top, text="■ Stop", command=self.engine.audio.stop_sounds).pack(side="right", padx=6)
 
-        nat = ttk.LabelFrame(tab, text="Nation / faction", padding=10)
-        nat.pack(fill="x", pady=10)
-        self.nation_label = ttk.Label(nat, text="", style="Big.TLabel")
-        self.nation_label.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 20))
-        ttk.Label(nat, text="Détection :").grid(row=0, column=1, sticky="e")
-        self.mode_combo = ttk.Combobox(nat, state="readonly", width=38,
-                                       values=list(NATION_MODES.values()))
-        self.mode_combo.set(NATION_MODES[self.cfg["nation_mode"]])
-        self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode)
-        self.mode_combo.grid(row=0, column=2, sticky="w", padx=4)
-        ttk.Label(nat, text="Nation manuelle :").grid(row=1, column=1, sticky="e")
-        self.manual_combo = ttk.Combobox(nat, state="readonly", width=38,
-                                         values=list(NATIONS.values()))
-        self.manual_combo.set(NATIONS[self.cfg["manual_nation"]])
-        self.manual_combo.bind("<<ComboboxSelected>>", self._on_manual_nation)
-        self.manual_combo.grid(row=1, column=2, sticky="w", padx=4, pady=4)
-        nat.columnconfigure(0, weight=1)
+        def step(number: int, title: str) -> tuple[ttk.Frame, ttk.Label]:
+            frame = ttk.Frame(tab, padding=(0, 8, 0, 0))
+            frame.pack(fill="x")
+            head = ttk.Frame(frame)
+            head.pack(fill="x")
+            icon = ttk.Label(head, text="…", style="Step.TLabel", width=3)
+            icon.pack(side="left")
+            ttk.Label(head, text=f"Étape {number} — {title}", style="Step.TLabel").pack(side="left")
+            body = ttk.Frame(frame, padding=(34, 2, 0, 0))
+            body.pack(fill="x")
+            return body, icon
 
-        info = ttk.LabelFrame(tab, text="État", padding=10)
-        info.pack(fill="x")
-        self.status_vars = {k: tk.StringVar() for k in ("api", "battle", "audio", "last")}
-        rows = [("API du jeu (8111)", "api"), ("En bataille", "battle"),
-                ("Audio", "audio"), ("Dernier son", "last")]
-        for i, (label, key) in enumerate(rows):
-            ttk.Label(info, text=label + " :").grid(row=i, column=0, sticky="w")
-            ttk.Label(info, textvariable=self.status_vars[key]).grid(row=i, column=1, sticky="w", padx=8)
+        # --- étape 1 : micro ---
+        body, self.mic_icon = step(1, "Le micro virtuel")
+        self.mic_text = ttk.Label(body, text="", wraplength=780, justify="left")
+        self.mic_text.pack(anchor="w")
+        row = ttk.Frame(body)
+        row.pack(anchor="w", pady=(4, 0))
+        self.vbcable_btn = ttk.Button(row, text="⬇ Télécharger VB-Cable (gratuit)",
+                                      command=lambda: webbrowser.open(VBCABLE_URL))
+        self.vbcable_btn.pack(side="left")
+        ttk.Button(row, text="🔄 Réessayer", command=self._apply_audio).pack(side="left", padx=6)
+        ttk.Label(row, text="Réglages détaillés : onglet « Réglages audio »",
+                  style="Hint.TLabel").pack(side="left", padx=6)
 
-        logf = ttk.LabelFrame(tab, text="Journal", padding=6)
+        # --- étape 2 : sons ---
+        body, self.sound_icon = step(2, "Les sons")
+        self.sound_text = ttk.Label(body, text="", wraplength=780, justify="left")
+        self.sound_text.pack(anchor="w")
+        row = ttk.Frame(body)
+        row.pack(anchor="w", pady=(4, 0))
+        self.sync_btn = ttk.Button(row, text="🔄 Récupérer les sons depuis GitHub",
+                                   command=self._sync_sounds)
+        self.sync_btn.pack(side="left")
+        ttk.Button(row, text="➕ Ajouter des sons sur GitHub",
+                   command=self._open_upload).pack(side="left", padx=6)
+        ttk.Button(row, text="📂 Dossier des sons",
+                   command=lambda: open_folder(self.cfg.sounds_path)).pack(side="left")
+        self.sync_text = ttk.Label(body, text="", style="Hint.TLabel")
+        self.sync_text.pack(anchor="w", pady=(2, 0))
+
+        # --- étape 3 : nation ---
+        body, self.nation_icon = step(3, "Ta nation")
+        self.nation_text = ttk.Label(body, text="", wraplength=780, justify="left")
+        self.nation_text.pack(anchor="w")
+        grid = ttk.Frame(body)
+        grid.pack(anchor="w", pady=(4, 0))
+        self.nation_buttons: dict[str, tk.Button] = {}
+        for i, key in enumerate(["auto"] + list(NATIONS)):
+            label = "🤖 Auto" if key == "auto" else NATIONS[key]
+            btn = tk.Button(grid, text=label, width=11, relief="groove", bd=2,
+                            command=lambda k=key: self._pick_nation(k))
+            btn.grid(row=i // 6, column=i % 6, padx=2, pady=2)
+            self.nation_buttons[key] = btn
+
+        # --- en jeu ---
+        body, self.play_icon = step(4, "En jeu, c'est automatique")
+        self.play_text = ttk.Label(body, text="", wraplength=780, justify="left")
+        self.play_text.pack(anchor="w")
+
+        logf = ttk.LabelFrame(tab, text="Ce qui se passe", padding=4)
         logf.pack(fill="both", expand=True, pady=(10, 0))
-        self.log_text = tk.Text(logf, height=10, state="disabled", wrap="word")
+        self.log_text = tk.Text(logf, height=6, state="disabled", wrap="word")
         sb = ttk.Scrollbar(logf, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=sb.set)
         self.log_text.pack(side="left", fill="both", expand=True)
@@ -200,7 +236,7 @@ class App(tk.Tk):
 
     def _build_audio(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, padding=12)
-        nb.add(tab, text="Sons & audio")
+        nb.add(tab, text="⚙ Réglages audio")
         outputs = [DEFAULT_DEVICE] + list_devices("output")
         inputs = [DEFAULT_DEVICE] + list_devices("input")
 
@@ -265,24 +301,32 @@ class App(tk.Tk):
             row=3, column=0, sticky="w")
 
         lib_tab = ttk.Frame(nb, padding=12)
-        nb.add(lib_tab, text="Bibliothèque")
+        nb.add(lib_tab, text="🎵 Sons")
         lib = ttk.LabelFrame(lib_tab, text="Bibliothèque de sons", padding=10)
         lib.pack(fill="both", expand=True)
         ttk.Label(lib, text="Rangez vos sons dans sounds/<nation>/reload/ (wav, ogg, mp3, flac). "
                             "Le dossier « common » sert de secours si une nation n'a aucun son.",
                   style="Hint.TLabel", wraplength=780).pack(fill="x", pady=(0, 8))
+        gh = ttk.Frame(lib)
+        gh.pack(fill="x", pady=(0, 8))
+        ttk.Label(gh, text="Dépôt GitHub des sons :").pack(side="left")
+        ttk.Entry(gh, textvariable=self.var("github_repo"), width=40).pack(side="left", padx=4)
+        ttk.Checkbutton(gh, text="Récupérer les nouveaux sons au démarrage",
+                        variable=self.var("auto_sync", tk.BooleanVar)).pack(side="left", padx=8)
         bar = ttk.Frame(lib)
         bar.pack(fill="x")
         ttk.Button(bar, text="Ouvrir le dossier des sons",
                    command=lambda: open_folder(self.cfg.sounds_path)).pack(side="left")
         ttk.Button(bar, text="Changer de dossier…", command=self._choose_sounds).pack(side="left", padx=6)
         ttk.Button(bar, text="Actualiser", command=self._refresh_library).pack(side="left")
+        ttk.Button(bar, text="🔄 Récupérer depuis GitHub",
+                   command=self._sync_sounds).pack(side="left", padx=6)
         self.lib_label = ttk.Label(lib, text="", justify="left", style="Hint.TLabel")
         self.lib_label.pack(fill="x", pady=6)
 
     def _build_detection(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, padding=12)
-        nb.add(tab, text="Détection")
+        nb.add(tab, text="⚙ Détection")
 
         trig = ttk.LabelFrame(tab, text="Déclenchement du son de rechargement", padding=10)
         trig.pack(fill="x")
@@ -293,14 +337,27 @@ class App(tk.Tk):
             self.schedule_save()
 
         mode_var.trace_add("write", set_mode)
-        for i, (key, label) in enumerate(RELOAD_MODES.items()):
-            ttk.Radiobutton(trig, text=label, value=key, variable=mode_var).grid(
-                row=0, column=i, sticky="w", padx=(0, 14))
+        radios = ttk.Frame(trig)
+        radios.grid(row=0, column=0, columnspan=3, sticky="w")
+        for key, label in RELOAD_MODES.items():
+            ttk.Radiobutton(radios, text=label, value=key, variable=mode_var).pack(
+                side="left", padx=(0, 14))
         ttk.Label(trig, text="Touche de tir :").grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.key_picker(trig, self.var("fire_key", on_change=self._setup_inputs)).grid(row=1, column=1, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Label(trig, text="Délai après le tir (s) :").grid(row=2, column=0, sticky="w")
         ttk.Spinbox(trig, from_=0, to=10, increment=0.05, width=8,
                     textvariable=self.var("fire_delay", tk.DoubleVar)).grid(row=2, column=1, sticky="w")
+        battle = tk.BooleanVar(value=self.cfg["battle_detect"] != "off")
+
+        def set_battle(*_):
+            self.cfg["battle_detect"] = "auto" if battle.get() else "off"
+            self.schedule_save()
+
+        battle.trace_add("write", set_battle)
+        ttk.Checkbutton(trig, variable=battle, text=(
+            "Jouer seulement en bataille (détecté par l'API du jeu, un modèle « Condition », "
+            "ou la souris cachée quand on vise)")).grid(row=3, column=0, columnspan=3,
+                                                        sticky="w", pady=(8, 0))
 
         scan = ttk.LabelFrame(tab, text="Analyse de l'écran", padding=10)
         scan.pack(fill="x", pady=10)
@@ -412,19 +469,6 @@ class App(tk.Tk):
             self._save()
             self._refresh_library()
 
-    def _on_mode(self, _evt=None) -> None:
-        label = self.mode_combo.get()
-        mode = next(k for k, v in NATION_MODES.items() if v == label)
-        self.cfg["nation_mode"] = mode
-        self.schedule_save()
-
-    def _on_manual_nation(self, _evt=None) -> None:
-        label = self.manual_combo.get()
-        self.cfg["manual_nation"] = next(k for k, v in NATIONS.items() if v == label)
-        self.cfg["nation_mode"] = "manual"
-        self.mode_combo.set(NATION_MODES["manual"])
-        self.schedule_save()
-
     def _delayed_capture(self) -> None:
         self.capture_label.configure(text="Capture dans 5 s… passez sur le jeu !")
         self.after(5000, self.engine.request_capture)
@@ -533,33 +577,153 @@ class App(tk.Tk):
             parts.append(f"{name:<20} {total:>3} son(s)  ({detail})")
         self.lib_label.configure(text=f"Dossier : {self.cfg.sounds_path}\n\n" + "\n".join(parts),
                                  font=("Consolas", 9))
+        self._sound_total = sum(sum(ev.values()) for ev in counts.values())
+
+    @staticmethod
+    def _set(widget, **kw) -> None:
+        """Ne met à jour un widget que si ça change (évite le clignotement)."""
+        if any(str(widget.cget(k)) != str(v) for k, v in kw.items()):
+            widget.configure(**kw)
+
+    def _icon(self, widget, ok: bool | None) -> None:
+        self._set(widget, text={True: "✅", False: "❌", None: "⚠️"}[ok])
 
     def _refresh_status(self) -> None:
-        on = self.cfg["enabled"]
-        self.state_label.configure(text="● ACTIVÉE" if on else "● EN PAUSE",
-                                   style="On.TLabel" if on else "Off.TLabel")
-        self.toggle_btn.configure(text="Mettre en pause" if on else "Activer")
-        src = f"  ({self.engine.nation_source})" if self.engine.nation_source else ""
-        self.nation_label.configure(text=nation_label(self.engine.nation) + src)
-        for combo, value in ((self.mode_combo, NATION_MODES.get(self.cfg["nation_mode"], "")),
-                             (self.manual_combo, NATIONS.get(self.cfg["manual_nation"], ""))):
-            if combo.get() != value:
-                combo.set(value)
-        api = self.engine.api_status
-        if api["reachable"]:
-            self.status_vars["api"].set("connectée — " + (api["type"] or "pas dans un véhicule"))
-        else:
-            self.status_vars["api"].set("indisponible (normal avec GeForce Now → détection écran)")
-        self.status_vars["battle"].set("oui" if self.engine.in_battle else "non (sons bloqués)")
-        audio = self.engine.audio
+        cfg, eng, audio = self.cfg, self.engine, self.engine.audio
+        on = cfg["enabled"]
+        self._set(self.state_label, text="● ACTIVÉE" if on else "● EN PAUSE (F9)",
+                  style="On.TLabel" if on else "Off.TLabel")
+        self._set(self.toggle_btn, text="Mettre en pause" if on else "Activer")
+
+        # étape 1 : micro
         if audio.error:
-            self.status_vars["audio"].set("ERREUR : " + audio.error)
-        elif audio.cable is not None:
-            self.status_vars["audio"].set(
-                f"OK — {audio.cable.samplerate} Hz" + (" + micro" if audio.mic else "")
-                + (" + retour casque" if audio.monitor else ""))
+            self._icon(self.mic_icon, False)
+            txt = f"Problème avec le son : {audio.error}"
+        elif audio.cable is None:
+            self._icon(self.mic_icon, False)
+            txt = ("Le micro virtuel n'est pas installé. Clique sur « Télécharger VB-Cable », "
+                   "installe-le, redémarre le PC, puis relance l'appli.")
         else:
-            self.status_vars["audio"].set("arrêté")
+            self._icon(self.mic_icon, True)
+            mic = f"ta voix ({audio.mic_name}) passe avec" if audio.mic else "ta voix ne passe PAS avec"
+            txt = (f"OK : les sons vont dans le micro virtuel, et {mic}. "
+                   "Dans War Thunder / Discord / Windows, choisis « CABLE Output » comme micro.")
+        self._set(self.mic_text, text=txt)
+        if audio.cable is None and not audio.error:
+            self.vbcable_btn.pack(side="left")
+        else:
+            self.vbcable_btn.pack_forget()
+
+        # étape 2 : sons
+        nation = eng.nation
+        n_nation = len(eng.library.files(nation, "reload")) if nation else 0
+        total = self._sound_total
+        if total == 0:
+            self._icon(self.sound_icon, False)
+            txt = ("Aucun son pour l'instant. Mets tes sons sur GitHub (bouton « Ajouter des sons »), "
+                   "puis clique « Récupérer les sons ».")
+        elif nation and not eng.library.files(nation, "reload"):
+            self._icon(self.sound_icon, None)
+            txt = f"{total} son(s) au total, mais aucun pour {nation_label(nation)}."
+        else:
+            self._icon(self.sound_icon, True)
+            txt = f"{total} son(s) au total" + (
+                f", dont {n_nation} pour {nation_label(nation)}." if nation else ".")
+        self._set(self.sound_text, text=txt)
+
+        # étape 3 : nation
+        mode = cfg["nation_mode"]
+        selected = "auto" if mode != "manual" else cfg["manual_nation"]
+        for key, btn in self.nation_buttons.items():
+            active = key == selected
+            self._set(btn, relief="sunken" if active else "groove",
+                      bg="#2f6fdb" if active else self._btn_bg,
+                      fg="white" if active else "black")
+        if mode == "manual":
+            self._icon(self.nation_icon, True)
+            txt = (f"Nation choisie : {nation_label(nation)}. Pense à changer quand tu changes "
+                   "de nation (ou appuie sur F10 en jeu).")
+        elif nation:
+            self._icon(self.nation_icon, True)
+            txt = f"Nation détectée toute seule : {nation_label(nation)} ({eng.nation_source})."
+        else:
+            self._icon(self.nation_icon, None)
+            txt = ("Auto : la nation est détectée toute seule si le jeu est installé sur ce PC. "
+                   "Avec GeForce Now, clique simplement sur ta nation avant la bataille.")
+        self._set(self.nation_text, text=txt)
+
+        # étape 4 : en jeu
+        if cfg["reload_mode"] == "fire_key":
+            how = (f"Quand tu tires ({cfg['fire_key'].replace('mouse_left', 'clic gauche')}), "
+                   "ton char recharge : un son de ta nation part dans ton micro.")
+        elif cfg["reload_mode"] == "screen":
+            how = "Le son part quand l'indicateur de rechargement calibré apparaît à l'écran."
+        else:
+            how = "Le son part au tir ou quand l'indicateur de rechargement apparaît."
+        if eng.in_battle:
+            self._icon(self.play_icon, True)
+            state = f"En bataille : OUI ({eng.battle_reason})" if eng.battle_reason else ""
+        else:
+            self._icon(self.play_icon, None)
+            state = f"En bataille : non — {eng.battle_reason}. Les sons attendent la bataille."
+        self._set(self.play_text, text=f"{how}\n{state}  ·  F8 = jouer un son, F9 = pause.")
+
+    # ---------------------------------------------------------------- nation / sons
+    def _pick_nation(self, key: str) -> None:
+        if key == "auto":
+            self.cfg["nation_mode"] = "auto"
+            self.engine.nation = None
+            self.engine.nation_source = ""
+        else:
+            self.cfg["nation_mode"] = "manual"
+            self.cfg["manual_nation"] = key
+            self.engine.set_nation(key, "manuel")
+        self.schedule_save()
+        self._refresh_status()
+
+    def _sync_sounds(self, quiet: bool = False) -> None:
+        repo = self.cfg["github_repo"].strip()
+        if not repo:
+            if not quiet:
+                messagebox.showinfo("Sons", "Aucun dépôt GitHub configuré.")
+            return
+        if self._syncing:
+            return
+        self._syncing = True
+        self.sync_btn.configure(state="disabled")
+
+        def work():
+            try:
+                stats = sync.sync_sounds(
+                    repo, self.cfg.sounds_path, self.cfg["github_branch"],
+                    progress=lambda m: self.ui_queue.put(("sync_progress", m)))
+                self.ui_queue.put(("sync_done", stats))
+            except Exception as exc:  # pas d'internet, dépôt introuvable…
+                self.ui_queue.put(("sync_error", str(exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _open_upload(self) -> None:
+        nation = self.engine.nation or self.cfg["manual_nation"]
+        branch = self.cfg["github_branch"] or self._github_branch
+
+        def go(branch: str) -> None:
+            webbrowser.open(sync.upload_url(self.cfg["github_repo"], branch, nation))
+            self.log(f"Page GitHub ouverte : glisse tes sons pour {nation_label(nation)}, "
+                     "clique « Commit changes », puis « Récupérer les sons ».")
+
+        if branch:
+            go(branch)
+            return
+
+        def work():
+            try:
+                b, _ = sync.remote_sounds(self.cfg["github_repo"])
+            except Exception:
+                b = "main"
+            self.ui_queue.put(("upload", (go, b)))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _poll(self) -> None:
         latest_scores = None
@@ -573,7 +737,6 @@ class App(tk.Tk):
                 elif kind == "played":
                     msg = f"{payload['file']} ({nation_label(payload['nation'])}, {payload['event']}"
                     msg += f", {payload['source']})" if payload["source"] else ")"
-                    self.status_vars["last"].set(msg)
                     self.log("♪ " + msg)
                 elif kind == "captured":
                     w, h = payload
@@ -593,6 +756,30 @@ class App(tk.Tk):
                     var.set(name)
                     btn.configure(text="Détecter")
                     self._setup_inputs()
+                elif kind == "sync_progress":
+                    self.sync_text.configure(text=payload)
+                elif kind == "sync_done":
+                    self._syncing = False
+                    self.sync_btn.configure(state="normal")
+                    self.engine.library.clear_cache()
+                    self._refresh_library()
+                    st = payload
+                    msg = (f"Sons à jour ({time.strftime('%H:%M')}) : {st['total']} sur GitHub, "
+                           f"{st['downloaded']} nouveau(x)"
+                           + (f", {st['removed']} supprimé(s)" if st["removed"] else "") + ".")
+                    self.sync_text.configure(text=msg)
+                    if st["downloaded"] or st["removed"]:
+                        self.log(msg)
+                elif kind == "sync_error":
+                    self._syncing = False
+                    self.sync_btn.configure(state="normal")
+                    self.sync_text.configure(text="Impossible de joindre GitHub (internet ?). "
+                                                  "Les sons déjà téléchargés restent utilisables.")
+                    self.log(f"GitHub : {payload}")
+                elif kind == "upload":
+                    go, branch = payload
+                    self._github_branch = branch
+                    go(branch)
         except queue.Empty:
             pass
         if latest_scores:
@@ -733,51 +920,56 @@ class RegionSelector(tk.Toplevel):
 
 
 HELP_TEXT = """\
-WT SOUNDBOARD AUTO — mode d'emploi rapide
+COMMENT ÇA MARCHE ?
 
-1) MICRO VIRTUEL
-   • Installez VB-Audio Virtual Cable (gratuit) : https://vb-audio.com/Cable/
-   • Onglet « Sons & audio » : Sortie vers le micro virtuel = « CABLE Input ».
-   • Cochez « Renvoyer mon vrai micro » et choisissez votre micro : votre voix
-     ET la soundboard passent ensemble dans le câble.
-   • Dans War Thunder / Discord / GeForce Now, choisissez « CABLE Output » comme micro.
-   • Si vous utilisez le push-to-talk du jeu, renseignez la touche : l'appli la
-     maintiendra pendant la lecture du son.
+Quand tu tires, ton char recharge. À ce moment-là, l'appli joue un son de ta
+nation dans ton micro : tes coéquipiers l'entendent, en plus de ta voix.
 
-2) SONS
-   • Rangez vos fichiers (.wav .ogg .mp3 .flac) dans :
-       sounds/<nation>/reload/   (usa, germany, ussr, uk, japan, china, italy,
-                                  france, sweden, israel)
-       sounds/common/reload/     (utilisé si la nation n'a aucun son)
-   • Un son est choisi au hasard (jamais deux fois le même de suite).
-   • Autres événements possibles : créez sounds/<nation>/kill/ etc. et un
-     modèle de type « apparaît » avec l'événement « kill ».
 
-3) DÉTECTION DE LA NATION
-   • Jeu installé sur le PC : l'API locale du jeu (port 8111) donne le char
-     utilisé → la nation est détectée toute seule, rien à calibrer.
-   • GeForce Now : l'API n'est pas accessible, on lit l'écran. Pour chaque
-     nation jouée, capturez une fois son drapeau (F7 en jeu ou au hangar),
-     puis « Nouveau modèle » → type « Nation » → choisissez la nation.
+LA PREMIÈRE FOIS (5 minutes)
 
-4) DÉTECTION DU RECHARGEMENT
-   • En bataille, tirez, puis appuyez sur F7 PENDANT le rechargement.
-   • « Nouveau modèle » → tracez un rectangle serré autour de l'indicateur de
-     rechargement (barre/cercle de progression, icône d'obus grisée…) →
-     type « apparaît ».
-   • Variante : capturez l'élément visible quand le canon est PRÊT et choisissez
-     « disparaît ».
-   • Regardez la colonne « Score » en direct : il doit dépasser le seuil pendant
-     le rechargement et rester en dessous le reste du temps. Ajustez le seuil.
-   • Alternative sans calibration : mode « Touche de tir » (clic gauche) — le son
-     part juste après chaque tir, puisque chaque tir lance un rechargement.
+1. Installe VB-Cable (bouton sur l'Accueil), puis redémarre le PC.
+   C'est un « faux micro » : l'appli y met ta voix + les sons.
 
-5) CONDITION « EN BATAILLE » (optionnel mais conseillé)
-   • Capturez un élément présent uniquement en bataille (cadre de la minimap…) et
-     choisissez « Condition ». Les sons ne partent alors qu'en bataille
-     (évite les déclenchements au hangar, surtout en mode touche de tir).
+2. Dans War Thunder (Options → Voix) ou Discord, choisis « CABLE Output »
+   comme micro. Avec GeForce Now : clic droit sur le haut-parleur de Windows →
+   Paramètres du son → Entrée → choisis « CABLE Output ».
 
-Raccourcis par défaut : F7 capture · F8 jouer · F9 pause · F10 nation suivante.
+3. Mets tes sons sur GitHub : bouton « Ajouter des sons sur GitHub » sur l'Accueil.
+   Glisse tes fichiers, clique « Commit changes ». Puis, dans l'appli,
+   « Récupérer les sons ». Ils sont aussi récupérés à chaque démarrage.
+
+4. Choisis ta nation sur l'Accueil (ou laisse « Auto » si le jeu est installé
+   sur ce PC : il la donne tout seul).
+
+C'est tout. Lance une bataille et tire !
+
+
+TOUCHES
+
+F8 = jouer un son tout de suite · F9 = pause / reprise
+F10 = nation suivante · F7 = capture d'écran (réglages avancés)
+
+
+ÇA NE MARCHE PAS ?
+
+• Mes potes ne m'entendent plus → « Réglages audio » : vérifie « Mon micro ».
+• Le son ne part jamais → regarde l'étape 4 de l'Accueil : si elle dit
+  « En bataille : non » alors que tu joues, décoche « Jouer seulement en
+  bataille » dans l'onglet Détection.
+• Trop de sons → « Réglages audio » : augmente le délai entre deux sons,
+  ou baisse la chance de jouer.
+• Tu parles en push-to-talk → « Réglages audio » : indique ta touche, l'appli
+  l'appuiera pendant le son.
+
+
+AVANCÉ (facultatif)
+
+L'onglet Détection permet aussi de reconnaître des choses à l'écran : l'indicateur
+de rechargement, le drapeau de ta nation (pratique avec GeForce Now) ou la
+minimap (pour savoir si tu es en bataille). En jeu, appuie sur F7, puis
+« Nouveau modèle depuis la capture » et entoure l'élément. Le « Score » doit
+dépasser le « Seuil » quand l'élément est visible.
 """
 
 

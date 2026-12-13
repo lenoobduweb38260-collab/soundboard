@@ -7,6 +7,5 @@ dist/
 config.json
 config.tmp
 calibration/
-sounds/*/*/*
-!sounds/README.txt
 .pytest_cache/
+sounds/.github_sync.json

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from wt_soundboard import screen
+from wt_soundboard import gamestate, screen
 from wt_soundboard.audio import AudioEngine, SoundLibrary
 from wt_soundboard.config import Config
 from wt_soundboard.inputs import PushToTalk
@@ -76,6 +76,7 @@ class Engine:
         self.nation_source = "manuel" if self.nation else ""
         self.api_status = {"reachable": False, "in_vehicle": False, "type": None, "nation": None}
         self.in_battle = True
+        self.battle_reason = ""
         self._templates: list[LoadedTemplate] = []
         self._templates_dirty = True
         self._pending_fire: float | None = None
@@ -235,7 +236,8 @@ class Engine:
                     if self.api_status["nation"]:
                         self.set_nation(self.api_status["nation"], "API du jeu")
 
-                self._scan(grabber, frame, mode)
+                gate = self._scan(grabber, frame, mode)
+                self._update_battle(gate)
                 frame += 1
 
                 if self._pending_fire is not None and t0 >= self._pending_fire:
@@ -250,7 +252,23 @@ class Engine:
         if grabber is not None:
             grabber.close()
 
-    def _scan(self, grabber: screen.ScreenGrabber, frame: int, nation_mode: str) -> None:
+    def _update_battle(self, gate: bool | None) -> None:
+        """Décide si on est en bataille (les sons ne partent qu'en bataille)."""
+        if self.cfg["battle_detect"] == "off":
+            state, reason = True, "vérification désactivée"
+        elif self.api_status["reachable"]:
+            state = self.api_status["in_vehicle"]
+            reason = "API du jeu"
+        elif gate is not None:
+            state, reason = gate, "modèle « en bataille »"
+        else:
+            state, reason = gamestate.mouse_battle_state()
+            if state is None:
+                state, reason = True, "non vérifié"
+        self.in_battle = state
+        self.battle_reason = reason
+
+    def _scan(self, grabber: screen.ScreenGrabber, frame: int, nation_mode: str) -> bool | None:
         with self._lock:
             templates = list(self._templates)
         size = grabber.size
@@ -259,8 +277,7 @@ class Engine:
                          and frame % 4 == 0)
         active = [t for t in templates if t.spec["kind"] != "nation" or check_nations]
         if not active:
-            self.in_battle = not self.api_status["reachable"] or self.api_status["in_vehicle"]
-            return
+            return None
         boxes = {id(t): screen.search_box(t.spec["region"], size) for t in active}
         union = screen.union_box(list(boxes.values()))
         image = grabber.grab(union)
@@ -272,11 +289,10 @@ class Engine:
             t.score = screen.match_score(crop, t.for_size(size))
 
         # condition « en bataille »
-        gates = [t for t in templates if t.spec["kind"] == "gate"]
-        if gates:
-            self.in_battle = any(t.score >= t.spec["threshold"] for t in gates)
-        else:
-            self.in_battle = not self.api_status["reachable"] or self.api_status["in_vehicle"]
+        gates = [t for t in active if t.spec["kind"] == "gate"]
+        gate = any(t.score >= t.spec["threshold"] for t in gates) if gates else None
+        if gate is not None:
+            self._update_battle(gate)
 
         # nation par l'écran
         if check_nations:
@@ -301,3 +317,4 @@ class Engine:
                     self.trigger(t.spec.get("event") or "reload", source="écran")
 
         self.post("scores", {t.spec["id"]: t.score for t in active})
+        return gate
