@@ -1,0 +1,787 @@
+"""Bibliothèque de sons : ``sounds/<nation>/<événement>/`` (+ ``common``, ``pads``).
+
+Rien n'est jamais supprimé pour de bon : « supprimer » déplace le son dans
+``sounds/.corbeille/`` (récupérable avec ``restore``). Les réglages par son (activé,
+volume) sont rangés dans ``sounds/library.json`` (clé = chemin relatif, avec des « / »).
+
+Sons venus de GitHub (listés dans ``sounds/.github_sync.json``) : la synchro les
+retéléchargerait s'ils disparaissaient. Donc ``remove`` les DÉSACTIVE (et renvoie le
+chemin inchangé), ``rename`` / ``move`` en font une copie locale et désactivent l'original.
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import logging
+import math
+import os
+import random
+import re
+import shutil
+import threading
+import unicodedata
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from wt_soundboard.nations import COMMON, NATIONS, PADS
+
+try:
+    import soundfile as sf
+except (ImportError, OSError):  # pragma: no cover
+    sf = None
+
+log = logging.getLogger(__name__)
+
+AUDIO_EXTS = {".wav", ".ogg", ".flac", ".mp3", ".aiff", ".aif"}
+TRASH = ".corbeille"
+META_FILE = "library.json"
+GITHUB_MANIFEST = ".github_sync.json"  # écrit par sync.py
+VOLUME_MAX = 2.0
+MAX_SECONDS = 300.0  # au-delà, ce n'est plus un son de soundboard (et ça remplirait la mémoire)
+CACHE_BYTES = 256 * 1024 * 1024
+
+_WINDOWS_RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {
+    f"lpt{i}" for i in range(1, 10)}
+_FORBIDDEN = '<>:"/\\|?*'
+
+
+class LibraryError(ValueError):
+    """Erreur expliquée en français simple (affichable telle quelle au joueur)."""
+
+
+class NameTaken(LibraryError):
+    """Un autre son porte déjà ce nom dans le même dossier."""
+
+
+@dataclass
+class SoundEntry:
+    path: Path
+    nation: str  # identifiant de nation, « common » ou « pads »
+    event: str  # « reload », « ready »… (vide pour les pads)
+    name: str  # nom affiché (nom du fichier sans extension)
+    enabled: bool
+    volume: float  # 0..2
+    source: str  # "local" | "github"
+    duration: float = 0.0  # secondes (0 si inconnue)
+    error: str = ""  # message simple si le fichier est illisible
+
+
+# ---------------------------------------------------------------- utilitaires audio
+def resample(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Rééchantillonnage linéaire (suffisant pour des voix)."""
+    if src_rate == dst_rate or len(data) == 0:
+        return data.astype(np.float32, copy=False)
+    n_out = max(1, int(round(len(data) * dst_rate / src_rate)))
+    x_old = np.arange(len(data), dtype=np.float64)
+    x_new = np.linspace(0, len(data) - 1, n_out)
+    out = np.empty((n_out, data.shape[1]), dtype=np.float32)
+    for c in range(data.shape[1]):
+        out[:, c] = np.interp(x_new, x_old, data[:, c])
+    return out
+
+
+def fit_channels(data: np.ndarray, channels: int) -> np.ndarray:
+    if data.ndim == 1:
+        data = data[:, None]
+    have = data.shape[1]
+    if have == channels:
+        return data
+    if have == 1:
+        return np.repeat(data, channels, axis=1)
+    if channels == 1:
+        return data.mean(axis=1, keepdims=True)
+    if have > channels:
+        return data[:, :channels]
+    return np.concatenate([data, np.repeat(data[:, -1:], channels - have, axis=1)], axis=1)
+
+
+def soft_limit(data: np.ndarray, knee: float = 0.8) -> np.ndarray:
+    """Arrondit les crêtes au-dessus de ``knee`` au lieu de les écrêter net (reste < 1)."""
+    mag = np.abs(data)
+    if not len(data) or float(mag.max()) <= knee:
+        return data
+    over = np.maximum(mag - knee, 0.0)
+    shaped = np.where(mag > knee, knee + (1.0 - knee) * np.tanh(over / (1.0 - knee)), mag)
+    return (np.sign(data) * shaped).astype(np.float32)
+
+
+def as_float_audio(x: Any) -> np.ndarray:
+    """Tableau quelconque (mono, stéréo, entiers) -> float32 2D (échantillons, canaux), fini."""
+    arr = np.asarray(x)
+    if arr.dtype.kind in "iu":
+        scale = float(np.iinfo(arr.dtype).max)
+        arr = arr.astype(np.float32) / scale
+    elif arr.dtype.kind == "f":
+        arr = arr.astype(np.float32, copy=False)
+    else:
+        raise LibraryError("Ce n'est pas un son.")
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    if arr.ndim != 2:
+        raise LibraryError("Ce n'est pas un son.")
+    if 1 <= arr.shape[0] <= 8 < arr.shape[1]:  # (canaux, échantillons) -> on retourne
+        arr = arr.T
+    if not np.isfinite(arr).all():
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+    return arr
+
+
+# ---------------------------------------------------------------- noms de fichiers
+def safe_stem(text: str, fallback: str = "son") -> str:
+    """Nom de fichier valide sous Windows (accents gardés, noms réservés évités)."""
+    text = unicodedata.normalize("NFC", str(text))
+    cleaned = "".join(" " if (c in _FORBIDDEN or ord(c) < 32) else c for c in text)
+    cleaned = " ".join(cleaned.split()).strip(" .")
+    cleaned = cleaned[:80].rstrip(" .")
+    if not cleaned:
+        cleaned = fallback
+    if cleaned.split(".")[0].lower() in _WINDOWS_RESERVED:
+        cleaned = "_" + cleaned
+    return cleaned
+
+
+def _names_in(folder: Path) -> set[str]:
+    try:
+        return {p.name.lower() for p in folder.iterdir()}
+    except OSError:
+        return set()
+
+
+def unique_path(folder: Path, stem: str, ext: str = ".wav") -> Path:
+    """Jamais d'écrasement : nom, nom_2, nom_3… (sans tenir compte des majuscules)."""
+    taken = _names_in(folder)
+    candidate = f"{stem}{ext}"
+    if candidate.lower() not in taken:
+        return folder / candidate
+    match = re.fullmatch(r"(.+)_(\d{1,4})", stem)  # « nom_2 » déjà pris -> « nom_3 », pas « nom_2_2 »
+    base, n = (match.group(1), int(match.group(2)) + 1) if match else (stem, 2)
+    while f"{base}_{n}{ext}".lower() in taken:
+        n += 1
+    return folder / f"{base}_{n}{ext}"
+
+
+def _safe_folder(name: str, what: str) -> str:
+    """Nom de dossier simple (un seul niveau, pas caché, valide sous Windows)."""
+    if (not isinstance(name, str) or not name or name != name.strip() or name.startswith(".")
+            or name.endswith(".") or any(c in _FORBIDDEN or ord(c) < 32 for c in name)
+            or name.lower() in _WINDOWS_RESERVED):
+        raise LibraryError(f"{what} inconnu : « {name} ».")
+    return name
+
+
+def _stamp(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return st.st_mtime_ns, st.st_size
+
+
+# ---------------------------------------------------------------- bibliothèque
+class SoundLibrary:
+    """Sons rangés en ``sons/<nation>/<événement>/*.wav`` (+ ``common`` en secours)."""
+
+    def __init__(self, root: Path):
+        self._lock = threading.RLock()
+        self._cache: collections.OrderedDict[tuple[str, int, int], dict[str, Any]] = (
+            collections.OrderedDict())
+        self._last: dict[tuple[str, str], Path] = {}
+        self._probe_cache: dict[str, tuple[tuple[int, int], float, str]] = {}
+        self._broken: dict[str, tuple[tuple[int, int], str]] = {}
+        self._reported: set[str] = set()
+        self._meta: dict[str, dict[str, Any]] = {}
+        self._github: set[str] = set()
+        self._github_stamp: tuple[int, int] | None = None
+        self.meta_error: str | None = None
+        self._root = Path(root)
+        self._load_meta()
+
+    # ------------------------------------------------------------ dossier racine
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    @root.setter
+    def root(self, value: Path) -> None:
+        with self._lock:
+            changed = Path(value) != self._root
+            self._root = Path(value)
+            if changed:
+                self._cache.clear()
+                self._last.clear()
+                self._probe_cache.clear()
+                self._broken.clear()
+                self._reported.clear()
+                self._github_stamp = None
+                self._load_meta()
+
+    @property
+    def trash_dir(self) -> Path:
+        return self._root / TRASH
+
+    def _rel(self, path: Path | str) -> str:
+        """Chemin relatif au dossier de sons (posix). Refuse tout ce qui en sort."""
+        p = Path(path)
+        if not p.is_absolute():
+            p = self._root / p
+        try:
+            rel = Path(os.path.abspath(p)).relative_to(os.path.abspath(self._root))
+            # un lien qui pointe ailleurs ne doit pas non plus faire sortir du dossier
+            p.resolve().relative_to(self._root.resolve())
+        except ValueError:
+            raise LibraryError("Ce fichier n'est pas dans ton dossier de sons : "
+                               "je n'y touche pas.") from None
+        if not rel.parts:
+            raise LibraryError("Ce n'est pas un son.")
+        return rel.as_posix()
+
+    def _sound_rel(self, path: Path | str, *, in_trash: bool | None = False) -> tuple[Path, str]:
+        """Vérifie que ``path`` est un son existant de la bibliothèque (ou de la corbeille)."""
+        rel = self._rel(path)
+        full = self._root / rel
+        trashed = rel.split("/", 1)[0] == TRASH
+        if in_trash is not None and trashed != in_trash:
+            raise LibraryError("Ce son est dans la corbeille." if trashed
+                               else "Ce son n'est pas dans la corbeille.")
+        if not full.is_file():
+            raise LibraryError(f"Son introuvable : {full.name}")
+        if full.suffix.lower() not in AUDIO_EXTS:
+            raise LibraryError(f"Ce n'est pas un son : {full.name}")
+        return full, rel
+
+    def _folder(self, nation: str, event: str) -> Path:
+        if nation == PADS:
+            return self._root / PADS
+        if nation != COMMON and nation not in NATIONS:
+            raise LibraryError(f"Nation inconnue : « {nation} ».")
+        return self._root / nation / _safe_folder(event, "Événement")
+
+    # ------------------------------------------------------------ réglages par son
+    def _load_meta(self) -> None:
+        self._meta = {}
+        self.meta_error = None
+        path = self._root / META_FILE
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            sounds = raw["sounds"] if isinstance(raw, dict) else None
+            if not isinstance(sounds, dict):
+                raise ValueError("format inattendu")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError) as exc:
+            log.warning("library.json illisible : %s", exc)
+            self.meta_error = ("Les réglages de tes sons (volume, désactivés) étaient abîmés : "
+                               "ils repartent de zéro.")
+            try:  # on garde l'ancien fichier de côté
+                shutil.copyfile(path, path.with_name("library.abime.json"))
+            except OSError:
+                pass
+            return
+        for rel, item in sounds.items():
+            if not isinstance(rel, str) or not isinstance(item, dict):
+                continue
+            clean: dict[str, Any] = {}
+            if item.get("enabled") is False:
+                clean["enabled"] = False
+            vol = item.get("volume")
+            if isinstance(vol, (int, float)) and not isinstance(vol, bool) and math.isfinite(vol):
+                vol = float(min(VOLUME_MAX, max(0.0, vol)))
+                if vol != 1.0:
+                    clean["volume"] = vol
+            if clean:
+                self._meta[rel] = clean
+
+    def _save_meta(self) -> None:
+        path = self._root / META_FILE
+        data = {"version": 1, "sounds": {k: self._meta[k] for k in sorted(self._meta)}}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(META_FILE + ".tmp")
+            tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        except OSError as exc:
+            raise LibraryError(f"Impossible d'enregistrer le réglage ({exc.strerror or exc}).") from exc
+
+    def _set_meta(self, rel: str, **values: Any) -> None:
+        item = dict(self._meta.get(rel, {}))
+        item.update(values)
+        if item.get("enabled", True) is True:
+            item.pop("enabled", None)
+        if item.get("volume", 1.0) == 1.0:
+            item.pop("volume", None)
+        if item:
+            self._meta[rel] = item
+        else:
+            self._meta.pop(rel, None)
+        self._save_meta()
+
+    def _move_meta(self, old_rel: str, new_rel: str) -> None:
+        item = self._meta.pop(old_rel, None)
+        if item is not None:
+            self._meta[new_rel] = item
+            self._save_meta()
+
+    def _github_files(self) -> set[str]:
+        path = self._root / GITHUB_MANIFEST
+        try:
+            stamp = _stamp(path)
+        except OSError:
+            self._github, self._github_stamp = set(), None
+            return self._github
+        if stamp != self._github_stamp:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                self._github = {k for k in raw if isinstance(k, str)} if isinstance(raw, dict) else set()
+            except (OSError, ValueError):
+                self._github = set()
+            self._github_stamp = stamp
+        return self._github
+
+    def is_enabled(self, path: Path | str) -> bool:
+        with self._lock:
+            try:
+                return self._meta.get(self._rel(path), {}).get("enabled", True)
+            except LibraryError:
+                return True
+
+    def volume_of(self, path: Path | str) -> float:
+        """Volume propre au son (1.0 pour un fichier hors de la bibliothèque)."""
+        with self._lock:
+            try:
+                return float(self._meta.get(self._rel(path), {}).get("volume", 1.0))
+            except LibraryError:
+                return 1.0
+
+    def source_of(self, path: Path | str) -> str:
+        """« github » si la synchro GitHub gère ce fichier, sinon « local »."""
+        with self._lock:
+            try:
+                return "github" if self._rel(path) in self._github_files() else "local"
+            except LibraryError:
+                return "local"
+
+    def set_enabled(self, path: Path | str, enabled: bool) -> None:
+        with self._lock:
+            _, rel = self._sound_rel(path)
+            self._set_meta(rel, enabled=bool(enabled))
+
+    def set_volume(self, path: Path | str, volume: float) -> float:
+        """Volume du son, ramené entre 0 et 2. Renvoie la valeur gardée."""
+        if isinstance(volume, bool) or not isinstance(volume, (int, float)) or not math.isfinite(volume):
+            raise LibraryError("Volume invalide.")
+        volume = float(min(VOLUME_MAX, max(0.0, volume)))
+        with self._lock:
+            _, rel = self._sound_rel(path)
+            self._set_meta(rel, volume=volume)
+        return volume
+
+    # ------------------------------------------------------------ fichiers lisibles ?
+    def _probe(self, path: Path) -> tuple[float, str]:
+        """(durée, erreur) d'un fichier ; résultat gardé tant que le fichier ne change pas."""
+        key = str(path)
+        try:
+            stamp = _stamp(path)
+        except OSError:
+            return 0.0, "Fichier introuvable."
+        with self._lock:
+            broken = self._broken.get(key)
+            if broken and broken[0] == stamp:
+                return 0.0, broken[1]
+            cached = self._probe_cache.get(key)
+            if cached and cached[0] == stamp:
+                return cached[1], cached[2]
+        duration, error = 0.0, ""
+        if sf is None:
+            error = "La lecture des sons n'est pas disponible sur ce PC."
+        elif stamp[1] == 0:
+            error = "Fichier vide."
+        else:
+            try:
+                info = sf.info(str(path))
+                duration = info.frames / float(info.samplerate) if info.samplerate else 0.0
+                if info.frames <= 0:
+                    error = "Fichier vide."
+                elif duration > MAX_SECONDS:
+                    error = f"Son trop long (plus de {int(MAX_SECONDS // 60)} minutes)."
+            except Exception:  # soundfile lève des erreurs variées selon le format
+                error = "Fichier illisible (abîmé ou format non reconnu)."
+        with self._lock:
+            self._probe_cache[key] = (stamp, duration, error)
+            if error:
+                self._broken[key] = (stamp, error)
+            else:
+                self._broken.pop(key, None)
+        return duration, error
+
+    def check(self, path: Path | str) -> str:
+        """Message d'erreur simple si le fichier est illisible, sinon chaîne vide."""
+        return self._probe(Path(path))[1]
+
+    def problems(self) -> dict[Path, str]:
+        """Fichiers illisibles rencontrés (toujours présents et inchangés) -> raison."""
+        out: dict[Path, str] = {}
+        with self._lock:
+            items = list(self._broken.items())
+        for key, (stamp, message) in items:
+            try:
+                if _stamp(Path(key)) == stamp:
+                    out[Path(key)] = message
+            except OSError:
+                continue
+        return out
+
+    def new_problems(self) -> list[tuple[Path, str]]:
+        """Problèmes pas encore signalés (chaque fichier n'est renvoyé qu'une fois)."""
+        out = []
+        for path, message in self.problems().items():
+            with self._lock:
+                if str(path) in self._reported:
+                    continue
+                self._reported.add(str(path))
+            out.append((path, message))
+        return out
+
+    # ------------------------------------------------------------ listes
+    @staticmethod
+    def _audio_files(folder: Path) -> list[Path]:
+        try:
+            return sorted((p for p in folder.iterdir()
+                           if p.suffix.lower() in AUDIO_EXTS and not p.name.startswith(".")
+                           and p.is_file()), key=lambda p: p.name.lower())
+        except OSError:
+            return []
+
+    @staticmethod
+    def _subdirs(folder: Path) -> list[Path]:
+        try:
+            return sorted(p for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            return []
+
+    def _playable(self, folder: Path) -> list[Path]:
+        with self._lock:
+            return [p for p in self._audio_files(folder)
+                    if self._meta.get(p.relative_to(self._root).as_posix(), {}).get("enabled", True)
+                    and not self._probe(p)[1]]
+
+    def files(self, nation: str | None, event: str) -> list[Path]:
+        """Sons jouables (activés, lisibles) de la nation, sinon ceux de ``common``."""
+        for folder in ([nation] if nation else []) + [COMMON]:
+            result = self._playable(self._root / folder / event)
+            if result:
+                return result
+        return []
+
+    def counts(self, enabled_only: bool = False) -> dict[str, dict[str, int]]:
+        """Nombre de sons par dossier de nation et par événement."""
+        out: dict[str, dict[str, int]] = {}
+        for nation_dir in self._subdirs(self._root):
+            if nation_dir.name == PADS:
+                continue
+            for ev_dir in self._subdirs(nation_dir):
+                n = len(self._playable(ev_dir) if enabled_only else self._audio_files(ev_dir))
+                out.setdefault(nation_dir.name, {})[ev_dir.name] = n
+        return out
+
+    def _entry(self, path: Path, nation: str, event: str) -> SoundEntry:
+        rel = path.relative_to(self._root).as_posix()
+        meta = self._meta.get(rel, {})
+        duration, error = self._probe(path)
+        return SoundEntry(path=path, nation=nation, event=event, name=path.stem,
+                          enabled=meta.get("enabled", True), volume=float(meta.get("volume", 1.0)),
+                          source="github" if rel in self._github_files() else "local",
+                          duration=duration, error=error)
+
+    def entries(self, nation: str | None = None, event: str | None = None) -> list[SoundEntry]:
+        """Tous les sons (activés ou non, lisibles ou non). ``nation="pads"`` : sons des boutons.
+
+        Sans ``nation`` : toutes les nations + ``common`` (pas les pads ni la corbeille).
+        """
+        out: list[SoundEntry] = []
+        with self._lock:
+            if nation == PADS:
+                return [self._entry(p, PADS, "") for p in self._audio_files(self._root / PADS)]
+            if nation:
+                nation_dirs = [self._root / nation]
+            else:
+                order = {name: i for i, name in enumerate(list(NATIONS) + [COMMON])}
+                nation_dirs = sorted((d for d in self._subdirs(self._root) if d.name != PADS),
+                                     key=lambda d: (order.get(d.name, len(order)), d.name))
+            for nation_dir in nation_dirs:
+                ev_dirs = [nation_dir / event] if event else self._subdirs(nation_dir)
+                for ev_dir in ev_dirs:
+                    out.extend(self._entry(p, nation_dir.name, ev_dir.name)
+                               for p in self._audio_files(ev_dir))
+        return out
+
+    def entry(self, path: Path | str) -> SoundEntry:
+        """La fiche d'un son de la bibliothèque."""
+        with self._lock:
+            full, rel = self._sound_rel(path)
+            parts = rel.split("/")
+            if parts[0] == PADS:
+                return self._entry(full, PADS, "")
+            return self._entry(full, parts[0], parts[1] if len(parts) > 2 else "")
+
+    def pick(self, nation: str | None, event: str) -> Path | None:
+        """Un son jouable au hasard ; jamais deux fois le même d'affilée."""
+        files = self.files(nation, event)
+        if not files:
+            return None
+        key = (nation or "", event)
+        with self._lock:
+            choices = [f for f in files if f != self._last.get(key)] or files
+            choice = random.choice(choices)
+            self._last[key] = choice
+        return choice
+
+    # ------------------------------------------------------------ lecture
+    def load(self, path: Path, rate: int, channels: int) -> np.ndarray:
+        """Son prêt à jouer (float32, ``rate`` Hz, ``channels`` canaux), volume du son appliqué.
+
+        Relu si le fichier a changé sur le disque. Lève ``LibraryError`` s'il est illisible.
+        """
+        path = Path(path)
+        key = (str(path), int(rate), int(channels))
+        try:
+            stamp = _stamp(path)
+        except OSError:
+            raise LibraryError(f"Son introuvable : {path.name}") from None
+        volume = self.volume_of(path)
+        with self._lock:
+            item = self._cache.get(key)
+            if item is not None and item["stamp"] == stamp:
+                self._cache.move_to_end(key)
+                if item["volume"] != volume:
+                    item["volume"] = volume
+                    item["out"] = self._scaled(item["base"], volume)
+                return item["out"]
+        _, error = self._probe(path)
+        if error:
+            raise LibraryError(f"{path.name} : {error}")
+        try:
+            data, src_rate = sf.read(str(path), dtype="float32", always_2d=True)
+        except Exception as exc:
+            with self._lock:
+                self._broken[str(path)] = (stamp, "Fichier illisible (abîmé ou format non reconnu).")
+            raise LibraryError(f"{path.name} : fichier illisible (abîmé ou format non reconnu).") from exc
+        if not np.isfinite(data).all():
+            data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
+        base = np.ascontiguousarray(resample(fit_channels(data, channels), src_rate, rate))
+        item = {"stamp": stamp, "base": base, "volume": volume, "out": self._scaled(base, volume)}
+        with self._lock:
+            self._cache[key] = item
+            self._cache.move_to_end(key)
+            total = sum(i["base"].nbytes for i in self._cache.values())
+            while total > CACHE_BYTES and len(self._cache) > 1:
+                _, old = self._cache.popitem(last=False)
+                total -= old["base"].nbytes
+        return item["out"]
+
+    @staticmethod
+    def _scaled(base: np.ndarray, volume: float) -> np.ndarray:
+        if volume == 1.0:
+            return base
+        out = base * np.float32(volume)
+        return np.ascontiguousarray(soft_limit(out) if volume > 1.0 else out)
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            self._probe_cache.clear()
+            self._broken.clear()
+            self._reported.clear()
+            self._github_stamp = None
+
+    # ------------------------------------------------------------ ajouter
+    def add_file(self, src: Path, nation: str, event: str, name: str | None = None) -> Path:
+        """Copie un fichier son dans la bibliothèque (jamais d'écrasement : nom, nom_2…)."""
+        src = Path(src)
+        if not src.is_file():
+            raise LibraryError(f"Fichier introuvable : {src.name}")
+        ext = src.suffix.lower()
+        if ext not in AUDIO_EXTS:
+            raise LibraryError(f"{src.name} : ce type de fichier n'est pas un son reconnu "
+                               "(il faut du wav, mp3, ogg ou flac).")
+        _, error = self._probe(src)
+        if error:
+            with self._lock:  # un fichier hors bibliothèque n'a pas à rester dans la liste
+                self._broken.pop(str(src), None)
+                self._probe_cache.pop(str(src), None)
+            raise LibraryError(f"{src.name} : {error}")
+        folder = self._folder(nation, event)
+        stem = safe_stem(name if name else src.stem)
+        with self._lock:
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                dest = unique_path(folder, stem, ext)
+                tmp = folder / f".{uuid.uuid4().hex[:8]}.part"
+                try:
+                    shutil.copyfile(src, tmp)
+                    tmp.replace(dest)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                raise LibraryError(f"Impossible de copier {src.name} ({exc.strerror or exc}).") from exc
+        return dest
+
+    def add_array(self, x: np.ndarray, sr: int, nation: str, event: str, name: str) -> Path:
+        """Enregistre un son (tableau numpy) en wav dans la bibliothèque."""
+        if sf is None:
+            raise LibraryError("L'enregistrement des sons n'est pas disponible sur ce PC.")
+        data = as_float_audio(x)
+        if len(data) == 0:
+            raise LibraryError("Le son est vide : rien à enregistrer.")
+        if not isinstance(sr, (int, float)) or isinstance(sr, bool) or not 1000 <= sr <= 384000:
+            raise LibraryError("Fréquence du son invalide.")
+        if len(data) / float(sr) > MAX_SECONDS:
+            raise LibraryError(f"Son trop long (plus de {int(MAX_SECONDS // 60)} minutes).")
+        data = np.clip(data, -1.0, 1.0)
+        folder = self._folder(nation, event)
+        stem = safe_stem(name)
+        with self._lock:
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                dest = unique_path(folder, stem, ".wav")
+                tmp = folder / f".{uuid.uuid4().hex[:8]}.part"
+                try:
+                    sf.write(str(tmp), data, int(sr), format="WAV", subtype="PCM_16")
+                    tmp.replace(dest)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                raise LibraryError(f"Impossible d'enregistrer le son ({exc.strerror or exc}).") from exc
+            except Exception as exc:  # erreurs propres à soundfile
+                raise LibraryError("Impossible d'enregistrer le son.") from exc
+        return dest
+
+    # ------------------------------------------------------------ corbeille
+    def remove(self, path: Path | str) -> Path:
+        """« Supprime » un son : il part dans ``sounds/.corbeille/`` (récupérable).
+
+        Renvoie son nouveau chemin dans la corbeille. Exception : un son venu de GitHub
+        est seulement DÉSACTIVÉ (sinon la synchro le retéléchargerait) ; le chemin renvoyé
+        est alors le chemin d'origine, inchangé (voir aussi ``source_of``).
+        """
+        with self._lock:
+            full, rel = self._sound_rel(path)
+            if rel in self._github_files():
+                self._set_meta(rel, enabled=False)
+                return full
+            target_dir = (self.trash_dir / rel).parent
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                dest = unique_path(target_dir, full.stem, full.suffix)
+                full.rename(dest)
+            except OSError as exc:
+                raise LibraryError(
+                    f"Impossible de mettre {full.name} à la corbeille ({exc.strerror or exc}).") from exc
+            self._forget(full)
+            self._move_meta(rel, dest.relative_to(self._root).as_posix())
+            return dest
+
+    def trash(self) -> list[Path]:
+        """Sons dans la corbeille (triés par dossier puis par nom)."""
+        try:
+            found = [p for p in self.trash_dir.rglob("*")
+                     if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
+        except OSError:
+            return []
+        return sorted(found, key=lambda p: p.relative_to(self.trash_dir).as_posix().lower())
+
+    def restore(self, path: Path | str) -> Path:
+        """Remet un son de la corbeille à sa place (nom_2 si la place est prise).
+
+        Pour un son GitHub « supprimé » (donc désactivé) : le réactive.
+        """
+        with self._lock:
+            full, rel = self._sound_rel(path, in_trash=None)
+            parts = rel.split("/")
+            if parts[0] != TRASH:
+                if not self._meta.get(rel, {}).get("enabled", True):
+                    self._set_meta(rel, enabled=True)
+                    return full
+                raise LibraryError("Ce son n'est pas dans la corbeille.")
+            target_dir = self._root.joinpath(*parts[1:-1]) if len(parts) > 2 else self._root / COMMON / "reload"
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                dest = unique_path(target_dir, full.stem, full.suffix)
+                full.rename(dest)
+            except OSError as exc:
+                raise LibraryError(f"Impossible de récupérer {full.name} ({exc.strerror or exc}).") from exc
+            self._forget(full)
+            self._move_meta(rel, dest.relative_to(self._root).as_posix())
+            return dest
+
+    # ------------------------------------------------------------ renommer / déplacer
+    def rename(self, path: Path | str, new_name: str) -> Path:
+        """Renomme un son (l'extension est gardée). ``NameTaken`` si le nom est déjà pris.
+
+        Son venu de GitHub : copie locale sous le nouveau nom, l'original est désactivé.
+        """
+        with self._lock:
+            full, rel = self._sound_rel(path)
+            if not isinstance(new_name, str) or not safe_stem(new_name, fallback=""):
+                raise LibraryError("Donne un nom au son.")
+            stem = safe_stem(new_name)
+            dest = full.with_name(stem + full.suffix)
+            if dest.name == full.name:
+                return full
+            same_file = dest.name.lower() == full.name.lower()  # seule la casse change
+            if not same_file and dest.name.lower() in _names_in(full.parent):
+                raise NameTaken(f"Le nom « {stem} » est déjà pris dans ce dossier.")
+            return self._relocate(full, rel, dest)
+
+    def move(self, path: Path | str, nation: str, event: str) -> Path:
+        """Range un son dans une autre nation / un autre événement (nom_2 si le nom est pris).
+
+        Son venu de GitHub : copie locale à la nouvelle place, l'original est désactivé.
+        """
+        with self._lock:
+            full, rel = self._sound_rel(path)
+            folder = self._folder(nation, event)
+            if os.path.abspath(folder) == os.path.abspath(full.parent):
+                return full
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise LibraryError(f"Impossible de créer le dossier ({exc.strerror or exc}).") from exc
+            return self._relocate(full, rel, unique_path(folder, full.stem, full.suffix))
+
+    def _relocate(self, full: Path, rel: str, dest: Path) -> Path:
+        new_rel = dest.relative_to(self._root).as_posix()
+        github = rel in self._github_files()
+        try:
+            if github:
+                tmp = dest.parent / f".{uuid.uuid4().hex[:8]}.part"
+                try:
+                    shutil.copyfile(full, tmp)
+                    tmp.replace(dest)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            else:
+                full.rename(dest)
+        except OSError as exc:
+            raise LibraryError(f"Impossible de déplacer {full.name} ({exc.strerror or exc}).") from exc
+        if github:
+            volume = self._meta.get(rel, {}).get("volume", 1.0)
+            self._set_meta(rel, enabled=False)
+            if volume != 1.0:
+                self._set_meta(new_rel, volume=volume)
+        else:
+            self._forget(full)
+            self._move_meta(rel, new_rel)
+        return dest
+
+    def _forget(self, path: Path) -> None:
+        """Oublie tout ce qui était gardé en mémoire pour un fichier qui a bougé."""
+        key = str(path)
+        for cache_key in [k for k in self._cache if k[0] == key]:
+            del self._cache[cache_key]
+        self._probe_cache.pop(key, None)
+        self._broken.pop(key, None)
+        self._reported.discard(key)
+        for last_key in [k for k, v in self._last.items() if v == path]:
+            del self._last[last_key]

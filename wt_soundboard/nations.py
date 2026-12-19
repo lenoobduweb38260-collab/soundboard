@@ -16,6 +16,16 @@ NATIONS: dict[str, str] = {
     "israel": "Israël",
 }
 
+# événement -> libellé (un dossier de sons par événement : sounds/<nation>/<événement>/)
+EVENTS: dict[str, str] = {
+    "reload": "Rechargement (quand tu tires)",
+    "ready": "Canon prêt (quelques secondes après)",
+}
+
+# dossiers spéciaux du dossier de sons
+COMMON = "common"  # sons de secours, pour toutes les nations
+PADS = "pads"  # sons libres des boutons de soundboard
+
 # Préfixes des noms internes des véhicules (ex. "germ_pzkpfw_vi_ausf_h1_tiger")
 _PREFIXES: list[tuple[str, str]] = [
     ("ussr_", "ussr"),
@@ -47,3 +57,18 @@ def nation_label(nation: str | None) -> str:
     if not nation:
         return "Inconnue"
     return NATIONS.get(nation, nation)
+
+
+def event_label(event: str | None) -> str:
+    if not event:
+        return "Inconnu"
+    return EVENTS.get(event, event)
+
+
+def folder_label(folder: str | None) -> str:
+    """Nom affiché d'un dossier de sons (nation, « common » ou « pads »)."""
+    if folder == COMMON:
+        return "Toutes les nations (secours)"
+    if folder == PADS:
+        return "Boutons"
+    return nation_label(folder)

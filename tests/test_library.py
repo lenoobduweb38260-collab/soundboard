@@ -1,0 +1,664 @@
+"""Bibliothèque de sons v2 : corbeille, renommer, déplacer, activer, volume, source GitHub."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+
+import numpy as np
+import pytest
+
+from wt_soundboard import library
+from wt_soundboard.library import (
+    LibraryError,
+    NameTaken,
+    SoundEntry,
+    SoundLibrary,
+    safe_stem,
+    unique_path,
+)
+
+sf = pytest.importorskip("soundfile")
+
+
+def _wav(path, seconds=0.1, rate=22050, value=0.5):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(path), np.full(int(rate * seconds), value, np.float32), rate)
+    return path
+
+
+def _tree(tmp_path):
+    """Dossier de sons avec quelques fichiers ; renvoie (racine, bibliothèque)."""
+    root = tmp_path / "sounds"
+    _wav(root / "germany" / "reload" / "a.wav")
+    _wav(root / "germany" / "reload" / "b.wav")
+    _wav(root / "germany" / "ready" / "pret.wav")
+    _wav(root / "common" / "reload" / "c.wav")
+    return root, SoundLibrary(root)
+
+
+def _all_files(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+
+# ------------------------------------------------------------------ imports
+def test_audio_reexports_the_same_class():
+    from wt_soundboard import audio
+    assert audio.SoundLibrary is SoundLibrary
+    assert audio.SoundEntry is SoundEntry
+    assert audio.AUDIO_EXTS is library.AUDIO_EXTS
+    assert {".wav", ".ogg", ".flac", ".mp3"} <= library.AUDIO_EXTS
+
+
+def test_core_modules_do_not_import_scipy():
+    code = ("import sys; import wt_soundboard.library, wt_soundboard.config, wt_soundboard.audio, "
+            "wt_soundboard.inputs, wt_soundboard.nations, wt_soundboard.engine; "
+            "bad = [m for m in ('scipy', 'pyaudiowpatch') if m in sys.modules]; "
+            "print(bad); sys.exit(1 if bad else 0)")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+# ------------------------------------------------------------------ noms de fichiers
+@pytest.mark.parametrize("text,expected", [
+    ("Rechargé !", "Rechargé !"),
+    ('a<b>c:d"e/f\\g|h?i*j', "a b c d e f g h i j"),
+    ("  point final.  ", "point final"),
+    ("CON", "_CON"),
+    ("nul.wav", "_nul.wav"),
+    ("com1", "_com1"),
+    ("", "son"),
+    ("...", "son"),
+    ("a\tb\nc", "a b c"),
+])
+def test_safe_stem(text, expected):
+    assert safe_stem(text) == expected
+
+
+def test_safe_stem_is_short_and_keeps_accents():
+    assert len(safe_stem("é" * 300)) <= 80
+    assert safe_stem("Feuer frei — Über") == "Feuer frei — Über"
+
+
+def test_unique_path_never_reuses_a_name(tmp_path):
+    assert unique_path(tmp_path, "tir").name == "tir.wav"
+    (tmp_path / "tir.wav").write_bytes(b"x")
+    (tmp_path / "TIR_2.WAV").write_bytes(b"x")  # Windows ne distingue pas les majuscules
+    assert unique_path(tmp_path, "tir").name == "tir_3.wav"
+
+
+# ------------------------------------------------------------------ listes
+def test_entries_fields_and_filters(tmp_path):
+    root, lib = _tree(tmp_path)
+    entries = lib.entries()
+    assert [(e.nation, e.event, e.name) for e in entries] == [
+        ("germany", "ready", "pret"), ("germany", "reload", "a"), ("germany", "reload", "b"),
+        ("common", "reload", "c")]
+    first = entries[1]
+    assert first.path == root / "germany" / "reload" / "a.wav"
+    assert first.enabled is True and first.volume == 1.0 and first.source == "local"
+    assert first.error == "" and first.duration == pytest.approx(0.1, abs=0.01)
+    assert [e.name for e in lib.entries("germany", "reload")] == ["a", "b"]
+    assert [e.name for e in lib.entries(event="ready")] == ["pret"]
+    assert lib.entries("ussr") == []
+    assert lib.entries("germany", "kill") == []
+    assert lib.entry(root / "germany" / "ready" / "pret.wav").event == "ready"
+
+
+def test_missing_root_does_not_crash(tmp_path):
+    lib = SoundLibrary(tmp_path / "nulle_part")
+    assert lib.entries() == [] and lib.counts() == {} and lib.trash() == []
+    assert lib.pick("usa", "reload") is None and lib.files("usa", "reload") == []
+
+
+def test_hidden_and_non_audio_files_are_ignored(tmp_path):
+    root, lib = _tree(tmp_path)
+    (root / "germany" / "reload" / "notes.txt").write_text("x", encoding="utf-8")
+    (root / "germany" / "reload" / ".cache.wav").write_bytes(b"x")
+    (root / "germany" / "reload" / "dossier.wav").mkdir()
+    assert [e.name for e in lib.entries("germany", "reload")] == ["a", "b"]
+    assert lib.counts()["germany"] == {"ready": 1, "reload": 2}
+
+
+# ------------------------------------------------------------------ ajouter
+def test_add_file_copies_and_never_overwrites(tmp_path):
+    root, lib = _tree(tmp_path)
+    src = _wav(tmp_path / "ailleurs" / "a.wav", value=0.25)
+    original = (root / "germany" / "reload" / "a.wav").read_bytes()
+    dest = lib.add_file(src, "germany", "reload")
+    assert dest == root / "germany" / "reload" / "a_2.wav"
+    assert (root / "germany" / "reload" / "a.wav").read_bytes() == original  # pas écrasé
+    assert dest.read_bytes() == src.read_bytes() and src.exists()  # copie, pas déplacement
+    again = lib.add_file(src, "germany", "reload")
+    assert again.name == "a_3.wav"
+    named = lib.add_file(src, "ussr", "ready", name='Canon: "prêt" ?')
+    assert named == root / "ussr" / "ready" / "Canon prêt.wav"
+    assert not [p for p in root.rglob("*.part")]
+
+
+def test_add_file_keeps_format_and_lowercases_extension(tmp_path):
+    root, lib = _tree(tmp_path)
+    src = tmp_path / "TIR.FLAC"
+    sf.write(str(src), np.zeros(2000, np.float32), 22050, format="FLAC")
+    dest = lib.add_file(src, "usa", "reload")
+    assert dest.name == "TIR.flac"
+    assert lib.load(dest, 22050, 1).shape == (2000, 1)
+
+
+def test_add_file_rejects_bad_sources(tmp_path):
+    root, lib = _tree(tmp_path)
+    before = _all_files(root)
+    fake = tmp_path / "faux.wav"
+    fake.write_bytes(b"ceci n'est pas un son" * 20)
+    empty = tmp_path / "vide.wav"
+    empty.write_bytes(b"")
+    text = tmp_path / "notes.txt"
+    text.write_text("bonjour", encoding="utf-8")
+    good = _wav(tmp_path / "bon.wav")
+    with pytest.raises(LibraryError, match="illisible"):
+        lib.add_file(fake, "usa", "reload")
+    with pytest.raises(LibraryError, match="vide"):
+        lib.add_file(empty, "usa", "reload")
+    with pytest.raises(LibraryError, match="pas un son reconnu"):
+        lib.add_file(text, "usa", "reload")
+    with pytest.raises(LibraryError, match="introuvable"):
+        lib.add_file(tmp_path / "absent.wav", "usa", "reload")
+    with pytest.raises(LibraryError, match="Nation inconnue"):
+        lib.add_file(good, "atlantide", "reload")
+    for bad_event in ("../ailleurs", "", ".cache", "a/b", "nul"):
+        with pytest.raises(LibraryError):
+            lib.add_file(good, "usa", bad_event)
+    assert _all_files(root) == before  # rien n'a été écrit
+    assert lib.problems() == {}  # un fichier refusé n'est pas un problème de la bibliothèque
+
+
+def test_add_array_writes_wav_without_overwriting(tmp_path):
+    root, lib = _tree(tmp_path)
+    x = (0.5 * np.sin(np.linspace(0, 200, 4410))).astype(np.float32)
+    dest = lib.add_array(x, 44100, "france", "reload", "Ma voix")
+    assert dest == root / "france" / "reload" / "Ma voix.wav"
+    info = sf.info(str(dest))
+    assert (info.samplerate, info.channels, info.frames, info.subtype) == (44100, 1, 4410, "PCM_16")
+    back, _ = sf.read(str(dest), dtype="float32")
+    assert np.allclose(back, x, atol=1e-3)
+    assert lib.add_array(x, 44100, "france", "reload", "Ma voix").name == "Ma voix_2.wav"
+    assert lib.add_array(x, 44100, "france", "reload", "").name == "son.wav"
+    assert not [p for p in root.rglob("*.part")]
+
+
+def test_add_array_edge_cases(tmp_path):
+    root, lib = _tree(tmp_path)
+    with pytest.raises(LibraryError, match="vide"):
+        lib.add_array(np.zeros(0, np.float32), 44100, "usa", "reload", "rien")
+    with pytest.raises(LibraryError):
+        lib.add_array(np.zeros(100, np.float32), 0, "usa", "reload", "rien")
+    with pytest.raises(LibraryError):
+        lib.add_array(np.array(["a", "b"]), 44100, "usa", "reload", "rien")
+    # entiers 16 bits, stéréo, valeurs folles : écrit quand même un fichier propre
+    stereo = np.zeros((1000, 2), np.int16)
+    stereo[:, 0] = 16000
+    p = lib.add_array(stereo, 48000, "usa", "reload", "stereo")
+    data, rate = sf.read(str(p), dtype="float32", always_2d=True)
+    assert data.shape == (1000, 2) and rate == 48000
+    assert data[:, 0].mean() == pytest.approx(16000 / 32767, abs=1e-3)
+    wild = np.array([np.nan, np.inf, -np.inf, 5.0, -5.0] * 100, np.float32)
+    data, _ = sf.read(str(lib.add_array(wild, 22050, "usa", "reload", "fou")), dtype="float32")
+    assert np.isfinite(data).all() and np.abs(data).max() <= 1.0
+    assert not (root / "usa" / "reload" / "rien.wav").exists()
+
+
+def test_too_long_sound_is_refused(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    monkeypatch.setattr(library, "MAX_SECONDS", 0.05)
+    with pytest.raises(LibraryError, match="trop long"):
+        lib.add_array(np.zeros(22050, np.float32), 22050, "usa", "reload", "long")
+    assert lib.files("germany", "reload") == []  # 0,1 s > 0,05 s : signalés, pas joués
+    assert "trop long" in lib.entries("germany", "reload")[0].error
+
+
+# ------------------------------------------------------------------ corbeille
+def test_remove_moves_to_trash_and_restore_brings_back(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    content = a.read_bytes()
+    lib.set_volume(a, 1.5)
+    trashed = lib.remove(a)
+    assert trashed == root / ".corbeille" / "germany" / "reload" / "a.wav"
+    assert not a.exists() and trashed.read_bytes() == content  # déplacé, jamais détruit
+    assert lib.trash() == [trashed]
+    assert [e.name for e in lib.entries("germany", "reload")] == ["b"]
+    assert all(lib.pick("germany", "reload").name == "b.wav" for _ in range(5))
+    assert "germany/reload/a.wav" not in json.loads((root / "library.json").read_text("utf-8"))["sounds"]
+
+    back = lib.restore(trashed)
+    assert back == a and a.read_bytes() == content and lib.trash() == []
+    assert lib.entry(a).volume == 1.5  # le réglage a suivi l'aller-retour
+
+
+def test_trash_never_overwrites_and_restore_finds_a_free_name(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    first = lib.remove(a)
+    _wav(a, value=0.1)  # un nouveau son reprend le même nom
+    second = lib.remove(a)
+    assert first.name == "a.wav" and second.name == "a_2.wav"
+    assert lib.trash() == [first, second]
+    _wav(a, value=0.2)  # et encore un : la place d'origine est prise
+    restored = lib.restore(first)
+    assert restored.name == "a_2.wav" and a.exists()
+    assert lib.restore(second).name == "a_3.wav"
+    assert len(lib.entries("germany", "reload")) == 4  # a, a_2, a_3, b : rien de perdu
+
+
+def test_trash_is_invisible_to_the_rest(tmp_path):
+    root, lib = _tree(tmp_path)
+    lib.remove(root / "common" / "reload" / "c.wav")
+    assert ".corbeille" not in lib.counts()
+    assert all(".corbeille" not in e.path.parts for e in lib.entries())
+    assert lib.pick("ussr", "reload") is None
+    with pytest.raises(LibraryError, match="corbeille"):
+        lib.remove(lib.trash()[0])  # on ne « supprime » pas depuis la corbeille
+    with pytest.raises(LibraryError, match="corbeille"):
+        lib.restore(root / "germany" / "reload" / "a.wav")  # pas dans la corbeille
+    assert len(lib.trash()) == 1
+
+
+# ------------------------------------------------------------------ renommer / déplacer
+def test_rename(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    lib.set_volume(a, 0.5)
+    lib.set_enabled(a, False)
+    new = lib.rename(a, "Nachladen !")
+    assert new == root / "germany" / "reload" / "Nachladen !.wav" and not a.exists()
+    entry = lib.entry(new)
+    assert (entry.name, entry.volume, entry.enabled) == ("Nachladen !", 0.5, False)
+    assert lib.rename(new, "Nachladen !") == new  # même nom : rien à faire
+    assert lib.rename(new, "CON").name == "_CON.wav"  # nom interdit sous Windows évité
+
+
+def test_rename_name_already_taken(tmp_path):
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    before = (a.read_bytes(), b.read_bytes())
+    with pytest.raises(NameTaken, match="déjà pris"):
+        lib.rename(a, "b")
+    with pytest.raises(NameTaken):
+        lib.rename(a, "B")  # Windows : « B.wav » et « b.wav » sont le même fichier
+    assert (a.read_bytes(), b.read_bytes()) == before
+    for empty in ("", "   ", "???", "..."):
+        with pytest.raises(LibraryError, match="Donne un nom"):
+            lib.rename(a, empty)
+    assert lib.rename(a, "A").name == "A.wav"  # changer seulement la casse est permis
+    assert issubclass(NameTaken, LibraryError) and issubclass(LibraryError, ValueError)
+
+
+def test_move(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    lib.set_volume(a, 1.8)
+    moved = lib.move(a, "ussr", "ready")
+    assert moved == root / "ussr" / "ready" / "a.wav" and not a.exists()
+    assert lib.entry(moved).volume == 1.8 and lib.entry(moved).nation == "ussr"
+    assert lib.move(moved, "ussr", "ready") == moved  # déjà à cette place
+    # la place est prise : nom_2, aucun écrasement
+    c = root / "common" / "reload" / "c.wav"
+    _wav(root / "germany" / "reload" / "c.wav", value=0.9)
+    kept = (root / "germany" / "reload" / "c.wav").read_bytes()
+    assert lib.move(c, "germany", "reload").name == "c_2.wav"
+    assert (root / "germany" / "reload" / "c.wav").read_bytes() == kept
+    with pytest.raises(LibraryError, match="Nation inconnue"):
+        lib.move(moved, "mars", "reload")
+    with pytest.raises(LibraryError):
+        lib.move(moved, "usa", "../../dehors")
+    assert moved.exists()
+
+
+# ------------------------------------------------------------------ hors du dossier de sons
+def test_paths_outside_the_sounds_folder_are_refused(tmp_path):
+    root, lib = _tree(tmp_path)
+    outside = _wav(tmp_path / "prive" / "secret.wav")
+    content = outside.read_bytes()
+    sneaky = root / "germany" / ".." / ".." / "prive" / "secret.wav"
+    for path in (outside, sneaky, "../prive/secret.wav", str(outside)):
+        for action in (lib.remove, lib.restore, lambda p: lib.rename(p, "x"),
+                       lambda p: lib.move(p, "usa", "reload"), lambda p: lib.set_enabled(p, False),
+                       lambda p: lib.set_volume(p, 0.5), lib.entry):
+            with pytest.raises(LibraryError, match="pas dans ton dossier de sons"):
+                action(path)
+    assert outside.read_bytes() == content
+    assert not (root / "library.json").exists() and lib.trash() == []
+    # lecture seule : pas d'erreur, valeurs neutres
+    assert lib.is_enabled(outside) and lib.volume_of(outside) == 1.0
+    assert lib.source_of(outside) == "local"
+    assert lib.load(outside, 22050, 1).shape == (2205, 1)  # écouter un fichier d'ailleurs est permis
+
+
+def test_other_files_of_the_folder_are_not_sounds(tmp_path):
+    root, lib = _tree(tmp_path)
+    lib.set_volume(root / "germany" / "reload" / "a.wav", 0.5)  # crée library.json
+    for path in (root / "library.json", root / "germany" / "reload", root, root / "absent.wav"):
+        with pytest.raises(LibraryError):
+            lib.remove(path)
+        with pytest.raises(LibraryError):
+            lib.rename(path, "x")
+    assert (root / "library.json").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="pas de liens symboliques")
+def test_symlink_pointing_outside_is_refused(tmp_path):
+    root, lib = _tree(tmp_path)
+    outside = _wav(tmp_path / "prive" / "secret.wav")
+    link = root / "germany" / "reload" / "lien.wav"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("liens symboliques interdits ici")
+    with pytest.raises(LibraryError, match="pas dans ton dossier de sons"):
+        lib.remove(link)
+    assert outside.exists() and link.is_symlink()
+
+
+# ------------------------------------------------------------------ activer / volume
+def test_disabled_sounds_are_never_picked(tmp_path):
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    lib.set_enabled(a, False)
+    assert not lib.is_enabled(a) and lib.is_enabled(b)
+    assert {lib.pick("germany", "reload").name for _ in range(20)} == {"b.wav"}
+    assert [e.enabled for e in lib.entries("germany", "reload")] == [False, True]
+    assert lib.counts()["germany"]["reload"] == 2
+    assert lib.counts(enabled_only=True)["germany"]["reload"] == 1
+    lib.set_enabled(b, False)  # plus rien pour la nation : on retombe sur « common »
+    assert lib.pick("germany", "reload").name == "c.wav"
+    lib.set_enabled(root / "common" / "reload" / "c.wav", False)
+    assert lib.pick("germany", "reload") is None
+    lib.set_enabled(a, True)
+    assert lib.pick("germany", "reload") == a
+
+
+def test_pick_never_twice_in_a_row_with_three_sounds(tmp_path):
+    root, lib = _tree(tmp_path)
+    _wav(root / "germany" / "reload" / "d.wav")
+    picks = [lib.pick("germany", "reload").name for _ in range(60)]
+    assert set(picks) == {"a.wav", "b.wav", "d.wav"}
+    assert all(x != y for x, y in zip(picks, picks[1:]))
+
+
+def test_settings_are_saved_with_posix_relative_keys(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    lib.set_enabled(a, False)
+    assert lib.set_volume(a, 0.25) == 0.25
+    assert lib.set_volume("germany/reload/b.wav", 5) == 2.0  # ramené à 2
+    assert lib.set_volume(root / "common" / "reload" / "c.wav", -1) == 0.0
+    raw = json.loads((root / "library.json").read_text(encoding="utf-8"))
+    assert raw["sounds"] == {"germany/reload/a.wav": {"enabled": False, "volume": 0.25},
+                             "germany/reload/b.wav": {"volume": 2.0},
+                             "common/reload/c.wav": {"volume": 0.0}}
+    assert not (root / "library.json.tmp").exists()
+    again = SoundLibrary(root)  # relu au prochain démarrage
+    entry = again.entry(a)
+    assert (entry.enabled, entry.volume) == (False, 0.25)
+    # revenir aux valeurs de départ retire la ligne
+    again.set_enabled(a, True)
+    again.set_volume(a, 1.0)
+    assert "germany/reload/a.wav" not in json.loads((root / "library.json").read_text("utf-8"))["sounds"]
+    for bad in (float("nan"), float("inf"), "fort", None, True):
+        with pytest.raises(LibraryError, match="Volume"):
+            again.set_volume(a, bad)
+
+
+def test_damaged_library_json_starts_fresh_and_keeps_a_copy(tmp_path):
+    root, _ = _tree(tmp_path)
+    (root / "library.json").write_text("{pas du json", encoding="utf-8")
+    lib = SoundLibrary(root)
+    assert lib.meta_error and "abîmés" in lib.meta_error
+    assert (root / "library.abime.json").read_text(encoding="utf-8") == "{pas du json"
+    assert all(e.enabled and e.volume == 1.0 for e in lib.entries())
+    lib.set_volume(root / "germany" / "reload" / "a.wav", 0.5)  # et on peut réécrire dessus
+    assert SoundLibrary(root).meta_error is None
+    # contenu inattendu mais JSON valide : valeurs folles ignorées
+    (root / "library.json").write_text(json.dumps({"sounds": {
+        "germany/reload/a.wav": {"enabled": "non", "volume": "fort"},
+        "germany/reload/b.wav": {"volume": 99}, "x": 3, "common/reload/c.wav": {"volume": None}}}),
+        encoding="utf-8")
+    lib = SoundLibrary(root)
+    assert lib.meta_error is None
+    assert [(e.name, e.enabled, e.volume) for e in lib.entries("germany", "reload")] == [
+        ("a", True, 1.0), ("b", True, 2.0)]
+    (root / "library.json").write_text("[1, 2]", encoding="utf-8")
+    assert SoundLibrary(root).meta_error
+
+
+def test_load_applies_volume_and_follows_changes(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    assert np.allclose(lib.load(a, 22050, 2), 0.5, atol=1e-3)
+    assert lib.load(a, 22050, 2) is lib.load(a, 22050, 2)  # gardé en mémoire
+    lib.set_volume(a, 0.5)
+    assert np.allclose(lib.load(a, 22050, 2), 0.25, atol=1e-3)
+    lib.set_volume(a, 2.0)  # 0,5 × 2 = 1,0 : arrondi en douceur, jamais au-dessus de 1
+    boosted = lib.load(a, 22050, 2)
+    assert 0.8 < float(boosted.max()) < 1.0 and boosted.dtype == np.float32
+    lib.set_volume(a, 0.0)
+    assert not lib.load(a, 22050, 2).any()
+    lib.set_volume(a, 1.0)
+    assert np.allclose(lib.load(a, 22050, 2), 0.5, atol=1e-3)  # l'original n'a pas été abîmé
+
+
+def test_cache_is_invalidated_when_the_file_changes(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    assert lib.load(a, 22050, 1).shape == (2205, 1)
+    _wav(a, seconds=0.2, value=0.1)  # le joueur remplace le fichier (taille différente)
+    data = lib.load(a, 22050, 1)
+    assert data.shape == (4410, 1) and np.allclose(data, 0.1, atol=1e-3)
+    assert lib.entry(a).duration == pytest.approx(0.2, abs=0.01)
+    # même taille, autre contenu, date changée
+    _wav(a, seconds=0.2, value=0.3)
+    st = a.stat()
+    os.utime(a, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    assert np.allclose(lib.load(a, 22050, 1), 0.3, atol=1e-3)
+
+
+def test_cache_stays_bounded(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    monkeypatch.setattr(library, "CACHE_BYTES", 10_000)
+    for name in ("a", "b"):
+        lib.load(root / "germany" / "reload" / f"{name}.wav", 22050, 2)  # 17 640 octets chacun
+    assert len(lib._cache) == 1
+    assert lib.load(root / "germany" / "reload" / "a.wav", 22050, 2).shape == (2205, 2)
+
+
+# ------------------------------------------------------------------ fichier illisible
+def test_unreadable_file_is_ignored_and_reported(tmp_path):
+    root, lib = _tree(tmp_path)
+    bad = root / "germany" / "reload" / "casse.mp3"
+    bad.write_bytes(b"\x00\x01pas un mp3" * 50)
+    empty = root / "germany" / "reload" / "vide.wav"
+    empty.write_bytes(b"")
+    assert {p.name for p in lib.files("germany", "reload")} == {"a.wav", "b.wav"}
+    assert {lib.pick("germany", "reload").name for _ in range(20)} == {"a.wav", "b.wav"}
+    errors = {e.name: e.error for e in lib.entries("germany", "reload")}
+    assert errors["a"] == "" and "illisible" in errors["casse"] and "vide" in errors["vide"]
+    assert set(lib.problems()) == {bad, empty}
+    assert {p for p, _ in lib.new_problems()} == {bad, empty}
+    assert lib.new_problems() == []  # signalé une seule fois
+    assert lib.check(bad) and not lib.check(root / "germany" / "reload" / "a.wav")
+    with pytest.raises(LibraryError, match="casse.mp3"):
+        lib.load(bad, 48000, 2)
+    with pytest.raises(LibraryError, match="introuvable"):
+        lib.load(root / "germany" / "reload" / "absent.wav", 48000, 2)
+    # le joueur répare le fichier : il redevient jouable tout seul
+    sf.write(str(empty), np.zeros(500, np.float32), 22050)
+    assert empty in lib.files("germany", "reload") and set(lib.problems()) == {bad}
+    # on peut quand même le ranger / le jeter
+    assert lib.remove(bad).exists() and lib.problems() == {}
+
+
+def test_only_unreadable_files_falls_back_to_common(tmp_path):
+    root, lib = _tree(tmp_path)
+    (root / "usa" / "reload").mkdir(parents=True)
+    (root / "usa" / "reload" / "casse.wav").write_bytes(b"RIFFnimportequoi")
+    assert lib.pick("usa", "reload").name == "c.wav"
+
+
+def test_truncated_file_fails_at_load_then_is_skipped(tmp_path, monkeypatch):
+    """L'en-tête est bon mais la lecture échoue : signalé, puis plus jamais proposé."""
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    real_read = library.sf.read
+
+    def flaky_read(path, *args, **kwargs):
+        if path.endswith("a.wav"):
+            raise RuntimeError("données abîmées")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(library.sf, "read", flaky_read)
+    with pytest.raises(LibraryError, match="illisible"):
+        lib.load(a, 22050, 1)
+    assert {lib.pick("germany", "reload").name for _ in range(10)} == {"b.wav"}
+    assert a in lib.problems()
+
+
+# ------------------------------------------------------------------ sons venus de GitHub
+def _github(root, *rels):
+    (root / ".github_sync.json").write_text(json.dumps({r: "sha" for r in rels}), encoding="utf-8")
+
+
+def test_github_sounds_are_disabled_instead_of_removed(tmp_path):
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    _github(root, "germany/reload/a.wav")
+    assert lib.source_of(a) == "github" and lib.source_of(b) == "local"
+    assert [e.source for e in lib.entries("germany", "reload")] == ["github", "local"]
+    result = lib.remove(a)
+    assert result == a and a.exists() and lib.trash() == []  # resté en place, sinon retéléchargé
+    assert not lib.is_enabled(a)
+    assert {lib.pick("germany", "reload").name for _ in range(10)} == {"b.wav"}
+    assert lib.restore(a) == a and lib.is_enabled(a)  # « récupérer » = réactiver
+    assert lib.remove(b).parent.parent.parent.name == ".corbeille"  # un son local part à la corbeille
+
+
+def test_github_manifest_changes_are_noticed(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    assert lib.source_of(a) == "local"
+    _github(root, "germany/reload/a.wav", "germany/reload/b.wav")
+    assert lib.source_of(a) == "github"
+    (root / ".github_sync.json").write_text("pas du json du tout", encoding="utf-8")
+    assert lib.source_of(a) == "local"  # manifeste abîmé : pas de plantage
+    (root / ".github_sync.json").unlink()
+    assert lib.source_of(a) == "local"
+
+
+def test_github_sound_rename_and_move_make_a_local_copy(tmp_path):
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    _github(root, "germany/reload/a.wav", "germany/reload/b.wav")
+    lib.set_volume(a, 1.4)
+    new = lib.rename(a, "Feuer")
+    assert a.exists() and new.exists() and new.read_bytes() == a.read_bytes()
+    assert not lib.is_enabled(a)  # l'original reste (sinon retéléchargé) mais ne joue plus
+    entry = lib.entry(new)
+    assert (entry.source, entry.enabled, entry.volume) == ("local", True, 1.4)
+    moved = lib.move(b, "usa", "reload")
+    assert b.exists() and moved == root / "usa" / "reload" / "b.wav" and not lib.is_enabled(b)
+    assert {lib.pick("germany", "reload").name for _ in range(10)} == {"Feuer.wav"}
+    assert not [p for p in root.rglob("*.part")]
+
+
+def test_real_sync_then_library_sees_github_sources(tmp_path):
+    """Avec le vrai sync.py (réseau simulé) : supprimer puis resynchroniser ne ramène rien."""
+    from wt_soundboard import sync
+
+    wav = _wav(tmp_path / "modele.wav").read_bytes()
+    remote = {"usa/reload/a.wav": wav}
+
+    def fake_fetch(url):
+        if url.endswith("/repos/me/sb"):
+            return json.dumps({"default_branch": "main"}).encode()
+        if "/git/trees/" in url:
+            return json.dumps({"tree": [{"path": "sounds/" + k, "type": "blob",
+                                         "sha": sync.git_blob_sha(v)} for k, v in remote.items()]}).encode()
+        return remote[url.split("/main/sounds/", 1)[1]]
+
+    root = tmp_path / "sounds"
+    sync.sync_sounds("me/sb", root, fetch=fake_fetch)
+    lib = SoundLibrary(root)
+    a = root / "usa" / "reload" / "a.wav"
+    mine = lib.add_array(np.zeros(100, np.float32), 22050, "usa", "reload", "perso")
+    assert lib.entry(a).source == "github" and lib.entry(mine).source == "local"
+    lib.remove(a)
+    stats = sync.sync_sounds("me/sb", root, fetch=fake_fetch)
+    assert stats["downloaded"] == 0 and a.exists()
+    assert lib.pick("usa", "reload") == mine  # le son GitHub « supprimé » ne revient pas
+    assert (root / "library.json").exists() and mine.exists()  # la synchro n'y touche pas
+
+
+# ------------------------------------------------------------------ pads
+def test_pads_folder(tmp_path):
+    root, lib = _tree(tmp_path)
+    src = _wav(tmp_path / "klaxon.wav")
+    pad = lib.add_file(src, "pads", "")
+    assert pad == root / "pads" / "klaxon.wav"
+    arr = lib.add_array(np.zeros(100, np.float32), 22050, "pads", "", "rire")
+    assert arr == root / "pads" / "rire.wav"
+    entries = lib.entries("pads")
+    assert [(e.nation, e.event, e.name) for e in entries] == [("pads", "", "klaxon"), ("pads", "", "rire")]
+    assert all(e.nation != "pads" for e in lib.entries())  # pas mélangés aux sons des nations
+    assert "pads" not in lib.counts()
+    assert lib.entry(pad).nation == "pads"
+    trashed = lib.remove(pad)
+    assert trashed == root / ".corbeille" / "pads" / "klaxon.wav"
+    assert lib.restore(trashed) == pad
+    assert lib.move(pad, "usa", "reload") == root / "usa" / "reload" / "klaxon.wav"
+    assert lib.move(root / "usa" / "reload" / "klaxon.wav", "pads", "") == pad
+
+
+# ------------------------------------------------------------------ divers
+def test_changing_root_reloads_everything(tmp_path):
+    root, lib = _tree(tmp_path)
+    lib.set_enabled(root / "germany" / "reload" / "a.wav", False)
+    other = tmp_path / "autres"
+    _wav(other / "germany" / "reload" / "a.wav")
+    lib.root = other
+    assert lib.root == other and lib.is_enabled(other / "germany" / "reload" / "a.wav")
+    assert lib.pick("germany", "reload") == other / "germany" / "reload" / "a.wav"
+    lib.root = root
+    assert not lib.is_enabled(root / "germany" / "reload" / "a.wav")
+    lib.clear_cache()  # utilisé par l'interface actuelle
+    assert lib.load(root / "germany" / "reload" / "b.wav", 22050, 1).shape == (2205, 1)
+
+
+def test_concurrent_use_does_not_crash(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    errors = []
+    stop = threading.Event()
+
+    def player():
+        try:
+            while not stop.is_set():
+                p = lib.pick("germany", "reload")
+                if p is not None:
+                    lib.load(p, 22050, 2)
+                lib.entries()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=player) for _ in range(3)]
+    for t in threads:
+        t.start()
+    try:
+        for i in range(40):
+            lib.set_enabled(a, i % 2 == 0)
+            lib.set_volume(a, 0.5 + (i % 3) * 0.5)
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=5)
+    assert errors == [] and not any(t.is_alive() for t in threads)
+    assert json.loads((root / "library.json").read_text(encoding="utf-8"))["version"] == 1

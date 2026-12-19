@@ -391,3 +391,1049 @@ def test_github_sync(tmp_path):
     assert (dest / "usa/reload/a.wav").read_bytes() == b"NEW"
     assert not (dest / "germany/reload/b.ogg").exists()
     assert (dest / "usa/reload/perso.wav").exists()
+
+
+# ====================================================================== v2
+# Tout ce qui suit : nouveautés du chantier v2 (événement « canon prêt », pads,
+# AudioEngine.play_array / preview / levels, compteurs, config migrée).
+import json
+import threading
+import types
+
+from wt_soundboard import audio as audio_mod
+from wt_soundboard import config as config_mod
+from wt_soundboard import engine as engine_mod
+from wt_soundboard import inputs as inputs_mod
+from wt_soundboard.audio import AudioEngine
+from wt_soundboard.config import DEFAULTS, new_pad, validate_pads
+from wt_soundboard.engine import LastPlayed
+from wt_soundboard.inputs import InputManager
+from wt_soundboard.nations import EVENTS, NATIONS, event_label, folder_label
+
+
+# ------------------------------------------------------------------ nations / dossiers
+def test_events_and_labels():
+    assert EVENTS == {"reload": "Rechargement (quand tu tires)",
+                      "ready": "Canon prêt (quelques secondes après)"}
+    assert event_label("ready").startswith("Canon prêt") and event_label("kill") == "kill"
+    assert folder_label("common") and folder_label("pads") == "Boutons"
+    assert folder_label("france") == "France"
+
+
+def test_sound_folders_for_every_event_plus_pads_and_captures(tmp_path):
+    cfg = Config(tmp_path / "config.json")
+    assert cfg.base == tmp_path  # un config.json donné : tout reste dans son dossier
+    cfg.ensure_sound_folders()
+    for nation in list(NATIONS) + ["common"]:
+        for event in EVENTS:
+            assert (tmp_path / "sounds" / nation / event).is_dir()
+    assert cfg.pads_path == tmp_path / "sounds" / "pads" and cfg.pads_path.is_dir()
+    assert cfg.captures_path == tmp_path / "captures" and cfg.captures_path.is_dir()
+    cfg.ensure_sound_folders()  # deux fois : pas d'erreur
+
+
+# ------------------------------------------------------------------ config
+NEW_KEYS = {"ready_enabled": False, "ready_delay": 6.0, "pads": [], "theme": "dark",
+            "capture_seconds": 6.0, "capture_device": "", "first_run_done": False,
+            "ui_scale": 1.0, "check_updates": True, "default_pack_done": False}
+
+
+def test_new_config_keys_have_defaults(tmp_path):
+    cfg = Config(tmp_path / "config.json")
+    for key, value in NEW_KEYS.items():
+        assert cfg[key] == value, key
+    assert cfg["hotkeys"]["save_capture"] == "f6" and cfg["hotkeys"]["stop"] == ""
+    assert cfg.load_error is None and cfg.migrated_from is None
+    cfg["pads"].append("x")
+    assert DEFAULTS["pads"] == []  # les valeurs par défaut ne sont pas partagées
+
+
+def test_old_config_is_migrated(tmp_path):
+    """Un config.json de la version 1 (sans les nouvelles clés) est relu sans erreur."""
+    old = {"enabled": False, "sounds_dir": "sounds", "cooldown": 3.5, "fire_key": "space",
+           "manual_nation": "germany", "nation_mode": "manual", "monitor_volume": 0.3,
+           "templates": [new_template("appear", [0.1, 0.2, 0.3, 0.4], [1920, 1080])],
+           "hotkeys": {"capture": "f7", "play": "f8", "toggle": "f9", "next_nation": "f10"}}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    cfg = Config(path)
+    assert cfg.load_error is None and cfg.migrated_from == 1
+    assert (cfg["enabled"], cfg["cooldown"], cfg["fire_key"], cfg["manual_nation"]) == (
+        False, 3.5, "space", "germany")
+    assert len(cfg["templates"]) == 1
+    for key, value in NEW_KEYS.items():
+        assert cfg[key] == value, key
+    assert cfg["hotkeys"] == {"capture": "f7", "play": "f8", "toggle": "f9", "next_nation": "f10",
+                              "save_capture": "f6", "stop": ""}
+    cfg.save()
+    again = Config(path)
+    assert again.migrated_from is None and again.data == cfg.data
+    assert json.loads(path.read_text(encoding="utf-8"))["config_version"] == config_mod.CONFIG_VERSION
+
+
+@pytest.mark.parametrize("old", [
+    {"hotkeys": {"play": "f6"}},  # la touche F6 était déjà prise par un raccourci
+    {"fire_key": "F6"},  # … ou par la touche de tir
+    {"ptt_key": "f6"},  # … ou par le push-to-talk
+])
+def test_new_hotkey_does_not_steal_a_key_already_used(tmp_path, old):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    cfg = Config(path)
+    assert cfg["hotkeys"]["save_capture"] == ""
+    assert cfg["hotkeys"]["toggle"] == "f9"
+    # une fois choisie par le joueur, la touche est respectée même en double
+    path.write_text(json.dumps({"config_version": 2, "hotkeys": {"play": "f6", "save_capture": "f6"}}),
+                    encoding="utf-8")
+    assert Config(path)["hotkeys"]["save_capture"] == "f6"
+
+
+@pytest.mark.parametrize("content", [
+    b"{ceci n'est pas du json", b"", b"[1, 2, 3]", b'"texte"', b"null", b"\xff\xfe\x00\x00binaire",
+    b'{"cooldown": 3.5, "hotkeys": {',  # fichier coupé pendant l'écriture
+])
+def test_damaged_config_falls_back_to_defaults(tmp_path, content):
+    path = tmp_path / "config.json"
+    path.write_bytes(content)
+    cfg = Config(path)
+    expected = dict(DEFAULTS)
+    assert cfg.data == expected
+    assert cfg.load_error and "abîmés" in cfg.load_error
+    assert (tmp_path / "config.abime.json").read_bytes() == content  # l'ancien fichier est gardé
+    cfg.save()  # et l'appli peut réécrire un fichier propre
+    assert Config(path).load_error is None
+
+
+def test_config_with_wrong_types_is_repaired(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({
+        "cooldown": "beaucoup", "chance": 7, "sound_volume": -3, "fire_delay": None,
+        "enabled": "oui", "scan_fps": 0, "confirm_frames": 2.6, "ready_delay": float("inf"),
+        "reload_mode": "telepathie", "nation_mode": 3, "theme": "rose", "manual_nation": "mars",
+        "sounds_dir": "  ", "ui_scale": 50, "capture_seconds": 0.01, "monitor_enabled": 1,
+        "hotkeys": ["f1"], "pads": {"id": "x"}, "futur_reglage": {"a": 1},
+        "templates": [{"id": "ok"}, "n'importe quoi", None,
+                      new_template("gate", [0, 0, 0.1, 0.1], [800, 600])],
+    }), encoding="utf-8")
+    cfg = Config(path)
+    assert cfg.load_error is None
+    assert (cfg["cooldown"], cfg["chance"], cfg["sound_volume"], cfg["fire_delay"]) == (5.0, 1.0, 0.0, 0.25)
+    assert cfg["enabled"] is True and cfg["monitor_enabled"] is True
+    assert (cfg["scan_fps"], cfg["confirm_frames"], cfg["ready_delay"]) == (1, 3, 6.0)
+    assert isinstance(cfg["confirm_frames"], int)
+    assert (cfg["reload_mode"], cfg["nation_mode"], cfg["theme"]) == ("fire_key", "auto", "dark")
+    assert cfg["manual_nation"] == "usa" and cfg["sounds_dir"] == "sounds"
+    assert (cfg["ui_scale"], cfg["capture_seconds"]) == (3.0, 1.0)
+    assert cfg["hotkeys"] == DEFAULTS["hotkeys"] and cfg["pads"] == []
+    assert cfg["futur_reglage"] == {"a": 1}  # réglage d'une version plus récente : conservé
+    assert [t["kind"] for t in cfg["templates"]] == ["gate"]  # les modèles cassés sont retirés
+
+
+def test_config_read_with_bom_and_partial_hotkeys(tmp_path):
+    path = tmp_path / "config.json"  # le Bloc-notes de Windows ajoute un BOM
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(
+        {"cooldown": 2, "hotkeys": {"play": " F4 ", "toggle": 12, "perso": "f12"}}).encode())
+    cfg = Config(path)
+    assert cfg.load_error is None and cfg["cooldown"] == 2.0
+    assert cfg["hotkeys"]["play"] == "f4" and cfg["hotkeys"]["toggle"] == "f9"
+    assert cfg["hotkeys"]["perso"] == "f12" and cfg["hotkeys"]["save_capture"] == "f6"
+
+
+def test_pads_are_validated_on_load(tmp_path):
+    raw = [
+        {"id": "a1", "label": "Klaxon", "file": "pads/klaxon.wav", "key": " F1 ", "volume": 0.5},
+        "pas un pad", None, 42, ["liste"],
+        {"id": "b2", "label": "Sans fichier"},  # gardé : le joueur choisira le son plus tard
+        {"label": "Sans id", "file": "x.wav", "volume": 99},
+        {"id": "a1", "label": "Doublon", "file": "y.wav", "volume": "fort"},
+        {"id": "c3", "label": 12, "file": "z.wav"},  # libellé invalide : ignoré
+        {"id": "d4", "label": "Fichier invalide", "file": ["z.wav"]},
+        {"id": "e5", "label": "Octet nul", "file": "a\x00b.wav"},
+        {"id": "f6", "label": "Touche bizarre", "file": "t.wav", "key": 7, "volume": float("nan")},
+    ]
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"pads": raw}), encoding="utf-8")
+    pads = Config(path)["pads"]
+    assert [p["label"] for p in pads] == ["Klaxon", "Sans fichier", "Sans id", "Doublon", "Touche bizarre"]
+    assert pads[0] == {"id": "a1", "label": "Klaxon", "file": "pads/klaxon.wav", "key": "f1", "volume": 0.5}
+    assert pads[1]["file"] == "" and pads[1]["key"] == "" and pads[1]["volume"] == 1.0
+    assert pads[2]["id"] and pads[2]["volume"] == 2.0
+    assert pads[3]["id"] not in ("", "a1") and pads[3]["volume"] == 1.0
+    assert pads[4]["key"] == "" and pads[4]["volume"] == 1.0
+    assert len({p["id"] for p in pads}) == len(pads)
+    assert all(set(p) == {"id", "label", "file", "key", "volume"} for p in pads)
+    assert validate_pads("nimp") == [] and validate_pads(None) == []
+
+
+def test_pad_helpers_and_atomic_save(tmp_path):
+    cfg = Config(tmp_path / "config.json")
+    cfg.ensure_sound_folders()
+    pad = cfg.add_pad("Rire", "pads/rire.wav", "F2", 3)
+    assert pad["key"] == "f2" and pad["volume"] == 2.0 and cfg.pad(pad["id"]) is pad
+    assert new_pad()["id"] != new_pad()["id"]
+    other = cfg.add_pad("Ailleurs", str(tmp_path / "ailleurs.wav"))
+    assert cfg.pad_file(cfg.pads_path / "x.wav") == "pads/x.wav"
+    assert cfg.pad_file(tmp_path / "dehors.wav") == str(tmp_path / "dehors.wav")
+    # un fichier renommé dans la bibliothèque : le bouton suit
+    assert cfg.retarget_pads(cfg.pads_path / "rire.wav", cfg.pads_path / "Rire gras.wav") == 1
+    assert pad["file"] == "pads/Rire gras.wav" and other["file"] == str(tmp_path / "ailleurs.wav")
+    cfg.save()
+    assert not (tmp_path / "config.tmp").exists()  # écriture puis renommage
+    again = Config(tmp_path / "config.json")
+    assert again["pads"] == cfg["pads"]
+    assert again.remove_pad(pad["id"]) and not again.remove_pad("inconnu")
+    assert [p["label"] for p in again["pads"]] == ["Ailleurs"] and again.pad(pad["id"]) is None
+
+
+def test_failed_save_keeps_the_previous_file(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    cfg = Config(path)
+    cfg["cooldown"] = 2.0
+    cfg.save()
+    good = path.read_bytes()
+    cfg["cooldown"] = object()  # impossible à écrire en JSON
+    with pytest.raises(TypeError):
+        cfg.save()
+    assert path.read_bytes() == good and Config(path)["cooldown"] == 2.0
+
+
+# ------------------------------------------------------------------ raccourcis
+def test_input_manager_dynamic_hotkeys():
+    im = InputManager()
+    calls = []
+    im.configure({"F8": lambda: calls.append("play"), "": lambda: calls.append("vide"),
+                  "f9": None}, "mouse_left", lambda: calls.append("tir"))
+    assert im.set_dynamic({"F1": lambda: calls.append("pad1"), " f2 ": lambda: calls.append("pad2"),
+                           "": lambda: calls.append("sans touche")}) == []
+    for name in ("f1", "f2", "f8", "mouse_left", "f3", "f9", ""):
+        im._dispatch(name)
+    assert calls == ["pad1", "pad2", "play", "tir"]
+    # reconfigurer les raccourcis fixes garde les pads ; un fixe gagne sur un pad
+    calls.clear()
+    im.configure({"f1": lambda: calls.append("fixe")}, "", None)
+    assert im.conflicts() == ["f1"]
+    im._dispatch("f1")
+    im._dispatch("f2")
+    im._dispatch("mouse_left")
+    assert calls == ["fixe", "pad2"]
+    assert im.set_dynamic({"f1": lambda: calls.append("pad1"), "f5": lambda: calls.append("pad5")}) == ["f1"]
+    im.clear_dynamic()
+    calls.clear()
+    im._dispatch("f2")
+    im._dispatch("f5")
+    assert calls == [] and im.conflicts() == []
+
+
+def test_input_manager_survives_a_failing_callback_and_key_capture():
+    im = InputManager()
+    calls = []
+
+    def boom():
+        raise RuntimeError("raté")
+
+    im.configure({"f8": boom}, "f8", boom)
+    im.set_dynamic({"f1": boom, "f2": lambda: calls.append("pad2")})
+    im._dispatch("f8")  # ni l'un ni l'autre ne font tomber l'écoute
+    im._dispatch("f1")
+    im._dispatch("f2")
+    assert calls == ["pad2"]
+    # « appuie sur une touche » : la touche va au réglage, pas au raccourci
+    im.capture_next = lambda name: calls.append("capturé " + name)
+    im._dispatch("f2")
+    im._dispatch("f2")
+    assert calls == ["pad2", "capturé f2", "pad2"]
+
+
+def test_key_held_down_fires_once(monkeypatch):
+    im = InputManager()
+    calls = []
+    im.set_dynamic({"f1": lambda: calls.append(1)})
+    monkeypatch.setattr(inputs_mod, "key_name", lambda key: key)
+    clock = [100.0]
+    monkeypatch.setattr(inputs_mod.time, "monotonic", lambda: clock[0])
+    for _ in range(20):  # répétition automatique du clavier
+        im._on_key("f1")
+        clock[0] += 0.03
+    assert calls == [1]
+    im._on_release("f1")
+    im._on_key("f1")
+    assert calls == [1, 1]
+    clock[0] += 5  # relâchement manqué : la touche remarche quand même après un moment
+    im._on_key("f1")
+    assert calls == [1, 1, 1]
+
+
+# ------------------------------------------------------------------ audio : faux périphériques
+class FakeStream:
+    def __init__(self, sd, kind, device=None, samplerate=None, channels=None, dtype=None,
+                 callback=None, latency=None):
+        self.kind, self.device, self.samplerate, self.channels = kind, device, samplerate, channels
+        self.callback = callback
+        self.active = self.closed = False
+        sd.streams.append(self)
+
+    def start(self):
+        self.active = True
+
+    def stop(self):
+        self.active = False
+
+    def close(self):
+        self.closed = True
+
+
+class FakeSD:
+    """Faux sounddevice : une liste de périphériques, aucun son réel."""
+
+    def __init__(self, devices, default_out=-1, default_in=-1, fail_output=()):
+        self.devices = [{"name": name, "hostapi": 0, "max_input_channels": ins,
+                         "max_output_channels": outs, "default_samplerate": 48000.0}
+                        for name, ins, outs in devices]
+        self.default = types.SimpleNamespace(device=[default_in, default_out])
+        self.streams: list[FakeStream] = []
+        self.fail_output = set(fail_output)
+
+    def query_devices(self, device=None, kind=None):
+        return self.devices if device is None else self.devices[device]
+
+    def query_hostapis(self, index=None):
+        apis = [{"name": "MME", "default_input_device": self.default.device[0]}]
+        return apis if index is None else apis[index]
+
+    def OutputStream(self, **kw):  # noqa: N802
+        if kw.get("device") in self.fail_output:
+            raise RuntimeError("Error opening OutputStream: Invalid device [PaErrorCode -9996]")
+        return FakeStream(self, "output", **kw)
+
+    def InputStream(self, **kw):  # noqa: N802
+        return FakeStream(self, "input", **kw)
+
+
+CABLE_IN = ("CABLE Input (VB-Audio Virtual Cable)", 0, 2)
+CABLE_OUT = ("CABLE Output (VB-Audio Virtual Cable)", 2, 0)
+HEADSET = ("Casque (Realtek(R) Audio)", 0, 2)
+MIC = ("Microphone (Realtek(R) Audio)", 1, 0)
+
+
+def _audio(tmp_path, monkeypatch, sd, **settings):
+    monkeypatch.setattr(audio_mod, "sd", sd)
+    cfg = Config(tmp_path / "config.json")
+    cfg.data.update(settings)
+    engine = AudioEngine(cfg, SoundLibrary(cfg.sounds_path))
+    engine.start()
+    return cfg, engine
+
+
+def _out_devices(sd):
+    return [s.device for s in sd.streams if s.kind == "output"]
+
+
+def _tone(seconds=0.5, rate=44100, value=0.5):
+    return np.full(int(rate * seconds), value, np.float32)
+
+
+def _bare_audio(tmp_path, cable=True, monitor=True):
+    """AudioEngine avec des mixeurs sans flux (on appelle mix() à la main)."""
+    cfg = Config(tmp_path / "config.json")
+    engine = AudioEngine(cfg, SoundLibrary(cfg.sounds_path))
+    if cable:
+        engine.cable = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    if monitor:
+        engine.monitor = OutputMixer(None, 0.5, samplerate=22050, channels=1, open_stream=False)
+    return cfg, engine
+
+
+def test_play_array_goes_to_mic_and_monitor(tmp_path):
+    cfg, engine = _bare_audio(tmp_path)
+    assert engine.play_array(_tone(0.5), 44100) == pytest.approx(0.5, abs=0.001)
+    assert engine.cable.busy and engine.monitor.busy and engine.busy
+    out = engine.cable.mix(48000)  # rééchantillonné 44,1 -> 48 kHz, mono -> stéréo
+    assert out.shape == (48000, 2)
+    assert np.allclose(out[:23990], 0.5, atol=1e-4) and not out[24010:].any()
+    mon = engine.monitor.mix(22050)  # volume du casque 0,5
+    assert mon.shape == (22050, 1) and np.allclose(mon[:11020], 0.25, atol=1e-4)
+    assert not engine.busy
+
+
+def test_play_array_options(tmp_path):
+    cfg, engine = _bare_audio(tmp_path)
+    assert engine.play_array(_tone(0.2), 44100, to_mic=False) == pytest.approx(0.2, abs=0.001)
+    assert engine.monitor.busy and not engine.cable.busy  # casque seulement
+    engine.stop_sounds()
+    assert engine.play_array(_tone(0.2), 44100, to_monitor=False, volume=0.5) > 0
+    assert engine.cable.busy and not engine.monitor.busy
+    assert np.allclose(engine.cable.mix(100), 0.25, atol=1e-4)  # volume appliqué
+    engine.stop_sounds()
+    assert not engine.busy
+    # formats variés : entiers 16 bits, stéréo, (canaux, échantillons), liste
+    stereo16 = np.full((4800, 2), 16384, np.int16)
+    assert engine.play_array(stereo16, 48000, to_monitor=False) == pytest.approx(0.1)
+    assert np.allclose(engine.cable.mix(100), 0.5, atol=1e-3)
+    engine.stop_sounds()
+    assert engine.play_array(np.zeros((2, 4800), np.float32), 48000) == pytest.approx(0.1)
+    assert engine.play_array([0.1] * 480, 48000) == pytest.approx(0.01, abs=0.001)
+    engine.stop_sounds()
+    # cas limites : vide, volume absurde, rien pour jouer
+    assert engine.play_array(np.zeros(0, np.float32), 44100) == 0.0
+    assert engine.play_array(_tone(0.1), 44100, to_mic=False, to_monitor=False) == 0.0
+    assert not engine.busy
+    engine.play_array(_tone(0.1), 48000, to_monitor=False, volume=float("nan"))
+    assert np.allclose(engine.cable.mix(10), 0.5, atol=1e-4)  # volume invalide -> normal
+    engine.play_array(np.array([np.nan, np.inf] * 100, np.float32), 48000)
+    assert np.isfinite(engine.cable.mix(4800)).all()
+    with pytest.raises(ValueError):
+        engine.play_array(_tone(0.1), 0)
+    _, silent = _bare_audio(tmp_path, cable=False, monitor=False)
+    assert silent.play_array(_tone(0.1), 44100) == 0.0 and silent.play_file(None) == 0.0
+
+
+def test_play_file_volume_and_targets(tmp_path):
+    cfg, engine = _bare_audio(tmp_path)
+    wav = tmp_path / "sounds" / "pads" / "x.wav"
+    _write_wav(wav, seconds=0.1, rate=48000, value=0.4)
+    assert engine.play_file(wav) == pytest.approx(0.1)  # comme avant
+    assert engine.cable.busy and engine.monitor.busy
+    engine.stop_sounds()
+    assert engine.play_file(wav, volume=0.5, to_monitor=False) == pytest.approx(0.1)
+    assert not engine.monitor.busy
+    assert np.allclose(engine.cable.mix(100), 0.2, atol=1e-3)
+    engine.stop_sounds()
+    assert engine.play_file(None) > 0  # bip de test
+
+
+def test_preview_never_goes_to_the_virtual_mic(tmp_path, monkeypatch):
+    """Sortie par défaut de Windows = le câble (cas GeForce Now) : l'aperçu va au casque."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=0, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.error is None and engine.cable is not None and engine.monitor is None
+    assert _out_devices(sd) == [0]  # le câble seulement, pas d'écoute permanente
+    assert engine.preview(_tone(0.5), 44100) == pytest.approx(0.5, abs=0.001)
+    assert _out_devices(sd) == [0, 1] and sd.streams[-1].active  # ouvert sur le casque
+    assert engine.preview_name == HEADSET[0] and engine.preview_error is None
+    assert engine.previewing and not engine.cable.busy and not engine.busy
+    assert not engine.cable.mix(4800).any()  # rien dans le micro virtuel
+    assert np.allclose(engine._preview.mix(100), 0.5 * cfg["preview_volume"], atol=1e-4)
+    # une nouvelle écoute remplace la précédente ; le flux est réutilisé
+    engine.preview(_tone(0.2, value=0.1), 44100)
+    assert len(engine._preview._voices) == 1 and _out_devices(sd) == [0, 1]
+    engine.stop_sounds()  # « Stop » coupe tout, aperçu compris
+    assert not engine.previewing
+    engine.preview(_tone(0.2), 44100)
+    engine.stop_sounds(preview=False)
+    assert engine.previewing
+    engine.stop()
+    assert all(s.closed for s in sd.streams) and not engine.previewing
+
+
+def test_preview_without_cable_and_with_monitor_off(tmp_path, monkeypatch):
+    sd = FakeSD([HEADSET, MIC], default_out=0, default_in=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.cable is None and engine.monitor is None  # pas de VB-Cable, « m'entendre » décoché
+    assert engine.play_array(_tone(0.2), 44100) == 0.0  # rien pour jouer « en vrai »…
+    assert engine.preview(_tone(0.2), 44100) == pytest.approx(0.2, abs=0.001)  # … mais on peut écouter
+    assert _out_devices(sd) == [0] and engine.previewing
+    # fichier de la bibliothèque : son volume propre est appliqué
+    wav = cfg.sounds_path / "usa" / "reload" / "a.wav"
+    _write_wav(wav, seconds=0.1, rate=48000, value=0.5)
+    engine.library.set_volume(wav, 0.5)
+    assert engine.preview(wav) == pytest.approx(0.1)
+    assert np.allclose(engine._preview.mix(100), 0.25 * cfg["preview_volume"], atol=1e-3)
+    assert engine.preview(str(wav)) == pytest.approx(0.1)
+
+
+def test_preview_uses_chosen_headset_and_avoids_cable_under_other_names(tmp_path, monkeypatch):
+    sd = FakeSD([("Haut-parleurs (USB)", 0, 2), HEADSET, ("VoiceMeeter Input (VB-Audio)", 0, 2),
+                 ("Mon cable perso", 0, 2), ("Mon cable perso", 0, 2)], default_out=3)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False,
+                         output_device="Mon cable perso [MME]", monitor_device="Casque (Realtek(R) Audio) [MME]")
+    assert engine.cable_name == "Mon cable perso"
+    assert engine.preview(_tone(0.1), 44100) > 0
+    assert _out_devices(sd)[-1] == 1  # le casque choisi dans les réglages
+    engine.stop()
+    # casque choisi = le câble (mauvais réglage) et sortie par défaut = le câble : on prend autre chose
+    cfg["monitor_device"] = "Mon cable perso [MME]"
+    engine.start()
+    assert engine.preview(_tone(0.1), 44100) > 0
+    assert _out_devices(sd)[-1] == 0 and engine.preview_name == "Haut-parleurs (USB)"
+
+
+def test_preview_fails_politely(tmp_path, monkeypatch):
+    # 1) seules sorties = micro virtuel : on refuse plutôt que d'envoyer le son aux coéquipiers
+    sd = FakeSD([CABLE_IN, ("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", 0, 2)], default_out=0)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.preview(_tone(0.2), 44100) == 0.0
+    assert "casque" in engine.preview_error and not engine.cable.busy and len(sd.streams) == 1
+    # 2) le casque refuse de s'ouvrir
+    sd = FakeSD([HEADSET], default_out=0, fail_output={0})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.preview(_tone(0.2), 44100) == 0.0 and "Impossible d'écouter" in engine.preview_error
+    # 3) fichier illisible / absent / tableau sans fréquence / pas un son
+    sd = FakeSD([HEADSET], default_out=0)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    bad = tmp_path / "casse.wav"
+    bad.write_bytes(b"pas un son")
+    assert engine.preview(bad) == 0.0 and "casse.wav" in engine.preview_error
+    assert engine.preview(tmp_path / "absent.wav") == 0.0 and "introuvable" in engine.preview_error
+    assert engine.preview(_tone(0.1)) == 0.0 and engine.preview_error
+    assert engine.preview(np.array(["a"]), 44100) == 0.0 and engine.preview_error
+    assert engine.preview(np.zeros(0, np.float32), 44100) == 0.0
+    assert engine.preview(_tone(0.1), 44100) > 0 and engine.preview_error is None  # et ça remarche
+    # 4) aucune carte son
+    monkeypatch.setattr(audio_mod, "sd", None)
+    engine = AudioEngine(cfg, SoundLibrary(cfg.sounds_path))
+    engine.start()
+    assert engine.error and engine.preview(_tone(0.1), 44100) == 0.0 and engine.preview_error
+    assert engine.levels() == {"mic": 0.0, "out": 0.0, "monitor": 0.0, "preview": 0.0}
+    engine.stop_sounds()  # sans rien d'ouvert : pas d'erreur
+
+
+def test_audio_start_error_messages_are_french(tmp_path, monkeypatch):
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, fail_output={0})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.error.startswith("le son ne démarre pas") and engine.cable is None
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, mic_device="CABLE Output (VB-Audio Virtual Cable) [MME]")
+    assert "choisis ton vrai micro" in engine.error
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, output_device="Débranché [MME]")
+    assert engine.error.startswith("Appareil audio introuvable")
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)  # réglages normaux
+    assert engine.error is None and engine.mic_name == MIC[0] and engine.monitor_name == HEADSET[0]
+    assert sorted((s.kind, s.device) for s in sd.streams if not s.closed) == [
+        ("input", 2), ("output", 0), ("output", 1)]
+
+
+def test_levels_for_vu_meters(tmp_path):
+    cfg, engine = _bare_audio(tmp_path)
+    assert engine.levels() == {"mic": 0.0, "out": 0.0, "monitor": 0.0, "preview": 0.0}
+    mic = MicSource.__new__(MicSource)
+    import collections
+    mic.target_rate = mic.rate = 48000
+    mic.max_frames = 48000
+    mic._chunks = collections.deque()
+    mic._count = 0
+    mic._lock = threading.Lock()
+    mic._phase = 0.0
+    engine.cable.mic = mic
+    mic.push(np.full(480, 0.3, np.float32))
+    engine.play_array(_tone(0.1, 48000, 0.5), 48000)
+    engine.cable.mix(480)
+    engine.monitor.mix(220)
+    levels = engine.levels()
+    assert levels["mic"] == pytest.approx(0.3, abs=0.02)
+    assert levels["out"] == pytest.approx(0.8, abs=0.03)  # son 0,5 + voix 0,3
+    assert levels["monitor"] == pytest.approx(0.25, abs=0.02) and levels["preview"] == 0.0
+    engine.play_array(_tone(0.1, 48000, 1.0), 48000, volume=4.0)
+    engine.cable.mix(480)
+    assert 0.99 < engine.levels()["out"] <= 1.0  # jamais au-dessus de 1
+    assert 0.99 < engine.cable.level <= 1.0
+    # sans câble : « out » montre le casque
+    _, mon_only = _bare_audio(tmp_path, cable=False)
+    mon_only.play_array(_tone(0.1), 22050)
+    mon_only.monitor.mix(100)
+    assert mon_only.levels()["out"] == pytest.approx(0.25, abs=0.02) and mon_only.levels()["mic"] == 0.0
+
+
+def test_meter_rises_fast_falls_slowly_and_goes_stale():
+    meter = audio_mod._Meter()
+    assert meter.value(now=10.0) == 0.0
+    meter.feed(np.array([0.1, -0.9, 0.2], np.float32), now=10.0)
+    assert meter.value(now=10.0) == pytest.approx(0.9)
+    meter.feed(np.zeros(64, np.float32), now=10.0 + audio_mod.LEVEL_RELEASE)
+    assert meter.value(now=10.0 + audio_mod.LEVEL_RELEASE) == pytest.approx(0.45)  # moitié
+    meter.feed(np.full(8, 0.6, np.float32), now=10.3)
+    assert meter.value(now=10.3) == pytest.approx(0.6)  # remonte tout de suite
+    assert 0.0 < meter.value(now=10.5) < 0.6
+    assert meter.value(now=10.3 + audio_mod.LEVEL_STALE + 0.01) == 0.0  # flux arrêté
+    meter.feed(np.array([np.nan], np.float32), now=20.0)
+    assert meter.value(now=20.0) == 1.0
+    meter.feed(np.zeros(0, np.float32), now=30.0)
+    assert meter.value(now=30.0) == 0.0
+
+
+# ------------------------------------------------------------------ moteur v2
+class RichAudio:
+    """Faux AudioEngine complet : note ce qui est joué, coupé."""
+
+    def __init__(self, duration=0.5):
+        self.played: list[tuple] = []
+        self.busy = False
+        self.stops: list[bool] = []
+        self.duration = duration
+        self.error = None
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def play_file(self, path, *, volume=1.0, to_mic=True, to_monitor=True):
+        self.played.append((path, volume))
+        return self.duration
+
+    def stop_sounds(self, preview=True):
+        self.stops.append(preview)
+        self.busy = False
+
+    def names(self):
+        return [p.name if p else None for p, _ in self.played]
+
+
+def _engine2(tmp_path, **settings):
+    """Moteur prêt pour les tests v2 : horloge réglable, faux audio, nation Royaume-Uni."""
+    cfg, eng = _engine(tmp_path)
+    cfg.data.update({"reload_mode": "fire_key", "fire_delay": 0.0, "cooldown": 0.0,
+                     "nation_mode": "manual", "manual_nation": "uk"})
+    cfg.data.update(settings)
+    eng.audio = RichAudio()
+    eng.nation = "uk"
+    now = [100.0]
+    eng.clock = lambda: now[0]
+    _write_wav(tmp_path / "sounds" / "uk" / "reload" / "r.wav")
+    return cfg, eng, now
+
+
+def _drain(eng):
+    out = []
+    while not eng.events.empty():
+        out.append(eng.events.get_nowait())
+    return out
+
+
+def _shoot(eng, now, at):
+    now[0] = at
+    eng.on_fire()
+    eng.poll_timers()
+
+
+def test_ready_plays_after_the_delay(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True, ready_delay=6.0, cooldown=5.0)
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    _shoot(eng, now, 100.0)
+    assert eng.audio.names() == ["r.wav"] and eng.ready_in == pytest.approx(6.0)
+    now[0] = 105.9
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav"] and eng.ready_in == pytest.approx(0.1)
+    now[0] = 106.0
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav", "ok.wav"] and eng.ready_in is None
+    eng.poll_timers()
+    assert len(eng.audio.played) == 2  # une seule fois
+    assert eng.stats == {"total": 2, "reload": 1, "ready": 1, "pad": 0}
+    played = [p for kind, p in _drain(eng) if kind == "played"]
+    assert [(p["event"], p["file"], p["source"]) for p in played] == [
+        ("reload", "r.wav", "touche de tir"), ("ready", "ok.wav", "canon prêt")]
+    # « canon prêt » ne relance pas le délai entre deux sons : on peut tirer tout de suite
+    _shoot(eng, now, 106.5)
+    assert eng.audio.names()[-1] == "r.wav" and len(eng.audio.played) == 3
+
+
+def test_ready_is_optional_and_silent_without_sound(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)  # ready_enabled = False par défaut
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    _shoot(eng, now, 100.0)
+    assert eng.ready_in is None
+    now[0] = 200.0
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav"]
+    # activé mais aucun son « ready » : rien n'est joué, aucun message
+    cfg2, eng2, now2 = _engine2(tmp_path / "b", ready_enabled=True)
+    _shoot(eng2, now2, 100.0)
+    _drain(eng2)
+    now2[0] = 106.0
+    eng2.poll_timers()
+    assert eng2.audio.names() == ["r.wav"] and _drain(eng2) == [] and eng2.ready_in is None
+    # le son « ready » de secours (common) sert pour toutes les nations
+    _write_wav(tmp_path / "b" / "sounds" / "common" / "ready" / "pret.wav")
+    _shoot(eng2, now2, 110.0)
+    now2[0] = 116.0
+    eng2.poll_timers()
+    assert eng2.audio.names()[-1] == "pret.wav"
+
+
+def test_two_close_shots_give_one_ready_counted_from_the_last(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True, ready_delay=6.0)
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    _shoot(eng, now, 100.0)
+    _shoot(eng, now, 104.0)  # nouveau tir avant « canon prêt » : le compte repart
+    assert eng.audio.names() == ["r.wav", "r.wav"]
+    now[0] = 106.5  # l'heure du premier « prêt » est passée : rien
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav", "r.wav"] and eng.ready_in == pytest.approx(3.5)
+    now[0] = 110.0
+    eng.poll_timers()
+    now[0] = 130.0
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav", "r.wav", "ok.wav"]  # un seul « prêt »
+    assert eng.stats["ready"] == 1 and eng.stats["reload"] == 2
+
+
+def test_clicks_during_cooldown_do_not_move_ready(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True, ready_delay=6.0, cooldown=5.0)
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    _shoot(eng, now, 100.0)
+    for t in (101.0, 102.5, 104.9):  # clics pendant le rechargement : ignorés
+        _shoot(eng, now, t)
+    assert eng.audio.names() == ["r.wav"]
+    now[0] = 106.0
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav", "ok.wav"]
+
+
+def test_ready_is_counted_from_the_shot_not_from_the_sound(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True, ready_delay=6.0, fire_delay=0.25)
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    now[0] = 100.0
+    eng.on_fire()
+    now[0] = 100.1
+    eng.on_fire()  # deuxième clic tout de suite : ne repousse pas le son du tir
+    eng.poll_timers()
+    assert eng.audio.played == []
+    now[0] = 100.25
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav"]
+    assert eng.ready_in == pytest.approx(5.75)  # 6 s après le tir (100,0), pas après le son
+    assert eng._pending_fire is None
+
+
+def test_ready_respects_pause_battle_and_setting_changes(tmp_path):
+    for change in ({"enabled": False}, {"ready_enabled": False}, "hangar"):
+        cfg, eng, now = _engine2(tmp_path / str(len(str(change))), ready_enabled=True)
+        _write_wav(cfg.sounds_path / "uk" / "ready" / "ok.wav")
+        _shoot(eng, now, 100.0)
+        if change == "hangar":
+            eng.in_battle = False
+        else:
+            cfg.data.update(change)
+        now[0] = 106.0
+        eng.poll_timers()
+        assert eng.audio.names() == ["r.wav"] and eng.ready_in is None, change
+    # essais (bouton « tester », raccourci) : pas de « canon prêt »
+    cfg, eng, now = _engine2(tmp_path / "test", ready_enabled=True)
+    assert eng.trigger("reload", force=True, source="test") and eng.ready_in is None
+
+
+def test_ready_waits_for_the_current_sound_then_gives_up(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True, ready_delay=6.0)
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    _shoot(eng, now, 100.0)
+    eng.audio.busy = True  # une longue réplique joue encore
+    now[0] = 106.0
+    eng.poll_timers()
+    now[0] = 107.0
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav"] and eng.ready_in is not None
+    eng.audio.busy = False
+    now[0] = 107.2
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav", "ok.wav"]  # joué dès que c'est libre
+    # … mais pas indéfiniment : trop tard, on laisse tomber
+    _shoot(eng, now, 200.0)
+    eng.audio.busy = True
+    for t in (206.0, 207.0, 208.1, 209.0):
+        now[0] = t
+        eng.poll_timers()
+    eng.audio.busy = False
+    now[0] = 210.0
+    eng.poll_timers()
+    assert eng.audio.names().count("ok.wav") == 1 and eng.ready_in is None
+
+
+def test_shot_cuts_the_ready_line(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True, ready_delay=6.0)
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    eng.audio.duration = 2.0
+    _shoot(eng, now, 100.0)
+    now[0] = 106.0
+    eng.poll_timers()
+    assert eng.audio.names() == ["r.wav", "ok.wav"]
+    eng.audio.busy = True  # « canon prêt » est en train de jouer et le joueur tire
+    _shoot(eng, now, 106.4)
+    assert eng.audio.stops == [False]  # coupé (sans toucher à un aperçu)
+    assert eng.audio.names() == ["r.wav", "ok.wav", "r.wav"]
+    # en revanche un autre son en cours (pas « prêt ») n'est pas coupé
+    eng.audio.busy = True
+    _shoot(eng, now, 110.0)
+    assert len(eng.audio.played) == 3 and eng.audio.stops == [False]
+
+
+def test_stats_and_last_played(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)
+    assert eng.stats == {"total": 0, "reload": 0, "ready": 0, "pad": 0} and eng.last_played is None
+    before = time.time()
+    _shoot(eng, now, 100.0)
+    last = eng.last_played
+    assert isinstance(last, LastPlayed)
+    path, nation, event, when = last
+    assert path == tmp_path / "sounds" / "uk" / "reload" / "r.wav"
+    assert (nation, event) == ("uk", "reload") and before <= when <= time.time()
+    assert eng.trigger("kill", force=True)  # pas de son « kill » : bip de test
+    assert eng.last_played.path is None and eng.last_played.event == "kill"
+    assert eng.stats == {"total": 2, "reload": 1, "ready": 0, "pad": 0, "kill": 1}
+    # un tir refusé (pause) ne compte pas
+    cfg["enabled"] = False
+    _shoot(eng, now, 120.0)
+    assert eng.stats["total"] == 2
+
+
+def test_play_pad(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, enabled=False)  # même en pause : c'est le joueur qui clique
+    eng.in_battle = False
+    wav = tmp_path / "sounds" / "pads" / "klaxon.wav"
+    _write_wav(wav)
+    pad = cfg.add_pad("Klaxon", "pads/klaxon.wav", "f1", 0.7)
+    assert eng.play_pad(pad["id"]) is True
+    assert eng.audio.played == [(wav, 0.7)]
+    assert eng.audio.stops == [False]  # « un son à la fois » : le bouton coupe le son en cours
+    assert eng.stats == {"total": 1, "reload": 0, "ready": 0, "pad": 1}
+    assert eng.last_played[:3] == (wav, None, "pad")
+    kind, payload = _drain(eng)[-1]
+    assert kind == "played" and payload["event"] == "pad" and payload["file"] == "klaxon.wav"
+    assert payload["pad"] == pad["id"] and payload["label"] == "Klaxon" and payload["nation"] is None
+    # chemin absolu, hors du dossier de sons : permis pour un bouton
+    other = tmp_path / "ailleurs" / "rire.wav"
+    _write_wav(other)
+    cfg["one_at_a_time"] = False
+    assert eng.play_pad(cfg.add_pad("Rire", str(other))["id"]) and eng.audio.played[-1] == (other, 1.0)
+    assert eng.audio.stops == [False]  # sons superposés permis : rien n'est coupé
+
+
+def test_pad_without_file_or_broken_never_crashes(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)
+    empty = cfg.add_pad("Vide")
+    missing = cfg.add_pad("Perdu", "pads/absent.wav")
+    folder = cfg.add_pad("Dossier", "pads")
+    cfg.ensure_sound_folders()
+    cfg["pads"].append({"id": "brut"})  # entrée incomplète ajoutée à la main
+    cfg["pads"].append("n'importe quoi")
+    for pad_id in (empty["id"], missing["id"], folder["id"], "brut", "inconnu", "", None):
+        assert eng.play_pad(pad_id) is False
+    logs = [p for kind, p in _drain(eng) if kind == "log"]
+    assert logs == ["Le bouton « Vide » n'a pas encore de son.",
+                    "Le son du bouton « Perdu » est introuvable (absent.wav).",
+                    "Le son du bouton « Dossier » est introuvable (pads).",
+                    "Le bouton « sans nom » n'a pas encore de son."]
+    assert eng.audio.played == [] and eng.stats["pad"] == 0 and eng.last_played is None
+    assert eng.pad_actions() == {}  # aucun de ces boutons n'a de touche
+
+    # le moteur audio plante : message, pas d'exception
+    wav = cfg.pads_path / "ok.wav"
+    _write_wav(wav)
+    ok = cfg.add_pad("Ok", "pads/ok.wav")
+
+    def boom(path, **kw):
+        raise RuntimeError("carte son partie")
+
+    eng.audio.play_file = boom
+    assert eng.play_pad(ok["id"]) is False
+    assert _drain(eng)[-1] == ("log", "Lecture impossible : carte son partie")
+
+
+def test_pad_with_unreadable_file_and_without_audio(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)
+    eng.audio = AudioEngine(cfg, eng.library)  # vrai moteur audio, aucun périphérique ouvert
+    wav = cfg.pads_path / "ok.wav"
+    _write_wav(wav, rate=48000)
+    ok = cfg.add_pad("Ok", "pads/ok.wav")
+    assert eng.play_pad(ok["id"]) is False  # ni micro virtuel ni casque
+    assert "le son n'est pas démarré" in _drain(eng)[-1][1]
+    eng.audio.cable = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    assert eng.play_pad(ok["id"]) is True and eng.audio.cable.busy
+    bad = cfg.pads_path / "casse.wav"
+    bad.write_bytes(b"pas un son du tout")
+    broken = cfg.add_pad("Cassé", "pads/casse.wav")
+    assert eng.play_pad(broken["id"]) is False
+    events = _drain(eng)
+    assert ("sound_error", {"path": bad, "message": "Fichier illisible (abîmé ou format non reconnu)."}) in events
+    assert any(kind == "log" and "casse.wav" in text for kind, text in events if kind == "log")
+
+
+def test_hotkeys_for_the_interface_are_only_forwarded(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)
+    actions = eng.hotkey_actions()
+    assert set(actions) == {"f6", "f7", "f8", "f9", "f10"}  # « stop » n'a pas de touche par défaut
+    actions["f6"]()
+    assert _drain(eng) == [("hotkey", "save_capture")]
+    cfg["hotkeys"]["stop"] = "f11"
+    eng.audio.busy = True
+    eng.hotkey_actions()["f11"]()
+    assert _drain(eng) == [("hotkey", "stop")]
+    assert eng.audio.played == [] and eng.audio.stops == [] and eng.audio.busy  # rien d'autre
+    eng.on_hotkey("save_capture")
+    assert _drain(eng) == [("hotkey", "save_capture")]
+    # raccourci vidé ou abîmé : simplement absent
+    cfg["hotkeys"].update({"play": "", "toggle": None, "stop": "  "})
+    assert set(eng.hotkey_actions()) == {"f6", "f7", "f10"}
+
+
+def test_bind_inputs_wires_hotkeys_pads_and_fire_key(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, fire_key="space")
+    _write_wav(cfg.pads_path / "a.wav")
+    _write_wav(cfg.pads_path / "b.wav")
+    pad_a = cfg.add_pad("A", "pads/a.wav", "f1")
+    cfg.add_pad("B", "pads/b.wav", "f8")  # même touche que « jouer un son » : le fixe gagne
+    cfg.add_pad("Sans touche", "pads/a.wav")
+    im = InputManager()
+    assert eng.bind_inputs(im) == ["f8"]
+    im._dispatch("f1")
+    assert eng.audio.names() == ["a.wav"]
+    im._dispatch("f8")
+    assert eng.audio.names() == ["a.wav", "r.wav"]  # le raccourci fixe, pas le bouton B
+    im._dispatch("space")
+    eng.poll_timers()
+    assert eng.audio.names() == ["a.wav", "r.wav", "r.wav"]
+    im._dispatch("f6")
+    assert ("hotkey", "save_capture") in _drain(eng)
+    # le joueur change la touche d'un bouton : on rebranche
+    pad_a["key"] = "f2"
+    assert eng.bind_inputs(im) == ["f8"]
+    im._dispatch("f1")
+    im._dispatch("f2")
+    assert eng.audio.names()[-1] == "a.wav" and len(eng.audio.played) == 4
+
+
+def test_unreadable_reload_sound_is_skipped_and_reported_once(tmp_path, monkeypatch):
+    from wt_soundboard import library as library_mod
+
+    cfg, eng, now = _engine2(tmp_path)
+    eng.audio = AudioEngine(cfg, eng.library)
+    eng.audio.cable = OutputMixer(None, 1.0, samplerate=22050, channels=1, open_stream=False)
+    cfg["one_at_a_time"] = False
+    folder = tmp_path / "sounds" / "uk" / "reload"
+    (folder / "casse.mp3").write_bytes(b"pas un mp3" * 30)  # illisible dès l'en-tête
+    _write_wav(folder / "tronque.wav")  # en-tête correct, lecture qui échoue
+    real_read = library_mod.sf.read
+
+    def flaky(path, *args, **kwargs):
+        if path.endswith("tronque.wav"):
+            raise RuntimeError("fin de fichier inattendue")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(library_mod.sf, "read", flaky)
+    for i in range(12):
+        now[0] = 100.0 + i
+        assert eng.trigger("reload") is True  # un autre son est joué à la place
+    events = _drain(eng)
+    assert {p["file"] for kind, p in events if kind == "played"} == {"r.wav"}
+    errors = [p["path"].name for kind, p in events if kind == "sound_error"]
+    assert sorted(errors) == ["casse.mp3", "tronque.wav"]  # signalés une seule fois chacun
+    assert sum(1 for kind, p in events if kind == "log" and "Son ignoré" in p) == 2
+    # il ne reste que des sons illisibles : message clair, pas de plantage
+    (folder / "r.wav").unlink()
+    now[0] = 200.0
+    assert eng.trigger("reload") is False
+    assert any(kind == "log" and "Aucun son" in p for kind, p in _drain(eng))
+
+
+def test_fire_key_works_even_when_screen_capture_fails(tmp_path, monkeypatch):
+    """Vrai thread du moteur : la capture d'écran échoue, le son du tir part quand même."""
+    cfg, eng = _engine(tmp_path)
+    cfg.data.update({"reload_mode": "fire_key", "fire_delay": 0.0, "cooldown": 0.0, "scan_fps": 60,
+                     "nation_mode": "manual", "manual_nation": "uk", "battle_detect": "off",
+                     "ready_enabled": True, "ready_delay": 0.15})
+    eng.audio = RichAudio()
+    _write_wav(tmp_path / "sounds" / "uk" / "reload" / "r.wav")
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+
+    def no_screen(index):
+        raise RuntimeError("pas d'écran")
+
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", no_screen)
+    eng.start()
+    try:
+        deadline = time.monotonic() + 5
+        while eng.nation != "uk" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        eng.on_fire()
+        while len(eng.audio.played) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        eng.request_capture()
+        time.sleep(0.1)
+    finally:
+        eng.stop()
+    assert not eng._thread.is_alive()
+    assert eng.audio.names() == ["r.wav", "ok.wav"]
+    logs = [p for kind, p in _drain(eng) if kind == "log"]
+    assert logs.count("Capture d'écran impossible : pas d'écran") == 1  # pas répété en boucle
+    assert "Capture d'écran impossible pour l'instant." in logs
+    assert eng.ready_in is None and eng._pending_fire is None
+
+
+def test_hotkey_actions_run_outside_the_listener_thread(monkeypatch):
+    """Un rappel lent (décodage d'un long son) ne doit pas retenir le thread d'écoute."""
+    im = InputManager()
+    monkeypatch.setattr(inputs_mod, "key_name", lambda key: key)
+    gate, done, order = threading.Event(), threading.Event(), []
+
+    def slow():
+        gate.wait(5)
+        order.append(("lent", threading.current_thread().name))
+
+    def last():
+        order.append(("clic", threading.current_thread().name))
+        done.set()
+
+    im.configure({"f8": slow}, "mouse_left", last)
+    im._start_worker()
+    try:
+        t0 = time.monotonic()
+        im._on_key("f8")  # rend la main tout de suite alors que l'action attend
+        im._on_click(0, 0, types.SimpleNamespace(name="left"), True)
+        im._on_click(0, 0, types.SimpleNamespace(name="left"), False)  # relâchement : ignoré
+        assert time.monotonic() - t0 < 1.0 and order == []
+        gate.set()
+        assert done.wait(5)
+    finally:
+        im.stop()
+    assert order == [("lent", "wt-raccourcis"), ("clic", "wt-raccourcis")]  # dans l'ordre
+    assert im._worker is None
+    im._on_key("f9")  # écoute arrêtée : pas d'erreur
+    # sans thread de travail (tests, écoute pas démarrée), l'action part directement
+    order.clear()
+    im._on_click(0, 0, types.SimpleNamespace(name="left"), True)
+    assert order == [("clic", threading.current_thread().name)]
+
+
+def test_on_fire_never_waits_for_a_sound_being_loaded(tmp_path):
+    """La touche de tir est le clic gauche : on_fire ne doit pas attendre une lecture en cours."""
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True)
+    eng.clock = time.monotonic
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_play(path, **kw):
+        entered.set()
+        release.wait(5)
+        return 0.5
+
+    eng.audio.play_file = slow_play
+    player = threading.Thread(target=lambda: eng.trigger("reload", force=True))
+    player.start()
+    try:
+        assert entered.wait(5)
+        t0 = time.monotonic()
+        eng.on_fire()
+        _ = eng.ready_in
+        assert time.monotonic() - t0 < 0.5 and eng._pending_fire is not None
+    finally:
+        release.set()
+        player.join(timeout=5)
+    assert not player.is_alive()
+
+
+def test_engine_start_survives_unwritable_sound_folder(tmp_path, monkeypatch):
+    cfg, eng = _engine(tmp_path)
+    cfg.data.update({"nation_mode": "manual", "battle_detect": "off"})
+    eng.audio = RichAudio()
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber",
+                        lambda index: (_ for _ in ()).throw(RuntimeError("pas d'écran")))
+
+    def denied():
+        raise PermissionError(13, "Accès refusé")
+
+    monkeypatch.setattr(cfg, "ensure_sound_folders", denied)
+    eng.start()
+    try:
+        assert eng._thread.is_alive()
+    finally:
+        eng.stop()
+    assert ("log", "Impossible de créer les dossiers de sons (Accès refusé).") in _drain(eng)

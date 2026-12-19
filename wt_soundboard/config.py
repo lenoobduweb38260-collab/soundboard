@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+import math
 import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
-from wt_soundboard.nations import NATIONS
+from wt_soundboard.nations import COMMON, EVENTS, NATIONS, PADS
+
+log = logging.getLogger(__name__)
+
+CONFIG_VERSION = 2
 
 
 def app_dir() -> Path:
@@ -20,6 +26,7 @@ def app_dir() -> Path:
 
 
 DEFAULTS: dict[str, Any] = {
+    "config_version": CONFIG_VERSION,
     "enabled": True,
     "sounds_dir": "sounds",
     # --- audio ---
@@ -31,6 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "sound_volume": 0.9,
     "monitor_volume": 0.5,
     "mic_volume": 1.0,
+    "preview_volume": 0.8,  # écoute d'un son dans le casque (éditeur, bibliothèque)
     "audio_latency": "low",
     "ptt_key": "",  # touche push-to-talk à maintenir pendant le son (vide = aucune)
     "one_at_a_time": True,
@@ -41,6 +49,8 @@ DEFAULTS: dict[str, Any] = {
     "fire_delay": 0.25,  # secondes entre le tir et le son
     "cooldown": 5.0,  # délai minimum entre deux sons
     "chance": 1.0,  # probabilité de jouer un son à chaque rechargement (0..1)
+    "ready_enabled": False,  # jouer un son « canon prêt » après le tir
+    "ready_delay": 6.0,  # secondes entre le tir et le son « canon prêt »
     # --- détection écran ---
     "monitor_index": 1,  # 1 = écran principal
     "scan_fps": 12,
@@ -54,14 +64,54 @@ DEFAULTS: dict[str, Any] = {
     "github_repo": "lenoobduweb38260-collab/soundboard",
     "github_branch": "",  # vide = branche par défaut du dépôt
     "auto_sync": True,  # télécharger les nouveaux sons au démarrage
+    # --- boutons de soundboard (voir new_pad) ---
+    "pads": [],
+    # --- capture du son du PC ---
+    "capture_seconds": 6.0,  # durée gardée quand on appuie sur la touche de capture
+    "capture_device": "",  # vide = sortie par défaut
+    # --- interface ---
+    "theme": "dark",  # dark | light
+    "ui_scale": 1.0,
+    "first_run_done": False,
+    "check_updates": True,
+    "default_pack_done": False,
     # --- raccourcis ---
     "hotkeys": {
-        "capture": "f7",
+        "capture": "f7",  # capture d'écran (calibration)
         "play": "f8",
         "toggle": "f9",
         "next_nation": "f10",
+        "save_capture": "f6",  # garder les dernières secondes du son du PC
+        "stop": "",  # couper tous les sons
     },
 }
+
+# raccourcis ajoutés par la version 2 (absents des anciennes config.json)
+_NEW_HOTKEYS = ("save_capture", "stop")
+
+# valeurs permises / bornes : une valeur hors de ces listes reprend la valeur par défaut
+_CHOICES: dict[str, tuple[str, ...]] = {
+    "reload_mode": ("fire_key", "screen", "both"),
+    "battle_detect": ("auto", "off"),
+    "nation_mode": ("auto", "api", "screen", "manual"),
+    "theme": ("dark", "light"),
+}
+_RANGES: dict[str, tuple[float, float]] = {
+    "sound_volume": (0.0, 2.0),
+    "monitor_volume": (0.0, 2.0),
+    "mic_volume": (0.0, 4.0),
+    "preview_volume": (0.0, 2.0),
+    "fire_delay": (0.0, 60.0),
+    "cooldown": (0.0, 3600.0),
+    "chance": (0.0, 1.0),
+    "ready_delay": (0.0, 600.0),
+    "monitor_index": (0, 64),
+    "scan_fps": (1, 120),
+    "confirm_frames": (1, 60),
+    "capture_seconds": (1.0, 60.0),
+    "ui_scale": (0.5, 3.0),
+}
+PAD_VOLUME_MAX = 2.0
 
 TEMPLATE_KINDS = {
     "appear": "Déclencheur : l'image APPARAÎT (ex. indicateur de rechargement)",
@@ -88,11 +138,83 @@ def new_template(kind: str, region: list[float], ref_size: list[int], *,
     }
 
 
+# ---------------------------------------------------------------- pads
+def new_pad(label: str = "", file: str = "", key: str = "", volume: float = 1.0) -> dict[str, Any]:
+    """Un bouton de soundboard. ``file`` : relatif au dossier de sons, ou absolu."""
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "label": str(label),
+        "file": str(file),
+        "key": str(key).strip().lower().replace(" ", "_"),
+        "volume": _number(volume, 1.0, 0.0, PAD_VOLUME_MAX),
+    }
+
+
+def validate_pads(value: Any) -> list[dict[str, Any]]:
+    """Garde les pads bien formés, répare ce qui peut l'être, ignore le reste."""
+    if not isinstance(value, list):
+        return []
+    pads: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        file = item.get("file", "")
+        label = item.get("label", "")
+        key = item.get("key", "")
+        if not isinstance(file, str) or not isinstance(label, str) or "\x00" in file:
+            continue
+        pad_id = item.get("id")
+        if not isinstance(pad_id, str) or not pad_id.strip() or pad_id in seen:
+            pad_id = uuid.uuid4().hex[:8]
+        seen.add(pad_id)
+        pads.append({
+            "id": pad_id,
+            "label": label,
+            "file": file,
+            "key": key.strip().lower().replace(" ", "_") if isinstance(key, str) else "",
+            "volume": _number(item.get("volume", 1.0), 1.0, 0.0, PAD_VOLUME_MAX),
+        })
+    return pads
+
+
+def _number(value: Any, default: float, low: float, high: float) -> float:
+    """Nombre fini ramené entre ``low`` et ``high`` (sinon ``default``)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    return float(min(high, max(low, value)))
+
+
+def _coerce(key: str, value: Any, default: Any) -> Any:
+    """Valeur lue dans config.json rendue compatible avec le type attendu."""
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else default
+    if isinstance(default, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return default
+        if key in _RANGES:
+            low, high = _RANGES[key]
+            value = min(high, max(low, value))
+        return int(round(value)) if isinstance(default, int) else float(value)
+    if isinstance(default, str):
+        if not isinstance(value, str):
+            return default
+        if key in _CHOICES and value not in _CHOICES[key]:
+            return default
+        return value
+    if isinstance(default, list):
+        return value if isinstance(value, list) else copy.deepcopy(default)
+    return value
+
+
 class Config:
     def __init__(self, path: Path | None = None):
-        self.base = app_dir()
-        self.path = path or (self.base / "config.json")
+        # un config.json donné explicitement (tests, mode portable) : tout reste dans son dossier
+        self.base = Path(path).resolve().parent if path else app_dir()
+        self.path = Path(path) if path else (self.base / "config.json")
         self.data: dict[str, Any] = copy.deepcopy(DEFAULTS)
+        self.load_error: str | None = None  # message simple si config.json était abîmé
+        self.migrated_from: int | None = None  # version de l'ancienne config relue, sinon None
         self.load()
 
     # accès type dictionnaire
@@ -102,30 +224,84 @@ class Config:
     def __setitem__(self, key: str, value: Any) -> None:
         self.data[key] = value
 
+    def __contains__(self, key: str) -> bool:
+        return key in self.data
+
     def get(self, key: str, default: Any = None) -> Any:
         return self.data.get(key, default)
 
+    # ------------------------------------------------------------ lecture
     def load(self) -> None:
+        self.load_error = None
+        self.migrated_from = None
         if not self.path.exists():
             return
         try:
-            loaded = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            loaded = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            if not isinstance(loaded, dict):
+                raise ValueError("le fichier ne contient pas des réglages")
+        except (OSError, ValueError) as exc:
+            log.warning("config.json illisible : %s", exc)
+            backup = self._keep_damaged_copy()
+            self.load_error = ("Tes réglages étaient abîmés : l'appli repart avec les réglages "
+                               "de départ." + (f" L'ancien fichier est gardé ici : {backup.name}"
+                                               if backup else ""))
             return
+        self._apply(loaded)
+
+    def _keep_damaged_copy(self) -> Path | None:
+        """Met de côté un config.json abîmé (il serait écrasé à la prochaine sauvegarde)."""
+        backup = self.path.with_name(self.path.stem + ".abime" + self.path.suffix)
+        try:
+            backup.write_bytes(self.path.read_bytes())
+            return backup
+        except OSError:
+            return None
+
+    def _apply(self, loaded: dict[str, Any]) -> None:
+        """Fusionne une config lue (ancienne ou actuelle) avec les valeurs par défaut."""
+        version = loaded.get("config_version")
+        old = not isinstance(version, int) or isinstance(version, bool) or version < CONFIG_VERSION
         for key, value in loaded.items():
-            if key == "hotkeys" and isinstance(value, dict):
-                self.data["hotkeys"].update(value)
+            if not isinstance(key, str) or key in ("hotkeys", "pads", "config_version"):
+                continue
+            if key in DEFAULTS:
+                self.data[key] = _coerce(key, value, DEFAULTS[key])
             else:
-                self.data[key] = value
+                self.data[key] = value  # clé inconnue (version plus récente) : gardée telle quelle
+
+        # raccourcis : fusion avec ceux par défaut, valeurs non textuelles ignorées
+        hotkeys = self.data["hotkeys"]
+        given = loaded.get("hotkeys")
+        given = given if isinstance(given, dict) else {}
+        for name, key in given.items():
+            if isinstance(name, str) and isinstance(key, str):
+                hotkeys[name] = key.strip().lower().replace(" ", "_")
+        # un nouveau raccourci ne doit pas voler une touche déjà choisie par le joueur
+        taken = {v for k, v in hotkeys.items() if k in given and v}
+        taken |= {str(self.data.get(k, "")).strip().lower() for k in ("fire_key", "ptt_key")}
+        for name in _NEW_HOTKEYS:
+            if name not in given and hotkeys.get(name) in taken:
+                hotkeys[name] = ""
+
+        self.data["pads"] = validate_pads(loaded.get("pads", []))
+        self.data["templates"] = [t for t in self.data["templates"] if _valid_template(t)]
         if self.data.get("manual_nation") not in NATIONS:
             self.data["manual_nation"] = "usa"
+        if not self.data["sounds_dir"].strip():
+            self.data["sounds_dir"] = DEFAULTS["sounds_dir"]
+        if old:
+            self.migrated_from = version if isinstance(version, int) and not isinstance(version, bool) else 1
+        self.data["config_version"] = CONFIG_VERSION
 
+    # ------------------------------------------------------------ écriture
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
 
+    # ------------------------------------------------------------ chemins
     def resolve(self, relative: str) -> Path:
         p = Path(relative)
         return p if p.is_absolute() else self.base / p
@@ -134,7 +310,76 @@ class Config:
     def sounds_path(self) -> Path:
         return self.resolve(self.data["sounds_dir"])
 
+    @property
+    def pads_path(self) -> Path:
+        """Dossier des sons des boutons (dans le dossier de sons)."""
+        return self.sounds_path / PADS
+
+    @property
+    def captures_path(self) -> Path:
+        """Dossier des captures du son du PC (à côté de l'appli)."""
+        return self.base / "captures"
+
     def ensure_sound_folders(self) -> None:
         root = self.sounds_path
-        for nation in list(NATIONS) + ["common"]:
-            (root / nation / "reload").mkdir(parents=True, exist_ok=True)
+        for nation in list(NATIONS) + [COMMON]:
+            for event in EVENTS:
+                (root / nation / event).mkdir(parents=True, exist_ok=True)
+        self.pads_path.mkdir(parents=True, exist_ok=True)
+        self.captures_path.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------ pads
+    def pad(self, pad_id: str) -> dict[str, Any] | None:
+        for pad in self.data.get("pads", []):
+            if isinstance(pad, dict) and pad.get("id") == pad_id:
+                return pad
+        return None
+
+    def add_pad(self, label: str = "", file: str = "", key: str = "",
+                volume: float = 1.0) -> dict[str, Any]:
+        pad = new_pad(label, file, key, volume)
+        self.data.setdefault("pads", []).append(pad)
+        return pad
+
+    def remove_pad(self, pad_id: str) -> bool:
+        """Retire le bouton de la liste (le fichier son n'est pas touché)."""
+        pads = self.data.get("pads", [])
+        kept = [p for p in pads if not (isinstance(p, dict) and p.get("id") == pad_id)]
+        self.data["pads"] = kept
+        return len(kept) != len(pads)
+
+    def pad_file(self, path: Path | str) -> str:
+        """Texte à ranger dans ``pad["file"]`` : relatif au dossier de sons si possible."""
+        p = Path(path)
+        try:
+            return p.resolve().relative_to(self.sounds_path.resolve()).as_posix()
+        except ValueError:
+            return str(p)
+
+    def retarget_pads(self, old: Path | str, new: Path | str) -> int:
+        """Après un renommage / déplacement de fichier : met à jour les boutons qui l'utilisent."""
+        root = self.sounds_path
+        old_path = Path(old) if Path(old).is_absolute() else root / old
+        count = 0
+        for pad in self.data.get("pads", []):
+            file = pad.get("file") if isinstance(pad, dict) else None
+            if not isinstance(file, str) or not file:
+                continue
+            current = Path(file) if Path(file).is_absolute() else root / file
+            if current.resolve() == old_path.resolve():
+                pad["file"] = self.pad_file(new)
+                count += 1
+        return count
+
+
+def _valid_template(spec: Any) -> bool:
+    """Un modèle d'écran utilisable par le moteur (sinon il ferait planter la détection)."""
+    if not isinstance(spec, dict):
+        return False
+    region, ref = spec.get("region"), spec.get("ref_size")
+    return (isinstance(spec.get("id"), str) and isinstance(spec.get("kind"), str)
+            and isinstance(spec.get("file"), str)
+            and isinstance(region, list) and len(region) == 4
+            and isinstance(ref, list) and len(ref) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in region + ref)
+            and isinstance(spec.get("threshold"), (int, float)))

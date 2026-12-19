@@ -1,14 +1,30 @@
-"""Audio : bibliothèque de sons, mixage vers le câble virtuel (micro) et retour casque."""
+"""Audio : mixage vers le câble virtuel (micro), retour casque, écoute d'un son, vumètres.
+
+La bibliothèque de sons vit dans ``library.py`` ; elle reste importable d'ici
+(``from wt_soundboard.audio import SoundLibrary``) pour compatibilité.
+"""
 
 from __future__ import annotations
 
 import collections
 import logging
-import random
+import math
 import threading
+import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+
+from wt_soundboard.library import (  # noqa: F401  (ré-exportés)
+    AUDIO_EXTS,
+    LibraryError,
+    SoundEntry,
+    SoundLibrary,
+    as_float_audio,
+    fit_channels,
+    resample,
+)
 
 try:  # PortAudio peut manquer (tests, serveurs sans carte son)
     import sounddevice as sd
@@ -22,38 +38,11 @@ except (ImportError, OSError):  # pragma: no cover
 
 log = logging.getLogger(__name__)
 
-AUDIO_EXTS = {".wav", ".ogg", ".flac", ".mp3", ".aiff", ".aif"}
+LEVEL_RELEASE = 0.25  # secondes pour qu'un vumètre retombe de moitié
+LEVEL_STALE = 0.6  # sans nouvelles du flux audio pendant ce temps : niveau 0
 
 
 # ---------------------------------------------------------------- utilitaires
-def resample(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Rééchantillonnage linéaire (suffisant pour des voix)."""
-    if src_rate == dst_rate or len(data) == 0:
-        return data.astype(np.float32, copy=False)
-    n_out = max(1, int(round(len(data) * dst_rate / src_rate)))
-    x_old = np.arange(len(data), dtype=np.float64)
-    x_new = np.linspace(0, len(data) - 1, n_out)
-    out = np.empty((n_out, data.shape[1]), dtype=np.float32)
-    for c in range(data.shape[1]):
-        out[:, c] = np.interp(x_new, x_old, data[:, c])
-    return out
-
-
-def fit_channels(data: np.ndarray, channels: int) -> np.ndarray:
-    if data.ndim == 1:
-        data = data[:, None]
-    have = data.shape[1]
-    if have == channels:
-        return data
-    if have == 1:
-        return np.repeat(data, channels, axis=1)
-    if channels == 1:
-        return data.mean(axis=1, keepdims=True)
-    if have > channels:
-        return data[:, :channels]
-    return np.concatenate([data, np.repeat(data[:, -1:], channels - have, axis=1)], axis=1)
-
-
 def beep(rate: int = 48000, channels: int = 2, freq: float = 880.0, dur: float = 0.35) -> np.ndarray:
     t = np.arange(int(rate * dur)) / rate
     env = np.minimum(1.0, np.minimum(t / 0.01, (dur - t) / 0.05))
@@ -98,7 +87,7 @@ def find_device(label: str, kind: str) -> int | None:
     for i, info in enumerate(devices):
         if info[key] > 0 and name in info["name"].lower():
             return i
-    raise ValueError(f"Périphérique introuvable : {label}")
+    raise ValueError(f"Appareil audio introuvable : {label} (débranché ?)")
 
 
 def is_virtual_cable(name: str) -> bool:
@@ -110,6 +99,44 @@ def is_virtual_cable(name: str) -> bool:
 def is_virtual_cable_input(name: str) -> bool:
     """Côté « haut-parleur » du câble virtuel (là où on envoie les sons)."""
     return "cable input" in name.lower()
+
+
+def leads_to_mic(name: str, cable_name: str = "") -> bool:
+    """Vrai si jouer sur cette sortie enverrait le son dans le micro virtuel."""
+    n = name.lower()
+    if is_virtual_cable_input(n) or "voicemeeter input" in n or "voicemeeter aux input" in n:
+        return True
+    cable = cable_name.lower()
+    # MME coupe les noms à 31 caractères : on compare le début
+    return bool(cable) and n[:31] == cable[:31]
+
+
+class _Meter:
+    """Crête récente d'un signal (0..1) : monte tout de suite, redescend doucement."""
+
+    def __init__(self) -> None:
+        self._state: tuple[float, float] = (0.0, 0.0)  # (crête, heure)
+
+    def feed(self, block: np.ndarray, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        peak = float(np.abs(block).max()) if block.size else 0.0
+        if not math.isfinite(peak):
+            peak = 1.0
+        old, t = self._state
+        held = old * 0.5 ** (max(0.0, now - t) / LEVEL_RELEASE)
+        self._state = (max(peak, held), now)
+
+    def value(self, now: float | None = None) -> float:
+        now = time.monotonic() if now is None else now
+        peak, t = self._state
+        age = now - t
+        if age > LEVEL_STALE:
+            return 0.0
+        level = peak * 0.5 ** (max(0.0, age) / LEVEL_RELEASE)
+        return float(min(1.0, level)) if level >= 1e-4 else 0.0
+
+    def reset(self) -> None:
+        self._state = (0.0, 0.0)
 
 
 # MME accepte toutes les fréquences : c'est le plus tolérant sous Windows
@@ -170,59 +197,6 @@ def auto_mic(devices: list[dict]) -> int | None:
     cands = [d for d in devices if _is_real_mic(d)]
     cands.sort(key=lambda d: (_api_rank(d), "mic" not in d["name"].lower()))
     return cands[0]["index"] if cands else None
-
-
-# ---------------------------------------------------------------- bibliothèque
-class SoundLibrary:
-    """Sons rangés en ``sons/<nation>/<événement>/*.wav`` (+ ``common`` en secours)."""
-
-    def __init__(self, root: Path):
-        self.root = Path(root)
-        self._cache: dict[tuple[str, int, int], np.ndarray] = {}
-        self._last: dict[tuple[str, str], Path] = {}
-
-    def files(self, nation: str | None, event: str) -> list[Path]:
-        result: list[Path] = []
-        for folder in ([nation] if nation else []) + ["common"]:
-            d = self.root / folder / event
-            if d.is_dir():
-                result = sorted(p for p in d.iterdir() if p.suffix.lower() in AUDIO_EXTS)
-            if result:
-                break
-        return result
-
-    def counts(self) -> dict[str, dict[str, int]]:
-        out: dict[str, dict[str, int]] = {}
-        if not self.root.is_dir():
-            return out
-        for nation_dir in sorted(p for p in self.root.iterdir() if p.is_dir()):
-            for ev_dir in sorted(p for p in nation_dir.iterdir() if p.is_dir()):
-                n = sum(1 for p in ev_dir.iterdir() if p.suffix.lower() in AUDIO_EXTS)
-                out.setdefault(nation_dir.name, {})[ev_dir.name] = n
-        return out
-
-    def pick(self, nation: str | None, event: str) -> Path | None:
-        files = self.files(nation, event)
-        if not files:
-            return None
-        key = (nation or "", event)
-        choices = [f for f in files if f != self._last.get(key)] or files
-        choice = random.choice(choices)
-        self._last[key] = choice
-        return choice
-
-    def load(self, path: Path, rate: int, channels: int) -> np.ndarray:
-        key = (str(path), rate, channels)
-        if key not in self._cache:
-            if sf is None:
-                raise RuntimeError("soundfile n'est pas installé")
-            data, src_rate = sf.read(str(path), dtype="float32", always_2d=True)
-            data = fit_channels(data, channels)
-            self._cache[key] = np.ascontiguousarray(resample(data, src_rate, rate))
-        return self._cache[key]
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
 
 
 # ---------------------------------------------------------------- micro
@@ -307,6 +281,8 @@ class OutputMixer:
         self.mic_volume = mic_volume
         self._voices: list[list] = []  # [données, position, volume]
         self._lock = threading.Lock()
+        self.out_meter = _Meter()  # ce qui sort (sons + micro)
+        self.mic_meter = _Meter()  # le vrai micro seul
         self.stream = None
         if open_stream and sd is not None:
             info = sd.query_devices(device if device is not None else sd.default.device[1], "output")
@@ -339,6 +315,11 @@ class OutputMixer:
             self._voices.append([data, 0, volume])
         return len(data) / self.samplerate
 
+    @property
+    def level(self) -> float:
+        """Crête récente de la sortie (0..1)."""
+        return self.out_meter.value()
+
     def stop_all(self) -> None:
         with self._lock:
             self._voices.clear()
@@ -357,8 +338,11 @@ class OutputMixer:
             self._voices = alive
         out *= self.volume
         if self.mic is not None:
-            out += self.mic.read(frames)[:, None] * self.mic_volume
+            voice = self.mic.read(frames)
+            self.mic_meter.feed(voice)
+            out += voice[:, None] * self.mic_volume
         np.clip(out, -1.0, 1.0, out=out)
+        self.out_meter.feed(out)
         return out
 
     def _callback(self, outdata, frames, time_info, status) -> None:
@@ -366,7 +350,7 @@ class OutputMixer:
 
 
 class AudioEngine:
-    """Regroupe : câble virtuel (+ micro) et retour casque."""
+    """Regroupe : câble virtuel (+ micro), retour casque et écoute d'un son (aperçu)."""
 
     def __init__(self, cfg, library: SoundLibrary):
         self.cfg = cfg
@@ -375,7 +359,10 @@ class AudioEngine:
         self.monitor: OutputMixer | None = None
         self.mic: MicSource | None = None
         self.error: str | None = None
-        self.cable_name = self.mic_name = self.monitor_name = ""
+        self.preview_error: str | None = None  # pourquoi l'écoute d'un son n'a pas marché
+        self.cable_name = self.mic_name = self.monitor_name = self.preview_name = ""
+        self._preview: OutputMixer | None = None
+        self._preview_lock = threading.RLock()
 
     def start(self) -> None:
         self.stop()
@@ -406,7 +393,7 @@ class AudioEngine:
                     if is_virtual_cable(devices[mic_idx]["name"]):
                         raise ValueError(
                             "« Mon micro » est réglé sur le micro virtuel lui-même : "
-                            "choisissez votre vrai micro (sinon écho).")
+                            "choisis ton vrai micro (sinon écho).")
                     self.mic = MicSource(mic_idx, self.cable.samplerate, latency=latency)
                     self.mic_name = devices[mic_idx]["name"]
                     self.cable.mic = self.mic
@@ -426,13 +413,19 @@ class AudioEngine:
             for part in (self.mic, self.cable, self.monitor):
                 if part is not None:
                     part.start()
-        except Exception as exc:
+        except ValueError as exc:  # nos propres messages, déjà en français simple
             log.exception("Erreur audio")
             self.error = str(exc)
             self.stop()
+        except Exception as exc:
+            log.exception("Erreur audio")
+            self.error = f"le son ne démarre pas, vérifie tes appareils audio ({exc})"
+            self.stop()
 
     def stop(self) -> None:
-        for part in (self.mic, self.cable, self.monitor):
+        with self._preview_lock:
+            preview, self._preview = self._preview, None
+        for part in (self.mic, self.cable, self.monitor, preview):
             if part is not None:
                 try:
                     part.close()
@@ -446,25 +439,169 @@ class AudioEngine:
             self.cable.mic_volume = self.cfg["mic_volume"]
         if self.monitor:
             self.monitor.volume = self.cfg["monitor_volume"]
+        if self._preview:
+            self._preview.volume = self._preview_volume()
 
     @property
     def busy(self) -> bool:
-        return bool(self.cable and self.cable.busy)
+        """Un son (hors aperçu) est en cours."""
+        return any(m is not None and m.busy for m in (self.cable, self.monitor))
 
-    def play_file(self, path: Path | None) -> float:
+    @property
+    def previewing(self) -> bool:
+        """Une écoute (aperçu dans le casque) est en cours."""
+        preview = self._preview
+        return bool(preview is not None and preview.busy)
+
+    # ------------------------------------------------------------ lecture
+    def _targets(self, to_mic: bool, to_monitor: bool) -> list[OutputMixer]:
+        targets = []
+        if to_mic and self.cable is not None:
+            targets.append(self.cable)
+        if to_monitor and self.monitor is not None:
+            targets.append(self.monitor)
+        return targets
+
+    @staticmethod
+    def _volume(volume: Any) -> float:
+        if isinstance(volume, bool) or not isinstance(volume, (int, float)) or not math.isfinite(volume):
+            return 1.0
+        return float(min(4.0, max(0.0, volume)))
+
+    @staticmethod
+    def _prepare(x: Any, sr: int, mixer: OutputMixer) -> np.ndarray:
+        """Tableau quelconque -> float32 à la fréquence et au nombre de canaux du mixeur."""
+        if isinstance(sr, bool) or not isinstance(sr, (int, float)) or not sr > 0:
+            raise LibraryError("Fréquence du son invalide.")
+        data = fit_channels(as_float_audio(x), mixer.channels)
+        return np.ascontiguousarray(resample(data, int(sr), mixer.samplerate))
+
+    def play_file(self, path: Path | None, *, volume: float = 1.0, to_mic: bool = True,
+                  to_monitor: bool = True) -> float:
         """Joue un fichier (ou un bip si None). Renvoie la durée en secondes."""
         duration = 0.0
-        for mixer in (self.cable, self.monitor):
-            if mixer is None:
-                continue
+        volume = self._volume(volume)
+        for mixer in self._targets(to_mic, to_monitor):
             if path is None:
                 data = beep(mixer.samplerate, mixer.channels)
             else:
                 data = self.library.load(path, mixer.samplerate, mixer.channels)
-            duration = max(duration, mixer.play(data))
+            duration = max(duration, mixer.play(data, volume))
         return duration
 
-    def stop_sounds(self) -> None:
+    def play_array(self, x: Any, sr: int, *, to_mic: bool = True, to_monitor: bool = True,
+                   volume: float = 1.0) -> float:
+        """Joue un son donné en tableau. Renvoie sa durée (0 si rien n'a pu être joué)."""
+        duration = 0.0
+        volume = self._volume(volume)
+        for mixer in self._targets(to_mic, to_monitor):
+            data = self._prepare(x, sr, mixer)
+            if len(data):
+                duration = max(duration, mixer.play(data, volume))
+        return duration
+
+    # ------------------------------------------------------------ aperçu (casque seulement)
+    def _preview_volume(self) -> float:
+        return self._volume(self.cfg.get("preview_volume", 0.8))
+
+    def _preview_device(self, devices: list[dict]) -> int | None:
+        """Sortie d'écoute : celle du casque, JAMAIS une sortie qui mène au micro virtuel."""
+        cable_name = self.cable_name
+
+        def usable(idx: int | None) -> bool:
+            return (idx is not None and 0 <= idx < len(devices) and devices[idx]["out"] > 0
+                    and not leads_to_mic(devices[idx]["name"], cable_name))
+
+        wanted: int | None = None
+        if self.cfg["monitor_device"]:
+            try:
+                wanted = find_device(self.cfg["monitor_device"], "output")
+            except ValueError:
+                wanted = None
+        if not usable(wanted):
+            try:
+                wanted = sd.default.device[1]
+            except Exception:
+                wanted = None
+        if usable(wanted):
+            return wanted
+        cands = [d for d in devices if usable(d["index"])]
+        cands.sort(key=_api_rank)
+        return cands[0]["index"] if cands else None
+
+    def _ensure_preview(self) -> OutputMixer | None:
+        if self._preview is not None:
+            return self._preview
+        if sd is None:
+            self.preview_error = "Pas de carte son sur ce PC : impossible d'écouter le son."
+            return None
+        try:
+            devices = describe_devices()
+            idx = self._preview_device(devices)
+            if idx is None:
+                self.preview_error = ("Je ne trouve pas ton casque ou tes haut-parleurs : "
+                                      "impossible d'écouter le son.")
+                return None
+            mixer = OutputMixer(idx, self._preview_volume(), latency=self.cfg["audio_latency"])
+            mixer.start()
+        except Exception as exc:
+            log.exception("Aperçu impossible")
+            self.preview_error = f"Impossible d'écouter le son dans ton casque ({exc})."
+            return None
+        self._preview = mixer
+        self.preview_name = devices[idx]["name"]
+        return mixer
+
+    def preview(self, x_or_path: Any, sr: int | None = None) -> float:
+        """Fait écouter un son dans le casque SEULEMENT (jamais dans le micro).
+
+        ``x_or_path`` : chemin d'un fichier, ou tableau numpy avec ``sr``. Marche sans câble
+        virtuel et même si « m'entendre » est décoché. Remplace l'écoute en cours.
+        Renvoie la durée ; 0 si impossible (la raison est dans ``preview_error``).
+        """
+        with self._preview_lock:
+            self.preview_error = None
+            mixer = self._ensure_preview()
+            if mixer is None:
+                return 0.0
+            try:
+                if isinstance(x_or_path, (str, Path)):
+                    data = self.library.load(Path(x_or_path), mixer.samplerate, mixer.channels)
+                else:
+                    if sr is None:
+                        raise LibraryError("Fréquence du son inconnue.")
+                    data = self._prepare(x_or_path, sr, mixer)
+            except LibraryError as exc:
+                self.preview_error = str(exc)
+                return 0.0
+            mixer.stop_all()
+            if not len(data):
+                return 0.0
+            mixer.volume = self._preview_volume()
+            return mixer.play(data)
+
+    def stop_preview(self) -> None:
+        preview = self._preview
+        if preview is not None:
+            preview.stop_all()
+
+    def stop_sounds(self, preview: bool = True) -> None:
+        """Coupe tous les sons en cours (aperçu compris, sauf ``preview=False``)."""
         for mixer in (self.cable, self.monitor):
             if mixer:
                 mixer.stop_all()
+        if preview:
+            self.stop_preview()
+
+    # ------------------------------------------------------------ vumètres
+    def levels(self) -> dict[str, float]:
+        """Crêtes récentes entre 0 et 1 : ``mic`` (ton vrai micro), ``out`` (ce qui part
+        dans le micro virtuel, sinon dans le casque), ``monitor`` et ``preview`` (casque)."""
+        cable, monitor, preview = self.cable, self.monitor, self._preview
+        out = cable or monitor
+        return {
+            "mic": cable.mic_meter.value() if cable is not None and cable.mic is not None else 0.0,
+            "out": out.out_meter.value() if out is not None else 0.0,
+            "monitor": monitor.out_meter.value() if monitor is not None else 0.0,
+            "preview": preview.out_meter.value() if preview is not None else 0.0,
+        }
