@@ -1,24 +1,28 @@
 """Effets dramatiques : habiller un son (canon, culasse, radio, cinéma…), 100 % calculés.
 
 Aucun échantillon externe, aucun fichier écrit (sauf `write_default_pack`). Toutes les sorties sont
-mono, float32, 44 100 Hz (sauf `normalize`, qui garde la fréquence qu'on lui donne).
+mono, float32, 44 100 Hz (`fx.SR`), `normalize` comprise.
 
     from wt_soundboard import fx
     y, sr = fx.apply_scene(x, sr, "tir", seed=0)          # la voix habillée (coup de canon, radio…)
     y, sr = fx.apply_voice_style(x, sr, "radio", 0.5)     # la voix seule, transformée
     y, sr = fx.generate("canon", seed=3)                  # un bruitage seul
-    y = fx.normalize(x, sr)                               # niveau homogène (-16 LUFS)
+    y = fx.normalize(x, sr)                               # niveau homogène (-16 LUFS), rendu à fx.SR
     fx.write_default_pack(dossier)                        # bruitages de rechargement sans voix
 
 Importer ce module ne charge PAS scipy : les dictionnaires de libellés (SCENES, VOICE_STYLES, EFFECTS,
 DEFAULT_PACK) sont disponibles tout de suite ; scipy n'est chargé qu'au premier calcul.
-Toute erreur prévisible lève `FxError` avec un message en français simple, à montrer tel quel.
+Toute erreur lève `FxError` (un seul type à attraper), avec un message en français simple à montrer
+tel quel. La trace d'une erreur imprévue part dans le journal (`logging`, « wt_soundboard.fx »).
 Même entrée + même graine = même sortie.
 """
 from __future__ import annotations
 
+import itertools
+import logging
 import math
 import os
+import threading
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -76,7 +80,7 @@ VOICE_STYLES: dict[str, dict[str, str]] = {
 
 # clé -> (module, fonction, réglages, groupe, libellé, description)
 _SOURCES: dict[str, tuple[str, str, dict[str, Any], str, str, str]] = {
-    "canon": ("foley", "cannon_shot", {}, "Char", "Coup de canon",
+    "canon": ("foley", "cannon_shot", {}, "Char", "Tir de canon",
               "Un tir de canon de char, avec son écho qui roule."),
     "culasse": ("foley", "breech_clank", {}, "Char", "Culasse qui claque",
                 "Le claquement d'acier de la culasse qui se ferme."),
@@ -152,19 +156,55 @@ DEFAULT_PACK: dict[str, dict[str, str]] = {
 # ---------------------------------------------------------------------------------------------
 # Outils internes
 # ---------------------------------------------------------------------------------------------
+_log = logging.getLogger(__name__)      # « wt_soundboard.fx » : arrive dans le journal de l'appli
+
 _MSG_SILENT = "Ce son est vide ou silencieux : il n'y a rien à habiller."
+_MSG_FORMAT = "Ce son a un format que je ne sais pas traiter."
 _MSG_FAILED = "Je n'ai pas réussi à calculer cet effet sur ce son. Essaie avec un autre son."
+_MSG_GEN_FAILED = "Je n'ai pas réussi à fabriquer ce bruitage."
+_MSG_LEVEL_FAILED = "Je n'ai pas réussi à régler le volume de ce son."
+_MSG_PACK_FAILED = "Je n'ai pas réussi à fabriquer les bruitages de départ."
+_MSG_MEMORY = "Ce son est trop gros pour la mémoire de ton PC. Rogne-le d'abord."
+_MSG_NO_SCIPY = ("Les effets ne sont pas disponibles sur cette installation "
+                 "(il manque un composant de calcul, « scipy »).")
+_MSG_BAD_SCIPY = ("Les effets ne sont pas disponibles sur cette installation : le composant de calcul "
+                  "« scipy » ne se charge pas. Télécharge l'appli à nouveau.")
 
 
-def available() -> bool:
-    """Vrai si les effets peuvent être calculés (scipy est installé). Ne charge pas scipy."""
+def available(load: bool = False) -> bool:
+    """Vrai si les effets peuvent être calculés. Sans argument : réponse immédiate, scipy n'est pas
+    chargé (on regarde seulement s'il est installé) ; elle devient False si un calcul découvre ensuite
+    que scipy ne se charge pas. `load=True` : charge vraiment scipy (0,3 à 1 s la première fois, à
+    faire hors du fil de l'interface) et donne la réponse sûre. Ne lève jamais d'erreur."""
+    if not _sp.available():
+        return False
+    if load:
+        try:
+            _need_scipy()
+        except FxError:
+            return False
     return _sp.available()
 
 
 def _need_scipy() -> None:
-    if not available():
-        raise FxError("Les effets ne sont pas disponibles sur cette installation "
-                      "(il manque un composant de calcul, « scipy »).")
+    """FxError (« effets pas disponibles ») si scipy manque ou ne se charge pas ; sinon scipy est prêt."""
+    if not _sp.available():
+        if _sp._state is False:                          # déjà essayé : même message, même cause
+            raise FxError(_MSG_BAD_SCIPY) from _sp._error
+        raise FxError(_MSG_NO_SCIPY)
+    try:
+        _sp.load()
+    except Exception as e:
+        # une seule fois : ensuite _sp.available() rend False et on sort par la branche du dessus
+        _log.error("scipy est installé mais ne se charge pas : effets désactivés",
+                   exc_info=_sp._error or e)
+        raise FxError(_MSG_BAD_SCIPY) from e
+
+
+def _fail(what: str, msg: str, e: BaseException) -> FxError:
+    """Erreur imprévue : la trace va dans le journal, l'utilisateur reçoit un message simple."""
+    _log.error("%s a échoué", what, exc_info=e)
+    return FxError(_MSG_MEMORY if isinstance(e, MemoryError) else msg)
 
 
 def _seed(seed: Any) -> int:
@@ -173,6 +213,15 @@ def _seed(seed: Any) -> int:
         return abs(int(seed)) % (2 ** 31 - 1)
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _number(value: Any, default: float) -> float:
+    """Réglage numérique ; la valeur par défaut si ce n'est pas un nombre fini."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return f if math.isfinite(f) else default
 
 
 def _rate(sr: Any) -> int:
@@ -185,30 +234,55 @@ def _rate(sr: Any) -> int:
     return r
 
 
-def _mono(x: Any) -> np.ndarray:
-    """Tableau quelconque -> mono float64 sans NaN. Stéréo (n, canaux) ou (canaux, n) : moyenne."""
+def _mono(x: Any, limit_sr: int | None = None) -> np.ndarray:
+    """Tableau quelconque -> mono float64 sans NaN. Stéréo (n, canaux) ou (canaux, n) : moyenne des
+    canaux. `limit_sr` : refuse (avant toute copie) un son de plus de MAX_SECONDS à cette fréquence."""
     try:
         a = np.asarray(x)
+    except (TypeError, ValueError) as e:
+        raise FxError(_MSG_FORMAT) from e
+    if a.dtype.kind == "c":                            # nombres complexes : pas du son
+        raise FxError(_MSG_FORMAT)
+    if a.ndim == 1:
+        axis, frames = None, a.shape[0]
+    elif a.ndim == 2 and a.shape[1] <= 8:
+        axis, frames = 1, a.shape[0]
+    elif a.ndim == 2 and a.shape[0] <= 8:
+        axis, frames = 0, a.shape[1]
+    else:
+        raise FxError(_MSG_FORMAT)
+    if limit_sr is not None and frames / limit_sr > MAX_SECONDS:
+        raise FxError(f"Ce son est trop long pour un effet ({int(MAX_SECONDS)} secondes au maximum). "
+                      "Rogne-le d'abord.")
+    try:
         if a.dtype.kind in "iu":                       # entiers (ex. int16) : ramenés entre -1 et 1
             a = a.astype(np.float64) / float(np.iinfo(a.dtype).max + 1)
         a = np.asarray(a, dtype=np.float64)
     except (TypeError, ValueError) as e:
-        raise FxError("Ce son a un format que je ne sais pas traiter.") from e
-    if a.ndim == 2:
-        if a.shape[1] <= 8:
-            a = a.mean(axis=1) if a.shape[1] else a.reshape(0)
-        elif a.shape[0] <= 8:
-            a = a.mean(axis=0)
-        else:
-            raise FxError("Ce son a un format que je ne sais pas traiter.")
-    elif a.ndim != 1:
-        raise FxError("Ce son a un format que je ne sais pas traiter.")
-    return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+        raise FxError(_MSG_FORMAT) from e
+    a = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+    if axis is None:
+        return a
+    if a.shape[axis] == 0:                             # aucun canal
+        return np.zeros(0)
+    m = a.mean(axis=axis)
+    if a.shape[axis] > 1 and a.size:
+        pk = float(np.max(np.abs(a)))
+        if pk >= 1e-6 and float(np.max(np.abs(m))) < 0.05 * pk:
+            # les canaux s'annulent (stéréo en opposition de phase) : on garde le canal le plus fort
+            best = int(np.argmax(np.sum(a * a, axis=1 - axis)))
+            m = np.take(a, best, axis=axis)
+    return np.ascontiguousarray(m)
 
 
 def _is_simple_ratio(src: int, dst: int) -> bool:
     g = math.gcd(src, dst)
     return max(src // g, dst // g) <= 1000
+
+
+def _lin_resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:
+    n = max(1, int(round(len(x) * dst / src)))
+    return np.interp(np.arange(n) * (src / dst), np.arange(len(x)), x)
 
 
 def _to_sr(x: np.ndarray, src: int, dst: int = SR) -> np.ndarray:
@@ -219,20 +293,19 @@ def _to_sr(x: np.ndarray, src: int, dst: int = SR) -> np.ndarray:
         from . import scenes
 
         return np.asarray(scenes.resample(x, src, dst), dtype=np.float64)
-    n = max(1, int(round(len(x) * dst / src)))
-    return np.interp(np.arange(n) * (src / dst), np.arange(len(x)), x)
+    return _lin_resample(x, src, dst)
 
 
 def _voice_input(x: Any, sr: Any) -> tuple[np.ndarray, int]:
-    """Contrôles communs à apply_scene et apply_voice_style."""
+    """Contrôles communs à apply_scene et apply_voice_style. Rend (voix mono, fréquence de travail)."""
     r = _rate(sr)
-    v = _mono(x)
+    v = _mono(x, limit_sr=r)
     if v.size == 0 or float(np.max(np.abs(v))) < 1e-6:
         raise FxError(_MSG_SILENT)
-    if v.size / r > MAX_SECONDS:
-        raise FxError(f"Ce son est trop long pour un effet ({int(MAX_SECONDS)} secondes au maximum). "
-                      "Rogne-le d'abord.")
-    if not _is_simple_ratio(r, SR):                    # fréquence exotique : on passe tout de suite à 44 100 Hz
+    # Au-dessus de 48 kHz (capture du son du PC à 96 ou 192 kHz) ou à une fréquence exotique, on passe
+    # tout de suite à 44 100 Hz : la sortie y est de toute façon, et le calcul coûterait 2 à 4 fois plus
+    # de temps et de mémoire pour rien. Jusqu'à 48 kHz, rien ne change (mêmes échantillons qu'avant).
+    if r > 48000 or not _is_simple_ratio(r, SR):
         v, r = _to_sr(v, r, SR), SR
     return v, r
 
@@ -260,53 +333,56 @@ def apply_scene(x: Any, sr: Any, scene: str, seed: int = 0,
     if not isinstance(scene, str) or scene not in SCENES:
         raise FxError(f"Je ne connais pas cet habillage : « {scene} ».")
     _need_scipy()
-    v, r = _voice_input(x, sr)
-    try:
-        k = float(intensity)
-    except (TypeError, ValueError):
-        k = 1.0
-    if not math.isfinite(k):
-        k = 1.0
     from . import scenes
 
     try:
-        y, _info = scenes.render_scene(v, r, scene, _seed(seed), intensity=k)
+        v, r = _voice_input(x, sr)
+        y, _info = scenes.render_scene(v, r, scene, _seed(seed), intensity=_number(intensity, 1.0))
+        return _out(y), SR
+    except FxError:
+        raise
     except scenes.SilentVoice as e:
         raise FxError(_MSG_SILENT) from e
-    except Exception as e:                              # imprévu : message simple, cause gardée pour le journal
-        raise FxError(_MSG_FAILED) from e
-    return _out(y), SR
+    except Exception as e:                              # imprévu : message simple, trace dans le journal
+        raise _fail(f"apply_scene({scene})", _MSG_FAILED, e) from e
 
 
 def apply_voice_style(x: Any, sr: Any, style: str, amount: float = 0.5,
                       seed: int = 0) -> tuple[np.ndarray, int]:
     """Transforme la voix seule (clé de VOICE_STYLES), dosée par `amount` de 0 à 1.
     Rend (son mono float32, 44 100), même niveau perçu que l'entrée, crête <= 0,98.
-    La durée change un peu selon le style (« urgence » raccourcit, « megaphone » ajoute un écho)."""
+    La durée change un peu selon le style (« urgence » raccourcit, « megaphone » ajoute un écho).
+    FxError si le son est vide, silencieux, trop long (> MAX_SECONDS) ou le style inconnu."""
     if not isinstance(style, str) or style not in _STYLES:
         raise FxError(f"Je ne connais pas ce style de voix : « {style} ».")
     _need_scipy()
-    v, r = _voice_input(x, sr)
     from . import voicefx
 
     try:
-        y = voicefx.VOICE_FX[_STYLES[style][0]](v, r, amount, _seed(seed))
+        v, r = _voice_input(x, sr)
+        y = voicefx.VOICE_FX[_STYLES[style][0]](v, r, _number(amount, 0.5), _seed(seed))
         return _out(_to_sr(np.asarray(y, dtype=np.float64), r, SR), peak=0.98), SR
-    except Exception as e:                              # imprévu : message simple, cause gardée pour le journal
-        raise FxError(_MSG_FAILED) from e
+    except FxError:
+        raise
+    except Exception as e:                              # imprévu : message simple, trace dans le journal
+        raise _fail(f"apply_voice_style({style})", _MSG_FAILED, e) from e
 
 
 def generate(effect: str, seed: int = 0) -> tuple[np.ndarray, int]:
     """Fabrique un bruitage seul (clé de EFFECTS). Rend (son mono float32, 44 100), crête <= 0,9.
-    Le niveau n'est pas calé : passe le résultat à `normalize` pour un niveau homogène."""
+    Le niveau n'est pas calé : passe le résultat à `normalize` pour un niveau homogène.
+    FxError si la clé est inconnue."""
     if not isinstance(effect, str) or effect not in _SOURCES:
         raise FxError(f"Je ne connais pas ce bruitage : « {effect} ».")
     _need_scipy()
     from . import battle, cine, foley
 
     mod_name, fn_name, kw = _SOURCES[effect][:3]
-    mod = {"battle": battle, "cine": cine, "foley": foley}[mod_name]
-    return _out(mod.SOUNDS[fn_name](seed=_seed(seed), **kw), peak=0.9), SR
+    try:
+        mod = {"battle": battle, "cine": cine, "foley": foley}[mod_name]
+        return _out(mod.SOUNDS[fn_name](seed=_seed(seed), **kw), peak=0.9), SR
+    except Exception as e:
+        raise _fail(f"generate({effect})", _MSG_GEN_FAILED, e) from e
 
 
 _MAX_LIMIT_DB = 8.0     # au-delà, on préfère rester un peu sous le niveau visé que d'écraser le son
@@ -314,24 +390,42 @@ _MAX_LIMIT_DB = 8.0     # au-delà, on préfère rester un peu sous le niveau vi
 
 def normalize(x: Any, sr: Any, target_lufs: float = -16.0, ceiling_db: float = -1.5) -> np.ndarray:
     """Cale le niveau perçu sur `target_lufs` (norme BS.1770) sans dépasser `ceiling_db` en crête.
-    Rend un tableau mono float32 À LA MÊME FRÉQUENCE que l'entrée (pas de rééchantillonnage).
-    Un son vide ou silencieux est rendu tel quel. Un son très bref et pointu (un clic) peut rester
-    sous le niveau visé : le limiteur ne l'écrase pas de plus de 8 dB environ."""
-    r = _rate(sr)
-    v = _mono(x)
-    if v.size == 0 or float(np.max(np.abs(v))) < 1e-6:
-        return v.astype(np.float32)
-    _need_scipy()
-    from . import scenes
 
-    target = float(target_lufs)
-    l0 = scenes.lufs(v, r)
-    if l0 > -69.0:
-        head = float(ceiling_db) - 20.0 * math.log10(float(np.max(np.abs(v))))
-        if (target - l0) - head > _MAX_LIMIT_DB:
-            target = l0 + head + _MAX_LIMIT_DB
-    y, _g, _lim = scenes.master(v, target, float(ceiling_db), r)
-    return _out(y, peak=10 ** (float(ceiling_db) / 20))
+    Rend un tableau mono float32 à 44 100 Hz (`fx.SR`), comme toutes les fonctions du module : le son
+    est rééchantillonné si `sr` est différent, donc À ENREGISTRER ET JOUER À `fx.SR`, pas à `sr`.
+    Pas de limite de durée. Un son vide ou silencieux (crête < 0,000001) est rendu tel quel ; un son
+    très faible est remonté comme les autres. Un son très bref et pointu (un clic) peut rester sous
+    le niveau visé : le limiteur ne l'écrase pas de plus de 8 dB environ.
+    Réglage qui n'est pas un nombre : valeur par défaut. `ceiling_db` est plafonné à 0."""
+    r = _rate(sr)
+    target = _number(target_lufs, -16.0)
+    ceiling = min(0.0, _number(ceiling_db, -1.5))
+    try:
+        v = _mono(x)
+        if v.size == 0 or float(np.max(np.abs(v))) < 1e-6:   # rien à régler (et pas besoin de scipy)
+            return _out(v if r == SR or v.size == 0 else _lin_resample(v, r, SR))
+        _need_scipy()
+        from . import scenes
+
+        v = _to_sr(v, r, SR)
+        pk = float(np.max(np.abs(v)))
+        if pk < 1e-9:
+            return _out(v)
+        l0 = scenes.lufs(v, SR)
+        if l0 <= -69.0:                                  # trop faible pour être mesuré : on remonte d'abord
+            v = v * (0.25 / pk)
+            pk = 0.25
+            l0 = scenes.lufs(v, SR)
+        if l0 > -69.0:
+            head = ceiling - 20.0 * math.log10(pk)
+            if (target - l0) - head > _MAX_LIMIT_DB:
+                target = l0 + head + _MAX_LIMIT_DB
+        y, _g, _lim = scenes.master(v, target, ceiling, SR)
+        return _out(y, peak=10 ** (ceiling / 20))
+    except FxError:
+        raise
+    except Exception as e:
+        raise _fail("normalize", _MSG_LEVEL_FAILED, e) from e
 
 
 # ---------------------------------------------------------------------------------------------
@@ -404,60 +498,105 @@ def _dense_level(y: np.ndarray, target_lufs: float, ceiling_db: float) -> np.nda
     return _out(z, peak=10 ** (ceiling_db / 20))
 
 
+_PACK_LOCK = threading.Lock()        # un seul write_default_pack à la fois (pas de double calcul)
+_PUBLISH_LOCK = threading.Lock()
+_TMP_COUNT = itertools.count()
+
+
+def _publish(tmp: Path, path: Path) -> bool:
+    """Met le fichier `tmp` à sa place définitive `path` sans jamais écraser un fichier.
+    Rend False (sans rien toucher) si `path` existe déjà."""
+    try:
+        os.link(tmp, path)                               # d'un seul geste : échoue si `path` existe
+        return True
+    except FileExistsError:
+        return False
+    except (OSError, NotImplementedError, AttributeError):
+        pass                                             # disque sans liens (clé USB, partage réseau)
+    with _PUBLISH_LOCK:
+        if path.exists():
+            return False
+        try:
+            os.rename(tmp, path)                         # sous Windows, refuse lui aussi d'écraser
+        except FileExistsError:
+            return False
+        return True
+
+
 def _write_wav(path: Path, x: np.ndarray, sr: int) -> bool:
     """Écrit un wav mono 16 bits sans jamais laisser de fichier à moitié écrit ni écraser un fichier.
-    Rend True si le fichier a été créé."""
+    Rend True si le fichier a été créé, False s'il existait déjà."""
     import wave
 
     pcm = (np.clip(np.asarray(x, dtype=np.float64), -1.0, 1.0) * 32767.0).round().astype("<i2")
-    tmp = path.with_name(f".{path.stem}.{os.getpid()}.tmp")
+    # nom temporaire propre à cet appel : deux fils qui écrivent le même son ne se marchent pas dessus
+    tmp = path.with_name(
+        f".{path.stem}.{os.getpid()}.{threading.get_ident()}.{next(_TMP_COUNT)}.tmp")
     try:
         with wave.open(str(tmp), "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(int(sr))
             w.writeframes(pcm.tobytes())
-        if path.exists():                                # créé entre-temps : on ne l'écrase pas
-            return False
-        tmp.replace(path)
-        return True
+        return _publish(tmp, path)
     finally:
-        if tmp.exists():
-            tmp.unlink()                                 # notre fichier temporaire, pas un son de l'utilisateur
+        try:
+            tmp.unlink(missing_ok=True)                  # notre fichier temporaire, pas un son de l'utilisateur
+        except OSError:
+            _log.warning("fichier temporaire non supprimé : %s", tmp)
 
 
 def write_default_pack(dest: Path, per_kind: int = 3,
                        kinds: Iterable[str] | None = None) -> list[Path]:
     """Écrit dans `dest` des bruitages SANS voix (wav mono 16 bits, 1,2 à 2,5 s, -16 LUFS), utilisables
-    comme sons par défaut : `per_kind` versions de chaque sorte (« Rechargement mécanique 1.wav »…).
+    comme sons par défaut : `per_kind` versions (1 à 20) de chaque sorte (« Rechargement mécanique 1.wav »…).
 
-    `kinds` : clés de DEFAULT_PACK ; par défaut celles de l'événement « reload » (rechargement,
-    tir_culasse, tir_rechargement). Passe `kinds=("pret",)` pour les sons « canon prêt ».
-    Un fichier déjà présent n'est JAMAIS écrasé : il est laissé tel quel. Rend la liste des fichiers
-    réellement créés. Toujours les mêmes sons d'un appel à l'autre (graines fixes)."""
+    `kinds` : clés de DEFAULT_PACK (une clé seule est acceptée) ; par défaut celles de l'événement
+    « reload » (rechargement, tir_culasse, tir_rechargement). Passe `kinds=("pret",)` pour les sons
+    « canon prêt ». Un fichier déjà présent n'est JAMAIS écrasé : il est laissé tel quel. Rend la liste
+    des fichiers réellement créés (vide si tout était déjà là). Toujours les mêmes sons d'un appel à
+    l'autre (graines fixes). FxError si une clé est inconnue ou si le dossier ne peut pas être écrit."""
     if kinds is None:
         wanted = [k for k, v in DEFAULT_PACK.items() if v["event"] == "reload"]
     else:
-        wanted = list(kinds)
+        if isinstance(kinds, str):                       # kinds="pret" : une seule sorte
+            kinds = (kinds,)
+        try:
+            wanted = list(kinds)
+        except TypeError as e:
+            raise FxError(f"Je ne connais pas ce bruitage : « {kinds} ».") from e
         for k in wanted:
             if not isinstance(k, str) or k not in DEFAULT_PACK:
                 raise FxError(f"Je ne connais pas ce bruitage : « {k} ».")
-    _need_scipy()
     try:
         count = max(1, min(20, int(per_kind)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         count = 3
-    folder = Path(dest)
-    created: list[Path] = []
+    if dest is None or not str(dest).strip():
+        raise FxError("Je ne sais pas dans quel dossier écrire les bruitages.")
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-        for kind in wanted:
-            for i in range(count):
-                path = folder / f"{DEFAULT_PACK[kind]['label']} {i + 1}.wav"
-                if path.exists():
-                    continue
-                if _write_wav(path, _pack_sound(kind, i), SR):
-                    created.append(path)
-    except OSError as e:
-        raise FxError(f"Je n'arrive pas à écrire les bruitages dans ce dossier : {folder}") from e
+        folder = Path(dest)
+    except TypeError as e:
+        raise FxError("Je ne sais pas dans quel dossier écrire les bruitages.") from e
+    if not wanted:
+        return []
+    _need_scipy()                                        # avant de créer le dossier
+    created: list[Path] = []
+    with _PACK_LOCK:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for kind in wanted:
+                for i in range(count):
+                    path = folder / f"{DEFAULT_PACK[kind]['label']} {i + 1}.wav"
+                    if path.exists():
+                        continue
+                    if _write_wav(path, _pack_sound(kind, i), SR):
+                        created.append(path)
+        except FxError:
+            raise
+        except OSError as e:
+            _log.error("écriture des bruitages impossible dans %s", folder, exc_info=e)
+            raise FxError(f"Je n'arrive pas à écrire les bruitages dans ce dossier : {folder}") from e
+        except Exception as e:
+            raise _fail("write_default_pack", _MSG_PACK_FAILED, e) from e
     return created

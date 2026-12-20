@@ -5,9 +5,11 @@ Aucun son externe : la « voix » est une pseudo-voix calculée (syllabes sépar
 """
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -104,8 +106,10 @@ def test_labels():
             assert key == key.lower() and " " not in key
             assert isinstance(item["label"], str) and 3 <= len(item["label"]) <= 40
             assert isinstance(item["desc"], str) and len(item["desc"]) >= 15
-    labels = [v["label"] for v in fx.EFFECTS.values()]
+    # un libellé ne désigne qu'une chose, toutes listes confondues (habillages, styles, bruitages, pack)
+    labels = [v["label"] for t in (fx.SCENES, fx.VOICE_STYLES, fx.EFFECTS, fx.DEFAULT_PACK) for v in t.values()]
     assert len(set(labels)) == len(labels)
+    assert {v["group"] for v in fx.EFFECTS.values()} == {"Char", "Bataille", "Cinéma", "Radio"}
     assert {v["event"] for v in fx.DEFAULT_PACK.values()} == {"reload", "ready"}
     # chaque bruitage annoncé a bien une source dans les modules
     mods = {"foley": foley, "cine": cine, "battle": battle}
@@ -133,10 +137,14 @@ def test_recipe_kept():
 def test_scene_rules(scene, voice, warm, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     before = voice.copy()
-    t0 = time.perf_counter()
+    t0, c0 = time.perf_counter(), time.process_time()
     y, sr = fx.apply_scene(voice, SR, scene, seed=3)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 3.0, f"{scene} : {elapsed:.2f} s pour une voix de 1,5 s"
+    # le plus petit du temps d'horloge et du temps de calcul : une machine chargée gonfle le premier,
+    # des calculs sur plusieurs cœurs gonflent le second. Sur un serveur de compilation (CI), lent et
+    # partagé, la limite est élargie : l'exigence « moins de 3 s » vaut pour un vrai PC.
+    elapsed = min(time.perf_counter() - t0, time.process_time() - c0)
+    limit = 10.0 if os.environ.get("CI") else 3.0
+    assert elapsed < limit, f"{scene} : {elapsed:.2f} s pour une voix de 1,5 s"
     check_audio(y, sr)
     assert np.array_equal(voice, before)                      # l'entrée n'est pas modifiée
     assert 2.0 <= len(y) / SR <= 4.5
@@ -185,6 +193,11 @@ def test_scene_empty_silent_unknown():
         fx.apply_scene(synth_voice(dur=0.5), 0, "tir")
     with pytest.raises(fx.FxError):
         fx.apply_scene(np.zeros((3, 3, 3)), SR, "tir")
+    for bad in (np.array([1 + 2j, 0.5]), np.array(["a", "b"]), {"a": 1}, 5.0, None):   # pas du son
+        with pytest.raises(fx.FxError):
+            fx.apply_scene(bad, SR, "tir")
+        with pytest.raises(fx.FxError):
+            fx.normalize(bad, SR)
     with pytest.raises(fx.FxError) as e:
         fx.apply_scene(np.ones(int((fx.MAX_SECONDS + 1) * 8000), np.float32) * 0.1, 8000, "tir")
     assert "long" in str(e.value)
@@ -418,12 +431,18 @@ def test_normalize(voice):
         assert float(np.max(np.abs(y))) <= ceil + 1e-6
     y = fx.normalize(voice, SR, target_lufs=-23.0, ceiling_db=-6.0)
     assert abs(scenes.lufs(y, SR) + 23.0) <= 0.2 and float(np.max(np.abs(y))) <= 10 ** (-6 / 20) + 1e-6
-    # autre fréquence : même longueur (pas de rééchantillonnage), niveau mesuré à cette fréquence
+    # autre fréquence : la sortie est à 44 100 Hz comme tout le module (même durée, autre longueur)
     x8 = synth_voice(8000, 1.2)
     y8 = fx.normalize(np.stack([x8, x8], axis=1), 8000)
-    assert y8.shape == x8.shape and abs(scenes.lufs(y8, 8000) + 16.0) <= 0.2
+    assert y8.dtype == np.float32 and y8.shape == (int(1.2 * SR),)
+    assert abs(scenes.lufs(y8, SR) + 16.0) <= 0.2 and float(np.max(np.abs(y8))) <= ceil + 1e-6
     x48 = synth_voice(48000, 1.2)
-    assert abs(scenes.lufs(fx.normalize(x48, 48000), 48000) + 16.0) <= 0.2
+    y48 = fx.normalize(x48, 48000)
+    assert y48.shape == (int(1.2 * SR),) and abs(scenes.lufs(y48, SR) + 16.0) <= 0.2
+    y22 = fx.normalize(synth_voice(22051, 1.0), 22051)        # fréquence exotique
+    assert abs(len(y22) - SR) <= 2 and abs(scenes.lufs(y22, SR) + 16.0) <= 0.3
+    s8 = fx.normalize(np.zeros(800), 8000)                    # silence : même durée, toujours du silence
+    assert s8.dtype == np.float32 and len(s8) == 4410 and not np.any(s8)
     # vide, silence, clic
     e = fx.normalize(np.zeros(0), SR)
     assert e.dtype == np.float32 and len(e) == 0
@@ -444,6 +463,79 @@ def test_normalize_does_not_crush_sharp_sounds():
     z = fx.normalize(y, SR)
     assert -19.0 <= scenes.lufs(z, SR) <= -15.8
     assert float(np.max(np.abs(z))) <= 10 ** (-1.5 / 20) + 1e-6
+
+
+def test_normalize_bad_settings(voice):
+    """Un réglage qui n'est pas un nombre fini : valeur par défaut (avant : NaN rendait du silence,
+    une chaîne levait une erreur brute en anglais)."""
+    ref = fx.normalize(voice, SR)
+    assert float(np.max(np.abs(ref))) > 0.3
+    for kw in ({"target_lufs": float("nan")}, {"ceiling_db": float("nan")}, {"target_lufs": "fort"},
+               {"target_lufs": None}, {"ceiling_db": float("inf")}, {"ceiling_db": [1]}):
+        assert np.array_equal(fx.normalize(voice, SR, **kw), ref), kw
+    y = fx.normalize(voice, SR, target_lufs=-3.0, ceiling_db=6.0)     # plafond au-dessus de 0 dB : ramené à 0
+    assert float(np.max(np.abs(y))) <= 1.0
+
+
+def test_normalize_very_quiet_sound(voice):
+    """Un son très faible (sous la porte de mesure à -70 LUFS) est remonté comme les autres."""
+    for pk in (0.001, 0.00002):
+        y = fx.normalize(voice * (pk / 0.8), SR)
+        assert abs(scenes.lufs(y, SR) + 16.0) <= 0.2, pk
+        assert float(np.max(np.abs(y))) <= 10 ** (-1.5 / 20) + 1e-6
+
+
+# ---------------------------------------------------------------------------------------------
+# Entrées particulières : stéréo en opposition de phase, fréquences élevées
+# ---------------------------------------------------------------------------------------------
+def test_stereo_out_of_phase_is_not_silence(voice):
+    """Deux canaux qui s'annulent (moyenne nulle) : on garde un canal au lieu de dire « silencieux »."""
+    ref, _ = fx.apply_scene(voice, SR, "tir", seed=2)
+    anti = np.stack([voice, -voice], axis=1)
+    y, sr = fx.apply_scene(anti, SR, "tir", seed=2)
+    check_audio(y, sr)
+    assert np.array_equal(y, ref)
+    y, _ = fx.apply_scene(anti.T, SR, "tir", seed=2)                   # (2, n)
+    assert np.array_equal(y, ref)
+    y, sr = fx.apply_voice_style(anti, SR, "radio", 0.5)
+    check_audio(y, sr)
+    assert np.array_equal(y, fx.apply_voice_style(voice, SR, "radio", 0.5)[0])
+    assert np.array_equal(fx.normalize(anti, SR), fx.normalize(voice, SR))
+    # stéréo ordinaire : toujours la moyenne des canaux
+    assert np.allclose(fx._mono(np.stack([voice, 0.5 * voice], axis=1)), 0.75 * voice.astype(np.float64))
+    assert fx._mono(np.zeros((10, 0))).shape == (0,)
+
+
+def test_high_sample_rates_are_brought_down_first():
+    """Au-dessus de 48 kHz (capture du son du PC), la voix passe à 44 100 Hz AVANT les effets : même
+    résultat audible, 2 à 4 fois moins de calcul et de mémoire. Jusqu'à 48 kHz rien ne change."""
+    for rate in (88200, 96000, 192000):
+        x = synth_voice(rate, 0.6)
+        v, r = fx._voice_input(x, rate)
+        assert r == SR and abs(len(v) - int(0.6 * SR)) <= 2
+    for rate in (8000, 22050, 44100, 48000):
+        x = synth_voice(rate, 0.6)
+        v, r = fx._voice_input(x, rate)
+        assert r == rate and len(v) == len(x) and np.array_equal(v, x.astype(np.float64))
+    x = synth_voice(96000, 1.2)
+    y, sr = fx.apply_scene(x, 96000, "tir", seed=5)
+    check_audio(y, sr)
+    assert 2.0 <= len(y) / SR <= 4.5 and abs(scenes.lufs(y) + 16.0) <= 0.3
+    # exactement ce que donne la même voix déjà ramenée à 44 100 Hz
+    ref, _ = fx.apply_scene(scenes.resample(x.astype(np.float64), 96000, SR), SR, "tir", seed=5)
+    assert np.array_equal(y, ref)
+    y, sr = fx.apply_voice_style(synth_voice(192000, 0.5), 192000, "chef", 0.6)
+    check_audio(y, sr)
+    assert abs(len(y) - int(0.5 * SR)) <= 2
+
+
+def test_too_long_is_refused_before_any_copy(monkeypatch):
+    """Un son trop long est refusé sur sa seule taille, sans le convertir (mémoire)."""
+    big = np.zeros((int(31 * 8000), 2), np.int16)
+    monkeypatch.setattr(np, "nan_to_num", lambda *a, **k: pytest.fail("son converti avant le refus"))
+    with pytest.raises(fx.FxError) as e:
+        fx.apply_voice_style(big, 8000, "radio")
+    assert "long" in str(e.value)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -501,6 +593,103 @@ def test_write_default_pack_kinds_and_determinism(tmp_path):
         fx.write_default_pack(blocker / "sous", per_kind=1)
 
 
+def test_write_default_pack_odd_arguments(tmp_path):
+    a = fx.write_default_pack(tmp_path / "a", per_kind=1, kinds="pret")       # une clé seule, sans tuple
+    assert [p.name for p in a] == ["Canon prêt 1.wav"]
+    b = fx.write_default_pack(tmp_path / "b", per_kind=float("inf"), kinds=("pret",))   # valeur idiote : 3
+    assert [p.name for p in b] == ["Canon prêt 1.wav", "Canon prêt 2.wav", "Canon prêt 3.wav"]
+    assert fx.write_default_pack(tmp_path / "c", kinds=()) == []
+    assert not (tmp_path / "c").exists()                                       # rien à écrire : pas de dossier
+    for bad in (42, ("pret", 3), "licorne"):
+        with pytest.raises(fx.FxError):
+            fx.write_default_pack(tmp_path / "d", kinds=bad)
+    for bad in (None, "", "  ", 3.5):
+        with pytest.raises(fx.FxError):
+            fx.write_default_pack(bad, per_kind=1)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a", "b"]
+
+
+def test_write_wav_two_threads_same_file(tmp_path, monkeypatch):
+    """Deux fils écrivent le même fichier au même moment : un seul le crée, l'autre rend False, aucune
+    erreur, pas de fichier temporaire oublié. (Avant : nom temporaire commun, FileNotFoundError.)"""
+    target = tmp_path / "Canon prêt 1.wav"
+    x = (0.3 * np.sin(np.arange(2000) / 9.0)).astype(np.float32)
+    barrier = threading.Barrier(2, timeout=10)
+    real_open = wave.open
+    tmp_names: list[str] = []
+
+    def slow_open(name, mode):
+        w = real_open(name, mode)
+        tmp_names.append(str(name))
+        barrier.wait()                                   # les deux fils ont ouvert leur fichier temporaire
+        return w
+
+    monkeypatch.setattr(wave, "open", slow_open)
+    results: list[object] = []
+
+    def work() -> None:
+        try:
+            results.append(fx._write_wav(target, x, SR))
+        except Exception as e:                           # noqa: BLE001 - on veut voir toute erreur
+            results.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    monkeypatch.undo()
+    assert len(set(tmp_names)) == 2                      # un nom temporaire par appel
+    assert sorted(results, key=str) == [False, True]
+    assert [p.name for p in tmp_path.iterdir()] == ["Canon prêt 1.wav"]
+    data, rate, ch, width = _read_wav(target)
+    assert (rate, ch, width, len(data)) == (SR, 1, 2, 2000)
+
+
+def test_write_wav_never_overwrites(tmp_path, monkeypatch):
+    x = np.zeros(500, np.float32)
+    target = tmp_path / "son.wav"
+    real_open = wave.open
+
+    def open_then_user_file(name, mode):
+        target.write_bytes(b"son de l'utilisateur")      # le fichier apparaît pendant notre écriture
+        return real_open(name, mode)
+
+    for link_works in (True, False):                     # avec liens, puis sur un disque sans liens
+        with monkeypatch.context() as m:
+            m.setattr(wave, "open", open_then_user_file)
+            if not link_works:
+                m.setattr(os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(1, "pas de liens ici")))
+            assert fx._write_wav(target, x, SR) is False
+        assert target.read_bytes() == b"son de l'utilisateur"
+        assert [p.name for p in tmp_path.iterdir()] == ["son.wav"]
+        target.unlink()
+    with monkeypatch.context() as m:                     # disque sans liens, fichier absent : écrit quand même
+        m.setattr(os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(1, "pas de liens ici")))
+        assert fx._write_wav(target, x, SR) is True
+    assert [p.name for p in tmp_path.iterdir()] == ["son.wav"] and len(_read_wav(target)[0]) == 500
+
+
+def test_write_default_pack_two_threads(tmp_path):
+    """Deux appels en même temps vers le même dossier : chaque fichier est créé une seule fois."""
+    out: list[object] = []
+
+    def work() -> None:
+        try:
+            out.append(fx.write_default_pack(tmp_path / "p", per_kind=1, kinds=("pret", "rechargement")))
+        except Exception as e:                           # noqa: BLE001
+            out.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert all(isinstance(r, list) for r in out), out
+    assert sorted(p.name for r in out for p in r) == ["Canon prêt 1.wav", "Rechargement mécanique 1.wav"]
+    assert sorted(p.name for p in (tmp_path / "p").iterdir()) == ["Canon prêt 1.wav", "Rechargement mécanique 1.wav"]
+
+
 @pytest.mark.parametrize("kind", list(fx.DEFAULT_PACK))
 def test_pack_sounds_duration_over_seeds(kind):
     for seed in range(8):
@@ -528,14 +717,115 @@ def test_without_scipy_fails_cleanly(monkeypatch, voice, tmp_path):
     assert not (tmp_path / "p").exists()
 
 
-def test_unexpected_error_becomes_fx_error(monkeypatch, voice):
-    def boom(*a, **k):
-        raise RuntimeError("panne")
+_BROKEN_SCIPY = r"""
+import importlib.abc, logging, pathlib, sys
+import numpy as np
 
-    monkeypatch.setattr(scenes, "render_scene", boom)
+class Casse(importlib.abc.MetaPathFinder):               # scipy est là, mais ses morceaux ne se chargent pas
+    def find_spec(self, name, path, target=None):
+        if name in ("scipy.signal", "scipy.ndimage"):
+            raise ImportError("DLL load failed while importing _sosfilt")
+
+sys.meta_path.insert(0, Casse())
+logs = []
+class Memo(logging.Handler):
+    def emit(self, record):
+        logs.append((record.name, record.levelname, record.exc_info is not None))
+logging.getLogger("wt_soundboard").addHandler(Memo())
+
+from wt_soundboard import fx
+x = (0.5 * np.sin(np.arange(22050) / 20)).astype("float32")
+dest = pathlib.Path(sys.argv[1]) / "pack"
+assert fx.available() is True                            # installé : on ne sait pas encore qu'il est cassé
+calls = {"apply_scene": lambda: fx.apply_scene(x, 44100, "tir"),
+         "apply_voice_style": lambda: fx.apply_voice_style(x, 44100, "radio"),
+         "generate": lambda: fx.generate("canon"),
+         "normalize": lambda: fx.normalize(x, 44100),
+         "write_default_pack": lambda: fx.write_default_pack(dest)}
+for name, call in calls.items():
+    try:
+        call()
+    except fx.FxError as e:
+        assert "pas disponibles" in str(e) and "scipy" in str(e), (name, str(e))
+        assert e.__cause__ is not None, name
+    else:
+        raise AssertionError(name + " : pas d'erreur")
+assert fx.available() is False and fx.available(load=True) is False
+assert not dest.exists(), "dossier créé malgré l'échec"
+assert logs == [("wt_soundboard.fx", "ERROR", True)], logs   # la cause est dans le journal, une seule fois
+print("OK")
+"""
+
+
+def test_scipy_installed_but_not_loadable(tmp_path):
+    """Cas d'un exe mal compilé : scipy est trouvé mais ne se charge pas. Les cinq fonctions disent
+    « effets pas disponibles » (FxError), `available()` passe à False, rien n'est écrit."""
+    r = subprocess.run([sys.executable, "-c", _BROKEN_SCIPY, str(tmp_path)], cwd=str(ROOT),
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.strip() == "OK"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_available_states(monkeypatch):
+    assert fx.available() is True and fx.available(load=True) is True
+    assert "scipy.signal" in sys.modules
+    monkeypatch.setattr(fx._sp, "_state", None)               # comme avant tout calcul
+    monkeypatch.setitem(sys.modules, "scipy", None)           # import bloqué
+    assert fx.available() is False and fx.available(load=True) is False
+    monkeypatch.undo()
+    monkeypatch.setattr(fx._sp, "_state", False)              # un chargement a déjà échoué
+    assert fx.available() is False
+    with pytest.raises(fx.FxError) as e:
+        fx.generate("canon")
+    assert "ne se charge pas" in str(e.value)
+    monkeypatch.undo()
+    assert fx.available() is True
+
+
+def test_unexpected_error_becomes_fx_error(monkeypatch, voice, tmp_path, caplog):
+    """Toute erreur imprévue, dans les cinq fonctions : FxError au message simple, cause chaînée, et
+    la trace complète dans le journal (c'est elle que « Copier le journal » doit montrer)."""
+    def boom(*a, **k):
+        raise RuntimeError("panne interne")
+
+    cases = [
+        ("apply_scene(tir)", scenes, "render_scene", lambda: fx.apply_scene(voice, SR, "tir")),
+        ("apply_voice_style(radio)", voicefx.VOICE_FX, "intercom", lambda: fx.apply_voice_style(voice, SR, "radio")),
+        ("generate(canon)", foley.SOUNDS, "cannon_shot", lambda: fx.generate("canon")),
+        ("normalize", scenes, "master", lambda: fx.normalize(voice, SR)),
+        ("write_default_pack", fx, "_pack_sound", lambda: fx.write_default_pack(tmp_path / "p", per_kind=1)),
+    ]
+    for what, holder, name, call in cases:
+        caplog.clear()
+        with monkeypatch.context() as m, caplog.at_level(logging.ERROR, logger="wt_soundboard.fx"):
+            if isinstance(holder, dict):
+                m.setitem(holder, name, boom)
+            else:
+                m.setattr(holder, name, boom)
+            with pytest.raises(fx.FxError) as e:
+                call()
+        assert isinstance(e.value.__cause__, RuntimeError) and "pas réussi" in str(e.value), what
+        recs = [r for r in caplog.records if r.name == "wt_soundboard.fx"]
+        assert len(recs) == 1 and what in recs[0].getMessage(), what
+        assert recs[0].exc_info and recs[0].exc_info[1] is e.value.__cause__, what
+        assert "panne interne" in caplog.text
+    assert list((tmp_path / "p").iterdir()) == []             # rien d'à moitié écrit
+
+    def no_memory(*a, **k):
+        raise MemoryError()
+
+    monkeypatch.setattr(scenes, "render_scene", no_memory)
     with pytest.raises(fx.FxError) as e:
         fx.apply_scene(voice, SR, "tir")
-    assert isinstance(e.value.__cause__, RuntimeError) and "pas réussi" in str(e.value)
+    assert "mémoire" in str(e.value)
+    # une erreur prévue (son silencieux, clé inconnue) n'encombre pas le journal
+    caplog.clear()
+    with pytest.raises(fx.FxError):
+        fx.apply_scene(np.zeros(1000), SR, "tir")
+    with pytest.raises(fx.FxError):
+        fx.generate("licorne")
+    assert caplog.records == []
 
 
 # ---------------------------------------------------------------------------------------------

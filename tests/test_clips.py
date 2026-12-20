@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -55,11 +56,173 @@ def test_save_other_formats(tmp_path, ext, fmt):
     assert 0.3 < np.max(np.abs(y)) < 0.6
 
 
-@pytest.mark.parametrize("name,expected", [("voix", "voix.wav"), ("voix.mp3", "voix.wav"),
-                                           ("voix.txt", "voix.wav"), ("v1.2", "v1.wav")])
+@pytest.mark.parametrize("name,expected", [
+    ("voix", "voix.wav"), ("voix.mp3", "voix.wav"), ("voix.M4A", "voix.wav"), ("voix.aiff", "voix.wav"),
+    # un point dans le nom n'est pas une extension : rien n'est coupé
+    ("voix.txt", "voix.txt.wav"), ("v1.2", "v1.2.wav"), ("Tir v1.2 final", "Tir v1.2 final.wav"),
+    ("M. Dupont", "M. Dupont.wav"), ("Feu ! 2.0", "Feu ! 2.0.wav"), ("12.7 mm", "12.7 mm.wav"),
+    ("char n°1. en avant", "char n°1. en avant.wav"), ("fin.", "fin.wav"),
+])
 def test_save_unknown_extension_becomes_wav(tmp_path, name, expected):
     out = clips.save_clip(tmp_path / name, tone(0.1), SR)
     assert out.name == expected and sf.info(str(out)).format == "WAV"
+    assert [q.name for q in tmp_path.iterdir()] == [expected]
+
+
+def test_save_never_overwrites_a_neighbour_when_it_changes_the_name(tmp_path):
+    """Le nom écrit diffère du nom demandé : un autre son du joueur ne doit pas disparaître."""
+    old = np.full(SR, 0.25, dtype=np.float32)
+    new = np.full(SR // 2, -0.5, dtype=np.float32)
+    for existing, asked, written in (("Tir v1.wav", "Tir v1.2 final", "Tir v1.2 final.wav"),
+                                     ("voix.wav", "voix.mp3", "voix_2.wav"),
+                                     ("cri.wav", "cri", "cri_2.wav")):
+        clips.save_clip(tmp_path / existing, old, SR)
+        out = clips.save_clip(tmp_path / asked, new, SR)
+        assert out.name == written
+        kept, _ = clips.load_clip(tmp_path / existing)
+        assert len(kept) == SR and kept[0] == pytest.approx(0.25, abs=1e-3)  # intact
+        assert len(clips.load_clip(out)[0]) == SR // 2
+    again = clips.save_clip(tmp_path / "voix.mp3", new, SR)  # encore : toujours un nouveau nom
+    assert again.name == "voix_3.wav"
+    assert not list(tmp_path.glob("*.tmp")) and not list(tmp_path.glob(".*"))
+
+
+def test_save_without_overwrite_takes_the_next_free_name(tmp_path):
+    a = clips.save_clip(tmp_path / "tir.wav", np.full(100, 0.1, np.float32), SR, overwrite=False)
+    b = clips.save_clip(tmp_path / "tir.wav", np.full(200, 0.2, np.float32), SR, overwrite=False)
+    c = clips.save_clip(tmp_path / "tir.wav", np.full(300, 0.3, np.float32), SR, overwrite=False)
+    assert [q.name for q in (a, b, c)] == ["tir.wav", "tir_2.wav", "tir_3.wav"]
+    assert [len(clips.load_clip(q)[0]) for q in (a, b, c)] == [100, 200, 300]
+    d = clips.save_clip(tmp_path / "tir.ogg", tone(0.2), SR, overwrite=False)
+    assert d.name == "tir.ogg"  # autre extension = autre fichier : rien à remplacer
+    e = clips.save_clip(tmp_path / "tir.wav", np.full(50, 0.5, np.float32), SR)  # défaut : remplace
+    assert e == a and len(clips.load_clip(a)[0]) == 50
+    assert sorted(q.name for q in tmp_path.iterdir()) == ["tir.ogg", "tir.wav", "tir_2.wav", "tir_3.wav"]
+
+
+def test_save_without_overwrite_from_many_threads_loses_nothing(tmp_path):
+    """Plusieurs enregistrements demandent le même nom libre en même temps : aucun n'est perdu."""
+    count = 12
+    wanted = clips.unique_path(tmp_path, "capture")  # tous reçoivent le même chemin
+    barrier = threading.Barrier(count)
+    written: list[Path] = []
+    errors: list[BaseException] = []
+
+    def record(i: int) -> None:
+        try:
+            barrier.wait(5)
+            written.append(clips.save_clip(wanted, np.full(100 + i, 0.5, np.float32), SR,
+                                           overwrite=False))
+        except BaseException as exc:  # noqa: BLE001 - on veut tout voir
+            errors.append(exc)
+
+    threads = [threading.Thread(target=record, args=(i,)) for i in range(count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert not errors
+    names = sorted(q.name for q in tmp_path.iterdir())
+    assert len(names) == count and len(set(written)) == count
+    assert set(names) == {"capture.wav"} | {f"capture_{i}.wav" for i in range(2, count + 1)}
+    assert sorted(len(clips.load_clip(q)[0]) for q in written) == [100 + i for i in range(count)]
+
+
+def test_save_without_overwrite_on_a_disk_without_links(tmp_path, monkeypatch):
+    """Clé USB (exFAT) : pas de liens ; le nom est réservé puis rempli, toujours sans écraser."""
+    def no_link(src, dst):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(clips.os, "link", no_link)
+    a = clips.save_clip(tmp_path / "tir.wav", np.full(100, 0.1, np.float32), SR, overwrite=False)
+    b = clips.save_clip(tmp_path / "tir.wav", np.full(200, 0.2, np.float32), SR, overwrite=False)
+    assert (a.name, b.name) == ("tir.wav", "tir_2.wav")
+    assert [len(clips.load_clip(q)[0]) for q in (a, b)] == [100, 200]
+
+    def boom(src, dst):
+        raise OSError("disque plein")
+
+    monkeypatch.setattr(clips.os, "replace", boom)
+    with pytest.raises(clips.ClipError):
+        clips.save_clip(tmp_path / "neuf.wav", tone(0.1), SR, overwrite=False)
+    assert sorted(q.name for q in tmp_path.iterdir()) == ["tir.wav", "tir_2.wav"]  # ni reste ni vide
+
+
+def test_save_without_overwrite_windows_way(tmp_path, monkeypatch):
+    """Sous Windows, ``os.rename`` refuse d'écraser : c'est lui qui est utilisé (rejoué ici)."""
+    real_rename = clips.os.rename
+    calls = []
+
+    def windows_rename(src, dst):
+        calls.append(Path(dst).name)
+        if Path(dst).exists():
+            raise FileExistsError(183, "Impossible de créer un fichier déjà existant")
+        real_rename(src, dst)
+
+    def no_link(src, dst):
+        raise AssertionError("os.link ne doit pas servir sous Windows")
+
+    monkeypatch.setattr(clips, "_WINDOWS", True)
+    monkeypatch.setattr(clips.os, "rename", windows_rename)
+    monkeypatch.setattr(clips.os, "link", no_link)
+    a = clips.save_clip(tmp_path / "tir.wav", np.full(100, 0.1, np.float32), SR, overwrite=False)
+    b = clips.save_clip(tmp_path / "tir.wav", np.full(200, 0.2, np.float32), SR, overwrite=False)
+    assert (a.name, b.name) == ("tir.wav", "tir_2.wav") and calls == ["tir.wav", "tir.wav", "tir_2.wav"]
+    assert [len(clips.load_clip(q)[0]) for q in (a, b)] == [100, 200]
+    assert sorted(q.name for q in tmp_path.iterdir()) == ["tir.wav", "tir_2.wav"]
+
+
+@pytest.mark.parametrize("ext", [".wav", ".ogg", ".flac"])
+@pytest.mark.parametrize("empty", [np.zeros(0, np.float32), np.zeros((0, 2), np.float32),
+                                   np.zeros((100, 0), np.float32), [], None])
+def test_save_empty_clip_is_refused(tmp_path, ext, empty):
+    with pytest.raises(clips.ClipError, match="rien à enregistrer"):
+        clips.save_clip(tmp_path / f"vide{ext}", empty, SR)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_save_empty_clip_does_not_touch_an_existing_file(tmp_path):
+    p = clips.save_clip(tmp_path / "a.wav", tone(0.2), SR)
+    before = p.read_bytes()
+    with pytest.raises(clips.ClipError):
+        clips.save_clip(p, np.zeros(0, np.float32), SR)
+    assert p.read_bytes() == before
+
+
+def test_save_integer_input_has_the_same_level_in_mono_and_stereo(tmp_path):
+    mono = (tone(0.1) * 16000).astype(np.int16)  # crête à 8000 sur 32767
+    stereo = np.stack([mono, mono], axis=1)
+    y1, _ = clips.load_clip(clips.save_clip(tmp_path / "m.wav", mono, SR))
+    out = clips.save_clip(tmp_path / "s.wav", stereo, SR)
+    y2, _ = clips.load_clip(out)
+    assert sf.info(str(out)).channels == 2
+    assert np.max(np.abs(y1)) == pytest.approx(8000 / 32767, abs=2e-3)
+    assert np.max(np.abs(y2)) == pytest.approx(8000 / 32767, abs=2e-3)  # et pas 1.0 (saturé)
+    assert np.max(np.abs(y1 - y2)) < 1e-3
+
+
+@pytest.mark.parametrize("path", ["", ".", None])
+def test_save_without_a_name(path):
+    with pytest.raises(clips.ClipError, match="nom du fichier"):
+        clips.save_clip(path, tone(0.1), SR)
+
+
+@pytest.mark.parametrize("sr", [float("nan"), float("inf") * 0, None, "abc", -44100, 0, 0.4])
+def test_save_bad_samplerate(tmp_path, sr):
+    with pytest.raises(clips.ClipError, match="Fréquence"):
+        clips.save_clip(tmp_path / "a.wav", tone(0.1), sr)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_save_something_that_is_not_sound(tmp_path):
+    for junk in (np.array(["a", "b"]), np.array([["a", "b"], ["c", "d"]]), [object()]):
+        with pytest.raises(clips.ClipError, match="pas un son"):
+            clips.save_clip(tmp_path / "a.wav", junk, SR)
+    with pytest.raises(clips.ClipError, match="pas un son"):
+        clips.to_mono(np.array(["a", "b"]))
+    with pytest.raises(clips.ClipError):
+        clips.load_clip(None)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_save_clips_values_and_replaces_atomically(tmp_path):
@@ -180,6 +343,81 @@ def test_auto_trim_keeps_quiet_tail_above_threshold():
     assert abs(end - 0.5 * SR) <= 0.006 * SR  # seuil plus haut : elle est coupée
 
 
+def voice_like(seed: int, syllables: int = 7) -> np.ndarray:
+    """Phrase de synthèse : syllabes de niveaux très différents qui s'éteignent l'une sur l'autre.
+
+    Comme une vraie voix, il n'y a pas de vrai silence à l'intérieur ; la première et la
+    dernière syllabe sont faibles (-28 dB) et la fin s'éteint doucement.
+    """
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(SR * (0.16 * syllables + 0.3))) / SR
+    env = np.zeros(len(t))
+    pos = 0.0
+    for i in range(syllables):
+        if i in (0, syllables - 1):
+            level_db = -28.0
+        else:
+            level_db = 0.0 if i == syllables // 2 else -rng.uniform(0, 22)
+        attack = np.clip((t - pos) / 0.012, 0, 1)
+        decay = np.exp(-np.clip(t - pos - 0.012, 0, None) / rng.uniform(0.03, 0.07))
+        env += 10 ** (level_db / 20) * attack * decay
+        pos += rng.uniform(0.11, 0.2)
+    carrier = (np.sin(2 * np.pi * 180 * t) + 0.5 * np.sin(2 * np.pi * 360 * t + 1)
+               + 0.3 * np.sin(2 * np.pi * 900 * t + 2))
+    x = (env * carrier)[:int(SR * (pos + 0.25))]
+    return (0.5 * x / np.max(np.abs(x))).astype(np.float32)
+
+
+def test_auto_trim_fade_is_not_cut_at_an_audible_level():
+    """Son sans vrai silence (fondus de 1 s) : le seuil demandé (-40 dB) est respecté."""
+    t = np.arange(4 * SR) / SR
+    ramp = np.clip(np.minimum(t / 1.0, (4 - t) / 1.0), 0, 1)
+    x = (0.5 * np.sin(2 * np.pi * 220 * t) * ramp).astype(np.float32)
+    start, end = clips.auto_trim(x, SR, pad_ms=0)
+    assert ramp[start] <= 10 ** (-38 / 20) and ramp[end - 1] <= 10 ** (-38 / 20)  # coupé vers -40 dB
+    assert start < 0.02 * SR and end > 3.98 * SR
+    for threshold in (-60, -40, -30):  # et jamais plus haut que -20 dB, quel que soit le réglage
+        start, end = clips.auto_trim(x, SR, threshold_db=threshold, pad_ms=0)
+        assert ramp[start] < 0.1 and ramp[end - 1] < 0.1
+
+
+@pytest.mark.parametrize("seed", [0, 3, 4, 5, 6])
+@pytest.mark.parametrize("pad_ms", [30, 0])
+def test_auto_trim_twice_changes_nothing(seed, pad_ms):
+    """Rogner un son déjà rogné ne le raccourcit pas encore (début et fin faibles gardés)."""
+    voice = voice_like(seed)
+    first = int(0.7 * SR)
+    x = np.concatenate([silence(0.7), voice, silence(0.9)])
+    start, end = clips.auto_trim(x, SR, pad_ms=pad_ms)
+    pad = SR * pad_ms / 1000
+    assert first - pad - 1 <= start <= first - pad + 0.01 * SR  # dès la première syllabe, faible
+    assert first + len(voice) - 0.4 * SR <= end <= first + len(voice)  # fin : quand elle s'éteint
+    once = x[start:end]
+    start2, end2 = clips.auto_trim(once, SR, pad_ms=pad_ms)
+    slack = int(SR * 0.005) + 1  # une tranche de mesure
+    assert start2 <= slack and end2 >= len(once) - slack, (start2, len(once) - end2)
+
+
+def test_auto_trim_twice_with_background_noise():
+    rng = np.random.default_rng(5)
+    voice = tone(0.8)
+    x = np.concatenate([silence(0.6), voice, silence(0.6)])
+    x = x + (0.5 * 10 ** (-34 / 20) * rng.standard_normal(len(x))).astype(np.float32)
+    start, end = clips.auto_trim(x, SR)  # souffle à -34 dB : plus fort que le seuil de -40 dB
+    assert abs(start - 0.57 * SR) <= 0.01 * SR and abs(end - 1.43 * SR) <= 0.01 * SR
+    once = x[start:end]
+    assert clips.auto_trim(once, SR) == (0, len(once))
+
+
+def test_auto_trim_never_cuts_louder_than_minus_20_db():
+    """Fond sonore fort et régulier (-16 dB) : trop fort pour être coupé d'office, tout est gardé."""
+    rng = np.random.default_rng(7)
+    x = np.concatenate([silence(0.6), tone(0.8), silence(0.6)])
+    x = x + (0.5 * 10 ** (-16 / 20) * rng.standard_normal(len(x))).astype(np.float32)
+    assert clips.auto_trim(x, SR) == (0, len(x))
+    assert clips.auto_trim(x, SR, threshold_db=-10, pad_ms=0)[0] > 0.5 * SR  # sauf si on le demande
+
+
 @pytest.mark.parametrize("x", [np.zeros(0, np.float32), np.zeros(1000, np.float32),
                                np.ones(3, np.float32), tone(1.0)])
 def test_auto_trim_edge_cases(x):
@@ -218,6 +456,58 @@ def test_fade():
     assert len(short) == 10 and short[0] == 0 and np.max(short) <= 1
     assert len(clips.fade(np.zeros(0, np.float32), SR)) == 0
     assert len(clips.fade(np.ones(1, np.float32), SR)) == 1
+
+
+# ------------------------------------------------------------------ valeurs bizarres
+NAN, INF = float("nan"), float("inf")
+ODD = [NAN, INF, -INF, None, "abc", 1e300, -1e300, 0, -1]
+
+
+@pytest.mark.parametrize("odd", ODD)
+def test_odd_numbers_never_raise_raw_errors(odd, tmp_path):
+    """NaN, infini, None, texte… : jamais d'exception Python brute, au pire une ``ClipError``."""
+    x = tone(0.2)
+    calls = [
+        lambda: clips.crop(x, SR, odd, 0.1), lambda: clips.crop(x, SR, 0.05, odd),
+        lambda: clips.crop(x, odd, 0.0, 0.1), lambda: clips.crop(x, odd, 0.0, None),
+        lambda: clips.fade(x, SR, in_ms=odd), lambda: clips.fade(x, SR, out_ms=odd),
+        lambda: clips.fade(x, odd),
+        lambda: clips.auto_trim(x, SR, threshold_db=odd), lambda: clips.auto_trim(x, SR, pad_ms=odd),
+        lambda: clips.auto_trim(x, odd),
+        lambda: clips.waveform_peaks(x, odd),
+        lambda: clips.gain(x, odd), lambda: clips.normalize(x, peak_db=odd),
+        lambda: clips.normalize(x, target_rms_db=odd), lambda: clips.duration(x, odd),
+        lambda: clips.clean(x, odd),
+    ]
+    for i, call in enumerate(calls):
+        out = call()
+        if isinstance(out, np.ndarray):
+            assert np.isfinite(out).all(), i
+    for call in (lambda: clips.resample(x, odd, SR), lambda: clips.resample(x, SR, odd),
+                 lambda: clips.save_clip(tmp_path / "a.wav", x, odd)):
+        try:
+            call()
+        except clips.ClipError:
+            pass
+
+
+def test_odd_numbers_give_sensible_results():
+    x = tone(1.0)
+    assert len(clips.crop(x, 0, 0.0, None)) == 0 and len(clips.crop(x, 0, 0.0, 1.0)) == 0
+    assert len(clips.crop(x, SR, 0.5, INF)) == SR // 2  # jusqu'à la fin
+    assert len(clips.crop(x, SR, NAN, 0.25)) == SR // 4  # depuis le début
+    assert len(clips.crop(x, SR, 0.5, NAN)) == SR // 2
+    assert len(clips.crop(x, SR, -INF, INF)) == SR and len(clips.crop(x, SR, INF, INF)) == 0
+    assert np.array_equal(clips.fade(x, SR, in_ms=NAN, out_ms=NAN), x)  # pas de fondu
+    ones = clips.fade(np.ones(SR, np.float32), SR, in_ms=INF, out_ms=INF)  # fondus sur tout le clip
+    assert ones[0] == 0 and 0.4 < ones[SR // 4] < 0.6 and ones[SR // 2 - 1] > 0.99 and ones[-1] < 1e-3
+    assert clips.auto_trim(x, SR, pad_ms=NAN) == clips.auto_trim(x, SR, pad_ms=0)
+    assert clips.auto_trim(x, SR, threshold_db=NAN) == clips.auto_trim(x, SR)
+    assert clips.waveform_peaks(x, NAN).shape == (0, 2) and clips.waveform_peaks(x, 7.9).shape == (7, 2)
+    assert np.array_equal(clips.gain(x, NAN), x)
+    assert np.max(np.abs(clips.gain(x, -INF))) < 1e-6 and np.isfinite(clips.gain(x, INF)).all()
+    assert np.max(np.abs(clips.normalize(x, peak_db=12, target_rms_db=40))) <= 1.0 + 1e-6
+    assert np.allclose(clips.normalize(x, peak_db=NAN, target_rms_db=NAN), clips.normalize(x))
 
 
 # ------------------------------------------------------------------ niveau
@@ -368,6 +658,8 @@ def test_unique_path_never_overwrites(tmp_path):
     assert clips.unique_path(tmp_path / "pas_encore", "tir").name == "tir.wav"
     assert not (tmp_path / "pas_encore").exists()
     assert clips.unique_path(str(tmp_path), "nul").name == "_nul.wav"
+    assert clips.unique_path(tmp_path, "neuf", "").name == "neuf.wav"
+    assert clips.unique_path(tmp_path, "Tir v1.2 final").name == "Tir v1.2 final.wav"
 
 
 def test_unique_path_many(tmp_path):

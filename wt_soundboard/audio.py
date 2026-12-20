@@ -9,6 +9,7 @@ from __future__ import annotations
 import collections
 import logging
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -23,7 +24,9 @@ from wt_soundboard.library import (  # noqa: F401  (ré-exportés)
     SoundLibrary,
     as_float_audio,
     fit_channels,
+    is_number,
     resample,
+    valid_rate,
 )
 
 try:  # PortAudio peut manquer (tests, serveurs sans carte son)
@@ -40,6 +43,7 @@ log = logging.getLogger(__name__)
 
 LEVEL_RELEASE = 0.25  # secondes pour qu'un vumètre retombe de moitié
 LEVEL_STALE = 0.6  # sans nouvelles du flux audio pendant ce temps : niveau 0
+VOICE_GRACE = 1.0  # un son encore « en cours » ce temps après sa fin : le flux ne joue plus
 
 
 # ---------------------------------------------------------------- utilitaires
@@ -101,14 +105,34 @@ def is_virtual_cable_input(name: str) -> bool:
     return "cable input" in name.lower()
 
 
+_CABLE_IN = re.compile(r"\bcable\b.*\bin(put)?\b")  # « CABLE In 16ch », « CABLE-A Input »…
+_ALIASES = ("mapper", "mappeur", "principal", "primary")  # noms qui veulent dire « sortie par défaut »
+
+
 def leads_to_mic(name: str, cable_name: str = "") -> bool:
     """Vrai si jouer sur cette sortie enverrait le son dans le micro virtuel."""
     n = name.lower()
-    if is_virtual_cable_input(n) or "voicemeeter input" in n or "voicemeeter aux input" in n:
+    if "vb-audio" in n or "voicemeeter" in n or _CABLE_IN.search(n):
         return True
     cable = cable_name.lower()
     # MME coupe les noms à 31 caractères : on compare le début
     return bool(cable) and n[:31] == cable[:31]
+
+
+def is_default_alias(name: str) -> bool:
+    """« Mappeur de sons », « Périphérique audio principal » : la sortie par défaut de Windows."""
+    n = name.lower()
+    return any(word in n for word in _ALIASES)
+
+
+def _stream_alive(stream: Any) -> bool:
+    """Le flux PortAudio tourne-t-il encore ? (faux après un débranchement ou une erreur)"""
+    if stream is None:
+        return False
+    try:
+        return bool(stream.active)
+    except Exception:
+        return False
 
 
 class _Meter:
@@ -174,6 +198,19 @@ def _real_default_input(devices: list[dict]) -> int | None:
             if api["name"] == "Windows WASAPI" and api.get("default_input_device", -1) >= 0:
                 return api["default_input_device"]
         default = sd.default.device[0]
+    except Exception:
+        return None
+    return default if default is not None and 0 <= default < len(devices) else None
+
+
+def _real_default_output(devices: list[dict]) -> int | None:
+    """La sortie par défaut de Windows sous son vrai nom (pas « Mappeur de sons »)."""
+    try:
+        for api in sd.query_hostapis():
+            if api["name"] == "Windows WASAPI" and api.get("default_output_device", -1) >= 0:
+                idx = api["default_output_device"]
+                return idx if 0 <= idx < len(devices) else None
+        default = sd.default.device[1]
     except Exception:
         return None
     return default if default is not None and 0 <= default < len(devices) else None
@@ -279,8 +316,10 @@ class OutputMixer:
         self.volume = volume
         self.mic = mic
         self.mic_volume = mic_volume
-        self._voices: list[list] = []  # [données, position, volume]
+        self._voices: list[list] = []  # [données, position, volume, heure limite]
         self._lock = threading.Lock()
+        self.clock = time.monotonic  # remplaçable dans les tests
+        self._callback_error = ""
         self.out_meter = _Meter()  # ce qui sort (sons + micro)
         self.mic_meter = _Meter()  # le vrai micro seul
         self.stream = None
@@ -306,14 +345,32 @@ class OutputMixer:
             self.stream = None
 
     @property
+    def alive(self) -> bool:
+        """Faux si le flux s'est arrêté tout seul (appareil débranché, erreur du pilote)."""
+        stream = self.stream
+        return stream is None or _stream_alive(stream)
+
+    @property
     def busy(self) -> bool:
+        """Un son est en cours. Un son que le flux ne joue plus ne compte pas : il est jeté."""
+        alive = self.alive
         with self._lock:
+            if not alive:
+                self._voices = []
+            elif self._voices:
+                now = self.clock()
+                self._voices = [v for v in self._voices if now < v[3]]
             return bool(self._voices)
 
     def play(self, data: np.ndarray, volume: float = 1.0) -> float:
+        """Ajoute un son au mixage. Renvoie sa durée (0 si le flux ne tourne plus)."""
+        if (data.ndim != 2 or data.shape[1] not in (1, self.channels) or not len(data)
+                or not self.alive):
+            return 0.0
+        duration = len(data) / self.samplerate
         with self._lock:
-            self._voices.append([data, 0, volume])
-        return len(data) / self.samplerate
+            self._voices.append([data, 0, volume, self.clock() + duration + VOICE_GRACE])
+        return duration
 
     @property
     def level(self) -> float:
@@ -328,10 +385,16 @@ class OutputMixer:
         out = np.zeros((frames, self.channels), dtype=np.float32)
         with self._lock:
             alive = []
+            now = self.clock() if self._voices else 0.0
             for voice in self._voices:
-                data, pos, vol = voice
-                chunk = data[pos:pos + frames]
-                out[:len(chunk)] += chunk * vol
+                data, pos, vol = voice[:3]
+                if now >= voice[3]:  # flux resté bloqué : on ne rejoue pas un vieux son en retard
+                    continue
+                try:
+                    chunk = data[pos:pos + frames]
+                    out[:len(chunk)] += chunk * vol
+                except Exception:  # une voix fautive ne doit pas arrêter le flux (ni le micro)
+                    continue
                 voice[1] = pos + len(chunk)
                 if voice[1] < len(data):
                     alive.append(voice)
@@ -346,7 +409,13 @@ class OutputMixer:
         return out
 
     def _callback(self, outdata, frames, time_info, status) -> None:
-        outdata[:] = self.mix(frames)
+        try:
+            outdata[:] = self.mix(frames)
+        except Exception as exc:  # une erreur ici arrêterait le flux : on joue du silence
+            outdata[:] = 0
+            if str(exc) != self._callback_error:
+                self._callback_error = str(exc)
+                log.exception("Erreur dans le mixage audio")
 
 
 class AudioEngine:
@@ -439,13 +508,25 @@ class AudioEngine:
             self.cable.mic_volume = self.cfg["mic_volume"]
         if self.monitor:
             self.monitor.volume = self.cfg["monitor_volume"]
-        if self._preview:
-            self._preview.volume = self._preview_volume()
+        preview = self._preview  # un autre thread peut l'enlever entre deux lignes
+        if preview is not None:
+            preview.volume = self._preview_volume()
 
     @property
     def busy(self) -> bool:
-        """Un son (hors aperçu) est en cours."""
+        """Un son (hors aperçu) est en cours sur le micro virtuel ou dans le casque.
+
+        Une sortie dont le flux s'est arrêté (casque débranché…) ne compte pas.
+        """
         return any(m is not None and m.busy for m in (self.cable, self.monitor))
+
+    def dead_outputs(self) -> list[str]:
+        """Sorties dont le flux s'est arrêté tout seul : ``"cable"``, ``"monitor"``, ``"preview"``.
+
+        Liste vide = tout va bien. Sinon : proposer ``Engine.restart_audio()``.
+        """
+        parts = (("cable", self.cable), ("monitor", self.monitor), ("preview", self._preview))
+        return [name for name, mixer in parts if mixer is not None and not mixer.alive]
 
     @property
     def previewing(self) -> bool:
@@ -464,17 +545,17 @@ class AudioEngine:
 
     @staticmethod
     def _volume(volume: Any) -> float:
-        if isinstance(volume, bool) or not isinstance(volume, (int, float)) or not math.isfinite(volume):
+        if not is_number(volume):
             return 1.0
-        return float(min(4.0, max(0.0, volume)))
+        return float(min(4.0, max(0.0, float(volume))))
 
     @staticmethod
     def _prepare(x: Any, sr: int, mixer: OutputMixer) -> np.ndarray:
         """Tableau quelconque -> float32 à la fréquence et au nombre de canaux du mixeur."""
-        if isinstance(sr, bool) or not isinstance(sr, (int, float)) or not sr > 0:
+        if not valid_rate(sr):
             raise LibraryError("Fréquence du son invalide.")
         data = fit_channels(as_float_audio(x), mixer.channels)
-        return np.ascontiguousarray(resample(data, int(sr), mixer.samplerate))
+        return np.ascontiguousarray(resample(data, int(round(float(sr))), mixer.samplerate))
 
     def play_file(self, path: Path | None, *, volume: float = 1.0, to_mic: bool = True,
                   to_monitor: bool = True) -> float:
@@ -491,7 +572,10 @@ class AudioEngine:
 
     def play_array(self, x: Any, sr: int, *, to_mic: bool = True, to_monitor: bool = True,
                    volume: float = 1.0) -> float:
-        """Joue un son donné en tableau. Renvoie sa durée (0 si rien n'a pu être joué)."""
+        """Joue un son donné en tableau. Renvoie sa durée (0 si rien n'a pu être joué).
+
+        Lève ``LibraryError`` si ``x`` n'est pas un son ou si ``sr`` n'est pas une fréquence.
+        """
         duration = 0.0
         volume = self._volume(volume)
         for mixer in self._targets(to_mic, to_monitor):
@@ -507,10 +591,18 @@ class AudioEngine:
     def _preview_device(self, devices: list[dict]) -> int | None:
         """Sortie d'écoute : celle du casque, JAMAIS une sortie qui mène au micro virtuel."""
         cable_name = self.cable_name
+        # si la sortie par défaut de Windows est le câble, « Mappeur de sons » y mène aussi
+        default = _real_default_output(devices)
+        default_is_cable = (default is not None
+                            and leads_to_mic(devices[default]["name"], cable_name))
 
         def usable(idx: int | None) -> bool:
-            return (idx is not None and 0 <= idx < len(devices) and devices[idx]["out"] > 0
-                    and not leads_to_mic(devices[idx]["name"], cable_name))
+            if idx is None or not 0 <= idx < len(devices) or devices[idx]["out"] <= 0:
+                return False
+            name = devices[idx]["name"]
+            if leads_to_mic(name, cable_name):
+                return False
+            return not (default_is_cable and is_default_alias(name))
 
         wanted: int | None = None
         if self.cfg["monitor_device"]:
@@ -526,12 +618,19 @@ class AudioEngine:
         if usable(wanted):
             return wanted
         cands = [d for d in devices if usable(d["index"])]
-        cands.sort(key=_api_rank)
+        # un vrai appareil d'abord ; « Mappeur de sons » en dernier recours
+        cands.sort(key=lambda d: (is_default_alias(d["name"]), _api_rank(d)))
         return cands[0]["index"] if cands else None
 
     def _ensure_preview(self) -> OutputMixer | None:
         if self._preview is not None:
-            return self._preview
+            if self._preview.alive:
+                return self._preview
+            dead, self._preview = self._preview, None  # flux mort (casque débranché) : on rouvre
+            try:
+                dead.close()
+            except Exception:
+                pass
         if sd is None:
             self.preview_error = "Pas de carte son sur ce PC : impossible d'écouter le son."
             return None
@@ -573,6 +672,10 @@ class AudioEngine:
                     data = self._prepare(x_or_path, sr, mixer)
             except LibraryError as exc:
                 self.preview_error = str(exc)
+                return 0.0
+            except Exception:  # entrée inattendue : l'écoute ne doit jamais faire planter l'interface
+                log.exception("Aperçu impossible")
+                self.preview_error = "Impossible d'écouter ce son."
                 return 0.0
             mixer.stop_all()
             if not len(data):

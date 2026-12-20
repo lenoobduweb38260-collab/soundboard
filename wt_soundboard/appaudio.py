@@ -4,15 +4,17 @@ Windows sait donner le son d'un seul programme (« process loopback »). La bibl
 ``proc-tap`` l'expose : 48 000 Hz, 2 canaux, float32. Ici on la pilote pour obtenir un tampon
 mono prêt à être additionné dans le mixeur, à la fréquence du faux micro.
 
-Ce qu'il faut savoir (lu dans le code de proc-tap 1.1.1, ``_native.cpp``) :
+Ce qu'il faut savoir (lu dans le code de proc-tap 1.1.1, ``_native.cpp`` et ``core.py``) :
 
-* la capture vise un pid ET tous ses processus enfants. On vise donc le processus « racine »
-  du programme (le Spotify.exe lancé par Windows) : ses enfants suivent tout seuls. Revers :
-  si le jeu a été lancé DEPUIS ce programme, son son viendrait avec — dans ce cas on refuse ;
-* si Windows refuse la capture d'un seul programme (Windows trop ancien, pid disparu), la
-  bibliothèque bascule SANS LE DIRE sur « tout le son du PC ». On le vérifie
-  (``is_process_specific``) et on refuse : sinon le jeu partirait dans le micro ;
-* rien n'arrive quand l'appli ne joue rien : le tampon est alors vide et ``read`` rend des zéros.
+* la capture vise un processus ET tous ses enfants. On vise donc le processus de départ du
+  programme (le Spotify.exe lancé par Windows) : le processus enfant qui sort le son suit tout
+  seul, même s'il change. Revers : si le jeu ou cette appli ont été lancés DEPUIS ce programme,
+  leur son viendrait avec ; dans ce cas on ne vise que les processus qui ont du son ouvert
+  (liste donnée par ``pycaw``), ou on refuse ;
+* si Windows refuse la capture d'un seul programme, la bibliothèque bascule SANS LE DIRE sur
+  « tout le son du PC ». On le vérifie (``is_process_specific``) et on refuse : sinon le jeu
+  partirait dans le micro. proc-tap 1.1.1 exige Windows 11 (numéro de version 20438 ou plus) ;
+* rien n'arrive quand l'appli ne joue rien : le tampon se vide et ``read`` rend des zéros.
 
 Aucune méthode publique ne lève d'exception pour un problème de matériel ou de Windows : le
 message (en français, montrable tel quel) est rangé dans ``.error``. ``proctap``, ``pycaw``,
@@ -21,29 +23,35 @@ message (en français, montrable tel quel) est rangé dans ``.error``. ``proctap
 
 from __future__ import annotations
 
-import importlib
 import logging
 import os
 import sys
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 log = logging.getLogger(__name__)
 
+__all__ = ["AppInfo", "AppAudioSource", "available", "list_audio_apps", "is_game", "pretty_name",
+           "advice", "MIN_WINDOWS_BUILD"]
+
 SOURCE_RATE = 48000      # ce que rend proc-tap
 SOURCE_CHANNELS = 2
 _FRAME_BYTES = 4 * SOURCE_CHANNELS
 
-# proc-tap 1.1.1 exige ce numéro de version de Windows (sinon il capte tout le PC) : Windows 11.
+# En dessous de ce numéro de version de Windows, proc-tap 1.1.1 capte tout le PC (donc le jeu).
 MIN_WINDOWS_BUILD = 20438
 
 _CLOSE_TIMEOUT = 3.0     # secondes laissées au fil de surveillance pour s'arrêter
+_LIST_TIMEOUT = 4.0      # secondes laissées à Windows pour donner la liste des applications
 _MAX_CAPTURES = 4        # même programme lancé plusieurs fois : on en suit quatre au plus
+_MAX_INSTANCES = 8
+_IDLE_REOPEN = 30.0      # secondes sans aucun son reçu avant de rouvrir la capture (au cas où)
+_RETRY_MAX = 30.0        # attente maximale entre deux essais après un échec
 _FADE = 64               # échantillons de fondu à la reprise et à la coupure (pas de clic)
 _DRIFT_GAIN = 0.05       # correction de vitesse par seconde d'écart de remplissage
 _DRIFT_MAX = 0.005       # jamais plus de 0,5 % (inaudible)
@@ -65,6 +73,14 @@ def _msg_missing(label: str) -> str:
     return f"Il manque un morceau de l'appli ({label}). Retélécharge l'appli pour avoir la musique."
 
 
+def _msg_tree(kind: str, name: str) -> str:
+    if kind == "self":
+        return (f"Cette appli a été ouverte depuis {name} : son propre son reviendrait en boucle. "
+                f"Ferme-la, rouvre-la depuis son dossier, puis choisis de nouveau {name}.")
+    return (f"Le jeu a été lancé depuis {name} : son son partirait aussi dans ton micro. "
+            "Choisis une autre application.")
+
+
 # ---------------------------------------------------------------- noms de programmes
 _GAME_EXACT = frozenset({
     "aces.exe", "launcher.exe", "gaijin_downloader.exe", "gjagent.exe", "bpreport.exe",
@@ -72,6 +88,13 @@ _GAME_EXACT = frozenset({
 })
 _GAME_PREFIXES = ("aces_", "aces-", "warthunder", "war thunder", "geforcenow", "geforce now",
                   "nvidia geforce now", "gfnstreamer")
+
+# Programmes de Windows qui ont parfois du son ouvert mais ne sont pas de la musique.
+_SYSTEM_EXES = frozenset({
+    "svchost.exe", "audiodg.exe", "explorer.exe", "shellexperiencehost.exe", "sihost.exe",
+    "systemsettings.exe", "searchhost.exe", "startmenuexperiencehost.exe", "textinputhost.exe",
+    "lockapp.exe", "runtimebroker.exe", "dwm.exe", "taskhostw.exe",
+})
 
 _PRETTY = {
     "spotify": "Spotify", "chrome": "Google Chrome", "msedge": "Microsoft Edge",
@@ -83,10 +106,18 @@ _PRETTY = {
     "microsoft.media.player": "Lecteur multimédia", "msedgewebview2": "Edge (fenêtre intégrée)",
 }
 
+_TALK_APPS = ("discord", "teamspeak", "ts3client", "mumble", "skype", "teams", "ms-teams", "zoom")
+_BROWSERS = ("chrome", "msedge", "firefox", "opera", "brave", "vivaldi")
+
 
 def _base(exe: str) -> str:
     """Nom de fichier seul, en minuscules (« C:\\…\\Spotify.exe » -> « spotify.exe »)."""
     return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+
+
+def _stem(exe: str) -> str:
+    name = _base(exe)
+    return name[:-4] if name.endswith(".exe") else name
 
 
 def is_game(exe: str) -> bool:
@@ -109,6 +140,18 @@ def pretty_name(exe: str) -> str:
     return stem or raw
 
 
+def advice(exe: str) -> str | None:
+    """Mise en garde à montrer quand on choisit ce programme, ou None."""
+    stem = _stem(exe)
+    if stem.startswith(_TALK_APPS):
+        return ("Attention : tes coéquipiers entendraient aussi les voix qui sortent de "
+                f"{pretty_name(exe)} (eux-mêmes en écho).")
+    if stem in _BROWSERS:
+        return ("Tout le son du navigateur est repris (tous les onglets). Si tu joues dans le "
+                "navigateur, le son du jeu partirait aussi dans ton micro.")
+    return None
+
+
 # ---------------------------------------------------------------- disponibilité
 def _is_windows() -> bool:
     return sys.platform == "win32"
@@ -124,30 +167,52 @@ def _windows_build() -> int | None:
         return None
 
 
-def _load(*modules: tuple[str, str]) -> tuple[list[Any], str]:
-    """Importe les modules demandés ; rend (modules, "") ou ([], raison en français)."""
+def _own_pid() -> int:
+    return os.getpid()
+
+
+# De vrais « import » (et pas importlib) : PyInstaller doit les voir pour les mettre dans l'exe.
+def _import_psutil() -> Any:
+    import psutil
+    return psutil
+
+
+def _import_proctap() -> Any:
+    import proctap
+    import proctap._native  # noqa: F401  l'extension Windows : sans elle, pas de capture
+    return proctap
+
+
+def _import_pycaw() -> Any:
+    import pycaw.utils
+    return sys.modules["pycaw.utils"]
+
+
+_PSUTIL = (_import_psutil, "psutil")
+_PROCTAP = (_import_proctap, "proc-tap")
+_PYCAW = (_import_pycaw, "pycaw")
+
+
+def _load(*wanted: tuple[Callable[[], Any], str]) -> tuple[list[Any], str]:
+    """Importe les bibliothèques demandées ; rend (modules, "") ou ([], raison en français)."""
     if not _is_windows():
         return [], _MSG_NOT_WINDOWS
     build = _windows_build()
     if build is not None and build < MIN_WINDOWS_BUILD:
         return [], _MSG_OLD_WINDOWS
     loaded: list[Any] = []
-    for name, label in modules:
+    for importer, label in wanted:
         try:
-            loaded.append(importlib.import_module(name))
+            loaded.append(importer())
         except Exception as exc:  # ImportError, ou DLL qui ne se charge pas
-            log.info("module %s indisponible : %s", name, exc)
+            log.info("bibliothèque %s indisponible : %s", label, exc)
             return [], _msg_missing(label)
     return loaded, ""
 
 
-_CAPTURE_MODULES = (("psutil", "psutil"), ("proctap", "proc-tap"), ("proctap._native", "proc-tap"))
-_LIST_MODULES = (("psutil", "psutil"), ("pycaw.utils", "pycaw"))
-
-
 def available() -> tuple[bool, str]:
     """(True, "") si on peut reprendre le son d'une application, sinon (False, raison)."""
-    _mods, reason = _load(*_CAPTURE_MODULES, ("pycaw.utils", "pycaw"))
+    _mods, reason = _load(_PSUTIL, _PROCTAP, _PYCAW)
     return (not reason, reason)
 
 
@@ -156,142 +221,153 @@ def available() -> tuple[bool, str]:
 class _Proc:
     pid: int
     name: str
-    ppid: int
+    born: float   # heure de création (0.0 si inconnue) : sert à repérer un numéro réutilisé
+
+
+@dataclass(frozen=True)
+class _Tree:
+    """Un processus et tous ses descendants (ce que Windows capte d'un coup)."""
+    root: int
+    born: float
+    names: dict[int, str]   # descendants : pid -> nom du programme
+
+    @property
+    def members(self) -> set[int]:
+        return {self.root, *self.names}
+
+
+@dataclass
+class _Plan:
+    targets: dict[int, float] = field(default_factory=dict)   # pid à capter -> heure de création
+    error: str | None = None                                  # raison de ne rien capter
+    roots: list[int] = field(default_factory=list)            # processus de départ du programme
 
 
 def _process_table(psutil: Any) -> dict[int, _Proc]:
-    """Tous les processus : pid -> (nom, pid du parent)."""
+    """Tous les processus : pid -> nom et heure de création.
+
+    On ne demande pas le parent ici : sous Windows psutil relit toute la liste des processus
+    à chaque demande de parent.
+    """
     table: dict[int, _Proc] = {}
-    for proc in psutil.process_iter(["pid", "name", "ppid"]):
+    for proc in psutil.process_iter(["pid", "name", "create_time"]):
         try:
             info = proc.info
             pid = info.get("pid")
             if pid is None:
                 continue
-            ppid = info.get("ppid")
+            born = info.get("create_time")
             table[int(pid)] = _Proc(int(pid), str(info.get("name") or ""),
-                                    int(ppid) if ppid is not None else -1)
+                                    float(born) if born is not None else 0.0)
         except Exception:
             continue
     return table
 
 
-def _program_roots(table: dict[int, _Proc], exe_key: str) -> list[int]:
-    """Processus du programme dont le parent n'est pas ce même programme (un par lancement)."""
-    same = [p for p in table.values() if p.name.lower() == exe_key]
-    roots = []
-    for proc in same:
-        parent = table.get(proc.ppid)
-        if parent is None or parent.pid == proc.pid or parent.name.lower() != exe_key:
-            roots.append(proc.pid)
-    if same and not roots:  # boucle de parents (pid réutilisé) : on prend le plus ancien numéro
-        roots = [min(p.pid for p in same)]
-    return sorted(roots)
-
-
-def _created(psutil: Any, pid: int) -> float | None:
+def _tree(psutil: Any, table: dict[int, _Proc], pid: int) -> _Tree | None:
+    """Arbre d'un processus, ou None s'il vient de se fermer."""
     try:
-        return float(psutil.Process(pid).create_time())
-    except Exception:
+        children = psutil.Process(pid).children(recursive=True)
+    except psutil.NoSuchProcess:
         return None
+    names: dict[int, str] = {}
+    for child in children:
+        try:
+            child_pid = int(child.pid)
+        except Exception:
+            continue
+        known = table.get(child_pid)
+        try:
+            names[child_pid] = (known.name if known is not None and known.name
+                                else str(child.name() or ""))
+        except Exception:
+            names[child_pid] = ""
+    names.pop(pid, None)
+    proc = table.get(pid)
+    return _Tree(pid, proc.born if proc is not None else 0.0, names)
 
 
-def _link_is_real(psutil: Any, parent: int, child: int) -> bool:
-    """Un parent est forcément plus vieux que son enfant (sinon : numéro de pid réutilisé)."""
-    born_parent, born_child = _created(psutil, parent), _created(psutil, child)
-    if born_parent is None or born_child is None:
-        return True  # dans le doute on garde le lien (le plus prudent)
-    return born_parent <= born_child + 1.0
+def _instances(psutil: Any, table: dict[int, _Proc], key: str) -> list[_Tree]:
+    """Un arbre par lancement du programme (le plus ancien processus de chaque arbre)."""
+    same = sorted((p for p in table.values() if p.name.lower() == key),
+                  key=lambda p: (p.born <= 0.0, p.born, p.pid))
+    trees: list[_Tree] = []
+    covered: set[int] = set()
+    for proc in same:
+        if proc.pid in covered:
+            continue
+        tree = _tree(psutil, table, proc.pid)
+        if tree is None:
+            continue
+        members = tree.members
+        trees = [t for t in trees if t.root not in members]  # arbre déjà vu, inclus dans celui-ci
+        trees.append(tree)
+        covered |= members
+        if len(trees) >= _MAX_INSTANCES:
+            break
+    return trees
 
 
-def _tree_problem(psutil: Any, table: dict[int, _Proc], root: int, own_pid: int,
-                  allow_game: bool) -> str | None:
-    """"self" / "game" si l'arbre de ``root`` contient cette appli ou le jeu, sinon None.
-
-    La capture Windows prend le processus ET ses enfants : il faut donc regarder tout l'arbre.
-    """
-    children: dict[int, list[int]] = {}
-    for proc in table.values():
-        if proc.ppid != proc.pid:
-            children.setdefault(proc.ppid, []).append(proc.pid)
-    came_from: dict[int, int] = {root: root}
-    todo = [root]
-    while todo:
-        pid = todo.pop()
-        for child in children.get(pid, ()):
-            if child in came_from:
-                continue
-            came_from[child] = pid
-            todo.append(child)
-            proc = table[child]
-            kind = "self" if child == own_pid else "game" if is_game(proc.name) else None
-            if kind == "game" and allow_game:
-                kind = None
-            if kind is None:
-                continue
-            # on vérifie la chaîne jusqu'à la racine avant de refuser
-            node, real = child, True
-            while node != root and real:
-                real = _link_is_real(psutil, came_from[node], node)
-                node = came_from[node]
-            if real:
-                return kind
+def _pollution(tree: _Tree, own_pid: int, allow_game: bool) -> str | None:
+    """"self" / "game" si capter cet arbre prendrait aussi cette appli ou le jeu."""
+    if own_pid in tree.names or tree.root == own_pid:
+        return "self"
+    if not allow_game and any(is_game(name) for name in tree.names.values()):
+        return "game"
     return None
 
 
-def _own_family(table: dict[int, _Proc], own_pid: int) -> set[int]:
-    """Cette appli et ses parents (le lanceur de l'exe, l'explorateur…)."""
-    family = {own_pid}
-    pid = own_pid
-    while pid in table:
-        parent = table[pid].ppid
-        if parent in family or parent not in table:
-            break
-        family.add(parent)
-        pid = parent
-    return family
+def _plan(psutil: Any, table: dict[int, _Proc], exe: str, *, own_pid: int, allow_game: bool,
+          session_pids: Callable[[], Iterable[int] | None]) -> _Plan:
+    """Décide quels processus capter pour ce programme (ou pourquoi on refuse).
 
-
-def _own_pid() -> int:
-    return os.getpid()
-
-
-def _refusal(psutil: Any, table: dict[int, _Proc], exe: str, *, allow_game: bool,
-             own_pid: int | None = None) -> str | None:
-    """Raison (en français) de ne PAS reprendre le son de ce programme, ou None si c'est bon."""
+    ``session_pids`` n'est appelé que si l'arbre du programme contient le jeu ou cette appli :
+    il donne les processus du programme qui ont du son ouvert (None si on ne peut pas savoir).
+    """
     key = _base(exe)
-    own_pid = _own_pid() if own_pid is None else own_pid
     if not key:
-        return _MSG_NO_APP
+        return _Plan(error=_MSG_NO_APP)
     own = table.get(own_pid)
     if own is not None and own.name.lower() == key:
-        return _MSG_SELF
+        return _Plan(error=_MSG_SELF)
     if is_game(key) and not allow_game:
-        return _MSG_GAME
-    for root in _program_roots(table, key):
-        if root == own_pid:
-            return _MSG_SELF
-        problem = _tree_problem(psutil, table, root, own_pid, allow_game)
-        if problem == "self":
-            return (f"Cette appli a été lancée depuis {pretty_name(exe)} : reprendre son son "
-                    "ferait tourner le son en boucle.")
-        if problem == "game":
-            return (f"Le jeu a été lancé depuis {pretty_name(exe)} : son son partirait aussi "
-                    "dans ton micro. Choisis une autre application.")
-    return None
+        return _Plan(error=_MSG_GAME)
+
+    trees = _instances(psutil, table, key)
+    plan = _Plan(roots=[t.root for t in trees])
+    dirty: list[tuple[_Tree, str]] = []
+    for tree in trees:
+        kind = _pollution(tree, own_pid, allow_game)
+        if kind is None:
+            plan.targets[tree.root] = tree.born
+        else:
+            dirty.append((tree, kind))
+    if dirty:
+        message = _msg_tree(dirty[0][1], pretty_name(exe))
+        found = session_pids()
+        if found is None:
+            return _Plan(error=message, roots=plan.roots)
+        in_dirty = sorted({int(p) for p in found if any(int(p) in t.members for t, _k in dirty)})
+        covered: set[int] = set()
+        usable = 0
+        for pid in in_dirty:
+            if pid in covered:
+                usable += 1
+                continue
+            sub = _tree(psutil, table, pid)
+            if sub is None or _pollution(sub, own_pid, allow_game) is not None:
+                continue
+            plan.targets[pid] = sub.born
+            covered |= sub.members
+            usable += 1
+        if in_dirty and not usable:
+            return _Plan(error=message, roots=plan.roots)
+    if len(plan.targets) > _MAX_CAPTURES:
+        plan.targets = dict(list(plan.targets.items())[:_MAX_CAPTURES])
+    return plan
 
 
-# ---------------------------------------------------------------- liste des applications
-@dataclass
-class AppInfo:
-    """Une application qui a du son ouvert sous Windows."""
-    pid: int        # processus principal du programme
-    exe: str        # "Spotify.exe" : c'est ce nom qu'on garde dans la configuration
-    name: str       # "Spotify"
-    title: str      # titre de sa fenêtre (souvent le morceau en cours), "" si inconnu
-    playing: bool   # joue du son en ce moment
-
-
+# ---------------------------------------------------------------- sessions audio de Windows
 _com_ready = threading.local()
 
 
@@ -300,9 +376,9 @@ def _com_init() -> None:
     if getattr(_com_ready, "done", False):
         return
     try:
-        comtypes = importlib.import_module("comtypes")
+        import comtypes
         comtypes.CoInitialize()
-    except Exception as exc:  # déjà prêt dans un autre mode, ou comtypes absent
+    except Exception as exc:  # déjà prêt dans un autre mode : sans gravité
         log.debug("CoInitialize : %s", exc)
     _com_ready.done = True
 
@@ -311,11 +387,12 @@ def _all_sessions(pycaw_utils: Any) -> list[Any]:
     """Sessions audio de toutes les sorties actives (casque, enceintes, câble…)."""
     utilities = pycaw_utils.AudioUtilities
     try:
-        constants = importlib.import_module("pycaw.constants")
-        policy = importlib.import_module("pycaw.api.audiopolicy")
+        from pycaw.api.audiopolicy import IAudioSessionControl2
+        from pycaw.constants import DEVICE_STATE, EDataFlow
+
         sessions: list[Any] = []
-        for device in utilities.GetAllDevices(data_flow=constants.EDataFlow.eRender.value,
-                                              device_state=constants.DEVICE_STATE.ACTIVE.value):
+        for device in utilities.GetAllDevices(data_flow=EDataFlow.eRender.value,
+                                              device_state=DEVICE_STATE.ACTIVE.value):
             if device is None:
                 continue
             try:
@@ -324,7 +401,7 @@ def _all_sessions(pycaw_utils: Any) -> list[Any]:
                     control = enumerator.GetSession(index)
                     if control is None:
                         continue
-                    control2 = control.QueryInterface(policy.IAudioSessionControl2)
+                    control2 = control.QueryInterface(IAudioSessionControl2)
                     if control2 is not None:
                         sessions.append(pycaw_utils.AudioSession(control2))
             except Exception as exc:
@@ -334,6 +411,47 @@ def _all_sessions(pycaw_utils: Any) -> list[Any]:
     except Exception as exc:
         log.debug("liste par sortie impossible, on prend la sortie par défaut : %s", exc)
     return list(utilities.GetAllSessions())
+
+
+def _session_table(pycaw_utils: Any, table: dict[int, _Proc]) -> dict[str, dict[str, Any]]:
+    """Sessions audio regroupées par programme : clé -> exe, pids, playing, label."""
+    groups: dict[str, dict[str, Any]] = {}
+    for session in _all_sessions(pycaw_utils):
+        try:
+            pid = int(session.ProcessId)
+            state = int(session.State)  # 0 = en pause, 1 = joue, 2 = terminée
+        except Exception:
+            continue  # session morte entre-temps
+        if pid <= 0 or state == 2:
+            continue  # sons système de Windows, ou session finie
+        proc = table.get(pid)
+        if proc is None or not proc.name:
+            continue
+        try:
+            label = str(session.DisplayName or "")
+        except Exception:
+            label = ""
+        group = groups.setdefault(proc.name.lower(), {"exe": proc.name, "pids": set(),
+                                                      "playing": False, "label": ""})
+        group["pids"].add(pid)
+        group["playing"] = group["playing"] or state == 1
+        if label and not label.startswith("@") and not group["label"]:
+            group["label"] = label
+    return groups
+
+
+def _session_pids(key: str, table: dict[int, _Proc]) -> list[int] | None:
+    """Processus du programme ``key`` qui ont du son ouvert ; None si on ne peut pas savoir."""
+    try:
+        mods, reason = _load(_PYCAW)
+        if reason:
+            return None
+        _com_init()
+        group = _session_table(mods[0], table).get(key)
+        return sorted(group["pids"]) if group else []
+    except Exception as exc:
+        log.info("sessions audio illisibles : %s", exc)
+        return None
 
 
 def _window_titles() -> dict[int, str]:
@@ -380,69 +498,72 @@ def _window_titles() -> dict[int, str]:
         return {}
 
 
+# ---------------------------------------------------------------- liste des applications
+@dataclass
+class AppInfo:
+    """Une application qui a du son ouvert sous Windows."""
+    pid: int        # processus de départ du programme
+    exe: str        # "Spotify.exe" : c'est ce nom qu'on garde dans la configuration
+    name: str       # "Spotify"
+    title: str      # titre de sa fenêtre (souvent le morceau en cours), "" si inconnu
+    playing: bool   # joue du son en ce moment
+
+
 def list_audio_apps(include_games: bool = False) -> list[AppInfo]:
     """Applications qui ont du son ouvert, une ligne par programme, celles qui jouent d'abord.
 
     Jamais d'exception : liste vide si ce n'est pas possible (voir ``available()``).
-    Cette appli, le jeu et GeForce NOW ne sont pas proposés (``include_games=True`` pour voir
-    quand même le jeu ; cette appli n'est jamais proposée).
+    Cette appli, le jeu, GeForce NOW et les programmes de Windows ne sont pas proposés
+    (``include_games=True`` pour voir quand même le jeu ; cette appli n'est jamais proposée).
+    Le travail est fait dans un fil à part et abandonné après quelques secondes : on peut
+    l'appeler depuis l'interface sans risquer de la figer longtemps.
     """
+    box: list[list[AppInfo]] = []
+
+    def work() -> None:
+        try:
+            box.append(_list_audio_apps(include_games))
+        except Exception as exc:
+            log.warning("liste des applications impossible : %s", exc)
+
     try:
-        return _list_audio_apps(include_games)
+        worker = threading.Thread(target=work, name="appaudio-liste", daemon=True)
+        worker.start()
+        worker.join(_LIST_TIMEOUT)
     except Exception as exc:
         log.warning("liste des applications impossible : %s", exc)
-        return []
+    return box[0] if box else []
 
 
 def _list_audio_apps(include_games: bool) -> list[AppInfo]:
-    mods, reason = _load(*_LIST_MODULES)
+    mods, reason = _load(_PSUTIL, _PYCAW)
     if reason:
         return []
     psutil, pycaw_utils = mods
     _com_init()
     table = _process_table(psutil)
     own_pid = _own_pid()
-    family = _own_family(table, own_pid)
-
-    groups: dict[str, dict[str, Any]] = {}
-    for session in _all_sessions(pycaw_utils):
-        try:
-            pid = int(session.ProcessId)
-            if pid <= 0 or pid in family:
-                continue  # sons système de Windows, ou nous-mêmes
-            process = session.Process
-            if process is None:
-                continue
-            exe = str(process.name() or "")
-            if not exe:
-                continue
-            playing = int(session.State) == 1  # 0 = en pause, 1 = joue, 2 = terminé
-            if int(session.State) == 2:
-                continue
-            try:
-                label = str(session.DisplayName or "")
-            except Exception:
-                label = ""
-        except Exception:
-            continue  # session morte entre-temps
-        group = groups.setdefault(exe.lower(), {"exe": exe, "pids": [], "playing": False,
-                                                "label": ""})
-        group["pids"].append(pid)
-        group["playing"] = group["playing"] or playing
-        if label and not label.startswith("@") and not group["label"]:
-            group["label"] = label
-
-    titles = _window_titles() if groups else {}
+    groups = _session_table(pycaw_utils, table)
+    titles: dict[int, str] | None = None
     apps: list[AppInfo] = []
     for key, group in groups.items():
-        if _refusal(psutil, table, key, allow_game=include_games, own_pid=own_pid) is not None:
+        if key in _SYSTEM_EXES:
             continue
-        roots = _program_roots(table, key)
-        members = [p.pid for p in table.values() if p.name.lower() == key]
-        title = next((titles[p] for p in roots + members + group["pids"] if p in titles), "")
-        apps.append(AppInfo(pid=roots[0] if roots else group["pids"][0], exe=group["exe"],
-                            name=pretty_name(group["exe"]), title=title or group["label"],
-                            playing=bool(group["playing"])))
+        try:
+            plan = _plan(psutil, table, key, own_pid=own_pid, allow_game=include_games,
+                         session_pids=lambda g=group: g["pids"])
+        except Exception as exc:
+            log.debug("programme %s illisible : %s", key, exc)
+            continue
+        if plan.error is not None:
+            continue
+        if titles is None:
+            titles = _window_titles()
+        members = sorted(p.pid for p in table.values() if p.name.lower() == key)
+        order = plan.roots + members + sorted(group["pids"])
+        title = next((titles[p] for p in order if p in titles), "")
+        apps.append(AppInfo(pid=order[0], exe=group["exe"], name=pretty_name(group["exe"]),
+                            title=title or group["label"], playing=bool(group["playing"])))
     apps.sort(key=lambda app: (not app.playing, app.name.lower(), app.exe.lower()))
     return apps
 
@@ -519,33 +640,46 @@ class _LinearResampler:
         return out
 
 
+_IDLE, _PLAY, _FADE_OUT = 0, 1, 2
+_RAMP_UP = np.arange(1, _FADE + 1, dtype=np.float32) / _FADE          # 1/64 … 1
+_RAMP_DOWN = np.arange(_FADE - 1, -1, -1, dtype=np.float32) / _FADE   # 63/64 … 0
+
+
 class _Stream:
     """Le son d'une capture : converti en mono à la bonne fréquence, rangé dans un tampon tournant.
 
     Un fil écrit (``on_data``, appelé par proc-tap), un autre lit (``read``, le mixeur).
-    Le tampon garde une petite réserve (``target``) pour absorber les à-coups ; la vitesse de
-    conversion est retouchée de quelques dixièmes de pour cent pour que la réserve reste stable
-    quand l'horloge de l'application et celle du faux micro ne battent pas exactement pareil.
+    Le tampon garde une petite réserve pour absorber les à-coups ; la vitesse de conversion est
+    retouchée de quelques dixièmes de pour cent pour que la réserve reste stable quand l'horloge
+    de l'application et celle du faux micro ne battent pas exactement pareil.
+    Reprise et coupure se font en fondu (64 échantillons) : jamais de clic.
     """
 
     def __init__(self, target_rate: int, max_latency: float, meter: _Meter | None = None):
         self.rate = int(target_rate)
-        self.capacity = max(_FADE * 4, int(round(self.rate * max(0.02, float(max_latency)))))
+        self.capacity = max(_FADE * 8, int(round(self.rate * max(0.02, float(max_latency)))))
         self.target = max(_FADE * 2, int(self.capacity * 0.4))
         self.closed = False
         self.underruns = 0   # le lecteur a manqué de son en pleine musique
         self.overruns = 0    # trop de son d'un coup : le plus vieux a été jeté
         self.drift_gain = _DRIFT_GAIN
+        self.last_data = time.monotonic()
         self._meter = meter
         self._resampler = _LinearResampler(SOURCE_RATE, self.rate)
         self._buf = np.zeros(self.capacity, dtype=np.float32)
         self._lock = threading.Lock()
-        self._r = 0          # prochain échantillon à lire
-        self._n = 0          # échantillons en attente
-        self._primed = False # la réserve est faite, on joue
-        self._fade_pos = _FADE
+        self._r = 0              # prochain échantillon à lire
+        self._n = 0              # échantillons en attente
+        self._state = _IDLE
+        self._fade_in = _FADE    # avancement du fondu d'entrée (_FADE = terminé)
+        self._fade_out = 0       # avancement du fondu de sortie
+        self._block = 0          # plus grand bloc demandé par le lecteur
         self._fill_avg = float(self.target)
-        self._ramp = (np.arange(1, _FADE + 1, dtype=np.float32) / _FADE)
+
+    # -- réglage de la réserve
+    def _setpoint(self) -> int:
+        """Réserve visée : assez pour un bloc et demi du lecteur, sans dépasser le tampon."""
+        return int(min(max(self.target, self._block * 3 // 2), self.capacity * 0.7))
 
     # -- écriture (fil de capture)
     def on_data(self, data: bytes, _frames: int = -1) -> None:
@@ -555,6 +689,7 @@ class _Stream:
         usable = len(data) - len(data) % _FRAME_BYTES
         if usable <= 0:
             return
+        self.last_data = time.monotonic()
         stereo = np.frombuffer(data, dtype="<f4", count=usable // 4).reshape(-1, SOURCE_CHANNELS)
         mono = (stereo[:, 0] + stereo[:, 1]) * np.float32(0.5)
         if not np.isfinite(mono).all():
@@ -570,11 +705,11 @@ class _Stream:
                 self._write(out)
 
     def _speed(self, n_in: int) -> float:
-        if not self._primed or self.drift_gain <= 0.0:
+        if self._state != _PLAY or self.drift_gain <= 0.0:
             return 1.0
         alpha = min(1.0, (n_in / SOURCE_RATE) / _DRIFT_TAU)
         self._fill_avg += alpha * (self._n - self._fill_avg)
-        error = (self._fill_avg - self.target) / self.rate  # secondes de trop dans la réserve
+        error = (self._fill_avg - self._setpoint()) / self.rate  # secondes de trop en réserve
         return 1.0 + min(_DRIFT_MAX, max(-_DRIFT_MAX, self.drift_gain * error))
 
     def _write(self, x: np.ndarray) -> None:
@@ -583,19 +718,21 @@ class _Stream:
             return
         cap = self.capacity
         if self._n + m > cap:
-            # débordement : on ne garde que le plus récent (une réserve), le plus vieux est jeté
-            if self._primed:
-                self.overruns += 1
-                self._fill_avg = float(self.target)
-            keep = self.target
-            if m >= keep:
+            # Débordement : on jette le plus vieux. On garde juste de quoi finir en fondu ce qui
+            # était en cours, puis le plus récent (une réserve), qui entre en fondu.
+            self.overruns += 1
+            keep = self._setpoint()
+            if m > keep:
                 x = x[m - keep:]
                 m = keep
-                self._r, self._n = 0, 0
-            else:
-                drop = self._n - (keep - m)
-                self._r = (self._r + drop) % cap
-                self._n -= drop
+            old = min(self._n, _FADE)
+            if old:
+                where = (self._r + np.arange(old)) % cap
+                self._buf[where] *= np.arange(old - 1, -1, -1, dtype=np.float32) / old
+            self._n = old
+            head = min(m, _FADE)
+            x[:head] *= _RAMP_UP[:head]
+            self._fill_avg = float(keep)
         w = (self._r + self._n) % cap
         first = min(m, cap - w)
         self._buf[w:w + first] = x[:first]
@@ -604,36 +741,58 @@ class _Stream:
         self._n += m
 
     # -- lecture (fil audio)
+    def _take(self, out: np.ndarray, pos: int, count: int) -> None:
+        r = self._r
+        first = min(count, self.capacity - r)
+        out[pos:pos + first] = self._buf[r:r + first]
+        if count > first:
+            out[pos + first:pos + count] = self._buf[:count - first]
+        self._r = (r + count) % self.capacity
+        self._n -= count
+
     def read(self, frames: int) -> np.ndarray:
         out = np.zeros(frames, dtype=np.float32)
-        if frames <= 0 or self.closed:
+        if frames <= 0:
             return out
         with self._lock:
-            n = self._n
-            if not self._primed:
-                if n < min(self.capacity, max(self.target, frames)):
-                    return out  # on attend d'avoir une réserve
-                self._primed = True
-                self._fade_pos = 0
-                self._fill_avg = float(self.target)
-            take = min(frames, n)
-            r = self._r
-            first = min(take, self.capacity - r)
-            out[:first] = self._buf[r:r + first]
-            if take > first:
-                out[first:take] = self._buf[:take - first]
-            self._r = (r + take) % self.capacity
-            self._n = n - take
-            if self._fade_pos < _FADE and take:  # reprise en fondu
-                m = min(take, _FADE - self._fade_pos)
-                out[:m] *= self._ramp[self._fade_pos:self._fade_pos + m]
-                self._fade_pos += m
-            if take < frames:  # plus rien : fin en fondu, puis silence jusqu'à la prochaine réserve
-                m = min(take, _FADE)
-                if m:
-                    out[take - m:take] *= self._ramp[:m][::-1]
-                self._primed = False
-                self.underruns += 1
+            closed = self.closed  # fermé : on finit en fondu ce qui était en cours, puis silence
+            if frames > self._block:
+                self._block = frames
+            pos = 0
+            while pos < frames:
+                if self._state == _IDLE:
+                    if closed or self._n < self._setpoint():
+                        break  # on attend d'avoir une réserve : silence
+                    self._state = _PLAY
+                    self._fade_in = 0
+                    self._fill_avg = float(self._setpoint())
+                if self._state == _PLAY:
+                    # on garde toujours de quoi finir en fondu
+                    count = 0 if closed else min(frames - pos, self._n - _FADE)
+                    if count > 0:
+                        self._take(out, pos, count)
+                        if self._fade_in < _FADE:
+                            m = min(count, _FADE - self._fade_in)
+                            out[pos:pos + m] *= _RAMP_UP[self._fade_in:self._fade_in + m]
+                            self._fade_in += m
+                        pos += count
+                    if pos >= frames:
+                        break
+                    self._state = _FADE_OUT  # plus assez de son : on termine en douceur
+                    self._fade_out = _FADE - self._fade_in if self._fade_in < _FADE else 0
+                    if not closed:
+                        self.underruns += 1
+                if self._state == _FADE_OUT:
+                    count = min(frames - pos, _FADE - self._fade_out, self._n)
+                    if count > 0:
+                        self._take(out, pos, count)
+                        out[pos:pos + count] *= _RAMP_DOWN[self._fade_out:self._fade_out + count]
+                        self._fade_out += count
+                        pos += count
+                    if self._fade_out >= _FADE or self._n == 0:
+                        self._state = _IDLE
+                    else:
+                        break  # bloc plein : le fondu continue au bloc suivant
         return out
 
     @property
@@ -662,7 +821,8 @@ def _quiet_stop(capture: Any) -> None:
 class _Capture:
     capture: Any
     stream: _Stream
-    born: float   # heure de naissance du processus (pour repérer un pid réutilisé)
+    born: float       # heure de création du processus (pour repérer un numéro réutilisé)
+    opened: float
 
 
 class AppAudioSource:
@@ -670,16 +830,30 @@ class AppAudioSource:
 
     ``exe`` est le nom du programme (« Spotify.exe ») : on le suit même s'il est fermé puis
     relancé. ``read(frames)`` rend toujours ``frames`` échantillons mono float32 à ``target_rate``
-    (des zéros si rien ne joue) et n'attend jamais.
+    (des zéros si rien ne joue) et n'attend jamais. Le volume est à appliquer par le mixeur.
+
+    Dans le mixeur::
+
+        musique = AppAudioSource("Spotify.exe", frequence_du_faux_micro)
+        musique.start()                      # rend la main tout de suite
+        ...
+        bloc += musique.read(frames) * volume    # dans le rappel audio
+        ...
+        musique.close()
+
+    ``max_latency`` est la taille du tampon : le retard de la musique est d'environ 40 % de
+    cette durée, et les blocs demandés doivent rester bien plus courts qu'elle.
     """
 
     def __init__(self, exe: str, target_rate: int, *, max_latency: float = 0.2,
                  scan_interval: float = 2.0, allow_game: bool = False):
         self.exe = str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if self.exe and "." not in self.exe:
+            self.exe += ".exe"               # « Spotify » -> « Spotify.exe »
         self.name = pretty_name(self.exe)
         self.target_rate = int(target_rate)
         self.max_latency = float(max_latency)
-        self.scan_interval = max(0.05, float(scan_interval))
+        self.scan_interval = max(0.02, float(scan_interval))
         self.allow_game = bool(allow_game)
         self.attached = False            # une capture tourne sur le programme
         self.error: str | None = None    # message en français, ou None
@@ -728,11 +902,11 @@ class AppAudioSource:
             if not self._key:
                 self.error = _MSG_NO_APP
                 return
-            mods, reason = _load(*_CAPTURE_MODULES)
+            mods, reason = _load(_PSUTIL, _PROCTAP)
             if reason:
                 self.error = reason
                 return
-            psutil, proctap = mods[0], mods[1]
+            psutil, proctap = mods
             stop = threading.Event()
             thread = threading.Thread(target=self._run, args=(stop, psutil, proctap),
                                       name="appaudio-surveillance", daemon=True)
@@ -740,13 +914,13 @@ class AppAudioSource:
             thread.start()
 
     def close(self) -> None:
-        """Arrête tout proprement ; ``read`` rend des zéros dès maintenant."""
+        """Arrête tout proprement. ``read`` finit en fondu (64 échantillons) puis rend des zéros."""
         with self._ctl:
             thread, stop = self._thread, self._stop
             self._thread, self._stop = None, None
             for stream in self._streams:
-                stream.closed = True
-            self._streams, self._pids, self.attached = (), (), False
+                stream.closed = True   # on les garde : la lecture en cours s'éteint en douceur
+            self._pids, self.attached = (), False
         self._meter.reset()
         if stop is not None:
             stop.set()
@@ -772,7 +946,7 @@ class AppAudioSource:
     # -- surveillance (fil à part : c'est lui seul qui ouvre et ferme les captures)
     def _run(self, stop: threading.Event, psutil: Any, proctap: Any) -> None:
         captures: dict[int, _Capture] = {}
-        state = {"not_specific": 0, "gave_up": False}
+        state: dict[str, Any] = {"not_specific": 0, "gave_up": False, "retry": {}}
         try:
             while not stop.is_set():
                 try:
@@ -809,38 +983,53 @@ class AppAudioSource:
     def _scan(self, stop: threading.Event, psutil: Any, proctap: Any,
               captures: dict[int, _Capture], state: dict[str, Any]) -> str | None:
         table = _process_table(psutil)
-        error = _refusal(psutil, table, self._key, allow_game=self.allow_game)
-        wanted: dict[int, float] = {}
-        if error is None:
-            for root in _program_roots(table, self._key):
-                born = _created(psutil, root)
-                if born is not None:
-                    wanted[root] = born
+        plan = _plan(psutil, table, self._key, own_pid=_own_pid(), allow_game=self.allow_game,
+                     session_pids=lambda: _session_pids(self._key, table))
+        now = time.monotonic()
         for pid, item in list(captures.items()):
-            born = wanted.get(pid)
-            if born is None or abs(born - item.born) > 1.0:  # fermé, relancé, ou devenu interdit
-                self._drop(captures, pid)
-        if error is not None:
-            return error
+            born = plan.targets.get(pid)
+            if born is None or abs(born - item.born) > 1.0:
+                self._drop(captures, pid)   # programme fermé, relancé, ou devenu interdit
+            elif now - max(item.opened, item.stream.last_data) > _IDLE_REOPEN:
+                self._drop(captures, pid)   # plus rien depuis longtemps : on rouvre, au cas où
+        retry: dict[int, tuple[int, float]] = state["retry"]
+        for pid in [p for p in retry if p not in plan.targets]:
+            del retry[pid]
+        if plan.error is not None:
+            return plan.error
         if state["gave_up"]:
             return _MSG_NOT_SPECIFIC
-        for pid, born in wanted.items():
+        error: str | None = None
+        for pid, born in plan.targets.items():
             if stop.is_set():
                 break
-            if pid in captures or len(captures) >= _MAX_CAPTURES:
+            if pid in captures:
+                continue
+            fails, not_before = retry.get(pid, (0, 0.0))
+            if now < not_before:
+                error = error or self._msg_retry()
                 continue
             problem = self._open(psutil, proctap, captures, state, pid, born)
-            error = error or problem
+            if problem is None:
+                retry.pop(pid, None)
+            else:
+                wait = min(_RETRY_MAX, self.scan_interval * 2 ** fails)
+                retry[pid] = (fails + 1, time.monotonic() + wait)
+                error = error or problem
         return error
+
+    def _msg_retry(self) -> str:
+        return f"Impossible de reprendre le son de {self.name} pour l'instant. Je réessaie."
 
     def _open(self, psutil: Any, proctap: Any, captures: dict[int, _Capture],
               state: dict[str, Any], pid: int, born: float) -> str | None:
+        """Ouvre la capture d'un processus ; rend None si c'est bon, sinon le message."""
         stream = _Stream(self.target_rate, self.max_latency, self._meter)
         try:
             capture = proctap.ProcessAudioCapture(pid, on_data=stream.on_data)
         except Exception as exc:
             log.warning("capture de %s (pid %s) impossible : %s", self.exe, pid, exc)
-            return f"Impossible de reprendre le son de {self.name} pour l'instant. Je réessaie."
+            return self._msg_retry()
         if _is_process_specific(capture) is not True:
             # proc-tap s'est rabattu sur « tout le son du PC » : on ne démarre surtout pas
             _quiet_stop(capture)
@@ -849,7 +1038,7 @@ class AppAudioSource:
             except Exception:
                 alive = True
             if not alive:
-                return None  # le programme vient de se fermer : on verra au prochain tour
+                return self._msg_retry()  # le programme vient de se fermer
             state["not_specific"] += 1
             if state["not_specific"] >= 3:
                 state["gave_up"] = True
@@ -859,7 +1048,7 @@ class AppAudioSource:
         except Exception as exc:
             log.warning("démarrage de la capture de %s impossible : %s", self.exe, exc)
             _quiet_stop(capture)
-            return f"Impossible de reprendre le son de {self.name} pour l'instant. Je réessaie."
+            return self._msg_retry()
         state["not_specific"] = 0
-        captures[pid] = _Capture(capture, stream, born)
+        captures[pid] = _Capture(capture, stream, born, time.monotonic())
         return None

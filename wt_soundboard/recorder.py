@@ -25,6 +25,17 @@ class RecorderError(RuntimeError):
 
 
 # ---------------------------------------------------------------- utilitaires
+def _bounded(value: object, default: float, low: float, high: float) -> float:
+    """``value`` en nombre entre ``low`` et ``high`` ; ``default`` si ce n'est pas un nombre."""
+    try:
+        v = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if v != v:  # NaN
+        return default
+    return min(high, max(low, v))
+
+
 class _Meter:
     """Crête récente (0..1) qui retombe toute seule quand plus rien n'arrive."""
 
@@ -81,6 +92,7 @@ _MIC_OPEN = ("Impossible d'ouvrir ton micro. Vérifie qu'il est branché et que 
              "autorise les applis à utiliser le micro.")
 _MIC_LOST = "Le micro s'est arrêté tout seul (débranché ?). Rebranche-le puis recommence."
 _MIC_STALL = 3.0  # secondes sans son reçu avant de considérer le micro perdu
+_MIC_MAX_SECONDS = 600.0  # au-delà, l'enregistrement prendrait trop de mémoire
 
 
 class MicRecorder:
@@ -88,7 +100,9 @@ class MicRecorder:
 
     ``start()`` puis ``stop()`` -> ``(mono float32, fréquence)``. La fréquence rendue peut
     différer de celle demandée si le micro la refuse. Après un arrêt automatique
-    (``recording`` repasse à False sans erreur), ``stop()`` rend l'enregistrement.
+    (``recording`` repasse à False sans erreur), ``stop()`` rend l'enregistrement ; le
+    micro est alors rendu à Windows tout seul, sans attendre ``stop()``.
+    ``max_seconds`` est borné entre 0,1 s et 10 minutes.
     """
 
     _clock: Callable[[], float] = staticmethod(time.monotonic)
@@ -97,10 +111,11 @@ class MicRecorder:
     def __init__(self, device: int | None = None, samplerate: int = 44100,
                  max_seconds: float = 20.0):
         self.device = device
-        self.max_seconds = max(0.1, float(max_seconds))
-        self.samplerate = int(samplerate)  # fréquence réelle du dernier enregistrement
+        self.max_seconds = _bounded(max_seconds, 20.0, 0.1, _MIC_MAX_SECONDS)
+        rate = int(_bounded(samplerate, 44100.0, 0.0, 768000.0)) or 44100
+        self.samplerate = rate  # fréquence réelle du dernier enregistrement
         self.error: str | None = None
-        self._wanted_rate = int(samplerate)
+        self._wanted_rate = rate
         self._ctl = threading.RLock()  # un seul start/stop/cancel à la fois
         self._lock = threading.Lock()  # protège tout ce que touche le callback
         self._chunks: list[np.ndarray] = []
@@ -159,6 +174,7 @@ class MicRecorder:
                 self.error = None
             self._close_stream()  # reste d'un arrêt automatique
             self._meter.reset()
+            limit = _bounded(self.max_seconds, 20.0, 0.1, _MIC_MAX_SECONDS)
             try:
                 import sounddevice as sd
             except (ImportError, OSError):
@@ -172,7 +188,7 @@ class MicRecorder:
                 return
             with self._lock:
                 self.samplerate = rate
-                self._max_frames = max(1, int(round(self.max_seconds * rate)))
+                self._max_frames = max(1, int(round(limit * rate)))
                 self._stream = stream
                 self._last_audio = self._clock()
                 self._active, self._started = True, False
@@ -218,6 +234,8 @@ class MicRecorder:
         def callback(indata: Any, frames: int, time_info: Any, status: Any) -> None:
             try:
                 full = self._on_audio(gen, indata)
+                if full:  # durée maximum atteinte
+                    self._release_later(gen)
             except Exception:
                 log.exception("Erreur pendant l'enregistrement du micro")
                 self._fail(gen, _MIC_LOST)
@@ -277,6 +295,25 @@ class MicRecorder:
             self._active = False
             self.error = message
         log.warning("Micro : %s", message)
+        self._release_later(gen)
+
+    def _release_later(self, gen: int) -> None:
+        """Après un arrêt tout seul (durée maximum, micro perdu) : rend le micro à Windows.
+
+        Fait par un autre fil, car on ne ferme pas un flux depuis son propre callback.
+        """
+
+        def release() -> None:
+            with self._ctl:
+                with self._lock:
+                    if gen != self._gen or self._active:
+                        return  # un start() ou un stop() s'en est déjà occupé
+                self._close_stream()
+
+        try:
+            threading.Thread(target=release, daemon=True, name="wt-mic-release").start()
+        except RuntimeError:  # plus de fil disponible : stop() ou start() fermera le flux
+            log.warning("Impossible de rendre le micro tout de suite")
 
     def _close_stream(self) -> None:
         with self._lock:
@@ -358,7 +395,8 @@ class LoopbackCapture:
     ``start()`` peut prendre une seconde (Windows liste les cartes son). Quand rien ne
     joue, Windows n'envoie rien : le tampon compte alors du silence d'après l'horloge.
     Si la sortie disparaît, ``running`` repasse à False et ``error`` dit pourquoi ; il
-    suffit de rappeler ``start()``.
+    suffit de rappeler ``start()`` : ce qui était déjà capturé est gardé, avec un blanc
+    pour le temps où la capture était arrêtée.
     """
 
     _clock: Callable[[], float] = staticmethod(time.monotonic)
@@ -403,7 +441,7 @@ class LoopbackCapture:
                     pass
 
     def __init__(self, seconds: float = 15.0, device_name: str | None = None):
-        self.seconds = min(120.0, max(1.0, float(seconds)))
+        self.seconds = _bounded(seconds, 15.0, 1.0, 120.0)
         self.device_name = device_name or None
         self.device = ""  # nom de la sortie réellement capturée
         self.samplerate = 48000
@@ -469,18 +507,24 @@ class LoopbackCapture:
         """Copie mono des dernières secondes (tout le tampon si ``None``) et sa fréquence.
 
         Rend moins que demandé si la capture vient de démarrer ; vide si elle n'a jamais tourné.
+        Une durée illisible vaut ``None`` ; une durée trop grande est ramenée au tampon.
         """
         with self._lock:
             rate = self.samplerate
             cap = len(self._buf)
             silence = self._pending_silence(self._clock()) if self._running else 0
-            want = cap if last_seconds is None else int(round(max(0.0, last_seconds) * rate))
-            want = min(want, cap)
+            want = cap
+            if last_seconds is not None and cap:
+                whole = cap / rate
+                want = min(cap, int(round(_bounded(last_seconds, whole, 0.0, whole) * rate)))
             tail = min(silence, want)
             keep = min(self._filled, want - tail, cap - tail)
             out = np.zeros(keep + tail, dtype=np.float32)
-            if keep:
-                out[:keep] = self._buf[(self._pos - keep + np.arange(keep)) % cap]
+            if keep:  # deux tranches (la copie case par case bloquerait trop longtemps le son)
+                first = (self._pos - keep) % cap
+                k = min(keep, cap - first)
+                out[:k] = self._buf[first:first + k]
+                out[k:keep] = self._buf[:keep - k]
         peak = float(np.max(np.abs(out))) if out.size else 0.0
         if peak > 1.0:  # le passage en mono de 6 ou 8 canaux peut dépasser
             out /= peak
@@ -572,7 +616,12 @@ class LoopbackCapture:
         stream: Any = None
         opened = False
         try:
-            pa = _import_pyaudio()
+            try:
+                pa = _import_pyaudio()
+            except RecorderError:
+                if _platform() != "win32":  # même raison que available()
+                    raise RecorderError(_LB_NOT_WINDOWS) from None
+                raise
             p = pa.PyAudio()
             info = self._pick_device(p)
             rate = int(info["defaultSampleRate"])
@@ -583,11 +632,18 @@ class LoopbackCapture:
             with self._lock:
                 if gen != self._gen:
                     return
+                size = int(round(_bounded(self.seconds, 15.0, 1.0, 120.0) * rate))
+                now = self._clock()
+                gap = int(max(0.0, now - self._t_last) * rate)
+                if rate == self.samplerate and size == len(self._buf) and self._filled and gap < size:
+                    # relance : on garde ce qui était capturé, avec un blanc pour la coupure
+                    self._write_silence(gap)
+                else:
+                    self._buf = np.zeros(size, dtype=np.float32)
+                    self._pos = self._filled = 0
                 self.samplerate, self.channels = rate, channels
                 self.device = _clean_name(info["name"])
-                self._buf = np.zeros(int(round(self.seconds * rate)), dtype=np.float32)
-                self._pos = self._filled = 0
-                self._t_last = self._clock()
+                self._t_last = now
                 self._accept = True
             go_on, abort = pa.paContinue, pa.paAbort
 

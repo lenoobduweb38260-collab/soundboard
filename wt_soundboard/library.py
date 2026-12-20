@@ -15,11 +15,13 @@ import collections
 import json
 import logging
 import math
+import numbers
 import os
 import random
 import re
 import shutil
 import threading
+import time
 import unicodedata
 import uuid
 from dataclasses import dataclass
@@ -44,6 +46,8 @@ GITHUB_MANIFEST = ".github_sync.json"  # écrit par sync.py
 VOLUME_MAX = 2.0
 MAX_SECONDS = 300.0  # au-delà, ce n'est plus un son de soundboard (et ça remplirait la mémoire)
 CACHE_BYTES = 256 * 1024 * 1024
+READ_TRIES = 3  # un fichier de réglages verrouillé un instant (antivirus…) : on réessaie
+READ_WAIT = 0.1
 
 _WINDOWS_RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {
     f"lpt{i}" for i in range(1, 10)}
@@ -112,7 +116,10 @@ def soft_limit(data: np.ndarray, knee: float = 0.8) -> np.ndarray:
 
 def as_float_audio(x: Any) -> np.ndarray:
     """Tableau quelconque (mono, stéréo, entiers) -> float32 2D (échantillons, canaux), fini."""
-    arr = np.asarray(x)
+    try:
+        arr = np.asarray(x)
+    except (ValueError, TypeError):  # liste irrégulière, objets bizarres
+        raise LibraryError("Ce n'est pas un son.") from None
     if arr.dtype.kind in "iu":
         scale = float(np.iinfo(arr.dtype).max)
         arr = arr.astype(np.float32) / scale
@@ -122,13 +129,51 @@ def as_float_audio(x: Any) -> np.ndarray:
         raise LibraryError("Ce n'est pas un son.")
     if arr.ndim == 1:
         arr = arr[:, None]
-    if arr.ndim != 2:
+    if arr.ndim != 2 or arr.shape[1] == 0:  # un son à 0 canal casserait le mixeur
         raise LibraryError("Ce n'est pas un son.")
     if 1 <= arr.shape[0] <= 8 < arr.shape[1]:  # (canaux, échantillons) -> on retourne
         arr = arr.T
     if not np.isfinite(arr).all():
         arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
     return arr
+
+
+def is_number(value: Any) -> bool:
+    """Vrai pour un nombre fini (entier, décimal, numpy), faux pour un booléen ou un géant."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError, TypeError):
+        return False
+
+
+def valid_rate(sr: Any) -> bool:
+    """Fréquence d'échantillonnage acceptable (1 000 à 384 000 Hz)."""
+    return is_number(sr) and 1000 <= float(sr) <= 384000
+
+
+def read_json(path: Path, encoding: str = "utf-8") -> Any:
+    """Lit un fichier JSON de réglages.
+
+    ``FileNotFoundError`` s'il n'existe pas, ``OSError`` s'il reste impossible à LIRE après
+    quelques essais (verrouillé : son contenu est sans doute bon), ``ValueError`` si son
+    contenu est abîmé.
+    """
+    for attempt in range(READ_TRIES):
+        try:
+            raw = Path(path).read_bytes()
+            break
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if attempt == READ_TRIES - 1:
+                raise
+            time.sleep(READ_WAIT)
+    try:
+        return json.loads(raw.decode(encoding))
+    except RecursionError:  # fichier fait de milliers de « [ » imbriqués
+        raise ValueError("fichier trop imbriqué") from None
 
 
 # ---------------------------------------------------------------- noms de fichiers
@@ -143,6 +188,15 @@ def safe_stem(text: str, fallback: str = "son") -> str:
     if cleaned.split(".")[0].lower() in _WINDOWS_RESERVED:
         cleaned = "_" + cleaned
     return cleaned
+
+
+def strip_audio_ext(name: str) -> str:
+    """« boum.wav » -> « boum » : un nom tapé avec son extension ne doit pas la doubler."""
+    name = str(name).strip()
+    for ext in AUDIO_EXTS:
+        if name.lower().endswith(ext) and len(name) > len(ext):
+            return name[:-len(ext)]
+    return name
 
 
 def _names_in(folder: Path) -> set[str]:
@@ -195,6 +249,7 @@ class SoundLibrary:
         self._github: set[str] = set()
         self._github_stamp: tuple[int, int] | None = None
         self.meta_error: str | None = None
+        self._meta_unread = False  # library.json existe mais n'a pas pu être lu
         self._root = Path(root)
         self._load_meta()
 
@@ -262,31 +317,46 @@ class SoundLibrary:
     def _load_meta(self) -> None:
         self._meta = {}
         self.meta_error = None
+        self._meta_unread = False
         path = self._root / META_FILE
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = read_json(path)
             sounds = raw["sounds"] if isinstance(raw, dict) else None
             if not isinstance(sounds, dict):
                 raise ValueError("format inattendu")
         except FileNotFoundError:
             return
-        except (OSError, ValueError, KeyError) as exc:
+        except OSError as exc:  # illisible pour l'instant : le fichier est peut-être bon
             log.warning("library.json illisible : %s", exc)
+            self._meta_unread = True
+            self.meta_error = ("Je n'arrive pas à lire les réglages de tes sons (volume, "
+                               "désactivés) : relance l'appli. D'ici là, ils sont comme neufs.")
+            return
+        except (ValueError, KeyError) as exc:
+            log.warning("library.json abîmé : %s", exc)
             self.meta_error = ("Les réglages de tes sons (volume, désactivés) étaient abîmés : "
                                "ils repartent de zéro.")
             try:  # on garde l'ancien fichier de côté
                 shutil.copyfile(path, path.with_name("library.abime.json"))
             except OSError:
-                pass
+                self._meta_unread = True  # il sera mis de côté avant la première écriture
             return
         for rel, item in sounds.items():
             if not isinstance(rel, str) or not isinstance(item, dict):
+                continue
+            parts = rel.split("/")
+            if rel.startswith("/") or ".." in parts or "" in parts or "\\" in rel:
+                continue  # clé qui ne désigne pas un fichier du dossier de sons
+            try:
+                if not (self._root / rel).is_file():
+                    continue  # son disparu : un futur son du même nom ne doit pas en hériter
+            except (OSError, ValueError):
                 continue
             clean: dict[str, Any] = {}
             if item.get("enabled") is False:
                 clean["enabled"] = False
             vol = item.get("volume")
-            if isinstance(vol, (int, float)) and not isinstance(vol, bool) and math.isfinite(vol):
+            if is_number(vol):
                 vol = float(min(VOLUME_MAX, max(0.0, vol)))
                 if vol != 1.0:
                     clean["volume"] = vol
@@ -296,16 +366,26 @@ class SoundLibrary:
     def _save_meta(self) -> None:
         path = self._root / META_FILE
         data = {"version": 1, "sounds": {k: self._meta[k] for k in sorted(self._meta)}}
+        tmp = path.with_name(f"{META_FILE}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(META_FILE + ".tmp")
             tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+            if self._meta_unread and path.exists():
+                # l'ancien fichier n'a pas pu être lu : on le met de côté au lieu de l'écraser
+                os.replace(path, path.with_name("library.abime.json"))
             tmp.replace(path)
+            self._meta_unread = False
         except OSError as exc:
             raise LibraryError(f"Impossible d'enregistrer le réglage ({exc.strerror or exc}).") from exc
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _set_meta(self, rel: str, **values: Any) -> None:
-        item = dict(self._meta.get(rel, {}))
+        before = self._meta.get(rel)
+        item = dict(before or {})
         item.update(values)
         if item.get("enabled", True) is True:
             item.pop("enabled", None)
@@ -315,13 +395,35 @@ class SoundLibrary:
             self._meta[rel] = item
         else:
             self._meta.pop(rel, None)
-        self._save_meta()
+        try:
+            self._save_meta()
+        except LibraryError:  # rien n'est enregistré : on ne fait pas croire le contraire
+            if before is None:
+                self._meta.pop(rel, None)
+            else:
+                self._meta[rel] = before
+            raise
 
     def _move_meta(self, old_rel: str, new_rel: str) -> None:
+        """Les réglages suivent un fichier DÉJÀ déplacé (ne lève jamais : le son a bougé)."""
         item = self._meta.pop(old_rel, None)
+        stale = self._meta.pop(new_rel, None)  # restes d'un ancien son du même nom
         if item is not None:
             self._meta[new_rel] = item
+        if item is None and stale is None:
+            return
+        try:
             self._save_meta()
+        except LibraryError as exc:
+            log.warning("Réglages du son non enregistrés (%s) : %s", new_rel, exc)
+
+    def _fresh_meta(self, rel: str) -> None:
+        """Un nouveau son n'hérite pas des réglages d'un ancien fichier du même nom."""
+        if self._meta.pop(rel, None) is not None:
+            try:
+                self._save_meta()
+            except LibraryError as exc:
+                log.warning("Réglages du son non enregistrés (%s) : %s", rel, exc)
 
     def _github_files(self) -> set[str]:
         path = self._root / GITHUB_MANIFEST
@@ -334,7 +436,7 @@ class SoundLibrary:
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 self._github = {k for k in raw if isinstance(k, str)} if isinstance(raw, dict) else set()
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 self._github = set()
             self._github_stamp = stamp
         return self._github
@@ -369,7 +471,7 @@ class SoundLibrary:
 
     def set_volume(self, path: Path | str, volume: float) -> float:
         """Volume du son, ramené entre 0 et 2. Renvoie la valeur gardée."""
-        if isinstance(volume, bool) or not isinstance(volume, (int, float)) or not math.isfinite(volume):
+        if not is_number(volume):
             raise LibraryError("Volume invalide.")
         volume = float(min(VOLUME_MAX, max(0.0, volume)))
         with self._lock:
@@ -612,7 +714,7 @@ class SoundLibrary:
                 self._probe_cache.pop(str(src), None)
             raise LibraryError(f"{src.name} : {error}")
         folder = self._folder(nation, event)
-        stem = safe_stem(name if name else src.stem)
+        stem = safe_stem(strip_audio_ext(name) if name else src.stem)
         with self._lock:
             try:
                 folder.mkdir(parents=True, exist_ok=True)
@@ -625,6 +727,7 @@ class SoundLibrary:
                     tmp.unlink(missing_ok=True)
             except OSError as exc:
                 raise LibraryError(f"Impossible de copier {src.name} ({exc.strerror or exc}).") from exc
+            self._fresh_meta(dest.relative_to(self._root).as_posix())
         return dest
 
     def add_array(self, x: np.ndarray, sr: int, nation: str, event: str, name: str) -> Path:
@@ -634,13 +737,13 @@ class SoundLibrary:
         data = as_float_audio(x)
         if len(data) == 0:
             raise LibraryError("Le son est vide : rien à enregistrer.")
-        if not isinstance(sr, (int, float)) or isinstance(sr, bool) or not 1000 <= sr <= 384000:
+        if not valid_rate(sr):
             raise LibraryError("Fréquence du son invalide.")
         if len(data) / float(sr) > MAX_SECONDS:
             raise LibraryError(f"Son trop long (plus de {int(MAX_SECONDS // 60)} minutes).")
         data = np.clip(data, -1.0, 1.0)
         folder = self._folder(nation, event)
-        stem = safe_stem(name)
+        stem = safe_stem(strip_audio_ext(name) if isinstance(name, str) else "")
         with self._lock:
             try:
                 folder.mkdir(parents=True, exist_ok=True)
@@ -655,6 +758,7 @@ class SoundLibrary:
                 raise LibraryError(f"Impossible d'enregistrer le son ({exc.strerror or exc}).") from exc
             except Exception as exc:  # erreurs propres à soundfile
                 raise LibraryError("Impossible d'enregistrer le son.") from exc
+            self._fresh_meta(dest.relative_to(self._root).as_posix())
         return dest
 
     # ------------------------------------------------------------ corbeille
@@ -723,13 +827,17 @@ class SoundLibrary:
         """
         with self._lock:
             full, rel = self._sound_rel(path)
-            if not isinstance(new_name, str) or not safe_stem(new_name, fallback=""):
+            if (not isinstance(new_name, str)
+                    or not safe_stem(strip_audio_ext(new_name), fallback="")):
                 raise LibraryError("Donne un nom au son.")
-            stem = safe_stem(new_name)
+            stem = safe_stem(strip_audio_ext(new_name))
             dest = full.with_name(stem + full.suffix)
             if dest.name == full.name:
                 return full
-            same_file = dest.name.lower() == full.name.lower()  # seule la casse change
+            # seule la casse change ? (vrai sous Windows ; sous Linux « TIR.wav » peut être
+            # un AUTRE fichier, qu'il ne faut surtout pas écraser)
+            same_file = dest.name.lower() == full.name.lower() and (
+                not dest.exists() or os.path.samefile(dest, full))
             if not same_file and dest.name.lower() in _names_in(full.parent):
                 raise NameTaken(f"Le nom « {stem} » est déjà pris dans ce dossier.")
             return self._relocate(full, rel, dest)
@@ -767,9 +875,18 @@ class SoundLibrary:
             raise LibraryError(f"Impossible de déplacer {full.name} ({exc.strerror or exc}).") from exc
         if github:
             volume = self._meta.get(rel, {}).get("volume", 1.0)
-            self._set_meta(rel, enabled=False)
+            try:
+                self._set_meta(rel, enabled=False)
+            except LibraryError:  # sinon le son existerait en double, tous deux actifs
+                dest.unlink(missing_ok=True)
+                raise
+            self._meta.pop(new_rel, None)  # restes d'un ancien son du même nom
             if volume != 1.0:
-                self._set_meta(new_rel, volume=volume)
+                self._meta[new_rel] = {"volume": volume}
+            try:
+                self._save_meta()
+            except LibraryError as exc:
+                log.warning("Réglages du son non enregistrés (%s) : %s", new_rel, exc)
         else:
             self._forget(full)
             self._move_meta(rel, new_rel)

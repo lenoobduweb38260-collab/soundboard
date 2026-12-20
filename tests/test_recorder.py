@@ -478,6 +478,73 @@ def test_mic_start_stop_hammer(sd):
     assert rec.error is None and all(s.closed for s in sd.streams) and len(sd.streams) == 60
 
 
+@pytest.mark.parametrize("value,expected", [(float("inf"), 600.0), (float("nan"), 20.0), (None, 20.0),
+                                            ("abc", 20.0), (-1, 0.1), (0, 0.1), (5, 5.0), (1e9, 600.0)])
+def test_mic_max_seconds_never_raises(sd, value, expected):
+    rec = MicRecorder(max_seconds=value)
+    assert rec.max_seconds == expected
+    rec.start()  # ne lève pas, et ne laisse pas de micro ouvert derrière lui
+    assert rec.recording and rec.error is None
+    rec.stop()
+    assert all(s.closed for s in sd.streams)
+
+
+def test_mic_max_seconds_changed_to_nonsense_after_creation(sd):
+    rec = MicRecorder()
+    rec.max_seconds = float("inf")
+    rec.start()
+    assert rec.recording and rec.error is None
+    sd.streams[-1].feed(tone(0.1, 44100))
+    assert len(rec.stop()[0]) == 4410 and sd.streams[-1].closed
+
+
+@pytest.mark.parametrize("value", [None, 0, -5, float("nan"), "abc"])
+def test_mic_bad_samplerate_falls_back_to_44100(sd, value):
+    rec = MicRecorder(samplerate=value)
+    rec.start()
+    assert rec.recording and sd.streams[-1].samplerate == 44100
+    rec.stop()
+
+
+def test_mic_is_released_alone_after_auto_stop(sd):
+    """Durée maximum atteinte : le micro est rendu à Windows sans attendre stop()."""
+    rec = MicRecorder(max_seconds=0.2)
+    rec.start()
+    stream = sd.streams[-1]
+    assert stream.feed(tone(1.0, 44100)) is False
+    assert wait_until(lambda: stream.closed)  # personne n'a appelé stop()
+    assert rec.recording is False and rec.error is None
+    data, sr = rec.stop()  # l'enregistrement est toujours là
+    assert len(data) == 8820 and sr == 44100 and stream.stop_calls == 1
+
+
+def test_mic_is_released_alone_when_unplugged(sd):
+    rec = MicRecorder()
+    rec.start()
+    stream = sd.streams[-1]
+    stream.feed(tone(0.1, 44100))
+    stream.unplug()
+    assert wait_until(lambda: stream.closed)
+    assert rec.error and len(rec.stop()[0]) == 4410
+
+
+def test_mic_release_does_not_close_a_newer_recording(sd):
+    """La fermeture tardive d'un vieil enregistrement ne touche pas au suivant."""
+    rec = MicRecorder(max_seconds=0.1)
+    for _ in range(10):
+        with rec._ctl:  # la fermeture lancée à l'arrêt tout seul attend ici…
+            rec.start()
+            old = sd.streams[-1]
+            assert old.feed(tone(0.3, 44100)) is False
+            rec.start()  # …et ne passera qu'après ce nouveau départ
+            new = sd.streams[-1]
+            assert new is not old and old.closed
+        assert wait_until(lambda: not [t for t in our_threads() if t.name == "wt-mic-release"])
+        assert rec.recording and new.active and not new.closed  # le nouveau flux est intact
+        new.feed(tone(0.05, 44100))
+        assert len(rec.stop()[0]) == 2205 and new.closed
+
+
 def test_mic_stop_does_not_hang_on_a_stuck_device(sd):
     rec = MicRecorder()
     rec._close_timeout = 0.2
@@ -1103,8 +1170,8 @@ def test_loopback_start_twice_stop_twice(monkeypatch):
     cap.stop()
     cap.stop()
     assert not our_threads() and not cap.running
-    cap.start()  # redémarrage : nouveau flux, tampon vide
-    assert cap.running and len(world.streams) == 2 and len(cap.snapshot()[0]) == 0
+    cap.start()  # redémarrage : nouveau flux, ce qui était capturé est gardé
+    assert cap.running and len(world.streams) == 2 and len(cap.snapshot()[0]) == 14400
     assert world.streams[0].feed(tone(0.1, 48000)) is False  # l'ancien flux est fermé
     cap.stop()
     assert_clean(world)
@@ -1120,15 +1187,17 @@ def test_loopback_scenario_stereo_then_surround_then_silence(monkeypatch):
     assert cap.channels == 2 and len(cap.snapshot()[0]) == 24000
     cap.stop()
     world.default_output += 1  # Windows bascule sur le casque
-    cap.start()
-    assert cap.running and cap.channels == 6 and len(cap.snapshot()[0]) == 0
+    cap.start()  # même fréquence : le son des enceintes reste dans le tampon
+    assert cap.running and cap.channels == 6 and len(cap.snapshot()[0]) == 24000
     frames = np.zeros((24000, 6), dtype=np.float32)
     frames[:, 2] = tone(0.5, 48000)
     play(world, clock, frames)
     clock.advance(1.0)
     x, sr = cap.snapshot()
-    assert sr == 48000 and len(x) == 72000
-    assert np.max(np.abs(x[:24000])) == pytest.approx(0.5 * 0.707, abs=1e-3) and not x[24000:].any()
+    assert sr == 48000 and len(x) == 96000
+    assert np.max(np.abs(x[:24000])) == pytest.approx(0.5, abs=1e-3)  # enceintes
+    assert np.max(np.abs(x[24000:48000])) == pytest.approx(0.5 * 0.707, abs=1e-3)  # casque
+    assert not x[48000:].any()
     cap.stop()
     assert_clean(world)
 
@@ -1246,9 +1315,133 @@ def test_loopback_open_failure(monkeypatch, exc):
 
 def test_loopback_without_library(monkeypatch):
     monkeypatch.setitem(sys.modules, "pyaudiowpatch", None)
+    monkeypatch.setattr(recorder, "_platform", lambda: "win32")
     cap = LoopbackCapture()
     cap.start()
     assert not cap.running and "PyAudioWPatch" in cap.error
+    cap.stop()
+
+
+def test_loopback_start_outside_windows_gives_the_same_reason_as_available(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pyaudiowpatch", None)
+    monkeypatch.setattr(recorder, "_platform", lambda: "linux")
+    cap = LoopbackCapture()
+    cap.start()
+    assert not cap.running and cap.error == LoopbackCapture.available()[1]
+    assert "Windows" in cap.error and "réinstalle" not in cap.error
+    cap.stop()
+
+
+# ---------------------------------------------------------------------- relance
+def test_loopback_restart_after_loss_keeps_what_was_captured(monkeypatch):
+    """La sortie disparaît, l'interface relance : le son d'avant est encore là, puis un blanc."""
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=5)
+    cap.start()
+    before = tone(1.0, 48000)
+    play(world, clock, before)
+    world.stream.lost = True
+    assert wait_until(lambda: not cap.running) and cap.error
+    world.stream.lost = False
+    clock.advance(0.75)  # la capture est restée arrêtée 0,75 s
+    cap.start()
+    assert cap.running and cap.error is None
+    x, sr = cap.snapshot()
+    assert sr == 48000 and len(x) == 48000 + 36000
+    assert np.max(np.abs(x[:48000] - before)) < 1e-4 and not x[48000:].any()
+    after = tone(0.5, 48000, freq=880.0)
+    play(world, clock, after)
+    x, _ = cap.snapshot()
+    assert len(x) == 48000 + 36000 + 24000
+    assert np.max(np.abs(x[:48000] - before)) < 1e-4 and np.max(np.abs(x[-24000:] - after)) < 1e-4
+    cap.stop()
+    assert_clean(world)
+
+
+def test_loopback_restart_after_a_long_stop_starts_empty(monkeypatch):
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=2)
+    cap.start()
+    play(world, clock, tone(1.0, 48000))
+    cap.stop()
+    clock.advance(2.5)  # plus long que le tampon : il n'y aurait que du silence à garder
+    cap.start()
+    assert cap.running and len(cap.snapshot()[0]) == 0
+    cap.stop()
+
+
+def test_loopback_restart_on_another_samplerate_starts_empty(monkeypatch):
+    world = FakeWorld(outputs=(STEREO, ("Casque USB", 2, 44100)), default=0)
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=2)
+    cap.start()
+    play(world, clock, tone(1.0, 48000))
+    cap.stop()
+    world.default_output += 1
+    cap.start()  # autre fréquence : l'ancien son ne peut pas être gardé tel quel
+    assert cap.running and cap.samplerate == 44100 and len(cap.snapshot()[0]) == 0
+    cap.stop()
+
+
+# ---------------------------------------------------------------------- valeurs bizarres
+def test_loopback_snapshot_accepts_any_duration(monkeypatch):
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=2)
+    cap.start()
+    play(world, clock, tone(0.1, 48000))
+    for value, frames in ((float("inf"), 4800), (1e12, 4800), (float("nan"), 4800), ("abc", 4800),
+                          ("0.05", 2400), (0.05, 2400), (-1, 0), (float("-inf"), 0), (0, 0)):
+        x, sr = cap.snapshot(value)  # ne lève jamais
+        assert (len(x), sr) == (frames, 48000), value
+    cap.stop()
+
+
+@pytest.mark.parametrize("value,expected", [(float("nan"), 15.0), (float("inf"), 120.0), (None, 15.0),
+                                            ("abc", 15.0), (-3, 1.0), ("6", 6.0), (500, 120.0)])
+def test_loopback_seconds_never_raise(value, expected):
+    assert LoopbackCapture(seconds=value).seconds == expected
+
+
+def test_loopback_snapshot_copy_is_exact_and_direct(monkeypatch):
+    """Tampon plein qui a fait le tour : la copie est juste, et faite en deux tranches.
+
+    L'ancienne copie case par case fabriquait une table d'indices et une copie de plus
+    (5 fois la taille du résultat) pendant que le son attendait : 61 ms au lieu de 15 ms
+    mesurés ici pour 120 s de tampon.
+    """
+    import tracemalloc
+
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=120)
+    cap.start()
+    size = 120 * 48000
+    ramp = (np.arange(size, dtype=np.float32) % 1000) / 2000
+    with cap._lock:  # comme si 120 s avaient été capturées, la dernière case écrite au milieu
+        cap._buf[:] = np.roll(ramp, 12345)
+        cap._pos, cap._filled, cap._t_last = 12345, size, clock()
+    x, _ = cap.snapshot()
+    assert np.array_equal(x, ramp)
+    x, _ = cap.snapshot(1.0)
+    assert np.array_equal(x, ramp[-48000:])
+    with cap._lock:
+        cap._pos = 10  # les dernières secondes sont à cheval sur la fin du tampon
+    x, _ = cap.snapshot(0.5)
+    assert np.array_equal(x, np.roll(np.roll(ramp, 12345), -10)[-24000:])
+    del x
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        x, _ = cap.snapshot()
+        used = tracemalloc.get_traced_memory()[1] - before
+    finally:
+        tracemalloc.stop()
+    # le résultat, plus une copie pour mesurer la crête (hors verrou) ; l'ancienne façon : 5 fois
+    assert x.nbytes <= used < 2.5 * x.nbytes, (used, x.nbytes)
     cap.stop()
 
 

@@ -662,3 +662,199 @@ def test_concurrent_use_does_not_crash(tmp_path):
             t.join(timeout=5)
     assert errors == [] and not any(t.is_alive() for t in threads)
     assert json.loads((root / "library.json").read_text(encoding="utf-8"))["version"] == 1
+
+
+# ------------------------------------------------------------------ après relecture
+def _case_sensitive(folder):
+    probe = folder / "CaSe.tmp"
+    probe.write_text("x", encoding="utf-8")
+    try:
+        return not (folder / "case.tmp").exists()
+    finally:
+        probe.unlink()
+
+
+def test_names_differing_only_by_case_never_collide(tmp_path):
+    root, lib = _tree(tmp_path)
+    x = np.zeros(1000, np.float32)
+    assert lib.add_array(x, 22050, "germany", "reload", "A").name == "A_2.wav"  # a.wav existe
+    src = _wav(tmp_path / "B.WAV")
+    assert lib.add_file(src, "germany", "reload").name == "B_2.wav"
+    assert unique_path(root / "germany" / "reload", "A_2").name == "A_3.wav"
+
+
+def test_a_name_typed_with_its_extension_is_not_doubled(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    assert lib.rename(a, "boum.wav").name == "boum.wav"
+    assert lib.rename(root / "germany" / "reload" / "boum.wav", "Boum.WAV").name == "Boum.wav"
+    x = np.zeros(1000, np.float32)
+    assert lib.add_array(x, 22050, "germany", "reload", "tir.wav").name == "tir.wav"
+    assert lib.add_array(x, 22050, "germany", "reload", "cri.mp3").name == "cri.wav"
+    assert lib.add_file(_wav(tmp_path / "src.wav"), "germany", "reload", "obus.flac").name == "obus.wav"
+    assert lib.add_array(x, 22050, "germany", "reload", "v1.2").name == "v1.2.wav"  # pas une extension de son
+    assert lib.add_array(x, 22050, "germany", "reload", ".wav").name == "wav.wav"  # jamais de nom vide
+    with pytest.raises(LibraryError):
+        lib.rename(root / "germany" / "reload" / "tir.wav", "  ")
+
+
+def test_rename_to_another_case_never_overwrites_a_different_file(tmp_path):
+    root, lib = _tree(tmp_path)
+    folder = root / "germany" / "reload"
+    if not _case_sensitive(folder):
+        pytest.skip("disque insensible à la casse : TIR.wav et tir.wav sont le même fichier")
+    tir = _wav(folder / "tir.wav", value=0.1)
+    big = _wav(folder / "TIR.wav", value=0.9)
+    before = big.read_bytes()
+    with pytest.raises(NameTaken):
+        lib.rename(tir, "TIR")
+    assert tir.exists() and big.read_bytes() == before
+    assert lib.rename(tir, "Tir").name == "Tir.wav"  # libre : seule la casse change
+
+
+def test_new_sound_does_not_inherit_settings_of_a_vanished_one(tmp_path):
+    root, lib = _tree(tmp_path)
+    x = np.zeros(1000, np.float32)
+    old = lib.add_array(x, 22050, "usa", "reload", "tir")
+    lib.set_enabled(old, False)
+    lib.set_volume(old, 0.2)
+    os.remove(old)  # effacé dans l'Explorateur, ou retiré par la synchro GitHub
+    new = lib.add_array(x, 22050, "usa", "reload", "tir")
+    assert new == old and lib.is_enabled(new) and lib.volume_of(new) == 1.0
+    assert "usa/reload/tir.wav" not in json.loads((root / "library.json").read_text("utf-8"))["sounds"]
+    # même chose avec add_file, move, rename et restore vers un nom laissé libre
+    for make in (lambda: lib.add_file(_wav(tmp_path / "src.wav"), "usa", "reload", "tir"),
+                 lambda: lib.move(_wav(root / "usa" / "ready" / "tir.wav"), "usa", "reload"),
+                 lambda: lib.rename(_wav(root / "usa" / "reload" / "autre.wav"), "tir"),
+                 lambda: lib.restore(lib.remove(_wav(root / "usa" / "ready" / "tir.wav")))):
+        lib.set_enabled(new, False)
+        lib.set_volume(new, 0.2)
+        os.remove(new)
+        new = make()
+        if new.parent.name == "ready":  # restore remet à sa place d'origine
+            new = lib.move(new, "usa", "reload")
+        assert new.name == "tir.wav" and lib.is_enabled(new) and lib.volume_of(new) == 1.0
+    # un son déplacé AVEC ses réglages les garde
+    lib.set_volume(new, 0.5)
+    assert lib.volume_of(lib.move(new, "usa", "ready")) == 0.5
+
+
+def test_settings_of_missing_or_outside_files_are_dropped_at_load(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    lib.set_volume(a, 0.4)
+    gone = lib.remove(root / "germany" / "reload" / "b.wav")
+    assert gone.exists()
+    raw = json.loads((root / "library.json").read_text("utf-8"))
+    raw["sounds"].update({"usa/reload/parti.wav": {"enabled": False}, "../dehors.wav": {"enabled": False},
+                          "/abs.wav": {"volume": 0.1}, "a\\b.wav": {"volume": 0.1}})
+    (root / "library.json").write_text(json.dumps(raw), encoding="utf-8")
+    again = SoundLibrary(root)
+    assert again.meta_error is None and again._meta == {"germany/reload/a.wav": {"volume": 0.4}}
+    _wav(root / "usa" / "reload" / "parti.wav")  # déposé à la main plus tard : comme neuf
+    assert again.is_enabled(root / "usa" / "reload" / "parti.wav")
+
+
+def test_library_json_locked_is_not_overwritten(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    lib.set_volume(a, 0.4)
+    lib.set_enabled(a, False)
+    good = (root / "library.json").read_bytes()
+    monkeypatch.setattr(library, "READ_WAIT", 0.0)
+    real, fails = type(root).read_bytes, [1]
+
+    def locked(self):
+        if self.name == "library.json" and fails[0] > 0:
+            fails[0] -= 1
+            raise PermissionError(13, "Permission denied")
+        return real(self)
+
+    monkeypatch.setattr(type(root), "read_bytes", locked)
+    once = SoundLibrary(root)  # verrouillé un instant : on réessaie
+    assert once.meta_error is None and once.volume_of(a) == 0.4 and not once.is_enabled(a)
+    fails[0] = 99
+    blocked = SoundLibrary(root)  # verrouillé pour de bon
+    assert blocked.meta_error and "Je n'arrive pas à lire" in blocked.meta_error
+    assert not (root / "library.abime.json").exists()
+    blocked.set_volume(b, 0.9)  # le joueur règle un autre son : l'ancien fichier est gardé
+    assert (root / "library.abime.json").read_bytes() == good
+    fails[0] = 0
+    assert SoundLibrary(root)._meta == {"germany/reload/b.wav": {"volume": 0.9}}
+
+
+@pytest.mark.parametrize("content", [
+    "[" * 100000,
+    '{"sounds": {"germany/reload/a.wav": {"volume": 1' + "0" * 400 + "}}}",
+    '{"sounds": {"germany/reload/a.wav": ' + "[" * 100000,
+])
+def test_library_json_deep_nesting_and_giant_numbers(tmp_path, content):
+    root, _ = _tree(tmp_path)
+    (root / "library.json").write_text(content, encoding="utf-8")
+    (root / ".github_sync.json").write_text("[" * 100000, encoding="utf-8")
+    lib = SoundLibrary(root)
+    a = root / "germany" / "reload" / "a.wav"
+    assert lib.volume_of(a) == 1.0 and lib.source_of(a) == "local"
+    assert len(lib.entries()) == 4
+    for bad in (10 ** 400, float("nan"), "1", None, True):
+        with pytest.raises(LibraryError):
+            lib.set_volume(a, bad)
+    assert lib.set_volume(a, np.float32(0.5)) == 0.5
+
+
+def test_remove_succeeds_even_if_settings_cannot_be_saved(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    lib.set_volume(a, 0.4)
+
+    def full_disk(self):
+        raise LibraryError("Impossible d'enregistrer le réglage (disque plein).")
+
+    monkeypatch.setattr(SoundLibrary, "_save_meta", full_disk)
+    gone = lib.remove(a)  # le son a bougé : on le dit, pas d'erreur
+    assert gone.exists() and not a.exists() and lib.trash() == [gone] and lib.volume_of(gone) == 0.4
+    back = lib.restore(gone)
+    assert back == a and a.exists() and lib.volume_of(a) == 0.4
+    assert lib.move(a, "usa", "reload").exists() and lib.rename(b, "c").name == "c.wav"
+    # un réglage qui ne s'enregistre pas : erreur, et la bibliothèque ne fait pas croire le contraire
+    c = root / "germany" / "reload" / "c.wav"
+    with pytest.raises(LibraryError):
+        lib.set_enabled(c, False)
+    with pytest.raises(LibraryError):
+        lib.set_volume(c, 0.1)
+    assert lib.is_enabled(c) and lib.volume_of(c) == 1.0 and lib.entry(c).enabled
+
+
+def test_github_rename_does_not_leave_two_active_copies_when_settings_fail(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    _github(root, "germany/reload/a.wav")
+
+    def full_disk(self):
+        raise LibraryError("Impossible d'enregistrer le réglage (disque plein).")
+
+    monkeypatch.setattr(SoundLibrary, "_save_meta", full_disk)
+    with pytest.raises(LibraryError):
+        lib.rename(a, "copie")
+    assert a.exists() and lib.is_enabled(a) and not (a.parent / "copie.wav").exists()
+
+
+@pytest.mark.parametrize("x", [np.zeros((100, 0), np.float32), [[0.1, 0.2], [0.3]], "son", None,
+                               np.zeros((2, 3, 4), np.float32)])
+def test_things_that_are_not_sounds_are_refused(tmp_path, x):
+    root, lib = _tree(tmp_path)
+    with pytest.raises(LibraryError):
+        library.as_float_audio(x)
+    with pytest.raises(LibraryError):
+        lib.add_array(x, 22050, "germany", "reload", "x")
+    assert not (root / "germany" / "reload" / "x.wav").exists()
+
+
+def test_add_array_accepts_numpy_sample_rates(tmp_path):
+    root, lib = _tree(tmp_path)
+    x = np.zeros(1000, np.float32)
+    for i, sr in enumerate((np.int64(44100), np.int32(22050), np.float64(48000.0), 44100)):
+        assert sf.info(str(lib.add_array(x, sr, "usa", "reload", f"s{i}"))).samplerate == int(sr)
+    for bad in (0, 500, 10 ** 7, "44100", None, True, float("nan"), 10 ** 400):
+        with pytest.raises(LibraryError):
+            lib.add_array(x, bad, "usa", "reload", "bad")

@@ -17,8 +17,9 @@ from wt_soundboard import gamestate, screen
 from wt_soundboard.audio import AudioEngine, SoundLibrary
 from wt_soundboard.config import Config
 from wt_soundboard.inputs import InputManager, PushToTalk
+from wt_soundboard.inputs import normalize as normalize_key
 from wt_soundboard.library import LibraryError
-from wt_soundboard.nations import NATIONS, nation_label
+from wt_soundboard.nations import NATIONS, event_label, nation_label
 from wt_soundboard.wt_api import WTApi
 
 log = logging.getLogger(__name__)
@@ -75,6 +76,12 @@ class LastPlayed(NamedTuple):
 
 
 READY_PATIENCE = 2.0  # « canon prêt » attend au plus ce temps qu'un autre son se termine
+PTT_EARLY = 0.3  # son coupé plus tôt que ça avant sa fin : on relâche la touche push-to-talk
+SCAN_RETRY = 2.0  # après une erreur de détection à l'écran, on attend avant de réessayer
+NO_OUTPUT = "Le son n'est pas parti : pas de micro virtuel ni de casque qui marche."
+OUTPUT_CHECK = 2.0  # secondes entre deux vérifications des sorties audio
+OUTPUT_LABELS = {"cable": "le micro virtuel", "monitor": "ton casque", "preview": "ton casque (écoute)"}
+HOTKEY_NAMES = ("capture", "play", "toggle", "next_nation", "save_capture", "stop")
 
 
 class Engine:
@@ -82,7 +89,8 @@ class Engine:
 
     Événements envoyés : ``("log", texte)``, ``("played", {...})``, ``("nation", (nation, source))``,
     ``("config", None)``, ``("captured", taille)``, ``("scores", {...})``,
-    ``("hotkey", "save_capture" | "stop")``, ``("sound_error", {"path", "message"})``.
+    ``("hotkey", "save_capture" | "stop")``, ``("sound_error", {"path", "message"})``,
+    ``("audio_problem", ["cable" | "monitor" | "preview", …])`` (liste vide = c'est reparti).
     """
 
     def __init__(self, cfg: Config):
@@ -108,6 +116,8 @@ class Engine:
         self._playing: tuple[str, float] = ("", 0.0)  # (événement, heure de fin) du dernier son
         self._play_lock = threading.RLock()  # une lecture à la fois (peut durer : décodage)
         self._timer_lock = threading.Lock()  # minuteries ; jamais gardé longtemps
+        self._no_output_said = False  # pour ne pas répéter « le son n'est pas parti »
+        self._dead_outputs: list[str] = []  # sorties audio arrêtées, déjà signalées
         self.stats: dict[str, int] = {"total": 0, "reload": 0, "ready": 0, "pad": 0}
         self.last_played: LastPlayed | None = None
         self.started_at = time.time()
@@ -145,7 +155,30 @@ class Engine:
         self.library.clear_cache()
         self.library.root = self.cfg.sounds_path
         self.audio.start()
+        self._no_output_said = False
+        if self._dead_outputs:
+            self._dead_outputs = []
+            self.post("audio_problem", [])
         self.post("log", f"Audio : {self.audio.error}" if self.audio.error else "Audio redémarré.")
+
+    def check_outputs(self) -> list[str]:
+        """Sorties audio arrêtées toutes seules (casque débranché…) ; prévient une fois.
+
+        Appelée par la boucle du moteur. Quand la liste change : ``("audio_problem", liste)``
+        et une ligne de journal. Le remède est ``restart_audio()``.
+        """
+        try:
+            dead = list(self.audio.dead_outputs())
+        except Exception:  # faux moteur audio (tests), pilote capricieux
+            return self._dead_outputs
+        if dead != self._dead_outputs:
+            self._dead_outputs = dead
+            self.post("audio_problem", list(dead))
+            if dead:
+                names = " et ".join(dict.fromkeys(OUTPUT_LABELS.get(d, d) for d in dead))
+                self.post("log", f"Le son ne sort plus vers {names} (appareil débranché ?). "
+                                 "Rebranche-le puis relance le son.")
+        return dead
 
     def reload_templates(self) -> None:
         self._templates_dirty = True
@@ -171,8 +204,24 @@ class Engine:
         """Raccourci géré par l'interface : on le lui transmet, rien d'autre."""
         self.post("hotkey", name)
 
+    def stop_sounds(self, preview: bool = True) -> None:
+        """Coupe tous les sons en cours ET relâche la touche push-to-talk.
+
+        C'est la méthode à appeler pour le bouton et le raccourci « stop » (pas
+        ``audio.stop_sounds``, qui laisserait la touche enfoncée). ``preview=False`` : l'écoute
+        dans le casque continue. « Canon prêt », s'il est prévu, reste prévu.
+        """
+        with self._play_lock:
+            self.audio.stop_sounds(preview)
+            self.ptt.release()
+            self._playing = ("", 0.0)
+
     def hotkey_actions(self) -> dict[str, Callable[[], None]]:
-        """Touche -> action, pour tous les raccourcis fixes réglés."""
+        """Touche -> action, pour tous les raccourcis fixes réglés.
+
+        Deux raccourcis sur la même touche : le premier de ``HOTKEY_NAMES`` gagne
+        (voir ``key_conflicts``).
+        """
         named: dict[str, Callable[[], None]] = {
             "capture": self.request_capture,
             "play": lambda: self.trigger("reload", force=True, source="raccourci"),
@@ -182,26 +231,59 @@ class Engine:
             "stop": lambda: self.on_hotkey("stop"),
         }
         hotkeys = self.cfg["hotkeys"]
-        return {hotkeys[name]: action for name, action in named.items()
-                if isinstance(hotkeys.get(name), str) and hotkeys[name].strip()}
+        actions: dict[str, Callable[[], None]] = {}
+        for name in HOTKEY_NAMES:
+            key = hotkeys.get(name) if isinstance(hotkeys, dict) else None
+            if isinstance(key, str) and normalize_key(key):
+                actions.setdefault(normalize_key(key), named[name])
+        return actions
 
     def pad_actions(self) -> dict[str, Callable[[], None]]:
-        """Touche -> « jouer ce bouton », pour les pads qui ont une touche."""
+        """Touche -> « jouer ce bouton », pour les pads qui ont une touche.
+
+        Deux boutons sur la même touche : le premier de la liste gagne.
+        """
         actions: dict[str, Callable[[], None]] = {}
         for pad in self.cfg.get("pads", []):
             key = pad.get("key") if isinstance(pad, dict) else None
-            if isinstance(key, str) and key.strip() and isinstance(pad.get("id"), str):
-                actions.setdefault(key, lambda pad_id=pad["id"]: self.play_pad(pad_id))
+            if isinstance(key, str) and normalize_key(key) and isinstance(pad.get("id"), str):
+                actions.setdefault(normalize_key(key), lambda pad_id=pad["id"]: self.play_pad(pad_id))
         return actions
+
+    def key_conflicts(self) -> list[tuple[str, list[str]]]:
+        """Touches utilisées plusieurs fois : ``[(touche, [qui, qui…]), …]``, triées par touche.
+
+        « qui » vaut ``"hotkey:<nom>"`` (play, stop…), ``"pad:<id>"``, ``"fire_key"`` ou
+        ``"ptt_key"``. Liste vide = aucun doublon. Quand il y a doublon, un seul gagne :
+        raccourci fixe avant bouton, puis le premier de la liste. Une touche push-to-talk en
+        double est à refuser : l'appli l'enfonce elle-même pendant un son, ce qui
+        déclencherait l'autre action.
+        """
+        users: dict[str, list[str]] = {}
+
+        def note(key: Any, who: str) -> None:
+            if isinstance(key, str) and normalize_key(key):
+                users.setdefault(normalize_key(key), []).append(who)
+
+        hotkeys = self.cfg["hotkeys"] if isinstance(self.cfg["hotkeys"], dict) else {}
+        for name in HOTKEY_NAMES:
+            note(hotkeys.get(name), f"hotkey:{name}")
+        for pad in self.cfg.get("pads", []):
+            if isinstance(pad, dict) and isinstance(pad.get("id"), str):
+                note(pad.get("key"), f"pad:{pad['id']}")
+        note(self.cfg["fire_key"], "fire_key")
+        note(self.cfg["ptt_key"], "ptt_key")
+        return sorted((key, who) for key, who in users.items() if len(who) > 1)
 
     def bind_inputs(self, inputs: InputManager) -> list[str]:
         """Branche tous les raccourcis (fixes, pads, touche de tir) sur ``inputs``.
 
-        À rappeler quand un raccourci ou un pad change. Renvoie les touches de pads
-        ignorées parce qu'un raccourci fixe les utilise déjà.
+        À rappeler quand un raccourci ou un pad change. Renvoie les touches en double
+        (triées) ; le détail est dans ``key_conflicts()``.
         """
         inputs.configure(self.hotkey_actions(), self.cfg["fire_key"], self.on_fire)
-        return inputs.set_dynamic(self.pad_actions())
+        inputs.set_dynamic(self.pad_actions())
+        return [key for key, _ in self.key_conflicts()]
 
     def set_nation(self, nation: str | None, source: str) -> None:
         if nation == self.nation:
@@ -252,7 +334,8 @@ class Engine:
             try:
                 path, duration = self._play_pick(event)
                 if path is None and not force:
-                    self.post("log", f"Aucun son pour {nation_label(self.nation)} / {event} "
+                    self.post("log", f"Aucun son pour {nation_label(self.nation)} / "
+                                     f"{event_label(event)} "
                                      f"(dossier sounds/{self.nation or 'common'}/{event})")
                     self._last_play = now
                     return False
@@ -262,8 +345,20 @@ class Engine:
                 self.post("log", f"Lecture impossible : {exc}")
                 return False
             self._last_play = now
+            if not self._started(duration, always=force):
+                return False
             self._played(path, event, duration, source, self.nation)
             return True
+
+    def _started(self, duration: float, always: bool = False) -> bool:
+        """Faux si aucune sortie n'a pris le son (dit une seule fois, pas à chaque tir)."""
+        if duration > 0:
+            self._no_output_said = False
+            return True
+        if always or not self._no_output_said:
+            self._no_output_said = True
+            self.post("log", NO_OUTPUT)
+        return False
 
     def _play_pick(self, event: str) -> tuple[Path | None, float]:
         """Choisit et joue un son ; un fichier illisible est signalé puis ignoré."""
@@ -332,6 +427,16 @@ class Engine:
         if due:
             with self._play_lock:
                 self._play_ready(now)
+        self._release_ptt_if_cut(now)
+
+    def _release_ptt_if_cut(self, now: float) -> None:
+        """Filet de sécurité : un son coupé avant la fin (par n'importe qui) relâche la touche."""
+        if self._playing[1] - now <= PTT_EARLY or not getattr(self.ptt, "held", False):
+            return
+        with self._play_lock:
+            if self._playing[1] - now > PTT_EARLY and not self.audio.busy:
+                self.ptt.release()
+                self._playing = ("", 0.0)
 
     def _play_ready(self, now: float) -> bool:
         cfg = self.cfg
@@ -352,6 +457,8 @@ class Engine:
             self.post("log", f"Lecture impossible : {exc}")
             return False
         if path is None:  # pas de son « canon prêt » : on ne dit rien
+            return False
+        if not self._started(duration):
             return False
         self._played(path, "ready", duration, "canon prêt", self.nation)
         return True
@@ -387,9 +494,11 @@ class Engine:
                 finally:
                     self._report_problems()
                 if duration <= 0:
+                    self._no_output_said = True
                     self.post("log", f"Bouton « {label} » : le son n'est pas démarré "
                                      "(pas de micro virtuel ni de casque).")
                     return False
+                self._no_output_said = False
                 self._played(path, "pad", duration, "bouton", None, pad=pad["id"], label=label)
             return True
         except LibraryError as exc:
@@ -421,7 +530,10 @@ class Engine:
         monitor_idx = None
         next_api = 0.0
         next_grab = 0.0
+        next_scan = 0.0
+        next_outputs = 0.0
         grab_error = ""
+        scan_error = ""
         frame = 0
         while not self._stop.is_set():
             t0 = time.monotonic()
@@ -460,20 +572,39 @@ class Engine:
                     if self.api_status["nation"]:
                         self.set_nation(self.api_status["nation"], "API du jeu")
 
-                gate = self._scan(grabber, frame, mode) if grabber is not None else None
+                gate = None
+                if grabber is not None and t0 >= next_scan:
+                    try:
+                        gate = self._scan(grabber, frame, mode)
+                        scan_error = ""
+                    except Exception as exc:  # la détection à l'écran ne doit rien bloquer d'autre
+                        next_scan = t0 + SCAN_RETRY
+                        if str(exc) != scan_error:  # on ne répète pas le même message
+                            scan_error = str(exc)
+                            log.exception("Erreur de détection à l'écran")
+                            self.post("log", f"La détection à l'écran ne marche pas ({exc}). "
+                                             "Le son du tir continue de marcher.")
                 self._update_battle(gate)
                 frame += 1
-
-                # sons du tir et « canon prêt » : même sans capture d'écran
-                self.poll_timers(t0)
             except Exception as exc:  # on ne laisse jamais mourir le thread
                 log.exception("Erreur moteur")
                 self.post("log", f"Erreur : {exc}")
                 self._stop.wait(1)
+            try:  # sons du tir et « canon prêt » : quoi qu'il soit arrivé au-dessus
+                if t0 >= next_outputs:
+                    next_outputs = t0 + OUTPUT_CHECK
+                    self.check_outputs()
+                self.poll_timers()
+            except Exception as exc:
+                log.exception("Erreur moteur (minuteries)")
+                self.post("log", f"Erreur : {exc}")
             fps = max(1.0, float(self.cfg["scan_fps"]))
             self._stop.wait(max(0.0, 1.0 / fps - (time.monotonic() - t0)))
         if grabber is not None:
-            grabber.close()
+            try:
+                grabber.close()
+            except Exception:  # pragma: no cover
+                pass
 
     def _update_battle(self, gate: bool | None) -> None:
         """Décide si on est en bataille (les sons ne partent qu'en bataille)."""

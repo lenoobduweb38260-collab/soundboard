@@ -6,7 +6,10 @@ import copy
 import json
 import logging
 import math
+import os
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -16,6 +19,8 @@ from wt_soundboard.nations import COMMON, EVENTS, NATIONS, PADS
 log = logging.getLogger(__name__)
 
 CONFIG_VERSION = 2
+READ_TRIES = 3  # config.json verrouillé un instant (antivirus, OneDrive…) : on réessaie
+READ_WAIT = 0.1
 
 
 def app_dir() -> Path:
@@ -178,9 +183,19 @@ def validate_pads(value: Any) -> list[dict[str, Any]]:
     return pads
 
 
+def _is_number(value: Any) -> bool:
+    """Nombre fini (pas un booléen, pas un entier géant qui ne tient pas dans un décimal)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _number(value: Any, default: float, low: float, high: float) -> float:
     """Nombre fini ramené entre ``low`` et ``high`` (sinon ``default``)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if not _is_number(value):
         return default
     return float(min(high, max(low, value)))
 
@@ -190,7 +205,7 @@ def _coerce(key: str, value: Any, default: Any) -> Any:
     if isinstance(default, bool):
         return value if isinstance(value, bool) else default
     if isinstance(default, (int, float)):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        if not _is_number(value):
             return default
         if key in _RANGES:
             low, high = _RANGES[key]
@@ -213,7 +228,9 @@ class Config:
         self.base = Path(path).resolve().parent if path else app_dir()
         self.path = Path(path) if path else (self.base / "config.json")
         self.data: dict[str, Any] = copy.deepcopy(DEFAULTS)
-        self.load_error: str | None = None  # message simple si config.json était abîmé
+        self.load_error: str | None = None  # message simple si config.json était abîmé / illisible
+        self._save_lock = threading.Lock()
+        self._set_aside = False  # l'ancien config.json est à mettre de côté avant d'écrire
         self.migrated_from: int | None = None  # version de l'ancienne config relue, sinon None
         self.load()
 
@@ -234,26 +251,51 @@ class Config:
     def load(self) -> None:
         self.load_error = None
         self.migrated_from = None
+        self._set_aside = False
         if not self.path.exists():
             return
         try:
-            loaded = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            raw = self._read_bytes()
+        except OSError as exc:
+            # illisible pour l'instant (verrouillé ?) : son contenu est sans doute bon
+            log.warning("config.json illisible : %s", exc)
+            self._set_aside = True
+            self.load_error = ("Je n'arrive pas à lire tes réglages : l'appli repart avec les "
+                               "réglages de départ. Ferme-la et relance-la. Si tu changes un "
+                               f"réglage, l'ancien fichier sera gardé ici : {self._backup_path().name}")
+            return
+        try:
+            loaded = json.loads(raw.decode("utf-8-sig"))
             if not isinstance(loaded, dict):
                 raise ValueError("le fichier ne contient pas des réglages")
-        except (OSError, ValueError) as exc:
-            log.warning("config.json illisible : %s", exc)
-            backup = self._keep_damaged_copy()
+        except (ValueError, RecursionError) as exc:
+            log.warning("config.json abîmé : %s", exc)
+            backup = self._keep_damaged_copy(raw)
+            self._set_aside = backup is None
             self.load_error = ("Tes réglages étaient abîmés : l'appli repart avec les réglages "
                                "de départ." + (f" L'ancien fichier est gardé ici : {backup.name}"
                                                if backup else ""))
             return
         self._apply(loaded)
 
-    def _keep_damaged_copy(self) -> Path | None:
+    def _read_bytes(self) -> bytes:
+        for attempt in range(READ_TRIES):
+            try:
+                return self.path.read_bytes()
+            except OSError:
+                if attempt == READ_TRIES - 1:
+                    raise
+                time.sleep(READ_WAIT)
+        raise OSError("lecture impossible")  # pragma: no cover
+
+    def _backup_path(self) -> Path:
+        return self.path.with_name(self.path.stem + ".abime" + self.path.suffix)
+
+    def _keep_damaged_copy(self, raw: bytes) -> Path | None:
         """Met de côté un config.json abîmé (il serait écrasé à la prochaine sauvegarde)."""
-        backup = self.path.with_name(self.path.stem + ".abime" + self.path.suffix)
+        backup = self._backup_path()
         try:
-            backup.write_bytes(self.path.read_bytes())
+            backup.write_bytes(raw)
             return backup
         except OSError:
             return None
@@ -296,10 +338,22 @@ class Config:
 
     # ------------------------------------------------------------ écriture
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.path)
+        """Écrit config.json (fichier temporaire puis renommage ; un seul thread à la fois)."""
+        with self._save_lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+                if self._set_aside and self.path.exists():
+                    # l'ancien fichier n'a pas pu être relu : on le garde au lieu de l'écraser
+                    os.replace(self.path, self._backup_path())
+                tmp.replace(self.path)
+                self._set_aside = False
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------ chemins
     def resolve(self, relative: str) -> Path:
@@ -377,9 +431,12 @@ def _valid_template(spec: Any) -> bool:
     if not isinstance(spec, dict):
         return False
     region, ref = spec.get("region"), spec.get("ref_size")
-    return (isinstance(spec.get("id"), str) and isinstance(spec.get("kind"), str)
+    if not (isinstance(spec.get("id"), str) and spec.get("kind") in TEMPLATE_KINDS
             and isinstance(spec.get("file"), str)
             and isinstance(region, list) and len(region) == 4
             and isinstance(ref, list) and len(ref) == 2
-            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in region + ref)
-            and isinstance(spec.get("threshold"), (int, float)))
+            and all(_is_number(v) for v in region + ref + [spec.get("threshold")])):
+        return False
+    x, y, w, h = region
+    return (0 <= x <= 1 and 0 <= y <= 1 and 0 < w <= 1 and 0 < h <= 1
+            and ref[0] >= 1 and ref[1] >= 1)

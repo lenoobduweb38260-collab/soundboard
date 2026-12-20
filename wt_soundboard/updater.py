@@ -271,6 +271,7 @@ def download(url: str, dest: Path,
     - ``progress(octets_reçus, total)`` (total = 0 si inconnu) ; s'il renvoie ``False``,
       le téléchargement est annulé ;
     - ``expected_size`` / ``expected_sha256`` (voir ``UpdateInfo``) : vérifiés si donnés ;
+      si le serveur annonce déjà une autre taille, on s'arrête avant de télécharger ;
     - en cas de problème : ``UpdateError`` (et rien d'autre) avec une phrase en français,
       rien n'est laissé sur le disque et un ancien fichier ``dest`` n'est pas touché.
     """
@@ -334,6 +335,10 @@ def _save(chunks: Iterable[bytes], total: int, part: Path,
         expected_size = max(0, int(expected_size or 0))
     except (TypeError, ValueError):
         expected_size = 0  # taille annoncée illisible : on fait sans
+    if expected_size and total and total != expected_size:
+        # le serveur propose déjà un autre fichier que celui vu par check() (nouvelle
+        # publication) : on le dit tout de suite, sans télécharger pour rien
+        raise UpdateError(_CHANGED)
     digest = hashlib.sha256()
     done = 0
     head = b""
@@ -360,9 +365,9 @@ def _save(chunks: Iterable[bytes], total: int, part: Path,
         raise UpdateError("Le fichier reçu n'est pas l'appli (la connexion a renvoyé autre "
                           "chose). Réessaie plus tard.")
     if expected_size and done != expected_size:
-        # le serveur n'a pas dit la taille et il en manque : coupure ; sinon le fichier est
-        # entier mais ce n'est plus celui que check() avait vu (nouvelle publication)
-        raise UpdateError(_CUT if not total and done < expected_size else _CHANGED)
+        # ici le serveur n'avait pas dit la taille : s'il en manque, c'est une coupure ;
+        # s'il y en a trop, ce n'est plus le fichier que check() avait vu
+        raise UpdateError(_CUT if done < expected_size else _CHANGED)
     expected_sha256 = str(expected_sha256 or "").strip().lower()
     if expected_sha256 and digest.hexdigest() != expected_sha256:
         raise UpdateError(_CHANGED)

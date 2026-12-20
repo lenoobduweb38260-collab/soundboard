@@ -595,7 +595,8 @@ def test_tail_en_memoire_pendant_que_des_fils_ecrivent(tmp_path, quiet):
 
 
 @pytest.mark.parametrize("base", [None, 3, "a\0b", b"octets"])
-def test_setup_ne_leve_jamais_meme_avec_un_dossier_invalide(base, quiet):
+def test_setup_ne_leve_jamais_meme_avec_un_dossier_invalide(base, quiet, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # dossier courant vide : on voit si quelque chose y est écrit
     path = logsetup.setup(base)
     assert isinstance(path, Path) and not path.exists()
     assert "Impossible d'écrire le journal" in logsetup.problem()
@@ -604,7 +605,7 @@ def test_setup_ne_leve_jamais_meme_avec_un_dossier_invalide(base, quiet):
     assert len(our_handlers()) == 1
     logging.getLogger("wt_soundboard").info("noté quand même")
     assert "noté quand même" in logsetup.tail()
-    assert not Path("wt_soundboard.log").exists()  # rien n'est écrit dans le dossier courant
+    assert names(tmp_path) == []  # rien n'est écrit dans le dossier courant
 
 
 def test_setup_nom_de_dossier_trop_long(tmp_path, quiet):
@@ -1131,10 +1132,31 @@ def test_download_version_changee_entre_check_et_download(tmp_path, monkeypatch)
             updater.download(URL, tmp_path / "n.exe", expected_size=len(EXE))
         assert "Relance la recherche de mise à jour" in str(caught.value)
         assert "connexion" not in str(caught.value)
-    # fichier plus petit que prévu ET plus petit que ce que le serveur annonce : coupure
+    assert names(tmp_path) == []
+
+
+def test_download_version_changee_dite_tout_de_suite(tmp_path, monkeypatch):
+    """Le serveur annonce une autre taille que celle vue par check() : on ne télécharge rien."""
+    newer = EXE + b"plus recent"
+    resp = FakeResp(newer)
+    monkeypatch.setattr(updater, "_open_url", lambda *a, **k: resp)
+    steps: list[int] = []
+    with pytest.raises(updater.UpdateError, match="Relance la recherche de mise à jour"):
+        updater.download(URL, tmp_path / "n.exe", progress=lambda d, t: steps.append(d),
+                         expected_size=len(EXE))
+    assert resp.pos == 0 and steps == [] and resp.closed  # pas un octet lu pour rien
+    assert names(tmp_path) == []
+    # taille annoncée par le serveur = taille attendue, mais la connexion tombe : coupure
     monkeypatch.setattr(updater, "_open_url",
-                        lambda *a, **k: FakeResp(newer[:500], length=len(newer)))
+                        lambda *a, **k: FakeResp(EXE[:500], length=len(EXE)))
     with pytest.raises(updater.UpdateError, match="avant la fin"):
+        updater.download(URL, tmp_path / "n.exe", expected_size=len(EXE))
+    # sans taille annoncée par le serveur : trop court = coupure, trop long = autre version
+    monkeypatch.setattr(updater, "_open_url", lambda *a, **k: FakeResp(EXE[:500], length=None))
+    with pytest.raises(updater.UpdateError, match="avant la fin"):
+        updater.download(URL, tmp_path / "n.exe", expected_size=len(EXE))
+    monkeypatch.setattr(updater, "_open_url", lambda *a, **k: FakeResp(newer, length=None))
+    with pytest.raises(updater.UpdateError, match="Relance la recherche de mise à jour"):
         updater.download(URL, tmp_path / "n.exe", expected_size=len(EXE))
     assert names(tmp_path) == []
 

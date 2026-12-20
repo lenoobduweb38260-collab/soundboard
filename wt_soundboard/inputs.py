@@ -219,6 +219,11 @@ class PushToTalk:
             return keyboard.KeyCode.from_vk(int(name[2:]))
         return None
 
+    @property
+    def held(self) -> bool:
+        """La touche push-to-talk est-elle enfoncée par l'appli en ce moment ?"""
+        return self._held is not None
+
     def hold(self, name: str, duration: float) -> None:
         key = self._resolve(name)
         if key is None:
