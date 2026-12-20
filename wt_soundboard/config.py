@@ -47,6 +47,17 @@ DEFAULTS: dict[str, Any] = {
     "audio_latency": "low",
     "ptt_key": "",  # touche push-to-talk à maintenir pendant le son (vide = aucune)
     "one_at_a_time": True,
+    # --- direct : effet radio sur ta voix ---
+    "radio_enabled": False,  # parler comme dans une radio
+    "radio_amount": 0.6,  # force de l'effet (0..1)
+    "radio_crackle": 0.5,  # grésillement pendant que tu parles (0..1)
+    "radio_squelch": True,  # clic d'ouverture et « pschit » de fin, comme un talkie-walkie
+    "radio_threshold_db": -40.0,  # niveau à partir duquel « tu parles » (-80..0)
+    # --- direct : musique d'une application derrière ta voix ---
+    "music_enabled": False,
+    "music_app": "",  # programme choisi, ex. "Spotify.exe"
+    "music_volume": 0.25,  # 0..1
+    "music_duck": True,  # baisser la musique pendant qu'un son de soundboard joue
     # --- déclenchement ---
     "reload_mode": "fire_key",  # fire_key | screen | both
     "battle_detect": "auto",  # auto (API, modèle, ou souris cachée) | off
@@ -114,6 +125,10 @@ _RANGES: dict[str, tuple[float, float]] = {
     "scan_fps": (1, 120),
     "confirm_frames": (1, 60),
     "capture_seconds": (1.0, 60.0),
+    "radio_amount": (0.0, 1.0),
+    "radio_crackle": (0.0, 1.0),
+    "radio_threshold_db": (-80.0, 0.0),
+    "music_volume": (0.0, 1.0),
     "ui_scale": (0.5, 3.0),
 }
 PAD_VOLUME_MAX = 2.0
@@ -181,6 +196,16 @@ def validate_pads(value: Any) -> list[dict[str, Any]]:
             "volume": _number(item.get("volume", 1.0), 1.0, 0.0, PAD_VOLUME_MAX),
         })
     return pads
+
+
+def clean_app_name(value: Any) -> str:
+    """Nom de programme pour ``music_app`` (« Spotify.exe ») : sans dossier, court, sinon vide."""
+    if not isinstance(value, str):
+        return ""
+    name = value.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not name or len(name) > 120 or any(ord(c) < 32 for c in name):
+        return ""
+    return name
 
 
 def _is_number(value: Any) -> bool:
@@ -332,6 +357,7 @@ class Config:
             self.data["manual_nation"] = "usa"
         if not self.data["sounds_dir"].strip():
             self.data["sounds_dir"] = DEFAULTS["sounds_dir"]
+        self.data["music_app"] = clean_app_name(self.data["music_app"])
         if old:
             self.migrated_from = version if isinstance(version, int) and not isinstance(version, bool) else 1
         self.data["config_version"] = CONFIG_VERSION

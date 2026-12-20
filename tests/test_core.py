@@ -379,7 +379,7 @@ def test_github_sync(tmp_path):
     # 2e fois : rien à télécharger
     calls.clear()
     stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
-    assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2}
+    assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2, "kept": 0, "trashed": 0}
     assert not any("raw.githubusercontent" in c for c in calls)
 
     # un son modifié et un supprimé sur GitHub ; un son perso local est conservé
@@ -883,7 +883,7 @@ def test_preview_fails_politely(tmp_path, monkeypatch):
     engine = AudioEngine(cfg, SoundLibrary(cfg.sounds_path))
     engine.start()
     assert engine.error and engine.preview(_tone(0.1), 44100) == 0.0 and engine.preview_error
-    assert engine.levels() == {"mic": 0.0, "out": 0.0, "monitor": 0.0, "preview": 0.0}
+    assert engine.levels() == {"mic": 0.0, "out": 0.0, "music": 0.0, "monitor": 0.0, "preview": 0.0}
     engine.stop_sounds()  # sans rien d'ouvert : pas d'erreur
 
 
@@ -904,7 +904,7 @@ def test_audio_start_error_messages_are_french(tmp_path, monkeypatch):
 
 def test_levels_for_vu_meters(tmp_path):
     cfg, engine = _bare_audio(tmp_path)
-    assert engine.levels() == {"mic": 0.0, "out": 0.0, "monitor": 0.0, "preview": 0.0}
+    assert engine.levels() == {"mic": 0.0, "out": 0.0, "music": 0.0, "monitor": 0.0, "preview": 0.0}
     mic = MicSource.__new__(MicSource)
     import collections
     mic.target_rate = mic.rate = 48000

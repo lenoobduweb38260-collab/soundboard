@@ -1,5 +1,8 @@
 """Audio : mixage vers le câble virtuel (micro), retour casque, écoute d'un son, vumètres.
 
+Dans le faux micro passent : les sons de la soundboard, ta voix (avec l'effet radio si tu
+l'as choisi) et, si tu le veux, la musique d'une application. Le casque ne reçoit que les sons.
+
 La bibliothèque de sons vit dans ``library.py`` ; elle reste importable d'ici
 (``from wt_soundboard.audio import SoundLibrary``) pour compatibilité.
 """
@@ -13,10 +16,11 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
+from wt_soundboard import appaudio, livefx  # légers : scipy et Windows ne sont chargés qu'à l'usage
 from wt_soundboard.library import (  # noqa: F401  (ré-exportés)
     AUDIO_EXTS,
     LibraryError,
@@ -44,6 +48,22 @@ log = logging.getLogger(__name__)
 LEVEL_RELEASE = 0.25  # secondes pour qu'un vumètre retombe de moitié
 LEVEL_STALE = 0.6  # sans nouvelles du flux audio pendant ce temps : niveau 0
 VOICE_GRACE = 1.0  # un son encore « en cours » ce temps après sa fin : le flux ne joue plus
+SOFT_KNEE = 0.9  # en dessous, le mélange sort intact ; au-dessus, les crêtes sont arrondies
+MUSIC_DUCK_GAIN = 0.25  # musique pendant un son de soundboard : environ -12 dB
+MUSIC_DUCK_ATTACK = 0.08  # secondes pour baisser la musique
+MUSIC_DUCK_RELEASE = 0.4  # secondes pour la remonter
+MUSIC_FADE = 0.05  # secondes pour que le volume de la musique passe de 0 à 1 (pas de clic)
+LIVE_SETTLE = 0.15  # attente maximale d'un fondu fait par le rappel audio
+CAPTURE_MIN, CAPTURE_MAX = 0.2, 30.0  # secondes pour « M'écouter »
+
+RADIO_PROBLEM = ("L'effet radio a eu un problème : il est coupé, ta voix passe normalement. "
+                 "Décoche puis recoche l'effet pour le relancer.")
+MUSIC_PROBLEM = ("La musique de fond a eu un problème : elle est coupée, ta voix passe "
+                 "normalement. Décoche puis recoche la musique pour la relancer.")
+
+
+class LiveError(RuntimeError):
+    """Problème du direct (micro, effet radio, musique) ; message en français, affichable tel quel."""
 
 
 # ---------------------------------------------------------------- utilitaires
@@ -142,8 +162,11 @@ class _Meter:
         self._state: tuple[float, float] = (0.0, 0.0)  # (crête, heure)
 
     def feed(self, block: np.ndarray, now: float | None = None) -> None:
+        self.feed_peak(float(np.abs(block).max()) if block.size else 0.0, now)
+
+    def feed_peak(self, peak: float, now: float | None = None) -> None:
+        """Comme ``feed``, quand la crête du bloc est déjà connue."""
         now = time.monotonic() if now is None else now
-        peak = float(np.abs(block).max()) if block.size else 0.0
         if not math.isfinite(peak):
             peak = 1.0
         old, t = self._state
@@ -161,6 +184,37 @@ class _Meter:
 
     def reset(self) -> None:
         self._state = (0.0, 0.0)
+
+
+def soft_clip(out: np.ndarray, knee: float = SOFT_KNEE) -> float:
+    """Arrondit SUR PLACE les crêtes au-dessus de ``knee`` ; renvoie la crête finale (≤ 1).
+
+    Tout ce qui est sous ``knee`` sort intact, au bit près (un mélange normal n'est donc pas
+    touché). Aucun retard. La courbe et sa pente sont continues : pas de cassure nette.
+    """
+    if not out.size:
+        return 0.0
+    peak = max(float(out.max()), -float(out.min()))
+    if peak <= knee:
+        return peak
+    if not math.isfinite(peak):  # NaN ou infini venu d'une source : jamais dans le micro
+        np.nan_to_num(out, copy=False, nan=0.0, posinf=4.0, neginf=-4.0)
+        peak = max(float(out.max()), -float(out.min()))
+        if peak <= knee:
+            return peak
+    room = 1.0 - knee
+    mag = np.abs(out)
+    over = mag > knee
+    shaped = knee + room * np.tanh((mag[over] - knee) / room)
+    out[over] = np.copysign(shaped, out[over])
+    return min(1.0, float(shaped.max()))
+
+
+def _slew(current: float, target: float, step: float) -> float:
+    """Rapproche ``current`` de ``target`` d'au plus ``step``."""
+    if current < target:
+        return min(target, current + step)
+    return max(target, current - step)
 
 
 # MME accepte toutes les fréquences : c'est le plus tolérant sous Windows
@@ -308,7 +362,13 @@ class MicSource:
 
 # ---------------------------------------------------------------- mixeur
 class OutputMixer:
-    """Flux de sortie qui mixe les sons en cours (+ éventuellement le micro)."""
+    """Flux de sortie qui mixe les sons en cours (+ éventuellement le micro).
+
+    Sur le faux micro seulement, ``AudioEngine`` peut poser ``radio`` (effet sur la voix du
+    micro, pas sur les sons ni la musique) et ``music`` (son d'une application, à ``music_volume``,
+    baissé pendant un son si ``music_duck``). Ces deux-là ne peuvent pas arrêter le flux : une
+    erreur les débranche et se note dans ``problems``. La sortie finit par ``soft_clip``.
+    """
 
     def __init__(self, device: int | None, volume: float = 1.0, mic: MicSource | None = None,
                  mic_volume: float = 1.0, latency: str = "low", samplerate: int | None = None,
@@ -320,8 +380,21 @@ class OutputMixer:
         self._lock = threading.Lock()
         self.clock = time.monotonic  # remplaçable dans les tests
         self._callback_error = ""
-        self.out_meter = _Meter()  # ce qui sort (sons + micro)
-        self.mic_meter = _Meter()  # le vrai micro seul
+        self.out_meter = _Meter()  # ce qui sort (sons + micro + musique)
+        self.mic_meter = _Meter()  # le vrai micro seul (avant l'effet radio)
+        self.music_meter = _Meter()  # la musique telle qu'elle part dans le micro
+        # --- direct : effet radio sur la voix, musique de fond (posés par AudioEngine) ---
+        self.radio: Any = None  # livefx.RadioVoice ou None ; lu une fois par bloc
+        self._radio_live: Any = None  # celui que le rappel audio a utilisé au bloc d'avant
+        self.music: Any = None  # appaudio.AppAudioSource ou None ; seulement sur le faux micro
+        self.music_volume = 0.25
+        self.music_duck = True
+        self.music_on = True  # False : la musique descend à zéro (avant de la débrancher)
+        self._music_gain = 0.0  # volume réellement appliqué (rejoint music_volume en douceur)
+        self._duck = 1.0  # baisse pendant un son (1 = aucune)
+        self._ramps: dict[int, np.ndarray] = {}
+        self.tap: collections.deque | None = None  # copie de la voix après effet (capture_mic)
+        self.problems: collections.deque = collections.deque(maxlen=8)  # (quoi, exception)
         self.stream = None
         if open_stream and sd is not None:
             info = sd.query_devices(device if device is not None else sd.default.device[1], "output")
@@ -383,6 +456,7 @@ class OutputMixer:
 
     def mix(self, frames: int) -> np.ndarray:
         out = np.zeros((frames, self.channels), dtype=np.float32)
+        playing = False  # un son de soundboard joue dans ce bloc
         with self._lock:
             alive = []
             now = self.clock() if self._voices else 0.0
@@ -395,18 +469,117 @@ class OutputMixer:
                     out[:len(chunk)] += chunk * vol
                 except Exception:  # une voix fautive ne doit pas arrêter le flux (ni le micro)
                     continue
+                playing = True
                 voice[1] = pos + len(chunk)
                 if voice[1] < len(data):
                     alive.append(voice)
             self._voices = alive
         out *= self.volume
-        if self.mic is not None:
-            voice = self.mic.read(frames)
-            self.mic_meter.feed(voice)
-            out += voice[:, None] * self.mic_volume
-        np.clip(out, -1.0, 1.0, out=out)
-        self.out_meter.feed(out)
+        if frames > 0:
+            mic = self.mic
+            if mic is not None:
+                voice = mic.read(frames)
+                self.mic_meter.feed(voice)
+                if self.radio is not None or self._radio_live is not None:
+                    voice = self._radio_voice(voice, frames)
+                voice = voice * self.mic_volume
+                tap = self.tap
+                if tap is not None:
+                    tap.append(voice)
+                out += voice[:, None]
+            music = self.music
+            if music is not None:
+                try:
+                    self._add_music(out, music.read(frames), frames, playing)
+                except Exception as exc:  # la source fautive est débranchée, le reste continue
+                    self.music = None
+                    self._music_gain = 0.0
+                    self.problems.append(("music", exc))
+        self.out_meter.feed_peak(soft_clip(out))
         return out
+
+    def _ramp(self, frames: int) -> np.ndarray:
+        """Rampe 1/n … 1 (gardée en mémoire : les blocs ont presque toujours la même taille)."""
+        ramp = self._ramps.get(frames)
+        if ramp is None:
+            if len(self._ramps) >= 8:
+                self._ramps.clear()
+            ramp = self._ramps[frames] = (
+                np.arange(1, frames + 1, dtype=np.float32) / np.float32(frames))
+        return ramp
+
+    def _radio_voice(self, voice: np.ndarray, frames: int) -> np.ndarray:
+        """Voix du micro après l'effet radio. Allumage, coupure, échange : en fondu sur le bloc.
+
+        Une erreur de l'effet le coupe (``problems`` le dit) et laisse passer la voix normale.
+        """
+        radio, prev = self.radio, self._radio_live
+        try:
+            if radio is prev:
+                return radio.process(voice)
+            ramp = self._ramp(frames)
+            start = voice if prev is None else prev.process(voice)
+            end = voice if radio is None else radio.process(voice)
+            self._radio_live = radio
+            if prev is not None:
+                prev.reset()  # coupé : il repartira propre
+            return (start + (end - start) * ramp).astype(np.float32, copy=False)
+        except Exception as exc:
+            self.radio = self._radio_live = None
+            self.problems.append(("radio", exc))
+            for fx in (radio, prev):
+                try:
+                    if fx is not None:
+                        fx.reset()
+                except Exception:
+                    pass
+            return voice
+
+    def _add_music(self, out: np.ndarray, block: np.ndarray, frames: int, playing: bool) -> None:
+        """Ajoute la musique : volume lissé, baissée en douceur pendant un son de soundboard."""
+        if block.shape != (frames,):
+            raise ValueError("bloc de musique de mauvaise taille")
+        per_second = frames / float(self.samplerate)
+        g0, d0 = self._music_gain, self._duck
+        g1 = _slew(g0, float(self.music_volume) if self.music_on else 0.0, per_second / MUSIC_FADE)
+        low = self.music_duck and playing
+        d1 = _slew(d0, MUSIC_DUCK_GAIN if low else 1.0, per_second * (1.0 - MUSIC_DUCK_GAIN)
+                   / (MUSIC_DUCK_ATTACK if low else MUSIC_DUCK_RELEASE))
+        if g0 == g1 and d0 == d1:
+            block = block * np.float32(g1 * d1)
+        else:
+            ramp = self._ramp(frames)
+            block = block * ((g0 + (g1 - g0) * ramp) * (d0 + (d1 - d0) * ramp))
+        self._music_gain, self._duck = g1, d1
+        self.music_meter.feed(block)
+        out += block[:, None]
+
+    # ------------------------------------------------------------ direct (hors rappel audio)
+    def _callback_runs(self) -> bool:
+        return self.stream is not None and _stream_alive(self.stream)
+
+    def release_radio(self, timeout: float = LIVE_SETTLE) -> None:
+        """Après ``radio = None`` : laisse le rappel audio finir en fondu, sinon range lui-même."""
+        if self._callback_runs() and self.mic is not None:
+            end = time.monotonic() + timeout
+            while self._radio_live is not None and time.monotonic() < end:
+                time.sleep(0.005)
+        prev, self._radio_live = self._radio_live, None
+        if prev is not None:
+            prev.reset()
+
+    def release_music(self, timeout: float = LIVE_SETTLE) -> Any:
+        """Baisse la musique en douceur puis la débranche. Renvoie la source (à fermer)."""
+        music = self.music
+        if music is not None and self._callback_runs():
+            self.music_on = False
+            end = time.monotonic() + timeout
+            while self._music_gain > 0.0 and self.music is not None and time.monotonic() < end:
+                time.sleep(0.005)
+        self.music = None
+        self._music_gain = 0.0
+        self.music_on = True
+        return music
 
     def _callback(self, outdata, frames, time_info, status) -> None:
         try:
@@ -432,9 +605,32 @@ class AudioEngine:
         self.cable_name = self.mic_name = self.monitor_name = self.preview_name = ""
         self._preview: OutputMixer | None = None
         self._preview_lock = threading.RLock()
+        # --- direct : effet radio et musique de fond ---
+        self.on_event: Callable[[str, Any], None] | None = None  # (genre, contenu) vers l'interface
+        self._radio: Any = None  # livefx.RadioVoice en service
+        self._radio_error: str | None = None
+        self._radio_failed = False  # l'effet a planté : on ne le relance pas tout seul
+        self._radio_avail: bool | None = None
+        self._music: Any = None  # appaudio.AppAudioSource en service
+        self._music_key: tuple[str, int] | None = None  # (programme, fréquence) de la source
+        self._music_error: str | None = None
+        self._music_failed = False
+        self._music_avail: tuple[bool, str] | None = None  # appaudio.available(), demandé une fois
+        self._live_lock = threading.RLock()  # montage / démontage (jamais pris par l'interface)
+        self._live_done: tuple | None = None  # dernier montage fait (voir _live_plan)
+        self._kick_lock = threading.Lock()
+        self._dirty = False
+        self._worker: threading.Thread | None = None
+        self._capture_lock = threading.Lock()
+        self._sleep: Callable[[float], None] = time.sleep  # remplaçable dans les tests
 
     def start(self) -> None:
         self.stop()
+        with self._live_lock:
+            self._start()
+        self.apply_live_settings()  # effet radio et musique : préparés dans un fil à part
+
+    def _start(self) -> None:
         self.error = None
         self.cable_name = self.mic_name = self.monitor_name = ""
         if sd is None:
@@ -485,13 +681,22 @@ class AudioEngine:
         except ValueError as exc:  # nos propres messages, déjà en français simple
             log.exception("Erreur audio")
             self.error = str(exc)
-            self.stop()
+            self._teardown()
         except Exception as exc:
             log.exception("Erreur audio")
             self.error = f"le son ne démarre pas, vérifie tes appareils audio ({exc})"
-            self.stop()
+            self._teardown()
 
     def stop(self) -> None:
+        with self._live_lock:
+            self._teardown()
+        worker = self._worker  # le fil du direct finit tout seul : on l'attend (aucun fil orphelin)
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(5.0)
+
+    def _teardown(self) -> None:
+        """Ferme tout (verrou du direct tenu) : la musique et l'effet d'abord, puis les flux."""
+        self._drop_live()
         with self._preview_lock:
             preview, self._preview = self._preview, None
         for part in (self.mic, self.cable, self.monitor, preview):
@@ -698,13 +903,411 @@ class AudioEngine:
 
     # ------------------------------------------------------------ vumètres
     def levels(self) -> dict[str, float]:
-        """Crêtes récentes entre 0 et 1 : ``mic`` (ton vrai micro), ``out`` (ce qui part
-        dans le micro virtuel, sinon dans le casque), ``monitor`` et ``preview`` (casque)."""
+        """Crêtes récentes entre 0 et 1 : ``mic`` (ton vrai micro, avant l'effet radio), ``out``
+        (ce qui part dans le micro virtuel, sinon dans le casque), ``music`` (la musique telle
+        qu'elle part dans le micro, volume compris), ``monitor`` et ``preview`` (casque)."""
         cable, monitor, preview = self.cable, self.monitor, self._preview
         out = cable or monitor
         return {
             "mic": cable.mic_meter.value() if cable is not None and cable.mic is not None else 0.0,
             "out": out.out_meter.value() if out is not None else 0.0,
+            "music": cable.music_meter.value() if cable is not None else 0.0,
             "monitor": monitor.out_meter.value() if monitor is not None else 0.0,
             "preview": preview.out_meter.value() if preview is not None else 0.0,
         }
+
+    # ------------------------------------------------------------ direct : réglages
+    def _num(self, key: str, default: float, low: float, high: float) -> float:
+        value = self.cfg.get(key, default)
+        if not is_number(value):
+            return default
+        return float(min(high, max(low, float(value))))
+
+    def _radio_settings(self) -> dict[str, Any]:
+        return {"amount": self._num("radio_amount", 0.6, 0.0, 1.0),
+                "crackle": self._num("radio_crackle", 0.5, 0.0, 1.0),
+                "squelch": bool(self.cfg.get("radio_squelch", True)),
+                "threshold_db": self._num("radio_threshold_db", -40.0, -80.0, 0.0)}
+
+    def _music_app(self) -> str:
+        app = self.cfg.get("music_app", "")
+        return app.strip() if isinstance(app, str) else ""
+
+    def _live_plan(self) -> tuple:
+        """Ce qu'il faut monter d'après les réglages : (câble, radio, fréquence, musique, appli)."""
+        cable = self.cable
+        if cable is None:
+            return (False, False, 0, False, "")
+        avail = self._music_avail
+        app = self._music_app()
+        want_music = bool(self.cfg.get("music_enabled")) and bool(app) and (avail is None or avail[0])
+        want_radio = bool(self.cfg.get("radio_enabled")) and cable.mic is not None
+        return (True, want_radio, int(cable.samplerate), want_music, app.lower())
+
+    def apply_live_settings(self) -> None:
+        """Relit ``radio_*`` et ``music_*`` et les applique sans couper le son.
+
+        Peu coûteux et jamais bloquant : à appeler à chaque mouvement d'un curseur. Les réglages
+        simples (force, grésillement, volume…) sont pris tout de suite et en douceur ; allumer
+        l'effet, changer d'application… est fait dans un fil à part (la première mise en route
+        de l'effet radio prend environ une demi-seconde).
+        """
+        radio, cable = self._radio, self.cable
+        try:
+            if radio is not None:
+                radio.set(**self._radio_settings())
+            if cable is not None:
+                cable.music_volume = self._num("music_volume", 0.25, 0.0, 1.0)
+                cable.music_duck = bool(self.cfg.get("music_duck", True))
+        except Exception:  # un réglage ne doit jamais faire planter l'interface
+            log.exception("Réglage du direct impossible")
+        if self._live_plan() != self._live_done or (cable is not None and cable.problems):
+            self._kick()
+
+    def _kick(self) -> None:
+        """Demande un montage au fil du direct (un seul fil à la fois, qui s'arrête tout seul)."""
+        with self._kick_lock:
+            self._dirty = True
+            if self._worker is not None:
+                return
+            worker = threading.Thread(target=self._live_loop, name="wt-direct", daemon=True)
+            self._worker = worker
+            try:
+                worker.start()
+            except Exception:
+                self._worker = None
+                log.exception("Impossible de lancer le fil du direct")
+
+    def _live_loop(self) -> None:
+        while True:
+            with self._kick_lock:
+                if not self._dirty:
+                    self._worker = None
+                    return
+                self._dirty = False
+            try:
+                with self._live_lock:
+                    self._reconcile()
+            except Exception:
+                log.exception("Erreur dans le montage du direct")
+
+    def _emit(self, what: str, message: str) -> None:
+        handler = self.on_event
+        if handler is not None:
+            try:
+                handler("live_problem", {"what": what, "message": message})
+            except Exception:
+                log.exception("Événement du direct non transmis")
+
+    def poll_live(self) -> None:
+        """Traite ce que le rappel audio a signalé (effet ou musique coupés après une erreur).
+
+        Écrit au journal, prévient l'interface (``("live_problem", {"what", "message"})``).
+        Appelée par la boucle du moteur et par les fonctions d'état ; peu coûteuse.
+        """
+        cable = self.cable
+        if cable is None or not cable.problems:
+            return
+        while True:
+            try:
+                what, exc = cable.problems.popleft()
+            except IndexError:
+                break
+            if what == "radio":
+                log.error("Effet radio coupé après une erreur", exc_info=exc)
+                self._radio, self._radio_failed = None, True
+                self._radio_error = RADIO_PROBLEM
+                self._emit("radio", RADIO_PROBLEM)
+            else:
+                log.error("Musique de fond coupée après une erreur", exc_info=exc)
+                self._music_failed = True
+                self._music_error = MUSIC_PROBLEM
+                self._emit("music", MUSIC_PROBLEM)
+                self._kick()  # la source est fermée par le fil du direct, pas ici
+
+    def _reconcile(self) -> None:
+        """Monte ou démonte l'effet radio et la musique (fil du direct, verrou tenu)."""
+        self.poll_live()
+        if self._music_avail is None:
+            try:
+                ok, reason = appaudio.available()
+                self._music_avail = (bool(ok), str(reason or ""))
+            except Exception:
+                log.exception("Musique de fond : vérification impossible")
+                self._music_avail = (False, "La musique d'une application n'est pas disponible "
+                                            "sur ce PC.")
+        plan = self._live_plan()
+        try:
+            self._reconcile_radio(plan)
+            self._reconcile_music(plan)
+        finally:
+            self._live_done = plan
+
+    def _reconcile_radio(self, plan: tuple) -> None:
+        cable, want, rate = self.cable, plan[1], plan[2]
+        if not want:
+            self._radio_failed, self._radio_error = False, None
+        radio = self._radio
+        if radio is not None and (not want or radio.samplerate != rate):
+            self._radio = radio = None
+        if cable is not None and cable.radio is not radio:
+            cable.radio = radio
+            if radio is None:
+                cable.release_radio()
+        if not want or radio is not None or self._radio_failed or cable is None:
+            return
+        try:
+            radio = livefx.RadioVoice(rate, **self._radio_settings())
+        except livefx.LiveFxError as exc:
+            self._radio_failed, self._radio_error = True, str(exc)
+        except Exception:
+            log.exception("L'effet radio ne démarre pas")
+            self._radio_failed = True
+            self._radio_error = "L'effet radio n'a pas pu démarrer : ta voix passe normalement."
+        else:
+            self._radio, self._radio_error = radio, None
+            cable.radio = radio
+            return
+        self._emit("radio", self._radio_error or RADIO_PROBLEM)
+
+    def _reconcile_music(self, plan: tuple) -> None:
+        cable, want, key = self.cable, plan[3], (plan[4], plan[2])
+        if not want:
+            self._music_failed, self._music_error = False, None
+        music = self._music
+        if music is not None and (not want or self._music_key != key or self._music_failed):
+            self._close_music(cable)
+        if not want or self._music is not None or self._music_failed or cable is None:
+            return
+        try:
+            source = appaudio.AppAudioSource(self._music_app(), key[1])
+            source.start()  # rend la main tout de suite
+        except Exception:
+            log.exception("La musique de fond ne démarre pas")
+            self._music_failed = True
+            self._music_error = "La musique de fond n'a pas pu démarrer."
+            self._emit("music", self._music_error)
+            return
+        self._music, self._music_key, self._music_error = source, key, None
+        cable.music_volume = self._num("music_volume", 0.25, 0.0, 1.0)
+        cable.music_duck = bool(self.cfg.get("music_duck", True))
+        cable.music = source  # lue seulement par le faux micro : jamais par le casque
+
+    def _close_music(self, cable: OutputMixer | None) -> None:
+        """Débranche la source (en fondu si le flux tourne) puis la ferme, hors rappel audio."""
+        music, self._music, self._music_key = self._music, None, None
+        if cable is not None:
+            cable.release_music()
+        if music is not None:
+            try:
+                music.close()
+            except Exception:
+                log.exception("Fermeture de la musique de fond")
+
+    def _drop_live(self) -> None:
+        """Arrêt du son : plus d'effet ni de musique, états remis à neuf (verrou tenu)."""
+        cable = self.cable
+        radio, self._radio = self._radio, None
+        if cable is not None:
+            cable.radio = None
+            cable.release_radio(0.0)
+        if radio is not None:
+            radio.reset()
+        music, self._music, self._music_key = self._music, None, None
+        if cable is not None:
+            cable.music = None
+        if music is not None:
+            try:
+                music.close()
+            except Exception:
+                log.exception("Fermeture de la musique de fond")
+        self._radio_failed = self._music_failed = False
+        self._radio_error = self._music_error = None
+        self._live_done = None
+
+    # ------------------------------------------------------------ direct : états
+    @property
+    def radio_talking(self) -> bool:
+        """Ta voix est active dans l'effet radio (pour un voyant). Faux si l'effet est coupé."""
+        cable = self.cable
+        radio = cable.radio if cable is not None else None
+        try:
+            return bool(radio is not None and cable.alive and radio.talking)
+        except Exception:
+            return False
+
+    def radio_status(self) -> dict[str, Any]:
+        """État de l'effet radio, lisible tel quel.
+
+        ``available`` : l'effet peut marcher sur cette installation ; ``reason`` : pourquoi il
+        ne fait rien en ce moment (vide si tout va bien ou s'il est simplement décoché) ;
+        ``enabled`` : coché ; ``active`` : il traite vraiment ta voix ; ``talking`` ;
+        ``error`` : message si l'effet a été coupé par un problème ; ``status`` : une phrase.
+        """
+        self.poll_live()
+        if self._radio_avail is None:
+            try:
+                self._radio_avail = bool(livefx.available())
+            except Exception:
+                self._radio_avail = False
+        cable = self.cable
+        enabled = bool(self.cfg.get("radio_enabled"))
+        active = bool(enabled and cable is not None and cable.mic is not None
+                      and cable.radio is not None and cable.alive)
+        error = self._radio_error if enabled else None
+        reason = ""
+        if not self._radio_avail:
+            reason = ("L'effet radio n'est pas disponible sur cette installation "
+                      "(il manque un composant de calcul, « scipy »).")
+        elif enabled and error:
+            reason = error
+        elif enabled and cable is None:
+            reason = ("Le faux micro n'est pas branché : l'effet radio n'a rien à traiter. "
+                      "Vérifie le faux micro sur la page d'accueil.")
+        elif enabled and cable.mic is None:
+            if self.cfg.get("mic_passthrough"):
+                reason = ("Je ne trouve pas ton micro : l'effet radio n'a rien à traiter. "
+                          "Vérifie ton micro sur la page d'accueil.")
+            else:
+                reason = ("Ton micro n'est pas envoyé dans le faux micro : l'effet radio n'a "
+                          "rien à traiter. Active l'envoi de ton micro dans les réglages audio.")
+        if reason:
+            status = reason
+        elif not enabled:
+            status = "Effet radio coupé."
+        elif active:
+            status = "Effet radio en marche."
+        else:
+            status = "L'effet radio se prépare…"
+        return {"available": bool(self._radio_avail), "reason": reason, "enabled": enabled,
+                "active": active, "talking": self.radio_talking, "error": error,
+                "status": status}
+
+    def music_status(self) -> dict[str, Any]:
+        """État de la musique de fond, lisible tel quel.
+
+        ``available`` / ``reason`` : possible sur ce PC, sinon pourquoi ; ``enabled`` : cochée ;
+        ``app`` : programme choisi (« Spotify.exe ») ; ``attached`` : son repris en ce moment ;
+        ``level`` : niveau du son de l'application (0..1, avant ton volume) ; ``error`` :
+        message s'il y a un problème ; ``status`` : une phrase à afficher.
+        """
+        self.poll_live()
+        avail = self._music_avail
+        if avail is None:  # demandé dans le fil du direct (peut charger des bibliothèques)
+            self._kick()
+            avail = (True, "")
+        cable, source = self.cable, self._music
+        enabled = bool(self.cfg.get("music_enabled"))
+        app = self._music_app()
+        error: str | None = None
+        attached, level = False, 0.0
+        if not avail[0]:
+            status = avail[1]
+        elif not enabled:
+            status = "Musique coupée."
+        elif self._music_error:
+            status = error = self._music_error
+        elif not app:
+            status = "Aucune application n'est choisie pour la musique."
+        elif cable is None:
+            status = error = ("Le faux micro n'est pas branché : la musique n'a nulle part où "
+                              "aller. Vérifie le faux micro sur la page d'accueil.")
+        elif source is None:
+            status = "La musique se prépare…"
+        else:
+            try:
+                error = source.error
+                attached = bool(source.attached) and cable.alive
+                level = float(source.level)
+                status = str(source.status)
+            except Exception:
+                log.exception("État de la musique illisible")
+                status = error = MUSIC_PROBLEM
+        return {"available": bool(avail[0]), "reason": avail[1], "enabled": enabled, "app": app,
+                "attached": attached, "level": level, "error": error, "status": status}
+
+    # ------------------------------------------------------------ « M'écouter »
+    def capture_mic(self, seconds: float) -> tuple[np.ndarray, int]:
+        """Enregistre ta voix pendant ``seconds`` et la rend telle que les autres l'entendent.
+
+        BLOQUANT (à lancer hors du fil de l'interface). Renvoie ``(voix mono float32,
+        fréquence)`` : après l'effet radio s'il est coché, volume du micro compris, sans les sons
+        ni la musique. Marche aussi sans faux micro, tant qu'un micro existe.
+        Lève ``LiveError`` (message en français) s'il n'y a pas de micro ou s'il ne donne rien.
+        """
+        seconds = float(min(CAPTURE_MAX, max(CAPTURE_MIN, float(seconds)))) if is_number(seconds) else 5.0
+        if not self._capture_lock.acquire(blocking=False):
+            raise LiveError("Une écoute de ton micro est déjà en cours.")
+        try:
+            cable = self.cable
+            if cable is not None and cable.mic is not None and cable.alive:
+                return self._capture_cable(cable, seconds)
+            return self._capture_direct(seconds)
+        finally:
+            self._capture_lock.release()
+
+    def _capture_cable(self, cable: OutputMixer, seconds: float) -> tuple[np.ndarray, int]:
+        """Copie la voix au passage dans le mixeur du faux micro (donc avec l'effet en cours)."""
+        blocks: collections.deque = collections.deque()
+        want = int(seconds * cable.samplerate)
+        cable.tap = blocks
+        try:
+            deadline = time.monotonic() + seconds + 1.5
+            while (sum(map(len, blocks)) < want and time.monotonic() < deadline
+                   and self.cable is cable):
+                self._sleep(0.02)
+        finally:
+            cable.tap = None
+        if not blocks:
+            raise LiveError("Je n'ai rien reçu de ton micro. Vérifie qu'il est branché, "
+                            "puis relance le son.")
+        voice = np.concatenate(list(blocks))[:want]
+        return np.ascontiguousarray(voice, dtype=np.float32), int(cable.samplerate)
+
+    def _capture_direct(self, seconds: float) -> tuple[np.ndarray, int]:
+        """Sans faux micro (ou micro non renvoyé) : ouvre le micro le temps de l'écoute."""
+        if sd is None:
+            raise LiveError("Pas de carte son sur ce PC : impossible d'écouter ton micro.")
+        cfg = self.cfg
+        mic: MicSource | None = None
+        try:
+            devices = describe_devices()
+            idx = find_device(cfg["mic_device"], "input") if cfg["mic_device"] else auto_mic(devices)
+            if idx is None:
+                raise LiveError("Je ne trouve pas de micro sur ce PC. Branche un micro, "
+                                "puis réessaie.")
+            if is_virtual_cable(devices[idx]["name"]):
+                raise LiveError("« Mon micro » est réglé sur le micro virtuel lui-même : "
+                                "choisis ton vrai micro.")
+            rate = int(sd.query_devices(idx, "input")["default_samplerate"])
+            mic = MicSource(idx, rate, max_latency=seconds + 2.0, latency=cfg["audio_latency"])
+            mic.start()
+            want = int(seconds * rate)
+            deadline = time.monotonic() + seconds + 1.5
+            while mic._count < want and time.monotonic() < deadline:
+                self._sleep(0.02)
+            voice = mic.read(min(want, mic._count))
+        except LiveError:
+            raise
+        except ValueError as exc:  # « Appareil audio introuvable… » : déjà en français
+            raise LiveError(str(exc)) from exc
+        except Exception as exc:
+            log.exception("Écoute du micro impossible")
+            raise LiveError("Impossible d'ouvrir ton micro. Vérifie qu'il est branché et que "
+                            "Windows autorise les applis à l'utiliser.") from exc
+        finally:
+            if mic is not None:
+                try:
+                    mic.close()
+                except Exception:
+                    pass
+        if not len(voice):
+            raise LiveError("Je n'ai rien reçu de ton micro. Vérifie qu'il est branché et que "
+                            "Windows autorise les applis à l'utiliser.")
+        if cfg.get("radio_enabled"):
+            try:
+                voice = livefx.RadioVoice(rate, **self._radio_settings()).process(voice)
+            except Exception as exc:  # effet indisponible : on rend la voix telle quelle
+                log.warning("Écoute sans effet radio : %s", exc)
+        voice = voice * np.float32(self._num("mic_volume", 1.0, 0.0, 4.0))
+        return np.ascontiguousarray(voice, dtype=np.float32), rate

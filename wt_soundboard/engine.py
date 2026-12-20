@@ -90,7 +90,9 @@ class Engine:
     Événements envoyés : ``("log", texte)``, ``("played", {...})``, ``("nation", (nation, source))``,
     ``("config", None)``, ``("captured", taille)``, ``("scores", {...})``,
     ``("hotkey", "save_capture" | "stop")``, ``("sound_error", {"path", "message"})``,
-    ``("audio_problem", ["cable" | "monitor" | "preview", …])`` (liste vide = c'est reparti).
+    ``("audio_problem", ["cable" | "monitor" | "preview", …])`` (liste vide = c'est reparti),
+    ``("live_problem", {"what": "radio" | "music", "message": str})`` (effet radio ou musique
+    de fond coupés après un problème ; le son et la voix continuent).
     """
 
     def __init__(self, cfg: Config):
@@ -98,6 +100,7 @@ class Engine:
         self.events: queue.Queue = queue.Queue()
         self.library = SoundLibrary(cfg.sounds_path)
         self.audio = AudioEngine(cfg, self.library)
+        self.audio.on_event = self._audio_event
         self.api = WTApi(cfg["api_url"])
         self.ptt = PushToTalk()
         self.nation: str | None = cfg["manual_nation"] if cfg["nation_mode"] == "manual" else None
@@ -179,6 +182,12 @@ class Engine:
                 self.post("log", f"Le son ne sort plus vers {names} (appareil débranché ?). "
                                  "Rebranche-le puis relance le son.")
         return dead
+
+    def _audio_event(self, kind: str, payload: Any) -> None:
+        """Ce que le son a à dire à l'interface (effet radio ou musique coupés…)."""
+        self.post(kind, payload)
+        if kind == "live_problem" and isinstance(payload, dict) and payload.get("message"):
+            self.post("log", str(payload["message"]))
 
     def reload_templates(self) -> None:
         self._templates_dirty = True
@@ -594,6 +603,9 @@ class Engine:
                 if t0 >= next_outputs:
                     next_outputs = t0 + OUTPUT_CHECK
                     self.check_outputs()
+                poll_live = getattr(self.audio, "poll_live", None)
+                if poll_live is not None:  # effet radio / musique coupés par le rappel audio
+                    poll_live()
                 self.poll_timers()
             except Exception as exc:
                 log.exception("Erreur moteur (minuteries)")

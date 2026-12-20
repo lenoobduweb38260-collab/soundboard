@@ -30,6 +30,7 @@ from typing import Any
 
 import numpy as np
 
+from wt_soundboard import clips
 from wt_soundboard.nations import COMMON, NATIONS, PADS
 
 try:
@@ -178,15 +179,14 @@ def read_json(path: Path, encoding: str = "utf-8") -> Any:
 
 # ---------------------------------------------------------------- noms de fichiers
 def safe_stem(text: str, fallback: str = "son") -> str:
-    """Nom de fichier valide sous Windows (accents gardés, noms réservés évités)."""
-    text = unicodedata.normalize("NFC", str(text))
-    cleaned = "".join(" " if (c in _FORBIDDEN or ord(c) < 32) else c for c in text)
-    cleaned = " ".join(cleaned.split()).strip(" .")
-    cleaned = cleaned[:80].rstrip(" .")
-    if not cleaned:
-        cleaned = fallback
-    if cleaned.split(".")[0].lower() in _WINDOWS_RESERVED:
-        cleaned = "_" + cleaned
+    """Nom de fichier valide sous Windows (accents gardés, noms réservés évités).
+
+    C'est ``clips.safe_stem`` (une seule règle pour toute l'appli) ; ``fallback`` remplace
+    seulement le nom donné quand il ne reste rien d'utilisable.
+    """
+    cleaned = clips.safe_stem(text)
+    if fallback != "son" and cleaned == "son" and "son" not in unicodedata.normalize("NFC", str(text)):
+        return fallback  # « son » venait du nom de secours de clips, pas du texte
     return cleaned
 
 
@@ -207,16 +207,24 @@ def _names_in(folder: Path) -> set[str]:
 
 
 def unique_path(folder: Path, stem: str, ext: str = ".wav") -> Path:
-    """Jamais d'écrasement : nom, nom_2, nom_3… (sans tenir compte des majuscules)."""
-    taken = _names_in(folder)
-    candidate = f"{stem}{ext}"
-    if candidate.lower() not in taken:
-        return folder / candidate
-    match = re.fullmatch(r"(.+)_(\d{1,4})", stem)  # « nom_2 » déjà pris -> « nom_3 », pas « nom_2_2 »
-    base, n = (match.group(1), int(match.group(2)) + 1) if match else (stem, 2)
-    while f"{base}_{n}{ext}".lower() in taken:
+    """Jamais d'écrasement : nom, nom_2, nom_3… (sans tenir compte des majuscules).
+
+    S'appuie sur ``clips.unique_path`` (un nom pris sous une autre casse ou une autre extension
+    compte comme pris). Seul ajout : « nom_2 » déjà pris donne « nom_3 », pas « nom_2_2 ».
+    Ne réserve rien : écrire ensuite sans écraser (``clips.save_clip(..., overwrite=False)``).
+    """
+    folder = Path(folder)
+    wanted = clips.safe_stem(stem)
+    first = clips.unique_path(folder, wanted, ext)
+    match = re.fullmatch(r"(.+)_(\d{1,4})", wanted)
+    if first.stem == wanted or match is None:
+        return first
+    base, n = match.group(1), int(match.group(2)) + 1
+    while True:
+        candidate = clips.unique_path(folder, f"{base}_{n}", ext)
+        if candidate.stem == f"{base}_{n}":
+            return candidate
         n += 1
-    return folder / f"{base}_{n}{ext}"
 
 
 def _safe_folder(name: str, what: str) -> str:
@@ -741,23 +749,18 @@ class SoundLibrary:
             raise LibraryError("Fréquence du son invalide.")
         if len(data) / float(sr) > MAX_SECONDS:
             raise LibraryError(f"Son trop long (plus de {int(MAX_SECONDS // 60)} minutes).")
-        data = np.clip(data, -1.0, 1.0)
         folder = self._folder(nation, event)
         stem = safe_stem(strip_audio_ext(name) if isinstance(name, str) else "")
         with self._lock:
             try:
                 folder.mkdir(parents=True, exist_ok=True)
-                dest = unique_path(folder, stem, ".wav")
-                tmp = folder / f".{uuid.uuid4().hex[:8]}.part"
-                try:
-                    sf.write(str(tmp), data, int(sr), format="WAV", subtype="PCM_16")
-                    tmp.replace(dest)
-                finally:
-                    tmp.unlink(missing_ok=True)
+                # save_clip ne remplace jamais rien (nom_2… si le nom vient d'être pris ailleurs)
+                dest = clips.save_clip(unique_path(folder, stem, ".wav"), data, int(sr),
+                                       overwrite=False)
+            except clips.ClipError as exc:
+                raise LibraryError(str(exc)) from exc
             except OSError as exc:
                 raise LibraryError(f"Impossible d'enregistrer le son ({exc.strerror or exc}).") from exc
-            except Exception as exc:  # erreurs propres à soundfile
-                raise LibraryError("Impossible d'enregistrer le son.") from exc
             self._fresh_meta(dest.relative_to(self._root).as_posix())
         return dest
 
