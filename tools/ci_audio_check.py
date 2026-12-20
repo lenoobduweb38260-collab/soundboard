@@ -246,6 +246,58 @@ def main(out_dir: Path) -> int:
                 return " | ".join(results)
         raise RuntimeError("rien entendu : " + " | ".join(results))
 
+    @step("diagnostic brut de la capture en boucle (PyAudioWPatch seul)")
+    def _loopback_raw():
+        import pyaudiowpatch as pyaudio
+        import sounddevice as sd
+        p = pyaudio.PyAudio()
+        out = []
+        try:
+            loops = list(p.get_loopback_device_info_generator())
+            try:
+                default = p.get_default_wasapi_loopback()
+            except Exception as exc:
+                default = None
+                out.append(f"pas de boucle par défaut : {exc}")
+            for info in ([default] if default else []) + loops:
+                stat = {"cb": 0, "frames": 0, "peak": 0.0}
+
+                def cb(in_data, frame_count, time_info, status, stat=stat, ch=int(info["maxInputChannels"])):
+                    a = np.frombuffer(in_data, dtype=np.float32)
+                    stat["cb"] += 1
+                    stat["frames"] += frame_count
+                    if a.size:
+                        stat["peak"] = max(stat["peak"], float(np.max(np.abs(a))))
+                    return (None, pyaudio.paContinue)
+
+                try:
+                    stream = p.open(format=pyaudio.paFloat32, channels=int(info["maxInputChannels"]),
+                                    rate=int(info["defaultSampleRate"]), input=True,
+                                    input_device_index=int(info["index"]), frames_per_buffer=1024,
+                                    stream_callback=cb)
+                except Exception as exc:
+                    out.append(f"{info['name']}: ouverture refusée ({exc})")
+                    continue
+                try:
+                    time.sleep(0.3)
+                    eng = engine_box.get("eng")
+                    if eng is not None:
+                        eng.play_array(tone(44100, 1.2), 44100, to_mic=True, to_monitor=False)
+                    try:
+                        sd.play(tone(48000, 1.2), 48000)
+                        sd.wait()
+                    except Exception as exc:
+                        out.append(f"sd.play: {exc}")
+                    time.sleep(0.5)
+                finally:
+                    stream.stop_stream()
+                    stream.close()
+                out.append(f"{info['name']} ({info['maxInputChannels']} ch, {int(info['defaultSampleRate'])} Hz) : "
+                           f"{stat['cb']} rappels, {stat['frames']} trames, crête {stat['peak']:.4f}")
+        finally:
+            p.terminate()
+        return " | ".join(out)
+
     @step("reprise du son d'UNE application (musique de fond)")
     def _appaudio():
         from wt_soundboard import appaudio

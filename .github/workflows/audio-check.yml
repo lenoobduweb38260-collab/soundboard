@@ -23,11 +23,30 @@ jobs:
           pip install -r requirements.txt
       - name: Faux micro (VB-Cable)
         uses: LABSN/sound-ci-helpers@v1
-      - name: Essai audio
+      - name: Essai audio (machine telle quelle)
         env:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: utf-8
+        continue-on-error: true
         run: python tools/ci_audio_check.py audio_out
+      - name: Autoriser le micro pour les applis (réglage de confidentialité de Windows)
+        shell: pwsh
+        run: |
+          $base = "SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+          reg query "HKLM\$base" 2>$null
+          reg query "HKCU\$base" 2>$null
+          reg query "HKCU\$base\NonPackaged" 2>$null
+          reg add "HKLM\$base" /v Value /t REG_SZ /d Allow /f
+          reg add "HKCU\$base" /v Value /t REG_SZ /d Allow /f
+          reg add "HKCU\$base\NonPackaged" /v Value /t REG_SZ /d Allow /f
+          Restart-Service -Name AudioSrv -Force -ErrorAction SilentlyContinue
+          Start-Sleep 5
+          $global:LASTEXITCODE = 0
+      - name: Essai audio (micro autorisé)
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
+        run: python tools/ci_audio_check.py audio_out2
       - uses: actions/upload-artifact@v4
         if: always()
         with:
