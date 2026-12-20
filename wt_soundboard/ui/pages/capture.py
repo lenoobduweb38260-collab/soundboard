@@ -1,12 +1,799 @@
-"""Page « Son du jeu » (provisoire : sera remplacée)."""
+"""Page « Son du jeu » : garder les dernières secondes de ce que joue le PC, puis les rogner.
+
+L'écoute (``app.capture``, un ``LoopbackCapture``) continue quand la page est cachée : le joueur
+est dans son jeu, il appuie sur sa touche, la capture est rangée dans ``captures/`` et un message
+le dit. Tout ce qui peut attendre (lancer / arrêter l'écoute, lire ou écrire un fichier) se fait
+hors du fil principal avec ``app.run_bg``.
+"""
 
 from __future__ import annotations
 
-from wt_soundboard.ui.pages.base import SoonPage
+import logging
+import os
+import shutil
+import time
+import tkinter as tk
+import uuid
+from pathlib import Path
+from tkinter import filedialog, ttk
+from typing import Any
+
+from wt_soundboard import clips
+from wt_soundboard.ui import widgets
+from wt_soundboard.ui.pages.base import Page
+from wt_soundboard.ui.theme import px
+from wt_soundboard.ui.widgets import WrapLabel, key_label
+
+log = logging.getLogger(__name__)
+
+MIN_KEEP = 2.0  # bornes du réglage « Secondes gardées »
+MAX_KEEP = 30.0
+RETRY_SECONDS = 4.0  # après un échec, nouvel essai de l'écoute
+WATCH_MS = 1000  # surveillance de l'écoute (elle tourne aussi page cachée)
+MAX_ROWS = 40  # captures affichées (les plus récentes)
+SILENT_DB = -60.0  # en dessous : rien ne sortait du PC
+TRASH = ".corbeille"
+AUDIO_EXTS = (".wav", ".mp3", ".ogg", ".flac")
+AUTO_DEVICE = "Automatique (celui que Windows utilise)"
+FILE_TYPES = [("Sons", "*.wav *.mp3 *.ogg *.flac"), ("Tous les fichiers", "*.*")]
 
 
-class CapturePage(SoonPage):
+def whole_seconds(value: float) -> str:
+    return f"{float(value):.0f} s"
+
+
+def _clamp_seconds(value: Any) -> float:
+    return float(max(MIN_KEEP, min(MAX_KEEP, round(float(value)))))
+
+
+def _file_seconds(path: Path) -> float | None:
+    """Durée d'un fichier son (lecture de l'en-tête seulement) ; None s'il est illisible."""
+    try:
+        import soundfile as sf  # paresseux : le démarrage de l'appli reste rapide
+
+        info = sf.info(str(path))
+        return float(info.frames) / float(info.samplerate) if info.samplerate else None
+    except Exception:  # noqa: BLE001 - soundfile lève plusieurs types selon le problème
+        return None
+
+
+def scan_captures(folder: Path, limit: int = MAX_ROWS) -> tuple[list[tuple[Path, float | None]], int]:
+    """Captures du dossier, les plus récentes d'abord : ([(fichier, durée)], nombre total)."""
+    found: list[tuple[float, Path]] = []
+    try:
+        for path in folder.iterdir():
+            if (path.is_file() and path.suffix.lower() in AUDIO_EXTS
+                    and not path.name.startswith(".")):
+                found.append((path.stat().st_mtime, path))
+    except OSError:
+        return [], 0
+    found.sort(key=lambda item: (-item[0], item[1].name.lower()))
+    return [(path, _file_seconds(path)) for _, path in found[:limit]], len(found)
+
+
+def _copy_new(src: Path, folder: Path) -> Path:
+    """Copie ``src`` dans ``folder`` sans jamais rien remplacer (nom, nom_2…)."""
+    tmp = folder / f".{uuid.uuid4().hex[:8]}.part"
+    try:
+        shutil.copyfile(src, tmp)
+        for _ in range(50):
+            dest = clips.unique_path(folder, clips.safe_stem(src.stem), src.suffix.lower())
+            try:
+                os.link(tmp, dest)  # refuse d'écraser, même si deux copies tombent en même temps
+                return dest
+            except FileExistsError:
+                continue
+            except OSError:
+                if not dest.exists():
+                    os.rename(tmp, dest)
+                    return dest
+        raise clips.ClipError(f"Impossible de copier « {src.name} ».")
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+class CapturePage(Page):
     key = "capture"
     title = "Son du jeu"
     icon = "🎧"
-    soon = "Ici tu pourras garder les répliques que joue ton PC, puis les rogner et les ranger."
+    subtitle = "Garde les répliques que joue ton PC, puis rogne-les et range-les avec tes sons."
+
+    # ------------------------------------------------------------------ construction
+    def build(self) -> None:
+        app = self.app
+        self._cap_want = False  # le joueur veut l'écoute
+        self._cap_op: str | None = None  # "start" ou "stop" en cours dans un fil de travail
+        self._cap_restart = False  # à relancer (appareil changé)
+        self._cap_retry_at = 0.0
+        self._cap_said = ""  # dernier problème déjà annoncé (pas de message en rafale)
+        self._cap_stopping = False  # lu par le fil de travail : l'appli se ferme
+        self._watch_job: str | None = None
+        self._keeping = False
+        self._scan_token = 0
+        self._shown: list[tuple[str, float | None]] = []
+        self._rows: dict[Path, dict[str, Any]] = {}
+        self._playing: Path | None = None
+        self._play_token = 0
+        self._play_end = 0.0
+        self._mode: bool | None = None  # la partie haute est construite pour « capture possible »
+
+        self._seconds = app.var("capture_seconds", tk.DoubleVar, on_change=self._refresh_texts,
+                                transform=_clamp_seconds)
+        self._key = app.var("hotkeys.save_capture", on_change=self._refresh_texts)
+        self._listen_var = tk.BooleanVar(master=self, value=False)
+        self._step3: WrapLabel | None = None
+        self._state: widgets.StatusDot | None = None
+        self._meter: widgets.VuMeter | None = None
+        self._switch: ttk.Checkbutton | None = None
+        self.keep_button: ttk.Button | None = None
+        self.device_button: ttk.Button | None = None
+        self.key_picker: widgets.KeyPicker | None = None
+
+        self._top = ttk.Frame(self.body)
+        self._top.pack(fill="x")
+        self._build_top()
+
+        self.list_card = self.card("Tes captures")
+        self.add_button = ttk.Button(self.list_card.actions, text="📁 Ajouter des fichiers…",
+                                     style="Small.TButton", command=self.add_files)
+        self.add_button.pack(side="left")
+        self.folder_button = ttk.Button(self.list_card.actions, text="📁 Ouvrir le dossier",
+                                        style="Small.TButton", command=self.open_folder)
+        self.folder_button.pack(side="left", padx=(px(6), 0))
+        self._empty = WrapLabel(self.list_card.body, text="", style="Muted.TLabel")
+        self._empty.pack(fill="x")
+        self._list = ttk.Frame(self.list_card.body)
+        self._list.columnconfigure(0, weight=1)
+        self._more = WrapLabel(self.list_card.body, text="", style="Small.TLabel")
+
+        WrapLabel(self.body, text="Ces enregistrements sont pour ton usage perso.",
+                  style="Small.TLabel").pack(fill="x")
+        self._refresh_texts()
+
+    def _build_top(self) -> None:
+        """Partie haute : le mode d'emploi et l'écoute, ou l'explication si elle est impossible."""
+        available = self.app.capture is not None
+        if available == self._mode:
+            return
+        self._mode = available
+        for child in self._top.winfo_children():
+            widgets.cancel_timers(child)
+            child.destroy()
+        self._step3 = self._state = self._meter = self._switch = None
+        self.keep_button = self.device_button = self.key_picker = None
+        if available:
+            self._build_listening()
+        else:
+            self._build_unavailable()
+
+    def _build_listening(self) -> None:
+        app = self.app
+        card = self.card("Comment faire", parent=self._top)
+        steps = [
+            "Dans War Thunder : Options → Son. Monte le volume des voix d'équipage et baisse "
+            "le reste.",
+            "Lance l'écoute ici, puis joue.",
+            "",  # rempli par _refresh_texts (touche et nombre de secondes)
+        ]
+        for i, text in enumerate(steps, 1):
+            row = ttk.Frame(card.body)
+            row.pack(fill="x", pady=(px(6) if i > 1 else 0, 0))
+            ttk.Label(row, text=str(i), style="Accent.TLabel", width=2).pack(side="left", anchor="n")
+            label = WrapLabel(row, text=text)
+            label.pack(side="left", fill="x", expand=True)
+            if i == 3:
+                self._step3 = label
+
+        card = self.card("Écoute", parent=self._top)
+        self.device_button = ttk.Button(card.actions, text="Changer d'appareil…",
+                                        style="Small.TButton", command=self.choose_device)
+        self.device_button.pack(side="left")
+        row = ttk.Frame(card.body)
+        row.pack(fill="x")
+        self._switch = ttk.Checkbutton(row, text="Écoute du son du PC", style="Switch.TCheckbutton",
+                                       variable=self._listen_var, command=self._switch_clicked)
+        self._switch.pack(side="left")
+        self._meter = widgets.VuMeter(row, width=170, height=10)
+        self._meter.pack(side="right")
+        ttk.Label(row, text="Niveau", style="Small.TLabel").pack(side="right", padx=(0, px(8)))
+        self._state = widgets.StatusDot(card.body, "off", "Écoute arrêtée.", wrap=True)
+        self._state.pack(fill="x", pady=(px(8), 0))
+
+        row = ttk.Frame(card.body)
+        row.pack(fill="x", pady=(px(12), 0))
+        ttk.Label(row, text="Secondes gardées", width=18).pack(side="left")
+        self.seconds_slider = widgets.Slider(row, self._seconds, from_=MIN_KEEP, to=MAX_KEEP,
+                                             step=1.0, fmt=whole_seconds, length=220)
+        self.seconds_slider.pack(side="left", fill="x", expand=True)
+
+        row = ttk.Frame(card.body)
+        row.pack(fill="x", pady=(px(8), 0))
+        ttk.Label(row, text="Touche pour garder", width=18).pack(side="left")
+        self.key_picker = widgets.KeyPicker(row, app, self._key)
+        self.key_picker.pack(side="left", fill="x", expand=True)
+
+        row = ttk.Frame(card.body)
+        row.pack(fill="x", pady=(px(14), 0))
+        self.keep_button = ttk.Button(row, text="● Garder maintenant", style="Big.Accent.TButton",
+                                      command=self.keep_now)
+        self.keep_button.pack(side="left")
+        self._keep_hint = WrapLabel(row, text="", style="Muted.TLabel")
+        self._keep_hint.pack(side="left", fill="x", expand=True, padx=(px(14), 0))
+
+    def _build_unavailable(self) -> None:
+        app = self.app
+        card = self.card("La capture du son du PC ne marche pas ici", parent=self._top,
+                         status="error")
+        reason = (app.capture_reason or "La capture du son du PC ne marche pas sur ce PC.").strip()
+        WrapLabel(card.body, text=reason).pack(fill="x")
+        WrapLabel(card.body, style="Muted.TLabel",
+                  text="À la place : enregistre le son du jeu avec un autre logiciel, puis ajoute "
+                       "le fichier ici. Tu pourras le rogner et le ranger comme une capture. "
+                       "Tu peux aussi enregistrer ta propre voix.").pack(fill="x", pady=(px(6), 0))
+        row = ttk.Frame(card.body)
+        row.pack(fill="x", pady=(px(12), 0))
+        self.add_button_big = ttk.Button(row, text="📁 Ajouter des fichiers…",
+                                         style="Accent.TButton", command=self.add_files)
+        self.add_button_big.pack(side="left")
+        self.voice_button = ttk.Button(row, text="🎙 Enregistrer ma voix", command=self.record_voice)
+        self.voice_button.pack(side="left", padx=(px(8), 0))
+
+    # ------------------------------------------------------------------ textes et état
+    def _keep_seconds(self) -> float:
+        try:
+            return _clamp_seconds(self.app.cfg.get("capture_seconds", 6.0))
+        except (TypeError, ValueError):
+            return 6.0
+
+    def _key_name(self) -> str:
+        hotkeys = self.app.cfg.get("hotkeys")
+        key = hotkeys.get("save_capture", "") if isinstance(hotkeys, dict) else ""
+        return key if isinstance(key, str) else ""
+
+    def _refresh_texts(self) -> None:
+        key, secs = self._key_name(), self._keep_seconds()
+        press = f"appuie sur {key_label(key)}" if key else "clique sur « Garder maintenant »"
+        if self._step3 is not None:
+            self._step3.configure(text="Quand tu entends une réplique qui te plaît, "
+                                       f"{press} : les {secs:.0f} dernières secondes sont gardées.")
+        if self.keep_button is not None:
+            self._keep_hint.configure(
+                text=f"ou appuie sur {key_label(key)}, même pendant le jeu." if key else
+                "Choisis une touche au-dessus pour le faire sans quitter le jeu.")
+        if not self._shown:
+            self._empty.configure(text=self._empty_text())
+
+    def _empty_text(self) -> str:
+        if self.app.capture is None:
+            return "Aucun fichier pour l'instant. Ajoute un enregistrement avec « Ajouter des fichiers… »."
+        key = self._key_name()
+        press = f"appuie sur {key_label(key)}" if key else "clique sur « Garder maintenant »"
+        return f"Aucune capture pour l'instant. Lance l'écoute, joue, puis {press}."
+
+    def _refresh_state(self) -> None:
+        cap = self.app.capture
+        if cap is None or self._state is None:
+            return
+        running = bool(cap.running)
+        if self._listen_var.get() != self._cap_want:
+            self._listen_var.set(self._cap_want)
+        if self._cap_op == "start":
+            kind, text = "busy", "Je lance l'écoute…"
+        elif self._cap_op == "stop":
+            kind, text = "busy", "J'arrête l'écoute…"
+        elif running:
+            device = str(getattr(cap, "device", "") or "").strip()
+            kind = "ok"
+            text = (f"J'écoute ce que joue ton PC sur « {device} »." if device
+                    else "J'écoute ce que joue ton PC.")
+        elif self._cap_want:
+            problem = str(cap.error or "L'écoute ne démarre pas.").strip()
+            kind, text = "error", f"{problem} Je réessaie tout seul."
+        else:
+            kind, text = "off", "Écoute arrêtée."
+        self._state.set(kind, text)
+
+    # ------------------------------------------------------------------ écoute (marche / arrêt)
+    def _switch_clicked(self) -> None:
+        self.set_listening(bool(self._listen_var.get()))
+
+    def set_listening(self, on: bool) -> None:
+        """Lance ou arrête l'écoute du son du PC (sans bloquer la fenêtre)."""
+        if self.app.capture is None:
+            self._cap_want = False
+            self._listen_var.set(False)
+            self.app.toast(self.app.capture_reason or "La capture du son du PC ne marche pas ici.",
+                           "warn", 6000)
+            return
+        self._cap_want = bool(on)
+        self._cap_retry_at = 0.0
+        if not on:
+            self._cap_said = ""
+        self._reconcile()
+        self._refresh_state()
+        self._arm_watch()
+
+    def _arm_watch(self) -> None:
+        if self._watch_job is None and not self._cap_stopping and (self._cap_want or self._cap_op):
+            self._watch_job = self.after(WATCH_MS, self._watch)
+
+    def _watch(self) -> None:
+        """Surveille l'écoute, page visible ou non : sortie débranchée = on relance."""
+        self._watch_job = None
+        if self._cap_stopping:
+            return
+        self._check_health()
+        self._reconcile()
+        self._refresh_state()
+        self._arm_watch()
+
+    def _check_health(self) -> None:
+        cap = self.app.capture
+        if cap is None or self._cap_op or not self._cap_want:
+            return
+        if cap.running:
+            if self._cap_said:
+                self._cap_said = ""
+                self.app.toast("L'écoute du son du PC est repartie.", "ok")
+            return
+        problem = str(cap.error or "").strip()
+        if problem and problem != self._cap_said:
+            self._cap_said = problem
+            self.app.log(f"Écoute du son du PC : {problem}")
+            self.app.toast(f"{problem} Je réessaie tout seul.", "warn", 6000)
+
+    def _reconcile(self) -> None:
+        """Met l'écoute dans l'état voulu : une seule commande à la fois, dans un fil de travail."""
+        cap = self.app.capture
+        if cap is None or self._cap_op or self._cap_stopping:
+            return
+        running = bool(cap.running)
+        if running and (not self._cap_want or self._cap_restart):
+            self._cap_op = "stop"
+            self._cap_restart = False
+            self.app.run_bg(cap.stop, self._op_done, self._op_failed)
+        elif self._cap_want and not running:
+            if time.monotonic() < self._cap_retry_at:
+                return
+            self._cap_op = "start"
+            self._cap_restart = False
+            cap.seconds = max(MAX_KEEP, self._keep_seconds())  # de la marge : le curseur peut bouger
+            cap.device_name = self.app.cfg.get("capture_device", "") or None
+
+            def work() -> None:
+                cap.start()
+                if self._cap_stopping:  # l'appli s'est fermée pendant le démarrage
+                    cap.stop()
+
+            self.app.run_bg(work, self._op_done, self._op_failed)
+
+    def _op_done(self, _result: Any = None) -> None:
+        op, self._cap_op = self._cap_op, None
+        cap = self.app.capture
+        if op == "start" and cap is not None and not cap.running:
+            self._cap_retry_at = time.monotonic() + RETRY_SECONDS
+        self._check_health()
+        self._reconcile()
+        self._refresh_state()
+        self._arm_watch()
+
+    def _op_failed(self, exc: BaseException) -> None:
+        op, self._cap_op = self._cap_op, None
+        log.warning("Écoute du son du PC : %s impossible", op, exc_info=exc)
+        self._cap_retry_at = time.monotonic() + RETRY_SECONDS
+        text = "L'écoute du son du PC ne démarre pas." if op == "start" else \
+            "L'écoute du son du PC ne s'arrête pas."
+        if text != self._cap_said:
+            self._cap_said = text
+            self.app.toast(f"{text} Je réessaie tout seul." if self._cap_want else text,
+                           "error", 6000)
+        self._refresh_state()
+        self._arm_watch()
+
+    # ------------------------------------------------------------------ choix de l'appareil
+    def choose_device(self) -> None:
+        cap = self.app.capture
+        if cap is None:
+            return
+        if self.device_button is not None:
+            self.device_button.state(["disabled"])
+
+        def done(names: Any) -> None:
+            if self.device_button is not None:
+                self.device_button.state(["!disabled"])
+            self._device_dialog([str(n) for n in (names or [])])
+
+        def failed(exc: BaseException) -> None:
+            log.warning("Liste des appareils impossible", exc_info=exc)
+            done([])
+
+        self.app.run_bg(type(cap).devices, done, failed, busy_text="Je cherche tes appareils…")
+
+    def _device_dialog(self, names: list[str]) -> None:
+        app = self.app
+        current = str(app.cfg.get("capture_device", "") or "")
+        values = [AUTO_DEVICE] + [n for n in names if n]
+        if current and current not in values:
+            values.append(current)
+        dlg = widgets.Dialog(self, "Quel appareil écouter ?")
+        WrapLabel(dlg.body, wraplength=px(420),
+                  text="L'appli garde le son qui sort de cet appareil (casque, haut-parleurs…). "
+                       "Laisse « Automatique » si tu ne sais pas.").pack(fill="x")
+        choice = tk.StringVar(master=dlg, value=current or AUTO_DEVICE)
+        combo = ttk.Combobox(dlg.body, state="readonly", values=values, textvariable=choice,
+                             width=46)
+        combo.pack(fill="x", pady=(px(12), 0))
+        if len(values) == 1:
+            WrapLabel(dlg.body, style="Muted.TLabel", wraplength=px(420),
+                      text="Je ne trouve aucun autre appareil pour l'instant.").pack(
+                fill="x", pady=(px(8), 0))
+
+        def accept() -> None:
+            picked = choice.get()
+            dlg.close("" if picked == AUTO_DEVICE else picked)
+
+        dlg.add_button("Enregistrer", accept, style="Accent.TButton")
+        dlg.add_button("Annuler", dlg.cancel)
+        dlg.combo, dlg.var, dlg.accept = combo, choice, accept  # type: ignore[attr-defined]
+        result = dlg.wait()
+        if result is None or result == current:
+            return
+        app.cfg["capture_device"] = result
+        app.sync_vars()
+        app.schedule_save()
+        cap = app.capture
+        if cap is not None and (cap.running or self._cap_op):
+            self._cap_restart = True  # l'écoute repart sur le nouvel appareil
+        self._reconcile()
+        self._refresh_state()
+        self._arm_watch()
+        app.toast("C'est noté. L'écoute utilisera cet appareil.", "ok")
+
+    # ------------------------------------------------------------------ garder
+    def keep_now(self, from_hotkey: bool = False) -> None:
+        """Range les dernières secondes dans ``captures/`` (bouton ou raccourci, page cachée ou non)."""
+        app = self.app
+        cap = app.capture
+        if cap is None:
+            reason = app.capture_reason or "La capture du son du PC ne marche pas ici."
+            app.toast(f"Rien n'est gardé. {reason}", "warn", 6000)
+            return
+        if not cap.running:
+            if self._cap_want:
+                app.toast("L'écoute n'est pas encore prête. Réessaie dans un instant.", "warn")
+            else:
+                app.toast("L'écoute du son du PC est arrêtée : rien n'est gardé.", "warn", 6000,
+                          action=("Lancer l'écoute", lambda: self.set_listening(True)))
+            return
+        if self._keeping:
+            return
+        self._keeping = True
+        seconds = self._keep_seconds()
+        folder = app.cfg.captures_path
+        stem = time.strftime("Capture %d-%m-%Y %Hh%Mm%S")
+
+        def work() -> tuple[str, Path | None, float]:
+            x, sr = cap.snapshot(seconds)
+            if len(x) == 0 or not sr:
+                return "empty", None, 0.0
+            if clips.peak_level_db(x) <= SILENT_DB:
+                return "silent", None, 0.0
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise clips.ClipError("Impossible d'écrire dans le dossier des captures "
+                                      f"({exc.strerror or exc}).") from exc
+            out = clips.save_clip(clips.unique_path(folder, stem), x, int(sr), overwrite=False)
+            return "ok", out, len(x) / float(sr)
+
+        def done(result: tuple[str, Path | None, float]) -> None:
+            self._keeping = False
+            state, out, length = result
+            if state == "empty":
+                app.toast("Il n'y a encore rien à garder : l'écoute vient de démarrer.", "warn")
+            elif state == "silent":
+                app.toast("Rien n'est gardé : aucun son ne sortait de ton PC.", "warn", 6000)
+            elif out is not None:
+                app.log(f"Son du jeu gardé : {out.name}")
+                if self.visible:
+                    app.toast(f"Gardé : {widgets.seconds(length)}. Clique sur « Rogner et ranger ».",
+                              "ok", 5000)
+                else:
+                    app.toast(f"Gardé : {widgets.seconds(length)}. Ça t'attend dans « Son du jeu ».",
+                              "ok", 6000, action=("Voir", lambda: app.show_page("capture")))
+                self.reload()
+
+        def failed(exc: BaseException) -> None:
+            self._keeping = False
+            log.warning("Capture non enregistrée", exc_info=exc)
+            app.toast(f"La capture n'est pas gardée. {app.error_text(exc)}", "error", 6000)
+
+        app.run_bg(work, done, failed)
+
+    # ------------------------------------------------------------------ liste des captures
+    def reload(self) -> None:
+        """Relit le dossier des captures (hors du fil principal) puis refait la liste."""
+        self._scan_token += 1
+        token = self._scan_token
+        folder = self.app.cfg.captures_path
+
+        def done(result: tuple[list[tuple[Path, float | None]], int]) -> None:
+            if token == self._scan_token:
+                self._fill(*result)
+
+        self.app.run_bg(lambda: scan_captures(folder), done, lambda exc: log.warning(
+            "Lecture du dossier des captures impossible", exc_info=exc))
+
+    def _fill(self, items: list[tuple[Path, float | None]], total: int) -> None:
+        shown = [(str(path), length) for path, length in items]
+        self.list_card.set_title(f"Tes captures ({total})" if total else "Tes captures")
+        if shown == self._shown and (items or self._empty.winfo_manager()):
+            return
+        self._shown = shown
+        for child in self._list.winfo_children():
+            widgets.cancel_timers(child)
+            child.destroy()
+        self._rows = {}
+        if self._playing is not None and all(path != self._playing for path, _ in items):
+            self._stop_listen()
+        if not items:
+            self._list.pack_forget()
+            self._more.pack_forget()
+            self._empty.configure(text=self._empty_text())
+            self._empty.pack(fill="x")
+            return
+        self._empty.pack_forget()
+        self._list.pack(fill="x")
+        for i, (path, length) in enumerate(items):
+            self._add_row(i, path, length)
+        hidden = total - len(items)
+        if hidden > 0:
+            self._more.configure(text=f"… et {hidden} plus anciennes, à retrouver avec "
+                                      "« Ouvrir le dossier ».")
+            self._more.pack(fill="x", pady=(px(8), 0))
+        else:
+            self._more.pack_forget()
+
+    def _add_row(self, index: int, path: Path, length: float | None) -> None:
+        box = self._list
+        row = index * 2
+        if index:
+            ttk.Frame(box, style="Line.TFrame", height=1).grid(
+                row=row - 1, column=0, columnspan=5, sticky="ew", pady=px(3))
+        name = ttk.Label(box, text=path.stem, style="Strong.TLabel", anchor="w")
+        name.grid(row=row, column=0, sticky="ew", padx=(0, px(8)))
+        widgets.Tooltip(name, path.name)
+        readable = length is not None
+        ttk.Label(box, text=widgets.seconds(length) if readable else "illisible",
+                  style="Muted.TLabel" if readable else "Warn.TLabel").grid(
+            row=row, column=1, sticky="e", padx=(0, px(10)))
+        listen = ttk.Button(box, text="▶ Écouter", style="Flat.TButton", width=10,
+                            command=lambda p=path: self.listen(p))
+        listen.grid(row=row, column=2)
+        widgets.Tooltip(listen, "Écouter dans ton casque seulement")
+        edit = ttk.Button(box, text="✏ Rogner et ranger", command=lambda p=path: self.edit(p))
+        edit.grid(row=row, column=3, padx=px(6))
+        trash = ttk.Button(box, text="🗑 Jeter", style="Flat.TButton",
+                           command=lambda p=path: self.trash(p))
+        trash.grid(row=row, column=4)
+        widgets.Tooltip(trash, "Mettre à la corbeille (tu peux annuler)")
+        if not readable:
+            listen.state(["disabled"])
+            edit.state(["disabled"])
+        self._rows[path] = {"listen": listen, "edit": edit, "trash": trash, "name": name}
+        if path == self._playing:
+            listen.configure(text="⏹ Arrêter")
+
+    # ------------------------------------------------------------------ écouter / rogner / jeter
+    def _set_playing(self, path: Path | None) -> None:
+        old = self._rows.get(self._playing) if self._playing is not None else None
+        if old is not None:
+            old["listen"].configure(text="▶ Écouter")
+        self._playing = path
+        self._play_end = 0.0
+        new = self._rows.get(path) if path is not None else None
+        if new is not None:
+            new["listen"].configure(text="⏹ Arrêter")
+
+    def _stop_listen(self) -> None:
+        if self._playing is None:
+            return
+        self._play_token += 1
+        self._set_playing(None)
+        try:
+            self.app.engine.audio.stop_preview()
+        except Exception:  # noqa: BLE001 - le son peut être en cours de redémarrage
+            log.warning("Arrêt de l'écoute impossible", exc_info=True)
+
+    def listen(self, path: Path) -> None:
+        """Fait écouter une capture dans le casque seulement (un deuxième clic arrête)."""
+        if self._playing == path:
+            self._stop_listen()
+            return
+        self._play_token += 1
+        token = self._play_token
+        self._set_playing(path)
+        audio = self.app.engine.audio
+
+        def work() -> tuple[float, str]:
+            x, sr = clips.load_clip(path)
+            length = audio.preview(x, sr)
+            return float(length or 0.0), str(getattr(audio, "preview_error", "") or "")
+
+        def done(result: tuple[float, str]) -> None:
+            if token != self._play_token:
+                return
+            length, problem = result
+            if length <= 0:
+                self._set_playing(None)
+                self.app.toast(problem or "Impossible d'écouter : je ne trouve pas ton casque.",
+                               "warn", 6000)
+                return
+            self._play_end = time.monotonic() + length
+
+        def failed(exc: BaseException) -> None:
+            if token == self._play_token:
+                self._set_playing(None)
+            self.app.toast(self.app.error_text(exc), "error", 6000)
+
+        self.app.run_bg(work, done, failed)
+
+    def edit(self, path: Path) -> None:
+        """« Rogner et ranger » : ouvre l'éditeur sur la capture."""
+        self._stop_listen()
+        app = self.app
+
+        def done(result: tuple[Any, int]) -> None:
+            x, sr = result
+            if len(x) == 0:
+                app.toast("Cette capture est vide.", "warn")
+                return
+            try:
+                app.open_editor(x, sr, name=self._nice_name(path), on_saved=self._stored)
+            except Exception as exc:  # noqa: BLE001 - une fenêtre cassée ne doit pas rester muette
+                log.exception("L'éditeur ne s'ouvre pas")
+                app.toast(f"L'éditeur ne s'ouvre pas. {app.error_text(exc)}", "error", 6000)
+
+        app.run_bg(lambda: clips.load_clip(path), done,
+                   lambda exc: app.toast(app.error_text(exc), "error", 6000),
+                   busy_text="J'ouvre la capture…")
+
+    @staticmethod
+    def _nice_name(path: Path) -> str:
+        stem = path.stem
+        return "Réplique" if stem.lower().startswith("capture ") else stem
+
+    def _stored(self, dest: Any) -> None:
+        self.app.log(f"Capture rangée : {getattr(dest, 'name', dest)}")
+
+    def trash(self, path: Path) -> None:
+        """Met une capture à la corbeille (``captures/.corbeille/``) ; « Annuler » la remet."""
+        if self._playing == path:
+            self._stop_listen()
+        app = self.app
+        folder = app.cfg.captures_path
+        try:
+            bin_dir = folder / TRASH
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            dest = clips.unique_path(bin_dir, path.stem, path.suffix)
+            path.rename(dest)
+        except OSError as exc:
+            log.warning("Mise à la corbeille impossible : %s", exc)
+            app.toast(f"Impossible de jeter « {path.stem} ». Le fichier sert peut-être ailleurs.",
+                      "error", 6000)
+            self.reload()
+            return
+
+        def undo() -> None:
+            try:
+                back = clips.unique_path(folder, path.stem, path.suffix)
+                dest.rename(back)
+            except OSError as exc:
+                log.warning("Récupération impossible : %s", exc)
+                app.toast("Impossible de récupérer cette capture.", "error", 6000)
+            else:
+                app.toast("Capture remise.", "ok")
+            self.reload()
+
+        app.toast("Capture mise à la corbeille.", "info", 7000, action=("Annuler", undo))
+        self.reload()
+
+    # ------------------------------------------------------------------ fichiers, dossier, voix
+    def _ask_files(self) -> list[str]:
+        picked = filedialog.askopenfilenames(parent=self.winfo_toplevel(), filetypes=FILE_TYPES,
+                                             title="Choisis des enregistrements")
+        return [str(p) for p in (picked or ())]
+
+    def add_files(self) -> None:
+        """Ajoute des enregistrements faits ailleurs : ils apparaissent dans la liste, à rogner."""
+        paths = [Path(p) for p in self._ask_files()]
+        if not paths:
+            return
+        app = self.app
+        folder = app.cfg.captures_path
+
+        def work() -> tuple[int, list[str]]:
+            added, problems = 0, []
+            for src in paths:
+                if src.suffix.lower() not in AUDIO_EXTS:
+                    problems.append(f"« {src.name} » n'est pas un son reconnu (il faut du wav, "
+                                    "mp3, ogg ou flac).")
+                    continue
+                if _file_seconds(src) is None:
+                    problems.append(f"Impossible de lire « {src.name} » : ce n'est pas un son "
+                                    "(ou le fichier est abîmé).")
+                    continue
+                try:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    _copy_new(src, folder)
+                    added += 1
+                except (OSError, clips.ClipError) as exc:
+                    log.warning("Copie impossible : %s", exc)
+                    problems.append(f"Impossible de copier « {src.name} ».")
+            return added, problems
+
+        def done(result: tuple[int, list[str]]) -> None:
+            added, problems = result
+            if added:
+                what = "1 fichier ajouté" if added == 1 else f"{added} fichiers ajoutés"
+                app.toast(f"{what}. Clique sur « Rogner et ranger ».", "ok", 5000)
+            if problems:
+                more = f" (et {len(problems) - 1} autre(s) problème(s))" if len(problems) > 1 else ""
+                app.toast(problems[0] + more, "error", 7000)
+            self.reload()
+
+        app.run_bg(work, done, busy_text="J'ajoute tes fichiers…")
+
+    def open_folder(self) -> None:
+        folder = self.app.cfg.captures_path
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            self.app.open_folder(folder)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Ouverture du dossier impossible", exc_info=exc)
+            self.app.toast(f"Impossible d'ouvrir le dossier : {folder}", "error", 6000)
+
+    def record_voice(self) -> None:
+        try:
+            self.app.open_recorder()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("La fenêtre d'enregistrement ne s'ouvre pas")
+            self.app.toast(f"L'enregistrement ne s'ouvre pas. {self.app.error_text(exc)}",
+                           "error", 6000)
+
+    # ------------------------------------------------------------------ rendez-vous du socle
+    def on_show(self) -> None:
+        self._build_top()
+        self._refresh_texts()
+        self._refresh_state()
+        self.reload()
+
+    def on_hide(self) -> None:
+        self._stop_listen()  # l'aperçu s'arrête ; l'écoute du PC, elle, continue pendant le jeu
+
+    def on_tick(self) -> None:
+        cap = self.app.capture
+        if self._meter is not None:
+            self._meter.set(float(cap.level) if cap is not None and cap.running else 0.0)
+        self._refresh_state()
+        if self._playing is not None and self._play_end and time.monotonic() > self._play_end + 0.15:
+            self._set_playing(None)
+
+    def on_event(self, kind: str, payload: Any) -> None:
+        if kind == "hotkey" and payload == "save_capture":
+            self.keep_now(from_hotkey=True)
+        elif kind == "config" and payload in (None, "hotkeys.save_capture", "capture_seconds"):
+            self._refresh_texts()
+
+    def on_close(self) -> None:
+        self._cap_stopping = True
+        self._cap_want = False
+        if self._watch_job is not None:
+            try:
+                self.after_cancel(self._watch_job)
+            except tk.TclError:
+                pass
+            self._watch_job = None

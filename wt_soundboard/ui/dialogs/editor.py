@@ -1,0 +1,807 @@
+"""Fenêtre « Éditeur de son » : rogner, régler le volume, ajouter un effet, ranger.
+
+Le socle l'ouvre par ``app.open_editor(x, sr, …)``, qui appelle ``open_editor`` d'ici.
+
+Ce que la fenêtre enregistre, dans l'ordre : la partie gardée (entre les deux poignées), un
+petit fondu aux deux bouts, l'effet choisi, la mise au bon niveau, puis le volume.
+« Écouter » fait entendre exactement ce qui sera enregistré, dans le casque seulement.
+
+Niveau : UNE seule règle pour tout ce que l'éditeur enregistre. Quand les effets sont
+disponibles : ``fx.normalize`` (-16 LUFS, crête -1,5 dB), comme le pack de bruitages et les
+mises en scène. Sinon (scipy absent) : ``clips.normalize`` (crête -1,5 dB).
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import tkinter as tk
+from dataclasses import dataclass, replace
+from pathlib import Path
+from tkinter import ttk
+from typing import Any, Callable
+
+import numpy as np
+
+from wt_soundboard import clips, fx
+from wt_soundboard import library as library_mod
+from wt_soundboard.library import LibraryError
+from wt_soundboard.nations import COMMON, EVENTS, NATIONS, PADS, folder_label
+from wt_soundboard.ui import flags, widgets
+from wt_soundboard.ui.theme import px
+from wt_soundboard.ui.widgets import Dialog
+
+log = logging.getLogger(__name__)
+
+TARGET_LUFS = -16.0  # le « bon niveau » : le même que le pack de bruitages et les mises en scène
+CEILING_DB = -1.5  # crête maximum après mise au bon niveau
+VOLUME_MAX = 2.0
+NO_EFFECT = ""
+PAD_USE = "pad"  # choix « Bouton de soundboard » de la zone Ranger
+
+NO_EFFECT_LABEL = "Aucun effet"
+NO_EFFECT_DESC = "Le son reste comme il est."
+FX_MISSING = ("Les effets ne marchent pas sur ce PC pour l'instant : il manque un morceau de "
+              "l'appli. Tu peux quand même rogner, régler le volume et enregistrer.")
+HINT = ("Tire les deux poignées pour couper le début et la fin. "
+        "Quand tu écoutes, toi seul entends le son.")
+EMPTY_SOUND = "Ce son est vide : il n'y a rien à modifier."
+
+
+# ---------------------------------------------------------------- calcul (aucun tkinter ici)
+@dataclass(frozen=True)
+class Settings:
+    """Tout ce qui décide du son final. Sert aussi de clé pour ne pas recalculer."""
+
+    start: float  # secondes
+    end: float
+    effect: str = NO_EFFECT  # "" | "style:<clé>" | "scene:<clé>"
+    amount: float = 0.5  # force de l'effet, 0..1
+    level: bool = True  # mettre au bon niveau
+    volume: float = 1.0  # 0..2
+    use_fx: bool = True  # les effets (scipy) sont disponibles
+
+    def effect_key(self) -> tuple[float, float, str, float]:
+        """Ce dont dépend l'étape « effet » (la plus longue à calculer)."""
+        return (self.start, self.end, self.effect, self.amount if self.effect else 0.0)
+
+
+def effect_choices() -> list[tuple[str, str, str]]:
+    """(clé, libellé, phrase d'explication) : aucun effet, styles de voix, mises en scène."""
+    out = [(NO_EFFECT, NO_EFFECT_LABEL, NO_EFFECT_DESC)]
+    out += [(f"style:{key}", f"Voix : {info['label']}", info["desc"])
+            for key, info in fx.VOICE_STYLES.items()]
+    out += [(f"scene:{key}", f"Scène : {info['label']}", info["desc"])
+            for key, info in fx.SCENES.items()]
+    return out
+
+
+def apply_effect(x: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
+    """Partie gardée + petits fondus + effet. Lève ClipError / FxError (messages affichables)."""
+    part = clips.crop(x, sr, s.start, s.end)
+    if len(part) == 0:
+        raise clips.ClipError("Il ne reste rien entre les deux poignées. Écarte-les un peu.")
+    part = clips.fade(part, sr)
+    kind, _, key = s.effect.partition(":")
+    if kind == "style":
+        return fx.apply_voice_style(part, sr, key, amount=s.amount)
+    if kind == "scene":
+        return fx.apply_scene(part, sr, key, intensity=s.amount)
+    return part, sr
+
+
+def finish(y: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
+    """Bon niveau (une seule règle, voir en haut du fichier) puis volume, sans jamais écrêter."""
+    y = np.asarray(y, dtype=np.float32)
+    if s.level:
+        done = False
+        if s.use_fx:
+            try:
+                y, sr, done = fx.normalize(y, sr, TARGET_LUFS, CEILING_DB), fx.SR, True
+            except fx.FxError as exc:  # effets tombés en panne en route : règle de secours
+                log.warning("Mise au bon niveau par les effets impossible : %s", exc)
+        if not done:
+            y = clips.normalize(y, peak_db=CEILING_DB)
+    if abs(s.volume - 1.0) > 1e-3:
+        y = (y * np.float32(max(0.0, s.volume))).astype(np.float32)
+    if len(y) and float(np.max(np.abs(y))) > 1.0:
+        y = library_mod.soft_limit(y, knee=0.9)  # volume poussé : crêtes arrondies, jamais coupées net
+    return np.ascontiguousarray(y, dtype=np.float32), int(sr)
+
+
+def render(x: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
+    """Le son final, tel qu'il sera écouté et enregistré."""
+    y, rate = apply_effect(x, sr, s)
+    return finish(y, rate, s)
+
+
+@dataclass
+class _Job:
+    """Un travail de fond : calculer le son, puis l'écouter ou l'enregistrer."""
+
+    ident: int
+    action: str  # "play" | "save"
+    settings: Settings
+    cancel: threading.Event
+    mode: str = ""  # pour "save" : "new" | "replace" | "both"
+
+
+@dataclass
+class _Done:
+    job: _Job
+    y: np.ndarray
+    sr: int
+    effect: tuple[tuple[float, float, str, float], np.ndarray, int] | None
+    played: float = 0.0  # durée de l'écoute lancée (0 : rien ne joue)
+    started: float = 0.0  # heure (monotonic) du début de l'écoute
+    play_error: str = ""
+
+
+def ask_replace(parent: tk.Misc, name: str) -> str | None:
+    """« Remplacer ce son » ou « Garder les deux » ? Rend "replace", "both" ou None (annulé)."""
+    dlg = Dialog(parent, "Tu modifies un son qui existe déjà")
+    ttk.Label(dlg.body, wraplength=px(440), justify="left", text=widgets.fr(
+        f"Que faire de l'ancien son « {name} » ?")).pack(anchor="w")
+    ttk.Label(dlg.body, wraplength=px(440), justify="left", style="Muted.TLabel", text=widgets.fr(
+        "Remplacer : l'ancien part à la corbeille (tu peux le récupérer dans « Mes sons »).\n"
+        "Garder les deux : le nouveau est rangé à côté de l'ancien.")).pack(anchor="w",
+                                                                           pady=(px(8), 0))
+    dlg.replace_button = dlg.add_button(  # type: ignore[attr-defined]
+        "Remplacer ce son", lambda: dlg.close("replace"), style="Accent.TButton")
+    dlg.both_button = dlg.add_button(  # type: ignore[attr-defined]
+        "Garder les deux", lambda: dlg.close("both"))
+    dlg.add_button("Annuler", dlg.cancel)
+    return dlg.wait()
+
+
+# ---------------------------------------------------------------- la fenêtre
+class EditorDialog(Dialog):
+    """L'éditeur de son. ``result`` : chemin du son enregistré, ou None si on a annulé."""
+
+    WAVE_WIDTH = 720
+    WAVE_HEIGHT = 124
+
+    def __init__(self, app: Any, x: Any, sr: Any, *, name: str = "", nation: str | None = None,
+                 event: str = "reload", source_path: Path | str | None = None,
+                 on_saved: Callable[[Path], None] | None = None):
+        super().__init__(app, "Éditeur de son", modal=True)
+        self.app = app
+        self.on_saved = on_saved
+        # --- le son
+        try:
+            self.x = np.ascontiguousarray(clips.to_mono(x), dtype=np.float32)
+        except (clips.ClipError, ValueError, TypeError):
+            self.x = np.zeros(0, np.float32)
+        self.sr = int(sr) if library_mod.valid_rate(sr) else 0
+        self.broken = len(self.x) == 0 or self.sr == 0
+        self.duration = len(self.x) / self.sr if self.sr else 0.0
+        # --- le son d'origine, seulement s'il est vraiment dans la bibliothèque
+        self.source: Path | None = None
+        if source_path is not None:
+            try:
+                self.source = app.engine.library.entry(source_path).path
+            except (LibraryError, OSError, ValueError, TypeError):
+                self.source = None  # une capture, un fichier d'ailleurs : c'est un nouveau son
+        # --- état
+        self._choices = effect_choices()
+        self._job_count = 0
+        self._job: _Job | None = None  # travail de fond en cours
+        self._play: tuple[float, float, float, float, bool] | None = None  # écoute en cours
+        self._effect_cache: tuple[tuple[float, float, str, float], np.ndarray, int] | None = None
+        self._final_cache: tuple[Settings, np.ndarray, int] | None = None
+        self._fx_enabled = True
+        self._ticks = 0
+        self._flag: tk.PhotoImage | None = None
+        # --- variables
+        start_nation = nation if nation in NATIONS or nation == COMMON else app.current_nation()
+        self.name_var = tk.StringVar(master=self, value=(name or "").strip() or "Nouveau son")
+        self.volume_var = tk.DoubleVar(master=self, value=1.0)
+        self.level_var = tk.BooleanVar(master=self, value=True)
+        self.effect_var = tk.StringVar(master=self, value=NO_EFFECT_LABEL)
+        self.amount_var = tk.DoubleVar(master=self, value=0.5)
+        self.use_var = tk.StringVar(
+            master=self, value=PAD_USE if nation == PADS else (event if event in EVENTS else "reload"))
+        self.nation_var = tk.StringVar(master=self, value=folder_label(start_nation))
+        self._nation_keys = {folder_label(key): key for key in (*NATIONS, COMMON)}
+        self._build()
+        self._initial = self._signature()
+        self.bind("<Destroy>", self._on_destroy, add="+")
+        self._refresh()
+        self._tick()
+
+    # ------------------------------------------------------------ construction
+    def _build(self) -> None:
+        body = self.body
+        self.wave = widgets.Waveform(body, height=self.WAVE_HEIGHT,
+                                     on_change=lambda _a, _b: self._settings_changed())
+        self.wave.configure(width=px(self.WAVE_WIDTH))
+        self.wave.empty_text = "Ce son est vide"
+        self.wave.pack(fill="x")
+        if not self.broken:
+            self.wave.set_audio(self.x, self.sr)
+
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=(px(10), 0))
+        self.play_button = ttk.Button(row, text="▶ Écouter", style="Accent.TButton",
+                                      command=self._guard(self.listen))
+        self.play_button.pack(side="left")
+        self.stop_button = ttk.Button(row, text="⏹ Arrêter", command=self._guard(self.stop))
+        self.stop_button.pack(side="left", padx=(px(8), 0))
+        self.trim_button = ttk.Button(row, text="Rogner tout seul",
+                                      command=self._guard(self.auto_trim))
+        self.trim_button.pack(side="left", padx=(px(20), 0))
+        self.all_button = ttk.Button(row, text="Tout garder", command=self._guard(self.keep_all))
+        self.all_button.pack(side="left", padx=(px(8), 0))
+        widgets.Tooltip(self.play_button, "Écouter ce qui sera enregistré, dans ton casque seulement")
+        widgets.Tooltip(self.trim_button, "Enlève tout seul le silence au début et à la fin")
+        widgets.Tooltip(self.all_button, "Remet les poignées aux deux bouts")
+
+        # une seule ligne de messages : conseil, calcul en cours, erreur
+        info = ttk.Frame(body)
+        info.pack(fill="x", pady=(px(10), 0))
+        self.progress = ttk.Progressbar(info, mode="indeterminate", length=px(110))
+        self.status = widgets.StatusDot(info, "info", HINT, wrap=True)
+        self.status.pack(side="left", fill="x", expand=True)
+
+        columns = ttk.Frame(body)
+        columns.pack(fill="x", pady=(px(12), 0))
+        columns.columnconfigure(0, weight=1, uniform="col")
+        columns.columnconfigure(1, weight=1, uniform="col")
+        left = widgets.Card(columns, "Volume et effet", padding=14)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(6)))
+        right = widgets.Card(columns, "Ranger", padding=14)
+        right.grid(row=0, column=1, sticky="nsew", padx=(px(6), 0))
+        self._build_sound(left.body)
+        self._build_store(right.body)
+
+        self.save_button = self.add_button("Enregistrer", self._guard(self.save),
+                                           style="Accent.TButton")
+        self.cancel_button = self.add_button("Annuler", self.cancel)
+
+    def _build_sound(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(1, weight=1)
+        ttk.Label(parent, text="Volume").grid(row=0, column=0, sticky="w", padx=(0, px(10)))
+        self.volume_slider = widgets.Slider(parent, self.volume_var, to=VOLUME_MAX, step=0.05,
+                                            length=120, command=lambda _v: self._settings_changed())
+        self.volume_slider.grid(row=0, column=1, sticky="ew")
+        self.level_check = ttk.Checkbutton(parent, text="Mettre au bon niveau",
+                                           variable=self.level_var, command=self._settings_changed)
+        self.level_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+        widgets.Tooltip(self.level_check, "Tous tes sons auront la même force : ni trop bas, ni trop fort")
+
+        ttk.Frame(parent, style="Line.TFrame", height=1).grid(row=2, column=0, columnspan=2,
+                                                              sticky="ew", pady=px(10))
+        ttk.Label(parent, text="Effet").grid(row=3, column=0, sticky="w", padx=(0, px(10)))
+        self.effect_box = ttk.Combobox(parent, textvariable=self.effect_var, state="readonly",
+                                       values=[label for _, label, _ in self._choices],
+                                       height=len(self._choices))
+        self.effect_box.grid(row=3, column=1, sticky="ew")
+        self.effect_box.bind("<<ComboboxSelected>>", lambda _e: self._effect_chosen(), add="+")
+        # hauteur fixe : la fenêtre ne bouge pas quand la phrase change de longueur
+        desc_box = ttk.Frame(parent, height=self._lines(3))
+        desc_box.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(px(6), 0))
+        desc_box.pack_propagate(False)
+        self.effect_desc = widgets.WrapLabel(desc_box, text=NO_EFFECT_DESC, style="Small.TLabel")
+        self.effect_desc.pack(fill="x", anchor="n")
+        ttk.Label(parent, text="Force").grid(row=5, column=0, sticky="w", padx=(0, px(10)),
+                                             pady=(px(4), 0))
+        self.amount_slider = widgets.Slider(parent, self.amount_var, step=0.05, length=120,
+                                            command=lambda _v: self._settings_changed())
+        self.amount_slider.grid(row=5, column=1, sticky="ew", pady=(px(4), 0))
+        self.effect_button = ttk.Button(parent, text="🎧 Écouter avec l'effet",
+                                        command=self._guard(self.listen))
+        self.effect_button.grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
+
+    def _build_store(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(1, weight=1)
+        ttk.Label(parent, text="Nom").grid(row=0, column=0, sticky="w", padx=(0, px(10)))
+        self.name_entry = ttk.Entry(parent, textvariable=self.name_var)
+        self.name_entry.grid(row=0, column=1, sticky="ew")
+        ttk.Label(parent, text="Sert à").grid(row=1, column=0, sticky="nw", padx=(0, px(10)),
+                                              pady=(px(14), 0))
+        uses = ttk.Frame(parent)
+        uses.grid(row=1, column=1, sticky="ew", pady=(px(10), 0))
+        self.use_buttons: dict[str, ttk.Radiobutton] = {}
+        for key, label in (*EVENTS.items(), (PAD_USE, "Bouton de soundboard")):
+            button = ttk.Radiobutton(uses, text=label, value=key, variable=self.use_var,
+                                     command=self._refresh)
+            button.pack(anchor="w")
+            self.use_buttons[key] = button
+        ttk.Label(parent, text="Nation").grid(row=2, column=0, sticky="w", padx=(0, px(10)),
+                                              pady=(px(10), 0))
+        nation_row = ttk.Frame(parent)
+        nation_row.grid(row=2, column=1, sticky="ew", pady=(px(10), 0))
+        self.flag_label = ttk.Label(nation_row)
+        self.flag_label.pack(side="left", padx=(0, px(8)))
+        self.nation_box = ttk.Combobox(nation_row, textvariable=self.nation_var, state="readonly",
+                                       values=list(self._nation_keys), height=len(self._nation_keys))
+        self.nation_box.pack(side="left", fill="x", expand=True)
+        self.nation_box.bind("<<ComboboxSelected>>", lambda _e: self._refresh(), add="+")
+        self.store_hint = widgets.WrapLabel(parent, text="", style="Small.TLabel")
+        self.store_hint.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(px(10), 0))
+
+    def _lines(self, count: int) -> int:
+        """Hauteur de ``count`` lignes de petit texte."""
+        try:
+            from wt_soundboard.ui import theme
+
+            line = int(self.tk.call("font", "metrics", theme.font("small"), "-linespace"))
+        except (tk.TclError, ValueError):
+            line = px(16)
+        return count * line + px(2)
+
+    # ------------------------------------------------------------ lecture de l'état
+    def _effect(self) -> str:
+        label = self.effect_var.get()
+        for key, text, _ in self._choices:
+            if text == label:
+                return key
+        return NO_EFFECT
+
+    def _number(self, var: tk.Variable, fallback: float, low: float, high: float) -> float:
+        try:
+            value = float(var.get())
+        except (tk.TclError, ValueError, TypeError):
+            return fallback
+        if value != value:  # NaN
+            return fallback
+        return max(low, min(high, value))
+
+    def fx_available(self) -> bool:
+        """Les effets peuvent être calculés (réponse immédiate, sans charger scipy)."""
+        try:
+            return getattr(self.app, "fx_ok", None) is not False and bool(fx.available())
+        except Exception:  # noqa: BLE001 - ne doit jamais empêcher d'enregistrer
+            return False
+
+    def settings(self) -> Settings:
+        """L'état des réglages, lu dans le fil principal."""
+        start, end = self.wave.get_selection()
+        use_fx = self.fx_available()
+        effect = self._effect() if use_fx else NO_EFFECT
+        return Settings(start=round(start, 3), end=round(end, 3), effect=effect,
+                        amount=round(self._number(self.amount_var, 0.5, 0.0, 1.0), 3),
+                        level=bool(self.level_var.get()),
+                        volume=round(self._number(self.volume_var, 1.0, 0.0, VOLUME_MAX), 3),
+                        use_fx=use_fx)
+
+    def destination(self) -> tuple[str, str]:
+        """(nation, événement) où ranger le son ; ("pads", "") pour un bouton."""
+        if self.use_var.get() == PAD_USE:
+            return PADS, ""
+        nation = self._nation_keys.get(self.nation_var.get()) or self.app.current_nation()
+        event = self.use_var.get()
+        return nation, event if event in EVENTS else "reload"
+
+    def _signature(self) -> tuple[Any, ...]:
+        s = self.settings()
+        return (s.start, s.end, s.effect, s.amount if s.effect else 0.0, s.level, s.volume,
+                self.name_var.get().strip(), self.destination())
+
+    def changed(self) -> bool:
+        """Le joueur a touché à quelque chose depuis l'ouverture."""
+        return self._signature() != self._initial
+
+    @property
+    def busy(self) -> bool:
+        return self._job is not None
+
+    @property
+    def playing(self) -> bool:
+        return self._play is not None
+
+    # ------------------------------------------------------------ affichage
+    def set_status(self, kind: str, text: str) -> None:
+        self.status.set(kind, text)
+
+    def _guard(self, action: Callable[[], Any]) -> Callable[[], None]:
+        """Un bouton ne doit jamais échouer en silence : l'erreur s'écrit dans la fenêtre."""
+        def run() -> None:
+            if self.closed:
+                return
+            try:
+                action()
+            except Exception as exc:  # noqa: BLE001
+                log.exception("Éditeur de son : action en échec")
+                if not self.closed:
+                    self._job = None
+                    self.set_status("error", self.app.error_text(exc))
+                    self._refresh()
+        return run
+
+    def _settings_changed(self) -> None:
+        """Un réglage a bougé : une écoute en attente de calcul n'a plus de sens."""
+        job = self._job
+        if job is not None and job.action == "play":
+            job.cancel.set()
+
+    def _effect_chosen(self) -> None:
+        effect = self._effect()
+        # une voix transformée se dose à moitié, une mise en scène se joue à fond
+        self.amount_var.set(1.0 if effect.startswith("scene:") else 0.5)
+        self.effect_box.selection_clear()
+        self._settings_changed()
+        self._refresh()
+
+    def _refresh(self) -> None:
+        """Met les boutons et les phrases d'accord avec l'état."""
+        if self.closed:
+            return
+        fx_ok = self.fx_available()
+        if not fx_ok and self._effect() != NO_EFFECT:
+            self.effect_var.set(NO_EFFECT_LABEL)
+        self._fx_enabled = fx_ok
+        effect = self._effect()
+        usable = not self.broken
+        idle = usable and not self.busy
+        saving = self._job is not None and self._job.action == "save"
+
+        def state(widget: Any, on: bool) -> None:
+            widget.state(["!disabled"] if on else ["disabled"])
+
+        state(self.play_button, idle)
+        state(self.stop_button, usable and not saving and (self.playing or self.busy))
+        state(self.trim_button, usable and not saving)
+        state(self.all_button, usable and not saving)
+        state(self.save_button, idle)
+        state(self.level_check, usable and not saving)
+        self.volume_slider.set_state(usable and not saving)
+        state(self.name_entry, usable and not saving)
+        for button in self.use_buttons.values():
+            state(button, usable and not saving)
+        # zone Effet
+        can_fx = usable and fx_ok and not saving
+        self.effect_box.configure(state="readonly" if can_fx else "disabled")
+        self.amount_slider.set_state(can_fx and effect != NO_EFFECT)
+        state(self.effect_button, idle and fx_ok and effect != NO_EFFECT)
+        if not fx_ok:
+            self.effect_desc.configure(text=FX_MISSING, style="Warn.TLabel")
+        else:
+            desc = next((d for key, _, d in self._choices if key == effect), NO_EFFECT_DESC)
+            self.effect_desc.configure(text=desc, style="Small.TLabel")
+        # zone Ranger
+        pad = self.use_var.get() == PAD_USE
+        self.nation_box.configure(state="disabled" if pad or not usable or saving else "readonly")
+        nation = PADS if pad else self.destination()[0]
+        try:
+            self._flag = flags.flag_image("common" if pad else nation, px(36), px(24), self, dim=pad)
+            self.flag_label.configure(image=self._flag)
+        except Exception:  # noqa: BLE001 - le drapeau n'est qu'un décor
+            log.debug("Drapeau indisponible", exc_info=True)
+        if pad:
+            hint = "Un bouton marche avec toutes les nations. Tu le retrouveras dans « Boutons »."
+        elif nation == COMMON:
+            hint = "Ce son servira pour les nations qui n'ont pas encore de son à elles."
+        else:
+            hint = f"Ce son sera joué quand tu joues : {folder_label(nation)}."
+        self.store_hint.configure(text=hint)
+        # indicateur d'attente
+        if self.busy and not self.progress.winfo_manager():
+            self.progress.pack(side="right", padx=(px(12), 0))
+            self.progress.start(14)
+        elif not self.busy and self.progress.winfo_manager():
+            self.progress.stop()
+            self.progress.pack_forget()
+        if self.broken:
+            self.set_status("error", EMPTY_SOUND)
+
+    def _regrab(self) -> None:
+        """Après une petite fenêtre de question, l'éditeur redevient la fenêtre du dessus."""
+        if self.closed:
+            return
+        try:
+            self.grab_set()
+            self.lift()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------ rogner
+    def auto_trim(self) -> None:
+        if self.broken:
+            return
+        first, last = clips.auto_trim(self.x, self.sr)
+        start, end = first / self.sr, last / self.sr
+        if end - start < self.wave.MIN_LENGTH or (first <= 0 and last >= len(self.x)):
+            self.wave.select_all()
+            self.set_status("info", "Je n'ai pas trouvé de silence à enlever. "
+                                    "Tu peux tirer les poignées toi-même.")
+        else:
+            self.wave.set_selection(start, end)
+            start, end = self.wave.get_selection()
+            self.set_status("ok", f"Silence enlevé : je garde de {widgets.seconds(start)} "
+                                  f"à {widgets.seconds(end)}.")
+        self._settings_changed()
+
+    def keep_all(self) -> None:
+        if self.broken:
+            return
+        self.wave.select_all()
+        self.set_status("info", "Tout le son est gardé.")
+        self._settings_changed()
+
+    # ------------------------------------------------------------ écouter
+    def listen(self) -> None:
+        """Calcule le son (en fond) puis le fait entendre dans le casque seulement."""
+        if self.broken or self.busy:
+            return
+        self._halt_playback()
+        self._start_job("play", self.settings())
+
+    def stop(self) -> None:
+        """Arrête l'écoute, ou renonce à celle qui attend la fin du calcul."""
+        job = self._job
+        if job is not None and job.action == "play":
+            job.cancel.set()
+        was_playing = self.playing
+        self._halt_playback()
+        if was_playing and not self.busy:
+            self.set_status("info", HINT)
+        self._refresh()
+
+    def _halt_playback(self) -> None:
+        if self._play is None:
+            return
+        self._play = None
+        try:
+            self.app.engine.audio.stop_preview()
+        except Exception:  # noqa: BLE001
+            log.exception("Arrêt de l'écoute impossible")
+        if not self.closed:
+            self.wave.set_playhead(None)
+
+    # ------------------------------------------------------------ travail de fond
+    def _start_job(self, action: str, s: Settings, mode: str = "") -> None:
+        self._job_count += 1
+        job = _Job(self._job_count, action, s, threading.Event(), mode)
+        self._job = job
+        x, sr = self.x, self.sr
+        effect_cache, final_cache = self._effect_cache, self._final_cache
+        audio = self.app.engine.audio
+        slow = bool(s.effect) and not (final_cache is not None and final_cache[0] == s) and not (
+            effect_cache is not None and effect_cache[0] == s.effect_key())
+
+        def work() -> _Done:  # fil de travail : ni tkinter ni variable Tk ici
+            effect = None
+            if final_cache is not None and final_cache[0] == s:
+                y, rate = final_cache[1], final_cache[2]
+            else:
+                if effect_cache is not None and effect_cache[0] == s.effect_key():
+                    part, part_rate = effect_cache[1], effect_cache[2]
+                else:
+                    part, part_rate = apply_effect(x, sr, s)
+                if s.effect:
+                    effect = (s.effect_key(), part, part_rate)
+                y, rate = finish(part, part_rate, s)
+            done = _Done(job, y, rate, effect)
+            if action == "play" and not job.cancel.is_set():
+                done.played = float(audio.preview(y, rate) or 0.0)
+                done.started = time.monotonic()
+                if done.played <= 0:
+                    done.play_error = str(getattr(audio, "preview_error", "") or "")
+            return done
+
+        if action == "save":
+            self.set_status("busy", "J'enregistre ton son…")
+        elif slow:
+            self.set_status("busy", "Je calcule l'effet… Ça peut prendre quelques secondes.")
+        self._refresh()
+        busy_text = "J'enregistre ton son…" if action == "save" else (
+            "Je calcule l'effet…" if slow else None)
+        self.app.run_bg(work, on_done=self._job_done,
+                        on_error=lambda exc, job=job: self._job_failed(job, exc),
+                        busy_text=busy_text)
+
+    def _job_done(self, done: _Done) -> None:
+        job = done.job
+        if self.closed:
+            if done.played > 0:  # la fenêtre s'est fermée pendant le calcul : silence
+                self._silence()
+            return
+        if self._job is job:
+            self._job = None
+        s = job.settings
+        if done.effect is not None:
+            self._effect_cache = done.effect
+        self._final_cache = (s, done.y, done.sr)
+        if job.action == "save":
+            try:
+                self._store(done.y, done.sr, job.mode)
+            except Exception as exc:  # noqa: BLE001
+                self._show_error(exc)
+            return
+        if job.cancel.is_set():
+            if done.played > 0:
+                self._silence()
+            self.set_status("info", HINT)
+        elif done.played > 0:
+            scene = s.effect.startswith("scene:")
+            self._play = (done.started, done.played, s.start, s.end, scene)
+            self.set_status("ok", f"Tu écoutes ce qui sera enregistré ({widgets.seconds(done.played)}). "
+                                  "Toi seul l'entends.")
+        else:
+            self.set_status("error", done.play_error
+                            or "Impossible d'écouter le son dans ton casque pour l'instant.")
+        self._refresh()
+
+    def _job_failed(self, job: _Job, exc: BaseException) -> None:
+        if self.closed:
+            return
+        if self._job is job:
+            self._job = None
+        self._show_error(exc)
+
+    def _show_error(self, exc: BaseException) -> None:
+        """Message en français dans la fenêtre ; une panne des effets grise la zone Effet."""
+        if not isinstance(exc, (fx.FxError, clips.ClipError, LibraryError)):
+            log.error("Éditeur de son : erreur inattendue", exc_info=exc)
+        self.set_status("error", self.app.error_text(exc))
+        self._refresh()
+
+    def _silence(self) -> None:
+        try:
+            self.app.engine.audio.stop_preview()
+        except Exception:  # noqa: BLE001
+            log.exception("Arrêt de l'écoute impossible")
+
+    # ------------------------------------------------------------ minuterie (tête de lecture)
+    def _tick(self) -> None:
+        if self.closed:
+            return
+        self._ticks += 1
+        play = self._play
+        if play is not None:
+            started, duration, start, end, scene = play
+            elapsed = time.monotonic() - started
+            try:
+                still = bool(self.app.engine.audio.previewing)
+            except Exception:  # noqa: BLE001
+                still = True
+            if elapsed >= duration or (elapsed > 0.3 and not still):
+                self._play = None
+                self.wave.set_playhead(None)
+                if not self.busy:
+                    self.set_status("info", HINT)
+                self._refresh()
+            elif not scene:  # une mise en scène ajoute du son avant la voix : pas de tête de lecture
+                self.wave.set_playhead(start + (end - start) * elapsed / duration)
+        elif self._ticks % 8 == 0 and self.fx_available() != self._fx_enabled:
+            self._refresh()  # les effets viennent d'être vérifiés (ou de tomber en panne)
+        self.after(40 if self._play is not None else 120, self._tick)
+
+    # ------------------------------------------------------------ enregistrer
+    def save(self) -> None:
+        if self.broken or self.busy:
+            return
+        name = self.name_var.get().strip()
+        if not library_mod.safe_stem(library_mod.strip_audio_ext(name), fallback=""):
+            self.set_status("error", "Donne un nom à ton son avant de l'enregistrer.")
+            self.name_entry.focus_set()
+            return
+        mode = "new"
+        if self.source is not None:
+            choice = ask_replace(self, self.source.stem)
+            self._regrab()
+            if choice not in ("replace", "both") or self.closed:
+                return
+            mode = choice
+        self._halt_playback()
+        self._start_job("save", self.settings(), mode)
+
+    def _store(self, y: np.ndarray, sr: int, mode: str) -> None:
+        """Écrit le son dans la bibliothèque (jamais par-dessus un autre), puis ferme."""
+        app = self.app
+        lib, cfg = app.engine.library, app.cfg
+        name = self.name_var.get().strip()
+        nation, event = self.destination()
+        new = lib.add_array(y, sr, nation, event, name)
+        notes: list[str] = []
+        moved_pads = 0
+        old = self.source
+        if mode == "replace" and old is not None:
+            try:
+                old_volume = lib.volume_of(old)
+                gone = lib.remove(old)
+            except LibraryError as exc:
+                notes.append(f"L'ancien son est resté à sa place : {exc}")
+            else:
+                if gone == old:
+                    notes.append("L'ancien son vient de GitHub : il est seulement désactivé.")
+                else:
+                    notes.append("L'ancien son est dans la corbeille.")
+                    new = self._take_name(new, name)
+                try:
+                    if abs(old_volume - 1.0) > 1e-6:
+                        lib.set_volume(new, old_volume)  # le réglage du son suit le nouveau
+                except LibraryError:
+                    log.warning("Volume de l'ancien son non repris", exc_info=True)
+            moved_pads = int(cfg.retarget_pads(old, new) or 0)
+        if nation == PADS and not moved_pads:
+            cfg.add_pad(label=new.stem, file=cfg.pad_file(new))
+        if nation == PADS or moved_pads:
+            app.rebind_inputs()
+            app.schedule_save()
+        self._saved(new, nation, event, notes)
+
+    def _take_name(self, new: Path, name: str) -> Path:
+        """L'ancien son est parti : le nouveau reprend le nom demandé s'il est libre."""
+        wanted = library_mod.safe_stem(library_mod.strip_audio_ext(name))
+        if new.stem.lower() == wanted.lower():
+            return new
+        try:
+            return self.app.engine.library.rename(new, name)
+        except LibraryError:
+            return new  # nom toujours pris (autre fichier) : le son garde son nom en « _2 »
+
+    def _saved(self, path: Path, nation: str, event: str, notes: list[str]) -> None:
+        app, on_saved = self.app, self.on_saved
+        where = "Boutons" if nation == PADS else f"{folder_label(nation)}, {widgets.EVENT_LABELS.get(event, event)}"
+        self.close(path)
+        if on_saved is not None:
+            try:
+                on_saved(path)
+            except Exception:  # noqa: BLE001 - le son est enregistré quoi qu'il arrive
+                log.exception("Éditeur de son : on_saved en échec")
+        app.refresh_library()
+        text = f"Son enregistré : « {path.stem} » ({where})."
+        app.toast(" ".join([text, *notes]), "ok", 5000)
+        app.log(f"Son enregistré : {path.name} ({where})")
+
+    # ------------------------------------------------------------ fermer
+    def cancel(self) -> None:
+        """Annuler, Échap ou la croix : on demande avant de jeter des changements."""
+        if self.closed:
+            return
+        if self._job is not None and self._job.action == "save":
+            return  # l'enregistrement est en route : il finit dans un instant
+        if not self.broken and self.changed():
+            sure = widgets.confirm(self, "Fermer sans enregistrer ?",
+                                   "Tes changements ne seront pas gardés.",
+                                   ok_text="Fermer sans enregistrer", cancel_text="Continuer",
+                                   danger=True)
+            self._regrab()
+            if not sure or self.closed:
+                return
+        self.close(None)
+
+    def close(self, result: Any = None) -> None:
+        if self.closed:
+            return
+        self._release()
+        super().close(result)
+
+    def _release(self) -> None:
+        """Arrête l'écoute et renonce au calcul en cours (son résultat sera ignoré).
+
+        Aucun appel tkinter ici : sert aussi quand l'appli se ferme sous la fenêtre.
+        Le fil de calcul est celui de ``app.run_bg`` : c'est l'appli qui l'attend à sa fermeture.
+        """
+        job, self._job = self._job, None
+        if job is not None:
+            job.cancel.set()
+        if self._play is not None or (job is not None and job.action == "play"):
+            self._play = None
+            self._silence()
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is self and not self.closed:  # l'appli se ferme avec l'éditeur ouvert
+            self.closed = True
+            self._release()
+
+
+def open_editor(app: Any, x: Any, sr: Any, *, name: str = "", nation: str | None = None,
+                event: str = "reload", source_path: Path | str | None = None,
+                on_saved: Callable[[Path], None] | None = None) -> EditorDialog:
+    """Ouvre l'éditeur sur le son ``x`` (fréquence ``sr``) et rend la fenêtre (non bloquant).
+
+    ``nation`` : clé de nation, "common" ou "pads". ``source_path`` : le son de la bibliothèque
+    qu'on modifie (on proposera de le remplacer). ``on_saved(chemin)`` : après l'enregistrement.
+    """
+    dlg = EditorDialog(app, x, sr, name=name, nation=nation, event=event,
+                       source_path=source_path, on_saved=on_saved)
+    dlg.show()
+    return dlg
+
+
+__all__ = ["EditorDialog", "Settings", "apply_effect", "ask_replace", "effect_choices", "finish",
+           "open_editor", "render"]
