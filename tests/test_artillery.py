@@ -138,7 +138,7 @@ def test_spa_matches_l1tku_on_grid(key):
     cells = REF_GRID[key].split()
     assert len(cells) == len(REF_DISTS) * len(REF_TILTS) * len(REF_HEIGHTS)
     it = iter(cells)
-    checked = exact = 0
+    checked = exact = stuck = flagged = 0
     for dist in REF_DISTS:
         for tilt in REF_TILTS:
             for height in REF_HEIGHTS:
@@ -148,15 +148,27 @@ def test_spa_matches_l1tku_on_grid(key):
                 if want in WARN_CODES:
                     assert not sol.in_range, where
                     assert sol.mil is None and sol.mil_rounded is None and sol.message, where
+                elif not sol.in_range:
+                    # Seul refus ajouté à la source sur cette grille : cible plus basse et proche, où la source
+                    # répond sans avertir une valeur collée à la borne (−89 − pente) qui tombe plus loin.
+                    assert height < 0 and int(want) == -89 - tilt, where
+                    assert sol.message.startswith("Trop près : ici, cette pièce tire entre "), where
+                    assert dist < sol.min_m - 1 and sol.mil is None and sol.mil_rounded is None, where
+                    stuck += 1
                 else:
-                    assert sol.in_range and sol.message == "", where
+                    if sol.approx:      # calcul de repli de la source : même valeur, mais signalée
+                        assert height > 0 and sol.message == A.APPROX_MESSAGE, where
+                        flagged += 1
+                    else:
+                        assert sol.message == "", where
                     assert abs(sol.mil_rounded - int(want)) <= 1, where
                     assert sol.mil_rounded == math.floor(sol.mil + 0.5), where
                     checked += 1
                     exact += sol.mil_rounded == int(want)
                 assert math.isfinite(sol.min_m) and math.isfinite(sol.max_m) and sol.min_m <= sol.max_m, where
-    assert checked > 300   # la grille contient bien des tirs possibles, pas seulement des refus
+    assert checked > 250   # la grille contient bien des tirs possibles, pas seulement des refus
     assert exact >= 0.995 * checked     # ±1 toléré case par case, mais presque tout doit tomber pile
+    assert (stuck, flagged) == REF_NEW[key]     # ni plus ni moins de refus ajoutés et de valeurs signalées
 
 
 @pytest.mark.parametrize("key", SPA_KEYS)
@@ -266,6 +278,175 @@ def test_spa_flight_time_is_a_plausible_estimate(key):
 
 
 # --------------------------------------------------------------------------------------------
+# Canons automoteurs : refus et avertissements ajoutés après relecture (la source ne les a pas)
+# --------------------------------------------------------------------------------------------
+
+def _landing(key, sol, tilt, height):
+    """Où tombe l'obus, d'après le modèle mesuré, avec le réglage rendu."""
+    d = A._SPA[key]
+    world = sol.mil + tilt
+    return A._spa_forward(d, world) + A._spa_height_delta(d, world, height)
+
+
+def test_spa_low_and_close_target_is_refused():
+    # Avant : cible 10 m plus bas, 23 à 60 m donnaient tous −89, un réglage qui tombe à 63 m.
+    for dist in (23, 25, 40, 60):
+        sol = A.solve("spa_sherman105", dist, height_diff_m=-10)
+        assert not sol.in_range and sol.mil is None and sol.mil_rounded is None, dist
+        assert sol.message == "Trop près : ici, cette pièce tire entre 64 et 738 m."
+    edge = A.solve("spa_sherman105", 63, height_diff_m=-10)      # −89 tombe à 63,3 m : là, c'est juste
+    assert edge.in_range and edge.mil_rounded == -89 and edge.message == ""
+    assert _landing("spa_sherman105", edge, 0, -10) == pytest.approx(63.3, abs=0.05)
+    assert A.solve("spa_sherman105", 64, height_diff_m=-10).mil_rounded == -88
+    assert A.solve("spa_sherman105", 70, height_diff_m=-10).mil_rounded == -79
+    for key, height, dist, text in [
+        ("spa_avre", -10, 30, "entre 54 et 358 m."), ("spa_sherman105", -20, 60, "entre 87 et 756 m."),
+        ("spa_sherman105", -50, 100, "entre 136 et 807 m."), ("spa_sherman105", -2, 28, "entre 35 et 722 m."),
+        ("spa_bishop", -10, 40, "entre 55 et 1273 m."), ("spa_kv2", -10, 40, "entre 62 et 739 m."),
+        ("spa_sturmpanzer", -10, 40, "entre 53 et 620 m."), ("spa_panzer3n", -10, 40, "entre 56 et 621 m."),
+    ]:
+        sol = A.solve(key, dist, height_diff_m=height)
+        assert not sol.in_range and sol.message == "Trop près : ici, cette pièce tire " + text, (key, height)
+    # char qui pique du nez : même refus (avant : +111, sans rapport avec la distance)
+    nose_down = A.solve("spa_sherman105", 40, tilt_mil=-200, height_diff_m=-10)
+    assert not nose_down.in_range and nose_down.message == "Trop près : ici, cette pièce tire entre 64 et 489 m."
+    # à plat, rien ne change au minimum de la pièce
+    assert A.solve("spa_sherman105", 23).mil_rounded == -89 and A.solve("spa_sherman105", 23).message == ""
+
+
+def test_spa_far_high_target_on_a_steep_slope_is_refused():
+    # Même défaut à l'autre bout (char très incliné vers le haut, cible plus haute) :
+    # avant, 855 à 903 m donnaient tous 460, un réglage qui tombe à 852 m.
+    for dist in (856, 880, 903):
+        sol = A.solve("spa_sherman105", dist, tilt_mil=340, height_diff_m=50)
+        assert not sol.in_range and sol.mil is None, dist
+        assert sol.message == "Trop loin : ici, cette pièce tire entre 47 et 852 m."
+    last = A.solve("spa_sherman105", 852, tilt_mil=340, height_diff_m=50)
+    assert last.in_range and last.mil_rounded == 459
+    assert abs(_landing("spa_sherman105", last, 340, 50) - 852) < 0.01
+
+
+@pytest.mark.parametrize("key", SPA_KEYS)
+def test_spa_answer_lands_where_asked(key):
+    """Un réglage rendu (hors valeurs signalées approximatives) retombe, d'après le modèle, à la distance demandée."""
+    checked = 0
+    top = int(A.GUNS[key].max_m * 1.3)
+    for tilt in (-356, -30, 0, 200, 340):
+        for height in (-50, -10, 0, 10, 50):
+            for dist in range(15, top, 9):
+                sol = A.solve(key, dist, tilt_mil=tilt, height_diff_m=height)
+                if sol.in_range and not sol.approx:
+                    assert abs(_landing(key, sol, tilt, height) - dist) <= 2.5, (key, dist, tilt, height)
+                    checked += 1
+    assert checked > 400
+
+
+def test_spa_high_and_close_target_is_flagged_as_approximate():
+    near = A.solve("spa_sherman105", 100, height_diff_m=20)
+    assert near.in_range and near.approx and near.mil_rounded == 225 and near.message == A.APPROX_MESSAGE
+    far = A.solve("spa_sherman105", 300, height_diff_m=20)
+    assert far.in_range and not far.approx and far.mil_rounded == 235 and far.message == ""
+    assert A.APPROX_MESSAGE.startswith("Valeur approximative") and "tir d'essai" in A.APPROX_MESSAGE
+
+    def zone(key, height):
+        dists = [d for d in range(1, 600) if A.solve(key, d, height_diff_m=height).approx]
+        return dists[0], dists[-1], len(dists)
+
+    # étendue de la zone où la source passe par son calcul de repli (pente nulle) : dès +2 m
+    assert zone("spa_sherman105", 2) == (23, 42, 20)
+    assert zone("spa_sherman105", 20) == (37, 171, 135)
+    assert zone("spa_bishop", 50) == (231, 471, 241)
+    # le saut connu à la sortie de la zone : le côté « repli » est signalé
+    a, b = A.solve("spa_sturmpanzer", 194, height_diff_m=30), A.solve("spa_sturmpanzer", 195, height_diff_m=30)
+    assert (a.mil_rounded, a.approx, b.mil_rounded, b.approx) == (245, True, 273, False)
+    # jamais pour une cible à la même hauteur ou plus basse, ni pour l'artillerie fixe
+    for key in SPA_KEYS:
+        for height in (0, -2, -20, -100):
+            for dist in range(15, 700, 13):
+                assert not A.solve(key, dist, height_diff_m=height).approx, (key, dist, height)
+    assert not A.solve("fixe_us", 800, height_diff_m=20).approx
+    assert A.Solution(None, None, False, "x", 0.0, 0.0, None).approx is False      # champ facultatif
+
+
+def test_fallback_height_formula_matches_the_source():
+    # computeBallisticHeightDiffMils de la source, valeurs produites avec node. Les premières lignes ont un
+    # angle de base nul : c'est le seul cas où la vitesse de repli (SPA_V0_MPS) sert.
+    for base, x, y, want in [
+        (0, 100, 10, 141.15159874549417), (0, 400, -30, 82.20190816444955), (0, 50, 2, 60.46012073470502),
+        (0, 1500, 300, 201.06548002805462), (0, 900, 100, 531.2295247378995), (1e-9, 200, 20, 181.34400658749405),
+        (35.7, 116, 10, 87.70181750317707), (85, 194, 30, 157.4161932741009), (-66.2, 30, 10, 329.2436532684861),
+        (-24.5, 50, 30, 550.83135263371), (99.3, 471, 50, 108.79418718855895), (228.8, 400, -30, -80.30614476125731),
+        (100, 0, 5, 0.0), (100, 200, 5000, 1559.2781508867918),
+    ]:
+        assert A._ballistic_height_diff_mils(base, x, y) == pytest.approx(want, abs=1e-9), (base, x, y)
+
+
+def test_spa_announced_range_with_height():
+    flat = A.solve("spa_sherman105", 400)
+    assert (flat.min_m, flat.max_m) == (23, 719)
+    # maximum : mêmes valeurs que maxRangeMetersAtTerrain de la source
+    lower = A.solve("spa_sherman105", 400, height_diff_m=-10)
+    assert (lower.min_m, lower.max_m) == pytest.approx((63.316, 738.381), abs=0.01)
+    higher = A.solve("spa_sherman105", 400, height_diff_m=20)
+    assert (higher.min_m, higher.max_m) == pytest.approx((36.4, 676.742), abs=0.3)
+    assert A.solve("spa_sherman105", 400, height_diff_m=50).min_m == pytest.approx(110.2, abs=0.3)
+    # avant : 23 m annoncés pour une cible 20 m plus haut, alors que rien n'est tirable sous 37 m
+    assert not A.solve("spa_sherman105", 36, height_diff_m=20).in_range
+    assert A.solve("spa_sherman105", 36, height_diff_m=20).message == "Trop près : ici, cette pièce tire entre 37 et 676 m."
+    assert A.solve("spa_sherman105", 37, height_diff_m=20).in_range
+    # char très incliné et cible plus haute : il reste des trous plus loin (le canon ne descend pas assez),
+    # le minimum annoncé reste la première distance tirable (74 m)
+    steep = A.solve("spa_bishop", 74, tilt_mil=334, height_diff_m=50)
+    assert steep.in_range and steep.min_m == pytest.approx(73.3, abs=0.6)
+    assert not A.solve("spa_bishop", 72, tilt_mil=334, height_diff_m=50).in_range
+    hole = A.solve("spa_bishop", 500, tilt_mil=334, height_diff_m=50)
+    assert not hole.in_range and hole.message == "Tir impossible ici : le canon ne descend pas assez bas pour cette cible."
+    assert A.solve("spa_bishop", 1000, tilt_mil=334, height_diff_m=50).mil_rounded == -70
+    # la source refuse au-delà de la portée à plat du modèle, même vers le bas : le maximum annoncé le sait
+    deep = A.solve("spa_sherman105", 400, height_diff_m=-200)
+    assert deep.max_m == pytest.approx(904.6, abs=0.05)
+    assert A.solve("spa_sherman105", 904, height_diff_m=-200).in_range
+    assert A.solve("spa_sherman105", 905, height_diff_m=-200).message == "Trop loin : ici, cette pièce tire entre 270 et 904 m."
+    # bornes non entières : arrondies vers l'intérieur (601,8 m -> 601 ; 63,3 m -> 64)
+    assert A.solve("spa_sturmpanzer", 700).message == "Trop loin : cette pièce tire entre 18 et 601 m."
+    # tube presque horizontal à la butée (nombre rouge 89) : la hauteur compte quand même
+    mins = [A.solve("spa_sherman105", 400, tilt_mil=t, height_diff_m=-10).min_m for t in (88, 89, 90)]
+    assert mins == sorted(mins) and mins[2] - mins[0] < 4 and mins[0] > 140
+
+
+@pytest.mark.parametrize("key", SPA_KEYS)
+def test_spa_announced_range_is_what_solve_accepts(key):
+    """Autour des deux bouts de la portée annoncée : tirable dedans, refusé dehors (à l'arrondi du millième près)."""
+    checked = 0
+    for tilt, height in ((0, 0), (0, -10), (0, 20), (-60, -10), (14, 50), (60, -20), (0, -50), (-356, -10), (89, -10)):
+        sol = A.solve(key, 100, tilt_mil=tilt, height_diff_m=height)
+        lo, hi = sol.min_m, sol.max_m
+        where = (key, tilt, height, lo, hi)
+        slack = 3 if key != "spa_bishop" else 7      # Bishop : un millième vaut 4 à 5 m
+
+        def ok(dist):
+            return A.solve(key, dist, tilt_mil=tilt, height_diff_m=height).in_range
+
+        if hi - lo < 30 or not any(ok(d) for d in range(math.ceil(lo), math.floor(hi) + 1, 5)):
+            continue        # rien de tirable avec cette pente et cette hauteur (ex. Bishop, nez à −356)
+        checked += 1
+        assert all(ok(d) for d in range(math.ceil(lo), math.ceil(lo) + 4)), where
+        assert all(ok(d) for d in range(math.floor(hi) - 3, math.floor(hi) + 1)), where
+        assert not any(ok(d) for d in range(max(1, math.floor(lo) - 30), math.floor(lo) - slack + 1)), where
+        assert not any(ok(d) for d in range(math.ceil(hi) + slack, math.ceil(hi) + 30)), where
+    assert checked >= 6
+
+
+def test_spa_flight_time_follows_the_real_barrel_angle():
+    flat = A.solve("spa_sherman105", 400)
+    assert flat.flight_s == pytest.approx(4.40, abs=0.01)
+    # même cible avec un char incliné : le tube pointe au même endroit, le temps de vol ne change pas
+    for tilt in (100, -60):
+        assert A.solve("spa_sherman105", 400, tilt_mil=tilt).flight_s == pytest.approx(flat.flight_s, rel=1e-9)
+    assert A.solve("spa_sherman105", 400, height_diff_m=-10).flight_s != pytest.approx(flat.flight_s, rel=1e-3)
+
+
+# --------------------------------------------------------------------------------------------
 # Recoupement entre sources (écarts connus, voir le rapport)
 # --------------------------------------------------------------------------------------------
 
@@ -342,7 +523,8 @@ def test_solve_random_inputs_never_raise():
         tilt = rng.choice([0, rng.uniform(-400, 400), rng.uniform(-30, 30)])
         height = rng.choice([0, rng.uniform(-1100, 1100), rng.uniform(-30, 30)])
         sol = A.solve(rng.choice(keys), dist, tilt_mil=tilt, height_diff_m=height)
-        assert sol.in_range == (sol.message == "")
+        assert sol.message if not sol.in_range else sol.message == (A.APPROX_MESSAGE if sol.approx else "")
+        assert not sol.approx or (sol.in_range and height > 0)
         assert (sol.mil is not None) == sol.in_range == (sol.mil_rounded is not None)
         if sol.in_range:
             assert math.isfinite(sol.mil)
@@ -394,12 +576,14 @@ def test_parse_grid_examples():
     assert A.parse_grid("e5-7") == pytest.approx((800 + 100 / 3, 800 + 100 / 3))
     assert A.parse_grid("E5 7 3") == pytest.approx((800 + 500 / 9, 800 + 500 / 9))
     assert A.parse_grid("E 5 k7") == pytest.approx(A.parse_grid("E5-7"))
+    assert A.parse_grid("E5 numpad 7") == pytest.approx(A.parse_grid("E5-7"))     # avant : refusé
 
 
 def test_parse_grid_equivalent_spellings():
     want = A.parse_grid("E5-7-3")
     for text in ("e573", "E5 73", " E5 - 7 - 3 ", "E5.7.3", "E5/7/3", "E5 kp7 kp3", "e5 K7 K3", "E5 pavé 7 3",
-                 "E5\u00a07\u00a03", "E5,7,3", "E5_7_3", "E5 keypad 7 3"):
+                 "E5\u00a07\u00a03", "E5,7,3", "E5_7_3", "E5 keypad 7 3", "E5 numpad 7 3", "E5 NumPad7 numpad3",
+                 "E5 pad 7 3"):
         assert A.parse_grid(text) == pytest.approx(want), text
     assert A.parse_grid("E10") == (900.0, 1900.0)
     assert A.parse_grid("e 10") == (900.0, 1900.0)
@@ -477,7 +661,9 @@ def test_scale_and_pixel_distance_reject_bad_scale(bad):
         A.pixel_distance((0, 0), (1, 1), bad)       # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("point", [None, (1,), (1, 2, 3), ("a", "b"), (float("nan"), 0), 5])
+@pytest.mark.parametrize("point", [None, (1,), (1, 2, 3), ("a", "b"), (float("nan"), 0), 5,
+                                   pytest.param((10 ** 400, 0), id="x_enorme"),
+                                   pytest.param((0, -(10 ** 400)), id="y_enorme")])
 def test_pixel_distance_rejects_bad_points(point):
     with pytest.raises(ValueError):
         A.pixel_distance(point, (0, 0), 1.0)        # type: ignore[arg-type]
@@ -503,6 +689,8 @@ def test_parse_distance_accepts(text, meters):
 @pytest.mark.parametrize("text", [
     "", "   ", "abc", "m", "km", "-5", "−5", "0", "0 m", "0,0", "1.2.3", "1,2,3 km", "12 cm", "7 4 3 x", "1e3",
     "sept cents", ".", ",5", "743 m m", None, [], float("nan"), float("inf"), -3, 0, True,
+    pytest.param(10 ** 400, id="entier_enorme"), pytest.param(-(10 ** 400), id="entier_enorme_negatif"),
+    pytest.param("9" * 400, id="texte_400_chiffres"),
 ])
 def test_parse_distance_rejects_in_french(text):
     with pytest.raises(ValueError) as err:
@@ -510,6 +698,21 @@ def test_parse_distance_rejects_in_french(text):
     message = str(err.value)
     assert message[0].isupper() and message.endswith(".")
     assert "distance" in message.lower()
+
+
+def test_huge_integers_give_a_french_error_not_an_overflow():
+    # Avant : OverflowError (« int too large to convert to float ») au lieu d'une ValueError en français.
+    with pytest.raises(ValueError, match="Distance illisible"):
+        A.parse_distance(10 ** 400)
+    with pytest.raises(ValueError, match="Point illisible"):
+        A.pixel_distance((10 ** 400, 0), (0, 0), 1)
+    with pytest.raises(ValueError, match="Échelle"):
+        A.pixel_distance((0, 0), (1, 1), 10 ** 400)
+    with pytest.raises(ValueError):
+        A.scale_from_square(10 ** 400)
+    assert not A.solve("fixe_us", 10 ** 400).in_range
+    assert not A.solve("spa_kv2", 400, tilt_mil=10 ** 400).in_range
+    assert A.table("fixe_us", start=10 ** 400, stop=10 ** 400) == A.table("fixe_us")     # bornes illisibles : ignorées
 
 
 def test_parse_distance_then_solve():
@@ -836,6 +1039,11 @@ SIGHT_TABLES = {
         100: 100, 110: 110, 120: 120, 130: 131, 140: 141, 150: 152, 160: 162, 170: 173, 180: 183, 190:
         194, 200: 204, 210: 215, 220: 225, 230: 235, 240: 246, 250: 256,
     },
+}
+# Sur REF_GRID : (tirs refusés ici alors que la source répond une valeur collée, valeurs signalées approximatives).
+REF_NEW = {
+    "spa_sherman105": (36, 47), "spa_kv2": (36, 47), "spa_sturmpanzer": (40, 52),
+    "spa_panzer3n": (40, 52), "spa_bishop": (40, 56), "spa_avre": (40, 23),
 }
 REF_INFO = {   # portée à plat et butées, d'après le calculateur l1tku
     "spa_sherman105": (23, 719, -89, 466),

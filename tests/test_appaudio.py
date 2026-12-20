@@ -4,12 +4,17 @@ Les faux modules reprennent l'API réelle lue dans proc-tap 1.1.1 (core.py, back
 _native.cpp), pycaw 20260927 (utils.py, api/audiopolicy), psutil 7.2.2 et comtypes 1.5.0 :
 mêmes signatures, mêmes exceptions, mêmes pièges (repli silencieux sur « tout le son du PC »,
 capture d'un processus ET de ses enfants, COM à préparer dans chaque fil, rien ne sort quand
-l'application ne joue pas). Ils sont volontairement stricts.
+l'application ne joue pas, ouverture d'une capture qui garde le verrou de Python). Ils sont
+volontairement stricts.
+
+Ces tests tournent aussi sur la machine Windows qui fabrique l'exe, où les vraies bibliothèques
+sont installées : aucun ne doit dépendre de ce que répond le vrai système.
 """
 
 from __future__ import annotations
 
 import collections
+import ctypes
 import enum
 import queue
 import subprocess
@@ -60,6 +65,56 @@ def max_jump(x: np.ndarray, after_silence: bool = False) -> float:
     return float(np.max(np.abs(np.diff(x)))) if len(x) > 1 else 0.0
 
 
+# ---------------------------------------------------------------- garder le verrou de Python
+def _raw_hold():
+    """Une attente en C qui NE lâche PAS le verrou de Python (GIL), comme l'extension de proc-tap."""
+    try:
+        if sys.platform == "win32":
+            sleep_ms = ctypes.PyDLL("kernel32").Sleep
+            sleep_ms.argtypes, sleep_ms.restype = [ctypes.c_uint], None
+            return lambda seconds: sleep_ms(max(1, int(seconds * 1000)))
+        usleep = ctypes.PyDLL(None).usleep
+        usleep.argtypes, usleep.restype = [ctypes.c_uint], ctypes.c_int
+        return lambda seconds: usleep(max(1, int(seconds * 1e6)))
+    except Exception:
+        return None
+
+
+_HOLD = _raw_hold()
+_HOLD_WORKS: list[bool] = []
+
+
+def hold_gil(seconds: float) -> None:
+    """Attend en gardant le verrou de Python : aucun autre fil Python ne tourne pendant ce temps."""
+    if _HOLD is not None:
+        _HOLD(seconds)
+    else:
+        time.sleep(seconds)
+
+
+def gil_hold_works() -> bool:
+    """Vérifie une fois que ``hold_gil`` fige bien les autres fils (sinon les tests liés sont sautés)."""
+    if not _HOLD_WORKS:
+        ticks = [0]
+        stop = threading.Event()
+
+        def tick() -> None:
+            while not stop.is_set():
+                ticks[0] += 1
+                time.sleep(0.001)
+
+        thread = threading.Thread(target=tick)
+        thread.start()
+        time.sleep(0.03)
+        before = ticks[0]
+        hold_gil(0.08)
+        frozen = ticks[0] - before
+        stop.set()
+        thread.join()
+        _HOLD_WORKS.append(_HOLD is not None and before > 0 and frozen <= 3)
+    return _HOLD_WORKS[0]
+
+
 # ====================================================================== le faux Windows
 class World:
     """Un faux PC : processus, sessions audio, version de Windows, captures en cours."""
@@ -78,7 +133,8 @@ class World:
         self.start_error = False                # start() lève RuntimeError
         self.force_system_wide = False          # Windows refuse la capture d'un seul programme
         self.sessions_error = False             # pycaw lève une erreur COM
-        self.init_gate: threading.Event | None = None   # bloque le constructeur (activation lente)
+        self.init_gate: threading.Event | None = None   # bloque le constructeur (verrou lâché)
+        self.init_hold = 0.002                  # secondes d'activation, verrou de Python GARDÉ
         self.access_denied: set[int] = set()
         self.process_iter_calls = 0
         self.get_all_devices_calls: list[tuple] = []
@@ -316,9 +372,13 @@ def make_proctap(world: World) -> dict[str, types.ModuleType]:
         def __init__(self, process_id):
             if not isinstance(process_id, int) or process_id < 0:
                 raise TypeError("an integer is required")
+            # Le vrai constructeur garde le verrou de Python pendant toute l'activation (jusqu'à
+            # 10 s) : _native.cpp ne contient aucun Py_BEGIN_ALLOW_THREADS.
+            if world.init_hold > 0:
+                hold_gil(world.init_hold)
             gate = world.init_gate
             if gate is not None:
-                gate.wait(10.0)  # l'activation peut attendre jusqu'à 10 s
+                gate.wait(10.0)  # attente qui lâche le verrou : ne sert qu'à tester NOS verrous
             if world.init_error:
                 raise RuntimeError("Failed to initialize process loopback (HRESULT=0x88890004). "
                                    "This feature requires Windows 10 20H1 or later.")
@@ -405,6 +465,7 @@ def make_proctap(world: World) -> dict[str, types.ModuleType]:
             self._busy = False
             self.callback_errors = 0
             self.stop_calls = 0
+            self.created = time.perf_counter()   # (pour les tests : heure d'ouverture)
             with world.lock:
                 world.captures.append(self)
 
@@ -688,6 +749,8 @@ def new_source(exe: str = "Spotify.exe", rate: int = 44100, **kw) -> AppAudioSou
 
 @pytest.fixture(autouse=True)
 def _cleanup():
+    appaudio._list_jobs.clear()
+    appaudio._list_last.clear()
     yield
     for source in _SOURCES:
         source.close()
@@ -737,7 +800,9 @@ def test_import_is_light():
     """Importer le module ne charge ni scipy ni les bibliothèques Windows."""
     code = ("import sys; import wt_soundboard.appaudio as a; "
             "bad=[m for m in ('scipy','proctap','pycaw','psutil','comtypes','sounddevice') "
-            "if m in sys.modules]; print(bad); print(a.available())")
+            "if m in sys.modules]; print(bad); "
+            # (sur la machine Windows de fabrication, available() est vrai : on fait comme ailleurs)
+            "a._is_windows = lambda: False; print(a.available())")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           cwd=Path(__file__).resolve().parents[1], timeout=60)
     assert done.returncode == 0, done.stderr
@@ -746,7 +811,22 @@ def test_import_is_light():
     assert lines[1].startswith("(False, ")
 
 
-def test_not_windows_fails_cleanly():
+def test_available_never_raises_on_this_machine():
+    """Sans faux module, sur la vraie machine (Linux ici, Windows à la fabrication) : (bool, str)."""
+    ok, reason = appaudio.available()
+    assert isinstance(ok, bool) and isinstance(reason, str)
+    assert ok == (reason == "")
+
+
+def test_tests_do_not_depend_on_the_real_system(world, monkeypatch):
+    """Garde-fou : les tests « hors Windows » passent aussi là où available() est vrai."""
+    assert appaudio.available() == (True, "")              # comme sur la machine de fabrication
+    monkeypatch.setattr(appaudio, "_is_windows", lambda: False)
+    assert appaudio.available() == (False, appaudio._MSG_NOT_WINDOWS)
+
+
+def test_not_windows_fails_cleanly(monkeypatch):
+    monkeypatch.setattr(appaudio, "_is_windows", lambda: False)
     ok, reason = appaudio.available()
     assert ok is False and "Windows" in reason
     assert appaudio.list_audio_apps() == []
@@ -797,6 +877,7 @@ def test_names_and_games():
     assert appaudio.advice("Spotify.exe") is None
     assert "coéquipiers" in appaudio.advice("Discord.exe")
     assert "navigateur" in appaudio.advice("chrome.exe")
+    assert "jeux lancés depuis" in appaudio.advice("steam.exe") and "Steam" in appaudio.advice("Steam.exe")
 
 
 # ====================================================================== liste des applications
@@ -866,6 +947,64 @@ def test_list_gives_up_when_windows_hangs(world, monkeypatch):
     assert appaudio.list_audio_apps() == []
     assert time.monotonic() - began < 2.0
     gate.set()
+
+
+def list_threads() -> int:
+    return sum(t.name == "appaudio-liste" and t.is_alive() for t in threading.enumerate())
+
+
+def test_list_hang_does_not_block_again_nor_pile_up_threads(world, monkeypatch):
+    """Windows ne répond plus : seul le premier appel attend, un seul fil reste, puis ça repart."""
+    spotify(world)
+    assert [a.exe for a in appaudio.list_audio_apps()] == ["Spotify.exe"]
+    assert wait_until(lambda: list_threads() == 0)
+    gate = threading.Event()
+    real = appaudio._session_table
+    monkeypatch.setattr(appaudio, "_LIST_TIMEOUT", 0.3)
+    monkeypatch.setattr(appaudio, "_session_table", lambda *a: gate.wait(20.0) and real(*a))
+    began = time.perf_counter()
+    first = appaudio.list_audio_apps()
+    waited = time.perf_counter() - began
+    assert 0.2 < waited < 2.0                             # le premier appel attend le délai…
+    assert [a.exe for a in first] == ["Spotify.exe"]      # …et rend la dernière liste connue
+    for _ in range(5):                                    # les suivants : tout de suite, sans nouveau fil
+        began = time.perf_counter()
+        assert [a.exe for a in appaudio.list_audio_apps()] == ["Spotify.exe"]
+        assert time.perf_counter() - began < 0.15
+        assert list_threads() == 1
+    assert appaudio.list_audio_apps(include_games=True) == []   # autre liste : son propre travail
+    assert list_threads() == 2
+    world.spawn("vlc.exe", ppid=world.explorer)
+    world.session(world.next_pid, state=1)
+    gate.set()                                            # Windows répond de nouveau
+    assert wait_until(lambda: list_threads() == 0)
+    assert [a.exe for a in appaudio.list_audio_apps()] == ["Spotify.exe", "vlc.exe"]
+
+
+def test_list_concurrent_callers_share_one_worker(world, monkeypatch):
+    spotify(world)
+    gate = threading.Event()
+    real = appaudio._session_table
+    calls = []
+
+    def slow(*a):
+        calls.append(1)
+        gate.wait(5.0)
+        return real(*a)
+
+    monkeypatch.setattr(appaudio, "_session_table", slow)
+    results: list[list] = []
+    threads = [threading.Thread(target=lambda: results.append(appaudio.list_audio_apps()))
+               for _ in range(4)]
+    for t in threads:
+        t.start()
+    assert wait_until(lambda: len(calls) >= 1)
+    time.sleep(0.05)
+    assert list_threads() == 1 and len(calls) == 1
+    gate.set()
+    for t in threads:
+        t.join(5.0)
+    assert [[a.exe for a in r] for r in results] == [["Spotify.exe"]] * 4
 
 
 def test_list_falls_back_to_default_output(world, monkeypatch):
@@ -1051,6 +1190,55 @@ def test_stream_overflow_drops_oldest_without_click():
     assert not skipped.any() or np.count_nonzero(skipped) < 200
 
 
+@pytest.mark.parametrize("stall", [14, 15, 20, 37, 80])
+def test_stream_overflow_keeps_a_full_reserve(stall):
+    """Après un débordement il reste une vraie réserve : un paquet en retard ne fait pas de trou."""
+    stream = make_stream(44100, 0.2)
+    x = sine(48000 * 4, 48000, 440.0, 0.5)
+    packets = [stereo_bytes(x[i * 480:(i + 1) * 480]) for i in range(len(x) // 480)]
+    i = 0
+    for _ in range(100):                                  # lecture normale
+        stream.on_data(packets[i], -1)
+        i += 1
+        stream.read(441)
+    for _ in range(stall):                                # le mixeur ne lit plus : ça déborde
+        stream.on_data(packets[i], -1)
+        i += 1
+        assert stream.fill <= stream.capacity
+    assert stream.overruns >= 1
+    assert stream.target <= stream.fill <= stream.capacity   # une réserve entière (80 ms visés)
+    out = [stream.read(441), stream.read(441)]            # reprise : un paquet arrive 10 ms en retard…
+    stream.on_data(packets[i], -1)
+    stream.on_data(packets[i + 1], -1)                    # …puis rattrape
+    i += 2
+    for _ in range(60):
+        stream.on_data(packets[i], -1)
+        i += 1
+        out.append(stream.read(441))
+    y = np.concatenate(out)
+    assert stream.underruns == 0                          # pas de second trou
+    assert np.count_nonzero(y == 0.0) < 20                # (les passages par zéro du sinus)
+    assert max_jump(y) < 0.5 * 2 * np.pi * 440 / 44100 * 1.05   # coupe en fondu, sans clic
+    # ce qui est joué après la coupe est bien le son le plus récent, dans l'ordre
+    tail = y[-4410:]
+    expected = appaudio._LinearResampler(48000, 44100).process(x[:i * 480])
+    assert np.max(np.abs(tail - expected[-(stream.fill + 4410):][:4410])) < 2e-3
+
+
+def test_stream_overflow_reports_real_fill_to_drift_correction():
+    stream = make_stream(44100, 0.2, appaudio._DRIFT_GAIN)
+    packet = stereo_bytes(sine(480, 48000))
+    for _ in range(10):
+        stream.on_data(packet, -1)
+    stream.read(441)
+    for _ in range(40):
+        stream.on_data(packet, -1)
+        if stream.overruns:
+            break
+    assert stream.overruns == 1
+    assert stream._fill_avg == pytest.approx(stream.fill, abs=1.0)   # le remplissage réel
+
+
 def test_stream_one_huge_packet():
     stream = make_stream(44100, 0.2)
     stream.on_data(stereo_bytes(sine(48000 * 3, 48000)), -1)   # 3 s d'un coup
@@ -1058,6 +1246,22 @@ def test_stream_one_huge_packet():
     y = np.concatenate([stream.read(441) for _ in range(40)])
     assert np.isfinite(y).all() and np.max(np.abs(y)) <= 0.5 + 1e-6
     assert max_jump(y) < 0.04
+
+
+def test_stream_huge_packet_while_playing_has_no_click():
+    """Un énorme paquet arrive en pleine lecture : l'ancien son sort en fondu, le nouveau entre en fondu."""
+    stream = make_stream(48000, 0.2)
+    low = stereo_bytes(np.full(480, 0.2, dtype=np.float32))
+    for _ in range(10):
+        stream.on_data(low, -1)
+    out = [stream.read(480) for _ in range(3)]
+    assert out[-1][-1] == pytest.approx(0.2)
+    stream.on_data(stereo_bytes(np.full(48000, 0.8, dtype=np.float32)), -1)   # 1 s d'un coup
+    assert stream.overruns == 1 and stream.fill <= stream.capacity
+    out += [stream.read(480) for _ in range(6)]
+    y = np.concatenate(out)
+    assert y[-1] == pytest.approx(0.8)
+    assert max_jump(y, after_silence=True) <= 0.8 / 64 + 1e-6
 
 
 @pytest.mark.parametrize("frames", [0, 1, 8192, 20000])
@@ -1206,7 +1410,7 @@ def test_plan_when_the_app_closes_meanwhile(world):
     assert table[0].name == "System Idle Process" and table[ids["root"]].born > 0
     world.kill(ids["root"])
     plan = appaudio._plan(psutil, table, "Spotify.exe", own_pid=OWN_PID, allow_game=False,
-                          session_pids=lambda: None)
+                          audio=lambda: None)
     assert plan.targets == {} and plan.error is None
 
 
@@ -1217,7 +1421,7 @@ def test_plan_survives_unknown_creation_times(world):
     table = appaudio._process_table(psutil)
     table[ids["root"]] = appaudio._Proc(ids["root"], "Spotify.exe", 0.0)   # inconnue : triée en dernier
     plan = appaudio._plan(psutil, table, "spotify.exe", own_pid=OWN_PID, allow_game=False,
-                          session_pids=lambda: None)
+                          audio=lambda: None)
     assert list(plan.targets) == [ids["root"]] and plan.roots == [ids["root"]]
 
 
@@ -1478,6 +1682,299 @@ def test_source_reopens_a_silent_capture(world, monkeypatch):
     assert len(world.captures) == count
 
 
+# ---------------------------------------------------------------- ouvrir une capture fige Python
+def test_fake_constructor_keeps_python_frozen(world):
+    """Le faux proc-tap fait comme le vrai : pendant l'ouverture, aucun autre fil Python ne tourne."""
+    if not gil_hold_works():
+        pytest.skip("impossible de garder le verrou de Python sur cette machine")
+    pid = world.spawn("vlc.exe", ppid=world.explorer)
+    world.init_hold = 0.15
+    ticks: list[float] = []
+    stop = threading.Event()
+
+    def tick() -> None:
+        while not stop.is_set():
+            ticks.append(time.perf_counter())
+            time.sleep(0.002)
+
+    thread = threading.Thread(target=tick)
+    thread.start()
+    time.sleep(0.1)
+    began = time.perf_counter()
+    sys.modules["proctap"].ProcessAudioCapture(pid, on_data=None)
+    took = time.perf_counter() - began
+    time.sleep(0.1)
+    stop.set()
+    thread.join()
+    during = [t for t in ticks if began + 0.02 < t < began + took - 0.02]
+    assert took >= 0.12 and len(during) <= 2
+    assert len([t for t in ticks if t < began]) >= 3      # avant et après, le fil tournait bien
+    assert len([t for t in ticks if t > began + took]) >= 3
+
+
+@pytest.mark.parametrize("case", ["en pause", "pycaw en panne", "aucun son ouvert"])
+def test_paused_app_is_opened_only_once(world, monkeypatch, case):
+    """Appli ouverte mais muette : UNE ouverture de capture, jamais de réouverture « pour voir ».
+
+    Chaque ouverture fige Python (donc le rappel audio du faux micro) : on mesure ce trou avec
+    un fil qui imite le rappel audio, et on vérifie qu'il n'arrive qu'une fois.
+    """
+    ids = spotify(world)
+    if case == "en pause":
+        world.devices[0][0]["state"] = 0
+    elif case == "pycaw en panne":
+        world.sessions_error = True                       # on ne peut pas savoir si ça joue
+    else:
+        world.devices[0].clear()
+    world.init_hold = 0.2                                 # Windows met 200 ms à préparer la capture
+    monkeypatch.setattr(appaudio, "_IDLE_REOPEN", 0.1)
+    source = new_source("Spotify.exe")
+    stamps: list[float] = []
+    stop = threading.Event()
+
+    def audio_callback() -> None:                         # comme le mixeur : un read() toutes les 5 ms
+        while not stop.is_set():
+            source.read(221)
+            stamps.append(time.perf_counter())
+            time.sleep(0.005)
+
+    reader = threading.Thread(target=audio_callback)
+    reader.start()
+    try:
+        time.sleep(0.05)
+        source.start()
+        assert wait_until(lambda: attached(source, ids["root"]))
+        time.sleep(1.0)                                   # dix fois le délai de silence
+    finally:
+        stop.set()
+        reader.join(5.0)
+    assert len(world.captures) == 1 and source.open_count == 1
+    assert source.attached and source.error is None
+    assert source.last_open_seconds >= 0.15
+    if gil_hold_works():
+        gaps = np.diff(stamps)
+        assert gaps.max() >= 0.15                         # le trou existe bien pendant l'ouverture…
+        assert np.count_nonzero(gaps > 0.12) <= 1         # …mais une seule fois
+
+
+def test_dead_capture_is_reopened_less_and_less_often(world, monkeypatch):
+    """Windows dit que l'appli joue mais rien n'arrive : on rouvre, en espaçant les essais."""
+    ids = spotify(world)                                  # la session est à l'état « joue »
+    monkeypatch.setattr(appaudio, "_IDLE_REOPEN", 0.1)
+    source = new_source("Spotify.exe", 48000)
+    source.start()
+    assert wait_until(lambda: len(world.captures) >= 4, 10.0)
+    gaps = np.diff([c.created for c in world.captures[:4]])
+    # 0,1 s puis 0,2 puis 0,4… (marge : sous Windows l'horloge de Python avance par pas de 16 ms)
+    assert gaps[0] >= 0.08 and gaps[1] >= 0.17 and gaps[2] >= 0.36
+    assert len(world.started()) <= 1 and all(c.stop_calls >= 1 for c in world.captures[:3])
+    # du son arrive enfin : la capture est bonne, on repart du délai normal
+    count = len(world.captures)
+    packet = stereo_bytes(np.zeros(480, dtype=np.float32))
+    began = time.monotonic()
+    while time.monotonic() - began < 0.25:
+        world.play(ids["audio"], packet)
+        time.sleep(0.005)
+    assert len(world.captures) == count                   # tant que du son arrive : on ne touche à rien
+    assert wait_until(lambda: len(world.captures) == count + 1, 0.6)   # (sinon : 0,8 s au moins)
+
+
+def test_dead_capture_reopen_delay_is_capped(world, monkeypatch):
+    spotify(world)
+    monkeypatch.setattr(appaudio, "_IDLE_REOPEN", 0.05)
+    monkeypatch.setattr(appaudio, "_IDLE_REOPEN_MAX", 0.1)
+    source = new_source("Spotify.exe")
+    source.start()
+    began = time.monotonic()
+    assert wait_until(lambda: len(world.captures) >= 7, 2.5)   # sans plafond : plus de 3 s
+    gaps = np.diff([c.created for c in world.captures[:7]])
+    assert gaps[1:].min() >= 0.08 and time.monotonic() - began >= 0.45
+
+
+def test_silent_second_launch_is_not_reopened(world, monkeypatch):
+    """Deux lancements dont un seul joue : le muet n'est pas rouvert parce que « le programme joue »."""
+    a = world.spawn("vlc.exe", ppid=world.explorer)
+    b = world.spawn("vlc.exe", ppid=world.explorer)
+    world.session(a, state=1)
+    world.session(b, state=0)
+    monkeypatch.setattr(appaudio, "_IDLE_REOPEN", 0.1)
+    source = new_source("vlc.exe", 48000)
+    source.start()
+    assert wait_until(lambda: sorted(source.pids) == [a, b])
+    packet = stereo_bytes(sine(480, 48000))
+    began = time.monotonic()
+    while time.monotonic() - began < 0.8:
+        world.play(a, packet)
+        source.read(480)
+        time.sleep(0.005)
+    assert len(world.captures) == 2 and sorted(source.pids) == [a, b]
+
+
+def test_slow_failed_open_is_not_retried(world, monkeypatch):
+    """Une ouverture ratée qui a duré longtemps (Python figé tout ce temps) : un seul essai."""
+    spotify(world)
+    world.force_system_wide = True
+    world.init_hold = 0.12
+    monkeypatch.setattr(appaudio, "_SLOW_OPEN", 0.1)
+    source = new_source("Spotify.exe")
+    source.start()
+    assert wait_until(lambda: source.error is not None)
+    time.sleep(0.4)
+    assert len(world.natives) == 1 and world.started() == []
+    assert "tout le son du PC" in source.error and source.open_count == 1
+
+
+# ---------------------------------------------------------------- même programme lancé plein de fois
+def webviews(world: World, count: int) -> list[int]:
+    """``count`` programmes ayant chacun leur msedgewebview2.exe (Teams, Widgets, Outlook…)."""
+    pids = []
+    for index in range(count):
+        host = world.spawn(f"hote{index}.exe", ppid=world.explorer)
+        pids.append(world.spawn("msedgewebview2.exe", ppid=host))
+    return pids
+
+
+@pytest.mark.parametrize("count", [6, 12])
+def test_many_launches_the_playing_one_is_captured(world, count):
+    """Plus de lancements qu'on ne peut en suivre : celui qui joue passe d'abord."""
+    pids = webviews(world, count)
+    world.session(pids[-1], state=1)                      # seul le plus récent joue
+    world.session(pids[1], state=0)                       # un autre a du son ouvert, en pause
+    source = new_source("msedgewebview2.exe", 48000)
+    source.start()
+    assert wait_until(lambda: pids[-1] in source.pids)
+    assert len(source.pids) == appaudio._MAX_CAPTURES and pids[1] in source.pids
+    assert source.error is None
+    y = feed_and_read(world, source, pids[-1], sine(24000, 48000, 440.0, 0.3), 48000)
+    assert np.max(np.abs(y)) == pytest.approx(0.3, abs=0.01)
+
+
+def test_many_launches_keep_current_captures(world):
+    """On ne rouvre pas de capture pour rien quand l'ordre de préférence change."""
+    pids = webviews(world, 6)
+    source = new_source("msedgewebview2.exe", 48000)
+    source.start()
+    assert wait_until(lambda: len(source.pids) == 4)
+    assert sorted(source.pids) == pids[:4]                # personne n'a de son : les plus anciens
+    time.sleep(0.15)
+    assert len(world.captures) == 4
+    entry = world.session(pids[5], state=1)               # le sixième se met à jouer
+    assert wait_until(lambda: pids[5] in source.pids)
+    assert len(world.captures) == 5 and len(source.pids) == 4   # une seule ouverture de plus
+    assert len(set(source.pids) & set(pids[:4])) == 3
+    entry["state"] = 0                                    # il se tait : on ne revient pas en arrière
+    time.sleep(0.15)
+    assert len(world.captures) == 5 and pids[5] in source.pids
+    world.devices[0].remove(entry)                        # même quand son son est refermé
+    time.sleep(0.2)
+    assert len(world.captures) == 5 and pids[5] in source.pids
+
+
+def test_many_launches_without_pycaw_keep_the_oldest(world):
+    pids = webviews(world, 6)
+    world.session(pids[-1], state=1)
+    world.sessions_error = True
+    source = new_source("msedgewebview2.exe")
+    source.start()
+    assert wait_until(lambda: len(source.pids) == 4)
+    time.sleep(0.15)
+    assert sorted(source.pids) == pids[:4] and len(world.captures) == 4 and source.error is None
+
+
+def test_plan_does_not_capture_a_child_twice(world):
+    """Deux processus avec du son dont l'un est l'enfant de l'autre : on ne vise que le parent."""
+    w = world
+    steam = w.spawn("steam.exe", ppid=w.explorer)
+    helper = w.spawn("steam.exe", ppid=steam, pid=9000)
+    sub = w.spawn("steam.exe", ppid=helper, pid=8000)     # numéro plus petit que celui de son parent
+    w.spawn("aces.exe", ppid=steam)
+    psutil = sys.modules["psutil"]
+    table = appaudio._process_table(psutil)
+    state = appaudio._Audio(frozenset({helper, sub}), frozenset({sub}))
+    plan = appaudio._plan(psutil, table, "steam.exe", own_pid=OWN_PID, allow_game=False,
+                          audio=lambda: state)
+    assert plan.error is None and list(plan.targets) == [helper]
+    assert plan.members[helper] == {helper, sub}
+
+
+# ---------------------------------------------------------------- jeu lancé pendant la capture
+def test_game_launched_from_the_captured_app_is_cut_at_once(world, monkeypatch):
+    """Steam choisi, puis « Jouer » : la capture est coupée sans attendre le regard suivant."""
+    w = world
+    monkeypatch.setattr(appaudio, "_GUARD_INTERVAL", 0.03)
+    steam = w.spawn("steam.exe", ppid=w.explorer)
+    w.session(steam, state=1)
+    source = new_source("steam.exe", 48000, scan_interval=4.0)
+    source.start()
+    assert wait_until(lambda: attached(source, steam))
+    feed_and_read(w, source, steam, sine(9600, 48000, 440.0, 0.3), 48000)
+    scans = w.process_iter_calls                          # le prochain regard complet est dans 4 s
+    game = w.spawn("aces.exe", ppid=steam)
+    began = time.monotonic()
+    assert wait_until(lambda: not source.attached, 2.0)
+    assert time.monotonic() - began < 2.0
+    assert w.started() == [] and w.captures[0].stop_calls == 1
+    assert w.play(game, stereo_bytes(np.full(480, 0.9, dtype=np.float32))) == 0
+    assert wait_until(lambda: source.error is not None and "jeu a été lancé depuis Steam" in source.error)
+    assert w.process_iter_calls == scans + 1              # un regard complet a suivi tout de suite
+    source.read(480)                                      # la fin en fondu
+    assert not source.read(480).any()
+
+
+def test_capture_cut_while_playing_fades_out(world, monkeypatch):
+    """La capture est coupée en pleine musique (jeu lancé depuis le programme) : fin en fondu."""
+    w = world
+    monkeypatch.setattr(appaudio, "_GUARD_INTERVAL", 0.03)
+    steam = w.spawn("steam.exe", ppid=w.explorer)
+    source = new_source("steam.exe", 48000, scan_interval=4.0)
+    source.start()
+    assert wait_until(lambda: attached(source, steam))
+    before = feed_and_read(w, source, steam, np.full(48000, 0.6, dtype=np.float32), 48000)
+    assert before[-1] == pytest.approx(0.6)
+    w.spawn("aces.exe", ppid=steam)
+    assert wait_until(lambda: not source.attached, 2.0)
+    after = np.concatenate([source.read(16) for _ in range(40)])
+    y = np.concatenate([before[-480:], after])
+    assert max_jump(y) <= 0.6 / 64 + 1e-6                 # pas de clic envoyé dans le micro
+    assert after[0] > 0.5 and not after[64:].any()
+
+
+def test_cut_stream_is_forgotten_once_faded(world, monkeypatch):
+    """Le flux d'une capture coupée n'est gardé que le temps de son fondu (ou une seconde au plus)."""
+    ids = spotify(world)
+    source = new_source("Spotify.exe", 48000)
+    source.start()
+    assert wait_until(lambda: attached(source))
+    feed_and_read(world, source, ids["audio"], np.full(9600, 0.6, dtype=np.float32), 48000)
+    world.kill(ids["root"])                               # fermé en pleine musique
+    assert wait_until(lambda: not source.attached)
+    assert len(source._streams) == 1                      # gardé pour finir en fondu
+    assert source.read(480)[0] > 0.5
+    assert wait_until(lambda: source._streams == ())      # fondu joué : oublié
+    # et si personne ne lit, il est oublié quand même
+    again = spotify(world)
+    assert wait_until(lambda: attached(source, again["root"]))
+    feed_and_read(world, source, again["audio"], np.full(9600, 0.6, dtype=np.float32), 48000)
+    monkeypatch.setattr(appaudio, "_FADING_KEEP", 0.1)
+    world.kill(again["root"])
+    assert wait_until(lambda: not source.attached)
+    assert wait_until(lambda: source._streams == (), 2.0)
+
+
+def test_tree_does_not_trust_an_old_table(world):
+    """Entre deux regards, un numéro de processus peut être repris par un autre programme."""
+    ids = spotify(world)
+    psutil = sys.modules["psutil"]
+    table = appaudio._process_table(psutil)
+    with world.lock:   # l'enfant se ferme ; le jeu, lancé depuis Spotify, reprend son numéro
+        world.procs[ids["crash"]] = {"name": "aces.exe", "ppid": ids["root"],
+                                     "create_time": world.clock + 50.0}
+    tree = appaudio._tree(psutil, table, ids["root"])
+    assert tree.names[ids["crash"]] == "aces.exe"
+    assert appaudio._pollution(tree, OWN_PID, False) == "game"
+    assert tree.names[ids["audio"]] == "Spotify.exe"      # les autres : nom repris de la table
+
+
 def test_close_while_playing_fades_out(world):
     """Couper la musique en plein morceau : fin en fondu, pas de clic."""
     ids = spotify(world)
@@ -1556,7 +2053,11 @@ def test_close_during_callbacks_and_late_callbacks(world):
 
 
 def test_read_and_close_never_wait_for_windows(world):
-    """L'ouverture de la capture traîne (activation lente) : read() et close() ne restent pas bloqués."""
+    """Pendant une ouverture de capture, read() et close() n'attendent aucun de NOS verrous.
+
+    (Ici l'ouverture attend en lâchant le verrou de Python. Avec le vrai proc-tap elle le garde :
+    voir ``test_paused_app_is_opened_only_once``, qui mesure le trou que cela fait.)
+    """
     spotify(world)
     world.init_gate = threading.Event()
     source = new_source("Spotify.exe")

@@ -131,8 +131,10 @@ def test_without_scipy_clear_french_error(monkeypatch):
 
 
 def test_bad_samplerate_is_a_clear_error():
-    with pytest.raises(livefx.LiveFxError):
-        RadioVoice(100)
+    for bad in (100, 0, -1, 500000, float("nan"), float("inf"), None, "vite"):
+        with pytest.raises(livefx.LiveFxError) as err:
+            RadioVoice(bad)
+        assert "Hz" in str(err.value)
 
 
 # ------------------------------------------------------------------ invariance au découpage
@@ -184,12 +186,86 @@ def test_block_split_invariance_with_set_and_real_voice():
             assert np.max(np.abs(go(bs, cut) - ref)) <= 1e-6, (cut, bs)
 
 
+def _closing_instants(x: np.ndarray, **kw) -> tuple[int, int]:
+    """Rend (instant où la porte se ferme, instant où la queue de fermeture est finie), à 16 éch. près."""
+    fx = RadioVoice(SR, **kw)
+    closed = end = None
+    was = False
+    for i in range(0, len(x), 16):
+        fx.process(x[i:i + 16])
+        if was and not fx.talking and closed is None:
+            closed = i
+        was = fx.talking
+        if closed is not None and end is None and fx._act == 0:
+            end = i + 16
+    assert closed is not None and end is not None
+    return closed, end
+
+
+def test_block_split_invariance_set_crackle_during_closing_tail():
+    """set(crackle) pendant le « pschit », puis la voix reprend juste après : même son quel que soit le découpage."""
+    x, a, b = phrase(SR, lead=0.1, tail=1.0)
+    kw = dict(amount=0.6, crackle=0.0, squelch=True, seed=1)
+    closed, end = _closing_instants(x, **kw)
+    assert 0.09 * SR < end - closed < 0.13 * SR              # pschit 105 ms + retour à zéro
+    for before_ms, after_ms in ((11, 3), (30, 3), (11, 12), (50, 8)):
+        t_set = end - int(before_ms * 1e-3 * SR)
+        t_voice = end + int(after_ms * 1e-3 * SR)
+        x2 = np.concatenate([x[:b], np.zeros(t_voice - b, np.float32), x[a:b], np.zeros(SR // 2, np.float32)])
+
+        def go(bs: int) -> np.ndarray:
+            fx = RadioVoice(SR, **kw)
+            y1 = run(fx, x2[:t_set], 480)
+            fx.set(crackle=1.0)
+            return np.concatenate([y1, run(fx, x2[t_set:], bs)])
+
+        ref = go(len(x2))
+        for bs in (480, 64, 2048, 8192):
+            assert np.max(np.abs(go(bs) - ref)) <= 1e-6, (before_ms, after_ms, bs)
+
+
 # ------------------------------------------------------------------ amount = 0, silence
 def test_amount_zero_is_bit_exact():
-    x, _, _ = phrase(SR)
-    x[5000] = 1.0                                            # même une crête pleine échelle passe telle quelle
+    """amount=0 sans grésillement ni talkie : la voix sort octet pour octet, même forte, en pleine parole."""
+    x, a, b = phrase(SR)
+    peak = a + int(np.argmax(np.abs(x[a:b])))
+    x = (x / abs(float(x[peak]))).astype(np.float32)         # crête à 1,0 au milieu d'une syllabe
+    assert abs(float(x[peak])) == 1.0 and rms(x[a:b]) > 0.2
+    x[5000] = 1.0                                            # une crête isolée dans le silence
+    x[100] = x[a + 3000] = -0.0                              # même le signe d'un zéro est gardé
+    t = np.arange(SR) / SR
+    sine = np.sin(2 * np.pi * 440 * t).astype(np.float32)    # sinus à 0 dBFS
+    for s in (x, sine):
+        fx = RadioVoice(SR, amount=0.0, crackle=0.0, squelch=False)
+        y = run(fx, s)
+        assert y.dtype == np.float32 and y.tobytes() == s.tobytes()
+    assert fx.talking is True                                # la porte était bien ouverte (on « parlait »)
+
+
+def test_amount_zero_is_bit_exact_on_loud_real_voice():
+    x, a, b = real_voice(SR)
+    x = np.clip(x * (0.3 / rms(x[a:b])), -1.0, 1.0).astype(np.float32)     # voix forte, crêtes à 1,0
+    assert np.max(np.abs(x)) == 1.0
     y = run(RadioVoice(SR, amount=0.0, crackle=0.0, squelch=False), x)
-    assert y.dtype == np.float32 and np.array_equal(y, x)
+    assert y.tobytes() == x.tobytes()
+
+
+def test_switch_to_amount_zero_is_smooth_on_full_scale_signal():
+    """Le limiteur s'efface en douceur quand amount arrive à 0 : pas de saut, puis voix intacte."""
+    t = np.arange(2 * SR) / SR
+    x = np.sin(2 * np.pi * 100 * t).astype(np.float32)       # 0 dBFS, pente propre 0,013
+    fx = RadioVoice(SR, amount=0.6, crackle=0.0, squelch=False)
+    y1 = run(fx, x[:SR])
+    fx.set(amount=0.0)
+    y = np.concatenate([y1, run(fx, x[SR:])])
+    assert np.max(np.abs(y1)) <= 0.98 + 1e-6
+    assert _max_step_around(y, SR, int(0.2 * SR)) <= 0.05
+    assert np.array_equal(y[-SR // 2:], x[-SR // 2:])
+    # réglage minuscule : le plafond glisse de 1,0 (amount=0) à 0,98 (amount >= 0,05), jamais au-dessus
+    loud = (3.0 * np.sin(2 * np.pi * 700 * t[:SR])).astype(np.float32)
+    for amount, ceil in ((0.01, 1.0), (0.03, 1.0), (0.05, 0.98)):
+        peak = float(np.max(np.abs(run(RadioVoice(SR, amount=amount, crackle=1.0, seed=2), loud))))
+        assert peak <= ceil + 1e-6, (amount, peak)
 
 
 def test_amount_zero_keeps_voice_and_only_adds_noise_while_talking():
@@ -230,6 +306,52 @@ def test_quiet_room_noise_gets_no_crackle():
     y = run(fx, x)
     clean = run(RadioVoice(SR, crackle=0.0, squelch=False, seed=1), x)
     assert fx.talking is False and np.array_equal(y, clean)
+
+
+@pytest.mark.parametrize("amount", [0.3, 0.6, 1.0])
+def test_room_noise_is_not_amplified_during_pauses(amount):
+    """Pendant les pauses, le bruit de fond du micro ne ressort pas plus fort qu'il n'est entré."""
+    x, a, b = phrase(SR, tail=2.6)
+    n = len(x)
+    w = np.random.default_rng(5).standard_normal(2 * n)
+    room = w + 3.0 * np.convolve(w, np.ones(48) / 48, "same")       # bruit de pièce : plus de graves
+    room *= 10 ** (-60 / 20) / rms(room)
+    xin = (np.tile(x, 2) + room).astype(np.float32)                 # 2e prise de parole : régime établi
+    fx = RadioVoice(SR, amount=amount, seed=1)
+    y = run(fx, xin)
+    assert fx.talking is False
+    p0 = n + b + SR                                                 # 1 s après la fin de la voix
+    yp, xp = y[p0:p0 + 65536], xin[p0:p0 + 65536]
+    assert band_db(yp, SR, 300, 3400) - band_db(xp, SR, 300, 3400) <= 3.0
+    assert db(rms(yp)) - db(rms(xp)) <= 0.5
+    assert abs(db(rms(y[n + a:n + b])) - db(rms(xin[n + a:n + b]))) <= 2.0     # et la parole reste au bon niveau
+
+
+def test_voice_too_quiet_to_open_the_gate_is_not_boosted():
+    x, a, b = phrase(SR, level=0.004)                        # -48 dBFS : sous le seuil de la porte
+    for amount in (0.6, 1.0):
+        fx = RadioVoice(SR, amount=amount, seed=1)
+        y = run(fx, x)
+        assert fx.talking is False
+        assert db(rms(y[a:b])) - db(rms(x[a:b])) <= 2.0, amount
+
+
+@pytest.mark.parametrize("source", ["synth", "real"])
+@pytest.mark.parametrize("level_db", [-12.0, -6.0])
+def test_first_word_after_start_or_reset_sounds_like_the_next_ones(source, level_db):
+    """Démarrage ou reset() : les 100 premières ms de voix sortent au même niveau qu'en régime établi."""
+    x, a, b = phrase(SR, tail=0.6) if source == "synth" else real_voice(SR, tail=0.6)
+    x = np.clip(x * (10 ** (level_db / 20) / rms(x[a:b])), -1.0, 1.0).astype(np.float32)
+    n, w = len(x), int(0.1 * SR)
+    s = a + int(np.flatnonzero(np.abs(x[a:]) > 0.3 * np.max(np.abs(x)))[0])
+    fx = RadioVoice(SR, amount=1.0, crackle=0.0, squelch=False)
+    y = run(fx, np.tile(x, 5))
+    steady = db(rms(y[4 * n + s:4 * n + s + w]))             # 5e fois la même phrase
+    first = db(rms(y[s:s + w]))
+    assert abs(first - steady) <= 2.0, first - steady
+    fx.reset()
+    again = db(rms(run(fx, x)[s:s + w]))
+    assert abs(again - first) < 1e-6                         # reset = comme au démarrage
 
 
 # ------------------------------------------------------------------ grésillement, porte, talkie
@@ -488,6 +610,28 @@ def test_seed_and_reset():
     assert np.array_equal(run(fx2, x), y3)
 
 
+def test_talking_is_false_after_reset_even_if_it_lands_during_a_block():
+    """reset() depuis l'interface pendant qu'un bloc est en cours, puis plus aucun bloc : le voyant s'éteint."""
+    x, a, _ = phrase(SR)
+    fx = RadioVoice(SR, seed=1)
+    run(fx, x[:a + 9600])
+    assert fx.talking is True
+    inner = fx._chunk
+
+    def chunk(xin: np.ndarray, out: np.ndarray) -> None:
+        inner(xin, out)
+        fx.reset()                                           # ce que ferait l'autre fil à cet instant
+
+    fx._chunk = chunk
+    fx.process(x[a + 9600:a + 10080])
+    fx._chunk = inner
+    assert fx.talking is False
+    run(fx, x[:a + 9600])                                    # et ça repart normalement
+    assert fx.talking is True
+    with pytest.raises(AttributeError):
+        fx.talking = False                                   # lecture seule
+
+
 # ------------------------------------------------------------------ tailles, fréquences, formes
 @pytest.mark.parametrize("sr", [8000, 16000, 22050, 44100, 48000, 96000])
 def test_all_samplerates_and_block_sizes(sr):
@@ -557,6 +701,52 @@ def test_speed_480_sample_blocks():
           f"pire coût propre (min de 3 passages) {own.max() * 1e3:.0f} us")
     assert best.mean() < 0.25, best.mean()
     assert own.max() < 0.5, own.max()                        # aucun bloc n'est cher par construction
+
+
+def test_worst_block_is_cheap_by_construction():
+    """Porte qui se ferme et se rouvre + fin de rampe d'amount dans le même bloc de 480.
+
+    La chaîne de la voix n'est calculée qu'une fois par bloc : seuls le suivi de niveau et le bruit
+    sont refaits par tronçon. On compte les passages de filtre (sûr) et on mesure le temps (indicatif).
+    """
+    x, _, _ = phrase(SR, lead=0.1, tail=1.0)
+    closed, _ = _closing_instants(x, seed=1, crackle=1.0)
+    x2 = x.copy()
+    x2[closed + 40:closed + 4840] = (0.3 * np.sin(2 * np.pi * 900 * np.arange(4800) / SR)).astype(np.float32)
+    pad = (100 - closed) % 480                               # la porte se ferme au 100e échantillon d'un bloc
+    x2 = np.concatenate([np.zeros(pad, np.float32), x2])
+    j0 = (closed + pad) // 480                               # bloc où elle se ferme puis se rouvre
+    nblk = j0 + 4
+
+    def play(count: bool) -> np.ndarray:
+        fx = RadioVoice(SR, seed=1, amount=0.6, crackle=1.0)
+        calls = [0]
+        if count:
+            inner = fx._lfilter
+
+            def counted(b, a, x, zi):
+                calls[0] += 1
+                return inner(b, a, x, zi)
+
+            fx._lfilter = counted
+        res = np.empty(nblk)
+        pc = time.perf_counter
+        for j in range(nblk):
+            if j == j0:
+                fx.set(amount=0.6 + 200 / fx._ramp_n)        # rampe qui finit au milieu de ce bloc
+            c0, t0 = calls[0], pc()
+            fx.process(x2[j * 480:(j + 1) * 480])
+            res[j] = calls[0] - c0 if count else (pc() - t0) * 1e3
+        return res
+
+    calls = play(True)
+    usual = int(np.median(calls[j0 - 20:j0]))                # bloc de parole ordinaire
+    assert calls[j0] > usual                                 # le bloc visé est bien coupé en tronçons
+    assert calls.max() <= usual + 8, (calls.max(), usual)    # avant : tout recalculé par tronçon (x 3 ou 4)
+    cost = np.min([play(False) for _ in range(9)], axis=0)   # machine partagée : meilleur de 9
+    print(f"\nlivefx pire bloc (fermeture + réouverture + fin de rampe) : {cost[j0] * 1e3:.0f} us ; "
+          f"bloc ordinaire {np.median(cost[j0 - 20:j0]) * 1e3:.0f} us")
+    assert cost[j0] < 0.3, cost[j0]                          # visé : 0,25 ms
 
 
 def test_silence_is_nearly_free_even_after_speech():

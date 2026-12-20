@@ -9,6 +9,12 @@ D'où viennent les chiffres (faits de jeu, voir aussi ``SOURCES``) :
   l1tku/hll-spa-calculator v2.2.7 (licence MIT, jeu en version « Update 22 »), portés ici à l'identique
   (fonctions ``spaForwardMeters``, ``spaHeightDeltaMeters``, ``spaInverseMils``,
   ``computeHeightDiffMils`` et le cœur de ``calculate`` de ``dist/main.js``).
+
+Deux écarts voulus avec la source des canons automoteurs, quand la cible n'est pas à la même hauteur :
+- elle répond parfois un réglage « collé » qui ne dépend plus de la distance (cible plus basse et proche,
+  ou cible plus haute en bout de portée avec un char très incliné) : ici le tir est refusé ;
+- cible plus haute et tir court, elle passe sans le dire par un calcul de repli : ici la valeur est la
+  même, mais signalée (``Solution.approx``).
 """
 from __future__ import annotations
 
@@ -170,6 +176,7 @@ _SPA_V0_MPS = 112.5         # SPA_V0_MPS (repli quand l'angle de base est nul)
 _SEARCH_LO = -89.0          # bornes de la recherche de spaInverseMils
 _SEARCH_HI = 800.0
 _MISS_TOLERANCE_M = 1.0     # écart toléré entre la distance demandée et le point de chute du modèle
+_FLAT_WINDOW_MIL = 0.15     # autour de 0 millième, spaHeightDeltaMeters rend 0 (sinus trop petit)
 
 
 def _rad(deg: float) -> float:
@@ -308,6 +315,11 @@ def _spa_height_diff_mils(d: _Spa, base_mil: float, meters: float, height_m: flo
     return _ballistic_height_diff_mils(base_mil, meters, height_m), True, world
 
 
+def _spa_max_dist(d: _Spa) -> float:
+    """Au-delà, la source refuse le tir quelle que soit la hauteur (portée à plat du modèle)."""
+    return max(_spa_forward(d, _SEARCH_HI), d.rows[-1][1])
+
+
 def _spa_core(d: _Spa, dist: float, tilt: float, height: float) -> tuple[str, float, bool]:
     """Cœur de calculate() de la source : base à plat + correction de hauteur − pente du char.
 
@@ -330,7 +342,7 @@ def _spa_core(d: _Spa, dist: float, tilt: float, height: float) -> tuple[str, fl
         return "P", raw, False
     if final < d.turret[0]:
         return "L", raw, False
-    if dist > max(_spa_forward(d, _SEARCH_HI), d.rows[-1][1]):
+    if dist > _spa_max_dist(d):
         return "D", raw, False
     if not fallback and world in (_SEARCH_LO, _SEARCH_HI):
         miss = _spa_forward(d, world) + _spa_height_delta(d, world, height) - dist
@@ -342,50 +354,56 @@ def _spa_core(d: _Spa, dist: float, tilt: float, height: float) -> tuple[str, fl
 
 
 @lru_cache(maxsize=512)
-def _spa_first_ok(key: str, tilt: float, height: float, lo: float, hi: float) -> float | None:
-    """Cible plus haute : plus petite distance acceptée entre ``lo`` et ``hi`` (au demi-mètre près).
+def _spa_first_ok(key: str, tilt: float, height: float, hi: float) -> float | None:
+    """Cible plus haute : plus petite distance acceptée (au demi-mètre près), None si on ne sait pas mieux.
 
-    Le modèle ne sait pas la donner directement : tout près, c'est le canon qui ne monte pas assez.
-    Recherche par dichotomie depuis le bout de la portée ; None si rien n'est tirable.
+    Tout près, c'est le canon qui ne monte pas assez (verdict "H") : on cherche par dichotomie où cela
+    cesse, entre le minimum de la pièce et le bout de la portée.
     """
     d = _SPA[key]
 
-    def ok(m: float) -> bool:
-        return _spa_core(d, m, tilt, height)[0] == ""
+    def verdict(m: float) -> str:
+        return _spa_core(d, m, tilt, height)[0]
 
-    if ok(lo):
+    lo = float(d.min_dist)
+    first = verdict(lo)
+    if first == "":
         return lo
     top = float(math.floor(hi))
-    if top <= lo or not ok(top):
+    if first != "H" or top <= lo or verdict(top) == "H":
         return None
-    a, b = lo, top          # a : refusé, b : accepté
+    a, b = lo, top          # a : le canon ne monte pas assez ; b : si
     while b - a > 0.5:
         mid = (a + b) / 2
-        if ok(mid):
-            b = mid
-        else:
+        if verdict(mid) == "H":
             a = mid
-    return b
+        else:
+            b = mid
+    return b if verdict(b) == "" else None
 
 
 def _spa_reach(key: str, tilt: float, height_m: float) -> tuple[float, float]:
-    """Portée possible avec cette pente et cette hauteur.
+    """Portée possible avec cette pente et cette hauteur (maxRangeMetersAtTerrain de la source).
 
-    Le maximum est celui de la source (maxRangeMetersAtTerrain). Le minimum tient compte en plus de la
-    borne basse de la recherche d'angle (cible plus basse) et du canon qui ne monte pas assez (cible plus haute).
+    En plus de la source, pour que la portée annoncée soit vraiment tirable : l'angle est gardé dans les
+    bornes de la recherche, le maximum ne dépasse pas la portée à plat du modèle (au-delà, tir refusé),
+    et pour une cible plus haute le minimum est cherché (tout près, le canon ne monte pas assez).
     """
     d = _SPA[key]
 
-    def at(world: float) -> float:
+    def at(turret_mil: float, inward: float) -> float:
+        world = min(max(turret_mil + tilt, _SEARCH_LO), _SEARCH_HI)
+        if abs(world) < _FLAT_WINDOW_MIL:   # tube presque horizontal : le modèle y oublie la hauteur
+            world = inward * _FLAT_WINDOW_MIL
         return _spa_forward(d, world) + _spa_height_delta(d, world, height_m)
 
-    lo, hi = at(max(d.turret[0] + tilt, _SEARCH_LO)), at(d.turret[1] + tilt)
+    lo, hi = at(d.turret[0], 1.0), at(d.turret[1], -1.0)
     if not (math.isfinite(lo) and math.isfinite(hi)):
         lo, hi = _spa_forward(d, d.turret[0]), _spa_forward(d, d.turret[1])
     lo = max(lo, d.min_dist)
-    hi = max(hi, lo)
+    hi = max(min(hi, _spa_max_dist(d)), lo)
     if height_m > 0:
-        first = _spa_first_ok(key, tilt, height_m, lo, hi)
+        first = _spa_first_ok(key, tilt, height_m, hi)
         if first is not None:
             lo = first
     return lo, hi
@@ -421,7 +439,6 @@ def _fixed_gun(key: str, faction: str) -> Gun:
 
 
 def _spa_gun(key: str, name: str, faction: str, extra: str = "") -> Gun:
-    d = _SPA[key]
     lo, hi = _spa_reach(key, 0.0, 0.0)
     return Gun(key=key, label=f"Canon automoteur — {name}", faction=faction, kind="spa",
                min_m=float(lo), max_m=float(hi), needs_tilt=True, note=(_NOTE_SPA + (" " + extra if extra else "")))
@@ -477,6 +494,8 @@ def solve(gun_key: str, distance_m: float, *, tilt_mil: float = 0.0, height_diff
     ``height_diff_m`` : hauteur de la cible par rapport au canon (+ plus haut, − plus bas).
     Les deux sont ignorés pour l'artillerie fixe. Ne lève jamais d'exception : toute entrée bizarre
     donne ``in_range=False`` et un message.
+    Canon automoteur, cible plus haute et tir court : le nombre est rendu avec ``approx=True`` et
+    ``message=APPROX_MESSAGE`` (à afficher avec le nombre).
     """
     gun = GUNS.get(gun_key) if isinstance(gun_key, str) else None
     if gun is None:

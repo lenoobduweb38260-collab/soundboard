@@ -1,0 +1,1360 @@
+"""Fenêtre principale : thème, barre latérale, bandeau d'état, pages, et tout ce qui les relie.
+
+Le contrat utilisé par les pages (voir aussi ``pages/base.py`` et ``widgets.py``) :
+
+    app.cfg, app.engine, app.inputs, app.theme, app.base
+    app.var(key, kind, on_change, transform, show=None, default=None)   # variable liée à la config
+    app.schedule_save()
+    app.call_soon(fn, *args)            # depuis n'importe quel fil -> fil principal
+    app.run_bg(work, on_done, on_error, busy_text)
+    app.toast(text, kind, ms, action=None)
+    app.log(text)                       # journal d'activité (app.activity) + fichier journal
+    app.show_page(key) ; app.page(key) ; app.current_page
+    app.current_nation() ; app.set_nation("auto" | nation)
+    app.status() -> (genre, texte, détail)
+    app.open_editor(...) ; app.open_recorder(...)
+    app.refresh_library()
+    app.capture / app.capture_reason
+    app.rebind_inputs() ; app.key_users(touche) ; app.hotkey_labels
+    app.stop_sounds() ; app.restart_audio()
+    app.sync_sounds() ; app.check_updates() ; app.start_update()
+    app.copy_log() ; app.open_folder(chemin) ; app.version_text() ; app.set_theme(nom)
+
+Tout appel à tkinter se fait dans le fil principal ; les autres fils passent par ``call_soon``.
+"""
+
+from __future__ import annotations
+
+import collections
+import logging
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+from typing import Any, Callable
+
+from wt_soundboard import __version__, logsetup, updater
+from wt_soundboard.config import Config
+from wt_soundboard.engine import HOTKEY_NAMES, Engine
+from wt_soundboard.inputs import InputManager
+from wt_soundboard.inputs import normalize as normalize_key
+from wt_soundboard.nations import NATIONS, event_label, nation_label
+from wt_soundboard.ui import flags, theme
+from wt_soundboard.ui import pages as pages_pkg
+from wt_soundboard.ui.pages.base import Page
+from wt_soundboard.ui.theme import px
+from wt_soundboard.ui.widgets import (StatusDot, ToastHost, Tooltip, VuMeter, confirm,
+                                      install_wheel, key_label, show_message, theme_window)
+
+log = logging.getLogger(__name__)
+activity_log = logging.getLogger("wt_soundboard.activite")
+
+APP_NAME = "WT Soundboard"
+POLL_MS = 40  # file d'appels + événements du moteur + vumètres du bandeau
+TICK_EVERY = 3  # un « tick » de page tous les 3 tours (~8 fois par seconde)
+SAVE_DELAY_MS = 400
+MAX_EVENTS_PER_POLL = 300
+CLOSE_WAIT = 3.0  # secondes laissées aux fils de travail à la fermeture
+GENERIC_ERROR = "Une erreur est arrivée. Le détail est dans le journal."
+# erreurs dont le message est déjà une phrase en français à montrer telle quelle
+FRIENDLY_ERRORS = {"LibraryError", "NameTaken", "ClipError", "FxError", "UpdateError",
+                   "RecorderError", "ArtilleryError", "AppAudioError"}
+
+HOTKEY_LABELS: dict[str, str] = {
+    "capture": "Capturer l'écran (réglages avancés)",
+    "play": "Jouer un son",
+    "toggle": "Pause / reprise",
+    "next_nation": "Nation suivante",
+    "save_capture": "Garder le son du jeu",
+    "stop": "Couper tous les sons",
+}
+
+
+class _TkGuard:
+    """Mode essai : enveloppe l'interpréteur Tcl et lève si on y touche hors du fil principal."""
+
+    def __init__(self, real: Any, ident: int, violations: list[str]):
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_ident", ident)
+        object.__setattr__(self, "_violations", violations)
+
+    def __getattr__(self, name: str) -> Any:
+        if threading.get_ident() != self._ident:
+            frame = sys._getframe(1)  # noqa: SLF001
+            # un objet Tk libéré par le ramasse-miettes dans un autre fil n'est pas une faute
+            if frame.f_code.co_name != "__del__":
+                where = f"{frame.f_code.co_filename}:{frame.f_lineno} ({frame.f_code.co_name})"
+                message = (f"tkinter touché hors du fil principal ({name}) depuis le fil "
+                           f"« {threading.current_thread().name} » : {where}")
+                self._violations.append(message)
+                raise RuntimeError(message)
+        return getattr(self._real, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._real, name, value)
+
+
+class _Bound:
+    """Une variable Tk liée à une clé de la config."""
+
+    def __init__(self, var: tk.Variable, transform: Callable[[Any], Any] | None,
+                 show: Callable[[Any], Any] | None):
+        self.var = var
+        self.transform = transform
+        self.show = show
+        self.callbacks: list[Callable[[], None]] = []
+
+
+class _NavItem(tk.Frame):
+    """Une entrée de la barre latérale."""
+
+    def __init__(self, parent: tk.Misc, key: str, text: str, icon: str,
+                 command: Callable[[str], None]):
+        super().__init__(parent, cursor="hand2")
+        self.key = key
+        self.active = False
+        self._hover = False
+        self.bar = tk.Frame(self, width=max(3, px(4)))
+        self.bar.pack(side="left", fill="y")
+        self.icon = tk.Label(self, text=icon, width=2, anchor="center", font=theme.font("nav"),
+                             borderwidth=0)
+        self.icon.pack(side="left", padx=(px(12), px(6)), pady=px(9))
+        self.label = tk.Label(self, text=text, anchor="w", font=theme.font("nav"), borderwidth=0)
+        self.label.pack(side="left", fill="x", expand=True)
+        for w in (self, self.bar, self.icon, self.label):
+            w.bind("<Button-1>", lambda _e: command(key), add="+")
+            w.bind("<Enter>", lambda _e: self._set_hover(True), add="+")
+            w.bind("<Leave>", lambda _e: self._set_hover(False), add="+")
+        self.paint()
+
+    def _set_hover(self, on: bool) -> None:
+        if on != self._hover:
+            self._hover = on
+            self.paint()
+
+    def paint(self) -> None:
+        c = theme.colors
+        bg = c["sidebar_active"] if self.active else (
+            c["sidebar_hover"] if self._hover else c["sidebar"])
+        fg = c["fg"] if (self.active or self._hover) else c["muted"]
+        self.configure(background=bg)
+        self.bar.configure(background=c["accent"] if self.active else bg)
+        self.icon.configure(background=bg, foreground=c["accent"] if self.active else fg)
+        self.label.configure(background=bg, foreground=fg,
+                             font=theme.font("bold" if self.active else "nav"))
+
+
+class App(tk.Tk):
+    """L'appli. ``base`` : dossier de l'appli (config, sons, journal) ; par défaut celui du .exe.
+
+    ``network=False`` : ni vérification de mise à jour ni synchro GitHub au démarrage.
+    ``listen=False`` : pas d'écoute globale du clavier et de la souris (essais).
+    ``strict_threads=True`` : lève dès qu'un fil autre que le principal touche à tkinter (essais).
+    """
+
+    theme = theme
+
+    def __init__(self, base: Path | str | None = None, *, network: bool = True,
+                 listen: bool = True, strict_threads: bool = False):
+        super().__init__()
+        self._main_ident = threading.get_ident()
+        self.thread_violations: list[str] = []
+        if strict_threads:
+            self.tk = _TkGuard(self.tk, self._main_ident, self.thread_violations)
+        self.withdraw()
+        self.errors: list[str] = []  # erreurs attrapées dans les rappels (utile aux essais)
+        self.network = network
+        self._closing = False
+        self._closed = False
+        self._calls: queue.SimpleQueue = queue.SimpleQueue()
+        self._bg_threads: set[threading.Thread] = set()
+        self._bg_count = 0
+        self._busy: dict[int, str] = {}
+        self._busy_next = 0
+        self._vars: dict[str, _Bound] = {}
+        self._var_sync = False
+        self._save_job: str | None = None
+        self._poll_job: str | None = None
+        self._rebind_job: str | None = None
+        self._save_failed = False
+        self._poll_count = 0
+        self._tick_errors: dict[str, int] = {}
+        self._last_error_toast = 0.0
+        self.activity: collections.deque[tuple[str, str]] = collections.deque(maxlen=400)
+        self.hotkey_labels: dict[str, str] = dict(HOTKEY_LABELS)
+        self.audio_problem: list[str] = []  # sorties audio arrêtées toutes seules
+        self.update_info: Any = None  # updater.UpdateInfo quand une vérification a répondu
+        self.fx_ok: bool | None = None  # None : pas encore vérifié
+        self.syncing = False
+        self._updating = False
+        self._has_sound = True
+        self._sound_total = 0
+        self._recount_at = 0.0
+        self._band_state: tuple = ()
+
+        self.cfg = Config(Path(base) / "config.json") if base is not None else Config()
+        self.base: Path = self.cfg.base
+        theme.apply(self, self.cfg.get("theme", "dark"), self.cfg.get("ui_scale", 1.0))
+        self.title(APP_NAME)
+        # 1060 × 720 à l'échelle de l'écran, sans jamais dépasser un petit écran de portable
+        screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight() - px(80)
+        self.geometry(f"{min(px(1060), screen_w)}x{min(px(720), screen_h)}")
+        self.minsize(min(px(940), screen_w), min(px(640), screen_h))
+        self._install_error_hook()
+        updater.cleanup(self.base)
+        install_wheel(self)
+
+        self.engine = Engine(self.cfg)
+        self.inputs = InputManager()
+        self.inputs_active = False
+        self.capture: Any = None
+        self.capture_reason = ""
+        self._init_capture()
+
+        self._build_layout()
+        self.engine.start()
+        self.rebind_inputs()
+        if listen:
+            self.inputs.start()
+            self.inputs_active = bool(self.inputs.available)
+
+        self.pages: dict[str, Page] = {}
+        self.current_page: str = ""
+        for key, title, _icon in pages_pkg.NAV:
+            self._create_page(key, title)
+        self._recount()
+        self.show_page("home")
+        self._refresh_band(force=True)
+
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self._poll_job = self.after(POLL_MS, self._poll)
+        self.deiconify()
+        theme_window(self)
+        self._startup_messages()
+        self._startup_tasks()
+
+    # ================================================================ démarrage
+    def _install_error_hook(self) -> None:
+        def notify(text: str) -> None:
+            now = time.monotonic()
+            if now - self._last_error_toast > 5.0:  # pas une rafale de messages identiques
+                self._last_error_toast = now
+                self.toast(text, "error", 6000)
+
+        logsetup.install_tk(self, notify)
+        inner = self.report_callback_exception
+
+        def report(exc_type: Any, exc: Any, tb: Any) -> None:
+            self.errors.append(f"{getattr(exc_type, '__name__', exc_type)}: {exc}")
+            inner(exc_type, exc, tb)
+
+        self.report_callback_exception = report  # type: ignore[method-assign]
+
+    def _init_capture(self) -> None:
+        """Prépare la capture du son du PC (elle n'est lancée que par la page « Son du jeu »)."""
+        try:
+            from wt_soundboard.recorder import LoopbackCapture
+
+            ok, reason = LoopbackCapture.available()
+            if ok:
+                self.capture = LoopbackCapture(self.cfg.get("capture_seconds", 6.0),
+                                               self.cfg.get("capture_device", "") or None)
+            else:
+                self.capture_reason = reason or "La capture du son du PC ne marche pas ici."
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Capture du son du PC indisponible")
+            self.capture = None
+            self.capture_reason = f"La capture du son du PC ne marche pas ici ({exc})."
+
+    def _startup_messages(self) -> None:
+        build = updater.current_build()
+        log.info("Interface prête, version %s", build.get("sha", "dev"))
+        if self.cfg.load_error:
+            self.log(self.cfg.load_error)
+            self.toast(self.cfg.load_error, "warn", 0)
+        meta_error = getattr(self.engine.library, "meta_error", None)
+        if meta_error:
+            self.log(meta_error)
+            self.toast(meta_error, "warn", 0)
+        problem = logsetup.problem()
+        if problem:
+            self.log(problem)
+        if not self.inputs.available:
+            self.log("Les raccourcis clavier ne marchent pas sur ce PC.")
+        duplicates = self.key_conflicts()
+        if duplicates:
+            keys = ", ".join(key_label(k) for k, _ in duplicates)
+            self.log(f"Attention : une même touche sert à plusieurs choses ({keys}). "
+                     "Regarde les raccourcis dans Réglages.")
+        self.log("Prêt.")
+
+    def _startup_tasks(self) -> None:
+        from wt_soundboard import fx
+
+        def fx_done(ok: bool) -> None:
+            self.fx_ok = bool(ok)
+            if not ok:
+                self.log("Les effets sonores ne sont pas disponibles sur ce PC.")
+            self._emit("fx", self.fx_ok)
+
+        self.run_bg(lambda: fx.available(load=True), fx_done, lambda _exc: fx_done(False))
+        if self.network and self.cfg.get("check_updates", True):
+            self.after(1500, lambda: self.check_updates(manual=False))
+        if self.network and self.cfg.get("auto_sync", False):
+            self.after(600, lambda: self.sync_sounds(quiet=True))
+
+    # ================================================================ mise en page
+    def _build_layout(self) -> None:
+        c = theme.colors
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(0, weight=1)
+
+        # --- barre latérale
+        self.sidebar = tk.Frame(self, background=c["sidebar"], width=px(196))
+        self.sidebar.grid(row=0, column=0, sticky="ns")
+        self.sidebar.pack_propagate(False)
+        head = ttk.Frame(self.sidebar, style="Side.TFrame", padding=(px(18), px(20), px(12), px(16)))
+        head.pack(fill="x")
+        ttk.Label(head, text=APP_NAME, style="SideTitle.TLabel").pack(anchor="w")
+        ttk.Label(head, text="Les sons de ton équipage", style="SideMuted.TLabel").pack(anchor="w")
+        self.nav: dict[str, _NavItem] = {}
+        for key, text, icon in pages_pkg.NAV:
+            if key == "settings":  # petit espace avant Réglages / Aide
+                tk.Frame(self.sidebar, background=c["sidebar"], height=px(14)).pack(fill="x")
+            item = _NavItem(self.sidebar, key, text, icon, self.show_page)
+            item.pack(fill="x")
+            self.nav[key] = item
+
+        foot = ttk.Frame(self.sidebar, style="Side.TFrame", padding=(px(16), px(8), px(12), px(12)))
+        foot.pack(side="bottom", fill="x")
+        self._busy_box = ttk.Frame(foot, style="Side.TFrame")
+        self._busy_bar = ttk.Progressbar(self._busy_box, mode="indeterminate", length=px(150))
+        self._busy_bar.pack(fill="x")
+        self._busy_label = ttk.Label(self._busy_box, text="", style="SideMuted.TLabel",
+                                     wraplength=px(160), justify="left")
+        self._busy_label.pack(anchor="w", pady=(px(4), px(8)))
+        self._update_button = ttk.Button(foot, text="● Mise à jour disponible",
+                                         style="Side.Flat.TButton", command=self.start_update)
+        self._version_label = ttk.Label(foot, text=self.version_text(), style="SideMuted.TLabel")
+        self._version_label.pack(anchor="w")
+
+        # --- zone de droite : bandeau d'état + page
+        self.main = ttk.Frame(self)
+        self.main.grid(row=0, column=1, sticky="nsew")
+        self.main.rowconfigure(2, weight=1)
+        self.main.columnconfigure(0, weight=1)
+        self.band = ttk.Frame(self.main, style="Band.TFrame", padding=(px(20), px(10), px(16), px(10)))
+        self.band.grid(row=0, column=0, sticky="ew")
+        ttk.Frame(self.main, style="Line.TFrame", height=1).grid(row=1, column=0, sticky="ew")
+        self.content = ttk.Frame(self.main)
+        self.content.grid(row=2, column=0, sticky="nsew")
+        self.content.rowconfigure(0, weight=1)
+        self.content.columnconfigure(0, weight=1)
+        self.toasts = ToastHost(self.content)
+        self._build_band()
+
+    def _build_band(self) -> None:
+        band = self.band
+        self._status_dot = StatusDot(band, "off", "Démarrage…", size=20, zone="Band", strong=True)
+        self._status_dot.pack(side="left")
+        for w in (self._status_dot, *self._status_dot.winfo_children()):
+            w.bind("<Button-1>", lambda _e: self.show_page("home"), add="+")
+            Tooltip(w, lambda: self.status()[2])
+        self._restart_button = ttk.Button(band, text="🔄 Relancer le son", command=self.restart_audio)
+
+        self._pause_button = ttk.Button(band, text="⏸ Pause", width=11, style="Big.TButton",
+                                        command=self.toggle_pause)
+        self._pause_button.pack(side="right")
+        Tooltip(self._pause_button, lambda: self._pause_tip())
+
+        meters = ttk.Frame(band, style="Band.TFrame")
+        meters.pack(side="right", padx=(px(8), px(18)))
+        self._meters_box = meters
+        band.bind("<Configure>", lambda _e: self._fit_band(), add="+")
+        self._meters: dict[str, VuMeter] = {}
+        for row, (key, text, tip) in enumerate((
+                ("mic", "Micro", "Ta voix, telle qu'elle part vers tes coéquipiers."),
+                ("out", "Sons", "Les sons envoyés dans ton micro."))):
+            label = ttk.Label(meters, text=text, style="BandMuted.TLabel")
+            label.grid(row=row, column=0, sticky="w", padx=(0, px(8)), pady=px(2))
+            meter = VuMeter(meters, width=96, height=7, zone="Band")
+            meter.grid(row=row, column=1, pady=px(2))
+            Tooltip(label, tip)
+            Tooltip(meter, tip)
+            self._meters[key] = meter
+
+        nation = ttk.Frame(band, style="Band.TFrame", cursor="hand2")
+        nation.pack(side="left", padx=(px(22), 0))
+        self._nation_box = nation
+        self._flag_label = ttk.Label(nation, style="Band.TLabel")
+        self._flag_label.pack(side="left")
+        names = ttk.Frame(nation, style="Band.TFrame")
+        names.pack(side="left", padx=(px(10), 0))
+        self._nation_label = ttk.Label(names, text="", style="BandStrong.TLabel")
+        self._nation_label.pack(anchor="w")
+        self._nation_hint = ttk.Label(names, text="", style="BandMuted.TLabel")
+        self._nation_hint.pack(anchor="w")
+        for w in (nation, self._flag_label, names, self._nation_label, self._nation_hint):
+            w.bind("<Button-1>", lambda _e: self.show_page("home"), add="+")
+
+    def _fit_band(self) -> None:
+        """Fenêtre étroite : les vumètres laissent la place à l'état et à la nation."""
+        width = self.band.winfo_width()
+        if width <= 1:
+            return
+        need = (self._status_dot.winfo_reqwidth() + self._nation_box.winfo_reqwidth() + px(22)
+                + self._pause_button.winfo_reqwidth() + self._meters_box.winfo_reqwidth() + px(26)
+                + px(36))
+        if self._restart_button.winfo_manager():
+            need += self._restart_button.winfo_reqwidth() + px(14)
+        shown = bool(self._meters_box.winfo_manager())
+        if need > width and shown:
+            self._meters_box.pack_forget()
+        elif need <= width and not shown:
+            self._meters_box.pack(side="right", padx=(px(8), px(18)))
+
+    def _pause_tip(self) -> str:
+        key = self.cfg["hotkeys"].get("toggle", "") if isinstance(self.cfg["hotkeys"], dict) else ""
+        extra = f" (touche {key_label(key)})" if key else ""
+        if self.cfg["enabled"]:
+            return "Arrête les sons automatiques" + extra + ". Les boutons marchent toujours."
+        return "Relance les sons automatiques" + extra + "."
+
+    def _create_page(self, key: str, title: str) -> None:
+        cls = pages_pkg.page_class(key, title)
+        try:
+            page = cls(self.content, self)
+        except Exception as exc:  # noqa: BLE001 - une page cassée ne bloque pas les autres
+            log.exception("La page %s ne s'ouvre pas", key)
+            self.errors.append(f"page {key}: {type(exc).__name__}: {exc}")
+            for child in self.content.winfo_children():  # restes de la page ratée
+                if child not in self.pages.values() and not isinstance(child, tk.Toplevel) \
+                        and child not in self.toasts.toasts:
+                    child.destroy()
+            page = pages_pkg.error_page(key, title, f"{type(exc).__name__} : {exc}")(
+                self.content, self)
+        self.pages[key] = page
+
+    def add_page(self, cls: type[Page], *, nav_text: str = "", icon: str = "•") -> Page:
+        """Ajoute une page en plus (démonstrations, essais). Elle apparaît en bas de la barre."""
+        key = cls.key
+        page = cls(self.content, self)
+        self.pages[key] = page
+        if key not in self.nav:
+            item = _NavItem(self.sidebar, key, nav_text or cls.title or key, icon, self.show_page)
+            item.pack(fill="x")
+            self.nav[key] = item
+        return page
+
+    # ================================================================ fils et appels différés
+    def in_main_thread(self) -> bool:
+        return threading.get_ident() == self._main_ident
+
+    def call_soon(self, fn: Callable[..., Any], *args: Any) -> None:
+        """Depuis n'importe quel fil : ``fn(*args)`` sera exécuté dans le fil principal.
+
+        Sans effet une fois l'appli en train de se fermer.
+        """
+        if not self._closing:
+            self._calls.put((fn, args))
+
+    def run_bg(self, work: Callable[[], Any], on_done: Callable[[Any], None] | None = None,
+               on_error: Callable[[BaseException], None] | None = None,
+               busy_text: str | None = None) -> threading.Thread:
+        """Lance ``work()`` dans un fil de travail (à appeler depuis le fil principal).
+
+        ``on_done(résultat)`` puis ``on_error(exception)`` sont appelés dans le fil principal.
+        Sans ``on_error`` : l'erreur est écrite au journal et un message court s'affiche.
+        ``busy_text`` : phrase affichée en bas de la barre latérale pendant le travail.
+        ``work`` ne doit PAS toucher à tkinter (ni lire une variable Tk).
+        """
+        token = self.set_busy(busy_text) if busy_text else None
+        self._bg_count += 1
+
+        def runner() -> None:
+            try:
+                result = work()
+            except BaseException as exc:  # noqa: BLE001 - tout doit revenir au fil principal
+                if not isinstance(exc, Exception):
+                    raise
+                log.warning("Travail de fond en échec", exc_info=True)
+                self.call_soon(self._bg_finished, thread, token, on_error, exc, True)
+            else:
+                self.call_soon(self._bg_finished, thread, token, on_done, result, False)
+
+        thread = threading.Thread(target=runner, name=f"wt-ui-travail-{self._bg_count}", daemon=True)
+        self._bg_threads.add(thread)
+        thread.start()
+        return thread
+
+    def _bg_finished(self, thread: threading.Thread, token: int | None,
+                     callback: Callable[[Any], None] | None, value: Any, failed: bool) -> None:
+        self._bg_threads.discard(thread)
+        if token is not None:
+            self.clear_busy(token)
+        if callback is not None:
+            callback(value)
+        elif failed:
+            self.toast(self.error_text(value), "error", 6000)
+
+    @staticmethod
+    def error_text(exc: BaseException) -> str:
+        """Phrase à montrer pour une erreur : son message s'il est déjà en français simple."""
+        if any(cls.__name__ in FRIENDLY_ERRORS for cls in type(exc).__mro__) and str(exc).strip():
+            return str(exc)
+        return GENERIC_ERROR
+
+    def set_busy(self, text: str) -> int:
+        """Affiche « travail en cours » en bas de la barre latérale ; rend un jeton pour ``clear_busy``."""
+        self._busy_next += 1
+        self._busy[self._busy_next] = text
+        self._show_busy()
+        return self._busy_next
+
+    def update_busy(self, token: int, text: str) -> None:
+        if token in self._busy:
+            self._busy[token] = text
+            self._show_busy()
+
+    def clear_busy(self, token: int) -> None:
+        self._busy.pop(token, None)
+        self._show_busy()
+
+    def _show_busy(self) -> None:
+        if self._closed:
+            return
+        if self._busy:
+            self._busy_label.configure(text=list(self._busy.values())[-1])
+            if not self._busy_box.winfo_manager():
+                self._busy_box.pack(fill="x", before=self._version_label)
+                self._busy_bar.start(12)
+        elif self._busy_box.winfo_manager():
+            self._busy_bar.stop()
+            self._busy_box.pack_forget()
+
+    # ================================================================ config liée à des variables
+    def _cfg_get(self, key: str, default: Any = None) -> Any:
+        node: Any = self.cfg.data
+        parts = key.split(".")
+        for part in parts[:-1]:
+            nxt = node.get(part) if isinstance(node, dict) else None
+            if not isinstance(nxt, dict):
+                nxt = {}
+                node[part] = nxt
+            node = nxt
+        if parts[-1] not in node:
+            node[parts[-1]] = default
+        return node[parts[-1]]
+
+    def _cfg_set(self, key: str, value: Any) -> None:
+        node: Any = self.cfg.data
+        parts = key.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = value
+
+    def var(self, key: str, kind: type[tk.Variable] = tk.StringVar,
+            on_change: Callable[[], None] | None = None,
+            transform: Callable[[Any], Any] | None = None, *,
+            show: Callable[[Any], Any] | None = None, default: Any = None) -> tk.Variable:
+        """Variable Tk liée à la clé ``key`` de la config (sauvegarde différée toute seule).
+
+        - ``key`` peut viser un sous-dictionnaire : ``"hotkeys.play"``.
+        - Le même ``key`` rend toujours la MÊME variable (deux pages restent d'accord) ; chaque
+          appel peut ajouter son ``on_change()`` (sans argument, appelé quand la valeur rangée
+          change vraiment ; les pages reçoivent aussi ``on_event("config", key)``).
+        - ``transform(valeur affichée) -> valeur rangée`` et ``show(valeur rangée) -> valeur
+          affichée`` (ex. « (automatique) » ↔ «  ») : ceux du premier appel sont gardés.
+        - ``default`` : valeur mise dans la config si la clé n'existe pas encore.
+        - Une valeur illisible (champ vide dans un nombre…) est ignorée, rien n'est rangé.
+        - Changer une touche (``fire_key``, ``ptt_key``, ``hotkeys.*``) rebranche les raccourcis.
+        """
+        bound = self._vars.get(key)
+        if bound is None:
+            if default is None:
+                default = {tk.BooleanVar: False, tk.IntVar: 0, tk.DoubleVar: 0.0}.get(kind, "")
+            value = self._cfg_get(key, default)
+            if show is not None:
+                value = show(value)
+            try:
+                variable = kind(master=self, value=value)
+            except (tk.TclError, ValueError, TypeError):
+                variable = kind(master=self)
+            bound = _Bound(variable, transform, show)
+            variable.trace_add("write", lambda *_a, k=key: self._var_changed(k))
+            self._vars[key] = bound
+        if on_change is not None and on_change not in bound.callbacks:
+            bound.callbacks.append(on_change)
+        return bound.var
+
+    def _var_changed(self, key: str) -> None:
+        if self._var_sync:
+            return
+        bound = self._vars[key]
+        try:
+            value = bound.var.get()
+        except (tk.TclError, ValueError):
+            return
+        if bound.transform is not None:
+            value = bound.transform(value)
+        if self._cfg_get(key) == value:
+            return
+        self._cfg_set(key, value)
+        self.schedule_save()
+        if key in ("fire_key", "ptt_key") or key.startswith("hotkeys."):
+            self._rebind_later()
+        for callback in list(bound.callbacks):
+            callback()
+        self._emit("config", key)
+
+    def sync_vars(self) -> None:
+        """Remet les variables liées d'accord avec la config (après un changement fait ailleurs)."""
+        self._var_sync = True
+        try:
+            for key, bound in self._vars.items():
+                value = self._cfg_get(key)
+                shown = bound.show(value) if bound.show is not None else value
+                try:
+                    if bound.var.get() != shown:
+                        bound.var.set(shown)
+                except (tk.TclError, ValueError):
+                    try:
+                        bound.var.set(shown)
+                    except (tk.TclError, ValueError):
+                        pass
+        finally:
+            self._var_sync = False
+
+    def schedule_save(self) -> None:
+        """Enregistre la config dans un instant (plusieurs demandes = une seule écriture)."""
+        if self._closing:
+            return
+        if not self.in_main_thread():
+            self.call_soon(self.schedule_save)
+            return
+        if self._save_job is not None:
+            self.after_cancel(self._save_job)
+        self._save_job = self.after(SAVE_DELAY_MS, self.save_now)
+
+    def save_now(self) -> bool:
+        """Enregistre la config tout de suite. Faux si l'écriture a échoué (le joueur est prévenu)."""
+        if self._save_job is not None:
+            try:
+                self.after_cancel(self._save_job)
+            except tk.TclError:
+                pass
+            self._save_job = None
+        try:
+            self.cfg.save()
+        except (OSError, TypeError, ValueError) as exc:
+            log.warning("Sauvegarde des réglages impossible : %s", exc)
+            if not self._save_failed and not self._closing:
+                self._save_failed = True
+                self.toast("Impossible d'enregistrer tes réglages. Vérifie que le dossier de "
+                           "l'appli n'est pas protégé.", "error", 8000)
+            return False
+        self._save_failed = False
+        return True
+
+    # ================================================================ messages
+    def toast(self, text: str, kind: str = "info", ms: int = 3500, *,
+              action: tuple[str, Callable[[], None]] | None = None) -> None:
+        """Message court en bas de la fenêtre. ``kind`` : info | ok | warn | error.
+
+        ``ms=0`` : reste jusqu'à ce qu'on le ferme. ``action=("Annuler", fonction)`` ajoute un
+        bouton. Peut être appelé depuis n'importe quel fil.
+        """
+        if self._closing:
+            return
+        if not self.in_main_thread():
+            self.call_soon(lambda: self.toast(text, kind, ms, action=action))
+            return
+        self.toasts.show(text, kind, ms, action=action)
+
+    def log(self, text: str) -> None:
+        """Ajoute une ligne au journal d'activité (``app.activity``) et au fichier journal.
+
+        Les pages la reçoivent par ``on_event("log", texte)``. Peut être appelé de n'importe quel fil.
+        """
+        if self._closing:
+            return
+        if not self.in_main_thread():
+            self.call_soon(self.log, text)
+            return
+        text = str(text)
+        self.activity.append((time.strftime("%H:%M:%S"), text))
+        activity_log.info(text)
+        self._emit("log", text)
+
+    def _report(self, where: str, exc: BaseException) -> None:
+        """Erreur dans un rappel de page : au journal, et un message court (pas en rafale)."""
+        log.error("Erreur dans %s", where, exc_info=exc)
+        self.errors.append(f"{where}: {type(exc).__name__}: {exc}")
+        now = time.monotonic()
+        if now - self._last_error_toast > 5.0 and not self._closing:
+            self._last_error_toast = now
+            self.toasts.show(GENERIC_ERROR, "error", 6000)
+
+    def _emit(self, kind: str, payload: Any = None) -> None:
+        """Prévient toutes les pages (visibles ou non)."""
+        if self._closing:
+            return
+        for key, page in list(getattr(self, "pages", {}).items()):
+            try:
+                page.on_event(kind, payload)
+            except Exception as exc:  # noqa: BLE001 - une page ne doit pas bloquer les autres
+                self._report(f"on_event de la page {key} ({kind})", exc)
+
+    # ================================================================ pages
+    def page(self, key: str) -> Page | None:
+        return self.pages.get(key)
+
+    def show_page(self, key: str) -> None:
+        """Affiche une page : home, sounds, capture, pads, voice, artillery, settings, help."""
+        if self._closing:
+            return
+        if not self.in_main_thread():
+            self.call_soon(self.show_page, key)
+            return
+        page = self.pages.get(key)
+        if page is None:
+            log.warning("Page inconnue : %s", key)
+            return
+        if key == self.current_page:
+            return
+        old = self.pages.get(self.current_page)
+        if old is not None:
+            old.visible = False
+            try:
+                old.on_hide()
+            except Exception as exc:  # noqa: BLE001
+                self._report(f"on_hide de la page {self.current_page}", exc)
+            old.grid_remove()
+        self.current_page = key
+        page.grid(row=0, column=0, sticky="nsew")
+        page.visible = True
+        for nav_key, item in self.nav.items():
+            item.active = nav_key == key
+            item.paint()
+        try:
+            page.on_show()
+        except Exception as exc:  # noqa: BLE001
+            self._report(f"on_show de la page {key}", exc)
+        for toast in self.toasts.toasts:
+            toast.lift()
+
+    # ================================================================ nation, état
+    def current_nation(self) -> str:
+        """Nation utilisée maintenant : celle du moteur, sinon celle choisie à la main.
+
+        En mode Auto, tant que rien n'est détecté, ``app.engine.nation`` vaut ``None`` (les sons
+        de secours « common » sont joués) et cette fonction rend la dernière nation choisie.
+        """
+        nation = self.engine.nation or self.cfg.get("manual_nation") or "usa"
+        return nation if nation in NATIONS else "usa"
+
+    def nation_mode(self) -> str:
+        """"auto" ou "manual"."""
+        return "manual" if self.cfg.get("nation_mode") == "manual" else "auto"
+
+    def set_nation(self, key: str) -> None:
+        """Choix du joueur : ``"auto"`` ou une nation (clé de ``nations.NATIONS``)."""
+        if key == "auto":
+            self.cfg["nation_mode"] = "auto"
+            self.engine.nation = None
+            self.engine.nation_source = ""
+        elif key in NATIONS:
+            self.cfg["nation_mode"] = "manual"
+            self.cfg["manual_nation"] = key
+            self.engine.set_nation(key, "manuel")
+        else:
+            return
+        self.schedule_save()
+        self.sync_vars()
+        self._recount()
+        self._refresh_band(force=True)
+        self._emit("nation", (self.engine.nation, "manuel" if key != "auto" else ""))
+
+    def status(self) -> tuple[str, str, str]:
+        """État en clair : (genre, texte court, explication). Genre : ok | pause | warn | error."""
+        audio = self.engine.audio
+        if audio.error:
+            return ("error", "Le son ne marche pas",
+                    f"Problème avec le son : {audio.error}. Regarde la page Accueil.")
+        if getattr(audio, "cable", None) is None:
+            return ("error", "Faux micro introuvable",
+                    "Le faux micro (VB-Cable) n'est pas installé ou pas trouvé. "
+                    "Regarde la page Accueil.")
+        if self.audio_problem:
+            return ("warn", "Le son s'est arrêté",
+                    "Un appareil audio a été débranché. Rebranche-le, puis clique sur "
+                    "« Relancer le son ».")
+        if not self.cfg["enabled"]:
+            return ("pause", "En pause", "Les sons automatiques sont arrêtés. Clique sur Reprendre.")
+        if not self._has_sound:
+            if self._sound_total == 0:
+                return ("warn", "Aucun son pour l'instant",
+                        "Ajoute des sons dans la page « Mes sons ».")
+            return ("warn", "Aucun son pour cette nation",
+                    f"Il n'y a pas de son pour {nation_label(self.engine.nation)}. "
+                    "Ajoutes-en dans « Mes sons ».")
+        return ("ok", "Prêt", "Tout est en place : un son partira quand tu tireras.")
+
+    def _recount(self) -> None:
+        """Y a-t-il un son jouable pour la nation en cours ? (lecture de dossier : pas à chaque tour)"""
+        self._recount_at = time.monotonic()
+        try:
+            lib = self.engine.library
+            self._has_sound = bool(lib.files(self.engine.nation, "reload"))
+            self._sound_total = sum(sum(ev.values()) for ev in lib.counts().values())
+        except Exception:  # noqa: BLE001
+            log.debug("Comptage des sons impossible", exc_info=True)
+
+    def _refresh_band(self, force: bool = False) -> None:
+        kind, text, _detail = self.status()
+        mode = self.nation_mode()
+        nation = self.engine.nation
+        enabled = bool(self.cfg["enabled"])
+        state = (kind, text, mode, nation, enabled, bool(self.audio_problem), theme.name)
+        if state == self._band_state and not force:
+            return
+        self._band_state = state
+        self._status_dot.set(kind, text, force=force)
+        flag_key = nation if nation in NATIONS else "auto"
+        self._flag_label.configure(image=flags.flag_image(flag_key, px(39), px(26), self))
+        if nation in NATIONS:
+            self._nation_label.configure(text=NATIONS[nation])
+            self._nation_hint.configure(text="trouvée toute seule" if mode == "auto"
+                                        else "choisie par toi")
+        else:
+            self._nation_label.configure(text="Nation : auto")
+            self._nation_hint.configure(text="pas encore trouvée")
+        self._pause_button.configure(text="⏸ Pause" if enabled else "▶ Reprendre",
+                                     style="Big.TButton" if enabled else "Big.Accent.TButton")
+        if self.audio_problem and not self._restart_button.winfo_manager():
+            self._restart_button.pack(side="left", padx=(px(14), 0), after=self._status_dot)
+        elif not self.audio_problem and self._restart_button.winfo_manager():
+            self._restart_button.pack_forget()
+        self.after_idle(self._fit_band)
+
+    def toggle_pause(self) -> None:
+        """Bouton Pause / Reprendre (même effet que le raccourci)."""
+        self.engine.toggle()
+
+    def stop_sounds(self) -> None:
+        """Coupe tous les sons en cours (et relâche la touche pour parler)."""
+        self.engine.stop_sounds()
+
+    def restart_audio(self) -> None:
+        """Relance le son (après un appareil débranché, ou un changement d'appareil)."""
+        self.save_now()
+
+        def done(_result: Any) -> None:
+            self.audio_problem = []
+            self._refresh_band(force=True)
+            error = self.engine.audio.error
+            if error:
+                self.toast(f"Le son ne redémarre pas : {error}", "error", 6000)
+            else:
+                self.toast("Le son est relancé.", "ok")
+            self._emit("audio", None)
+
+        self.run_bg(self.engine.restart_audio, done, busy_text="Je relance le son…")
+
+    # ================================================================ raccourcis
+    def rebind_inputs(self) -> list[str]:
+        """Rebranche tous les raccourcis. À appeler après tout changement de touche ou de bouton.
+
+        Les raccourcis que le moteur ne connaît pas (toute clé de ``cfg["hotkeys"]`` hors
+        capture / play / toggle / next_nation / save_capture / stop) sont branchés aussi : ils
+        arrivent aux pages par ``on_event("hotkey", nom)``. Rend les touches en double.
+        """
+        self._rebind_job = None
+        self.engine.bind_inputs(self.inputs)
+        hotkeys = self.cfg["hotkeys"] if isinstance(self.cfg["hotkeys"], dict) else {}
+        extra: dict[str, Callable[[], None]] = {}
+        for name, key in hotkeys.items():
+            if name in HOTKEY_NAMES or not isinstance(key, str) or not normalize_key(key):
+                continue
+            extra.setdefault(normalize_key(key), lambda n=name: self.engine.post("hotkey", n))
+        if extra:
+            merged = dict(self.engine.pad_actions())
+            merged.update(extra)
+            self.inputs.set_dynamic(merged)
+        return [key for key, _ in self.key_conflicts()]
+
+    def _rebind_later(self) -> None:
+        if self._rebind_job is None and not self._closing:
+            self._rebind_job = self.after_idle(self.rebind_inputs)
+
+    def _key_table(self) -> dict[str, list[tuple[str, str]]]:
+        """touche -> [(qui, libellé)] pour tout ce qui utilise une touche."""
+        users: dict[str, list[tuple[str, str]]] = {}
+
+        def note(key: Any, who: str, label: str) -> None:
+            if isinstance(key, str) and normalize_key(key):
+                users.setdefault(normalize_key(key), []).append((who, label))
+
+        hotkeys = self.cfg["hotkeys"] if isinstance(self.cfg["hotkeys"], dict) else {}
+        for name, key in hotkeys.items():
+            note(key, f"hotkey:{name}", f"« {self.hotkey_labels.get(name, name)} »")
+        for pad in self.cfg.get("pads", []) or []:
+            if isinstance(pad, dict):
+                note(pad.get("key"), f"pad:{pad.get('id')}",
+                     f"le bouton « {pad.get('label') or 'sans nom'} »")
+        note(self.cfg.get("fire_key"), "fire_key", "le tir")
+        note(self.cfg.get("ptt_key"), "ptt_key", "ta touche pour parler")
+        return users
+
+    def key_users(self, key: str) -> list[tuple[str, str]]:
+        """Qui utilise déjà cette touche : ``[(qui, libellé lisible)]``.
+
+        « qui » : ``"hotkey:<nom>"``, ``"pad:<id>"``, ``"fire_key"`` ou ``"ptt_key"``.
+        """
+        return list(self._key_table().get(normalize_key(key), []))
+
+    def key_conflicts(self) -> list[tuple[str, list[str]]]:
+        """Touches utilisées plusieurs fois : ``[(touche, [libellés])]``. Vide = tout va bien."""
+        return sorted((key, [label for _, label in who])
+                      for key, who in self._key_table().items() if len(who) > 1)
+
+    # ================================================================ boucle
+    def _poll(self) -> None:
+        self._poll_job = None
+        if self._closing:
+            return
+        # le prochain tour est prévu AVANT de travailler : si un rappel ouvre une fenêtre
+        # bloquante (confirm, éditeur…), la boucle continue de tourner pendant qu'elle est ouverte
+        self._poll_job = self.after(POLL_MS, self._poll)
+        self._drain_calls()
+        self._drain_engine()
+        self._poll_count += 1
+        self._update_meters()
+        if self._poll_count % TICK_EVERY == 0:
+            self._tick()
+
+    def _drain_calls(self) -> None:
+        for _ in range(MAX_EVENTS_PER_POLL):
+            try:
+                fn, args = self._calls.get_nowait()
+            except queue.Empty:
+                return
+            if self._closing:
+                return
+            try:
+                fn(*args)
+            except Exception as exc:  # noqa: BLE001
+                self._report(f"appel différé {getattr(fn, '__qualname__', fn)}", exc)
+
+    def _drain_engine(self) -> None:
+        scores = None
+        for _ in range(MAX_EVENTS_PER_POLL):
+            try:
+                kind, payload = self.engine.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "scores":  # arrivent en rafale : seul le dernier compte
+                scores = payload
+                continue
+            try:
+                self._on_engine_event(kind, payload)
+            except Exception as exc:  # noqa: BLE001
+                self._report(f"événement {kind}", exc)
+        if scores is not None:
+            self._emit("scores", scores)
+
+    def _on_engine_event(self, kind: str, payload: Any) -> None:
+        if kind == "log":
+            self.log(payload)
+            return
+        if kind == "played":
+            name = payload.get("label") or payload.get("file") or "son"
+            if payload.get("event") == "pad":
+                self.log(f"♪ Bouton « {name} »")
+            else:
+                where = ", ".join(p for p in (nation_label(payload.get("nation")),
+                                              event_label(payload.get("event")).split(" (")[0],
+                                              payload.get("source") or "") if p)
+                self.log(f"♪ {name} ({where})")
+        elif kind == "nation":
+            self._recount()
+            self._refresh_band()
+        elif kind == "config":
+            self.schedule_save()
+            self.sync_vars()
+            self._refresh_band()
+        elif kind == "hotkey":
+            if payload == "stop":
+                self.engine.stop_sounds()
+        elif kind == "sound_error":
+            path, message = payload.get("path"), payload.get("message", "")
+            name = getattr(path, "name", str(path))
+            self.toast(f"Son illisible, je l'ignore : {name}. {message}".strip(), "warn", 6000)
+            self._recount()
+        elif kind == "audio_problem":
+            was = bool(self.audio_problem)
+            self.audio_problem = list(payload or [])
+            self._refresh_band(force=True)
+            if self.audio_problem:
+                self.toast("Le son s'est arrêté (appareil débranché ?). Rebranche-le, puis "
+                           "relance le son.", "warn", 0,
+                           action=("Relancer le son", self.restart_audio))
+            elif was:
+                self.toast("Le son est reparti.", "ok")
+        self._emit(kind, payload)
+
+    def _update_meters(self) -> None:
+        try:
+            levels = self.engine.audio.levels()
+        except Exception:  # noqa: BLE001 - moteur audio en cours de redémarrage
+            levels = {}
+        for key, meter in self._meters.items():
+            meter.set(levels.get(key, 0.0))
+
+    def _tick(self) -> None:
+        if time.monotonic() - self._recount_at > 4.0:  # sons ajoutés à la main dans le dossier
+            self._recount()
+        self._refresh_band()
+        key = self.current_page
+        page = self.pages.get(key)
+        if page is None or self._tick_errors.get(key, 0) >= 3:
+            return
+        try:
+            page.on_tick()
+        except Exception as exc:  # noqa: BLE001
+            self._tick_errors[key] = self._tick_errors.get(key, 0) + 1
+            self._report(f"on_tick de la page {key}", exc)
+
+    # ================================================================ fenêtres et bibliothèque
+    def open_editor(self, x: Any, sr: int, *, name: str = "", nation: str | None = None,
+                    event: str = "reload", source_path: Path | None = None,
+                    on_saved: Callable[[Path], None] | None = None) -> Any:
+        """Ouvre l'éditeur de son sur le tableau ``x`` (fréquence ``sr``).
+
+        ``nation`` : clé de nation, "common" ou "pads" (défaut : la nation en cours).
+        ``source_path`` : fichier d'origine si on modifie un son existant.
+        ``on_saved(chemin)`` : appelé après l'enregistrement.
+        """
+        try:
+            import wt_soundboard.ui.dialogs.editor as editor
+        except ModuleNotFoundError as exc:
+            if exc.name != "wt_soundboard.ui.dialogs.editor":
+                raise
+            self.toast("L'éditeur de son arrive bientôt.", "info")
+            return None
+        return editor.open_editor(self, x, sr, name=name, nation=nation or self.current_nation(),
+                                  event=event, source_path=source_path, on_saved=on_saved)
+
+    def open_recorder(self, nation: str | None = None, event: str = "reload",
+                      on_saved: Callable[[Path], None] | None = None) -> Any:
+        """Ouvre la fenêtre « Enregistrer ma voix »."""
+        try:
+            import wt_soundboard.ui.dialogs.record as record
+        except ModuleNotFoundError as exc:
+            if exc.name != "wt_soundboard.ui.dialogs.record":
+                raise
+            self.toast("L'enregistrement de ta voix arrive bientôt.", "info")
+            return None
+        return record.open_recorder(self, nation=nation or self.current_nation(), event=event,
+                                    on_saved=on_saved)
+
+    def refresh_library(self) -> None:
+        """À appeler après un ajout / une suppression de son : recompte et prévient les pages
+        (``on_event("library", None)``). Peut être appelé de n'importe quel fil."""
+        if self._closing:
+            return
+        if not self.in_main_thread():
+            self.call_soon(self.refresh_library)
+            return
+        self._recount()
+        self._refresh_band()
+        self._emit("library", None)
+
+    def sync_sounds(self, quiet: bool = False,
+                    on_done: Callable[[dict | None], None] | None = None) -> None:
+        """Récupère les sons du dépôt GitHub réglé (``github_repo``), en arrière-plan.
+
+        ``on_done(résumé ou None si échec)``. Les pages reçoivent ``on_event("sync", {...})``
+        avec ``state`` = "start" | "done" | "error".
+        """
+        from wt_soundboard import sync
+
+        repo = str(self.cfg.get("github_repo", "")).strip()
+        if not repo:
+            if not quiet:
+                self.toast("Aucun dépôt GitHub n'est réglé.", "info")
+            return
+        if self.syncing:
+            return
+        self.syncing = True
+        token = self.set_busy("Je regarde les sons sur GitHub…")
+        self._emit("sync", {"state": "start"})
+        dest, branch = self.cfg.sounds_path, self.cfg.get("github_branch", "")
+        last = [0.0]
+
+        def progress(message: str) -> None:
+            now = time.monotonic()
+            if now - last[0] > 0.2:
+                last[0] = now
+                self.call_soon(self.update_busy, token, message)
+
+        def finish(stats: dict | None, error: BaseException | None) -> None:
+            self.syncing = False
+            self.clear_busy(token)
+            if error is not None:
+                self.log(f"GitHub : {error}")
+                if not quiet:
+                    self.toast("Impossible de joindre GitHub (pas d'internet ?). Les sons déjà "
+                               "là restent utilisables.", "warn", 6000)
+                self._emit("sync", {"state": "error", "error": str(error)})
+            else:
+                assert stats is not None
+                self.engine.library.clear_cache()
+                self.refresh_library()
+                changed = stats.get("downloaded", 0) or stats.get("removed", 0)
+                text = (f"Sons de GitHub à jour : {stats.get('total', 0)} en ligne, "
+                        f"{stats.get('downloaded', 0)} nouveau(x).")
+                if changed:
+                    self.log(text)
+                if not quiet:
+                    self.toast(text, "ok")
+                self._emit("sync", {"state": "done", **stats})
+            if on_done:
+                on_done(stats)
+
+        self.run_bg(lambda: sync.sync_sounds(repo, dest, branch, progress=progress),
+                    lambda stats: finish(stats, None), lambda exc: finish(None, exc))
+
+    # ================================================================ mise à jour
+    def version_text(self) -> str:
+        build = updater.current_build()
+        sha = str(build.get("sha", "dev"))
+        return f"Version {__version__}" + ("" if sha == "dev" else f" · {sha[:7]}")
+
+    def check_updates(self, manual: bool = True) -> None:
+        """Cherche une nouvelle version en arrière-plan. ``manual`` : dire aussi « rien de neuf »."""
+        repo = str(self.cfg.get("github_repo", ""))
+
+        def done(info: Any) -> None:
+            self.update_info = info
+            available = bool(info is not None and info.available)
+            if available:
+                if not self._update_button.winfo_manager():
+                    self._update_button.pack(anchor="w", pady=(0, px(6)),
+                                             before=self._version_label)
+                self.toast("Une nouvelle version de l'appli est disponible.", "info", 8000,
+                           action=("Voir", self.start_update))
+            else:
+                if self._update_button.winfo_manager():
+                    self._update_button.pack_forget()
+                if manual:
+                    if info is None:
+                        self.toast("Impossible de vérifier (pas d'internet ?). Réessaie plus tard.",
+                                   "warn")
+                    else:
+                        self.toast("Tu as déjà la dernière version.", "ok")
+            self._emit("update", info)
+
+        self.run_bg(lambda: updater.check(repo), done, lambda _exc: done(None),
+                    busy_text="Je cherche une nouvelle version…" if manual else None)
+
+    def start_update(self) -> None:
+        """Propose la nouvelle version, puis la télécharge à côté de l'appli (sans la remplacer)."""
+        info = self.update_info
+        if info is None or not info.available or self._updating:
+            return
+        when = f" du {info.date}" if info.date else ""
+        notes = (info.notes or "").strip()
+        if len(notes) > 500:
+            notes = notes[:500].rstrip() + "…"
+        message = f"Une nouvelle version{when} est disponible."
+        if notes:
+            message += f"\n\n{notes}"
+        message += "\n\nLa télécharger maintenant ? L'appli continue de marcher pendant ce temps."
+        if not confirm(self, "Mise à jour", message, ok_text="Télécharger", cancel_text="Plus tard"):
+            return
+        self._updating = True
+        token = self.set_busy("Téléchargement de la nouvelle version…")
+        repo = str(self.cfg.get("github_repo", ""))
+        base = self.base
+        last = [0.0]
+
+        def progress(done_bytes: int, total: int) -> None:
+            now = time.monotonic()
+            if now - last[0] > 0.3:
+                last[0] = now
+                self.call_soon(self.update_busy, token,
+                               "Téléchargement : " + updater.progress_text(done_bytes, total))
+
+        def work() -> Path | None:
+            fresh = updater.check(repo)  # la version a pu changer depuis la dernière vérification
+            current = fresh if fresh is not None else info
+            if not current.available:
+                return None
+            return updater.download(current.url, updater.new_exe_path(base), progress=progress,
+                                    expected_size=current.size, expected_sha256=current.sha256)
+
+        def finish() -> None:
+            self._updating = False
+            self.clear_busy(token)
+
+        def done(path: Path | None) -> None:
+            finish()
+            if path is None:
+                self.toast("Tu as déjà la dernière version.", "ok")
+                self._update_button.pack_forget()
+                return
+            self.log(f"Nouvelle version téléchargée : {path.name}")
+            show_message(self, "Mise à jour", updater.install_hint(path), kind="ok")
+
+        def failed(exc: BaseException) -> None:
+            finish()
+            self.log(f"Mise à jour : {self.error_text(exc)}")
+            show_message(self, "Mise à jour", self.error_text(exc), kind="error")
+
+        self.run_bg(work, done, failed)
+
+    # ================================================================ divers
+    def copy_log(self) -> None:
+        """Copie le journal de l'appli dans le presse-papiers."""
+        text = logsetup.tail() or "\n".join(f"[{stamp}] {line}" for stamp, line in self.activity)
+        problem = logsetup.problem()
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        except tk.TclError:
+            self.toast("Impossible de copier le journal.", "error")
+            return
+        self.toast("Journal copié. Colle-le dans un message (Ctrl + V)."
+                   + (f" {problem}" if problem else ""), "ok")
+
+    def open_folder(self, path: Path | str) -> None:
+        """Ouvre un dossier dans l'explorateur de fichiers."""
+        path = str(path)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # type: ignore[attr-defined]  # noqa: S606
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])  # noqa: S603, S607
+            else:
+                subprocess.Popen(["xdg-open", path])  # noqa: S603, S607
+        except OSError as exc:
+            log.warning("Ouverture du dossier impossible : %s", exc)
+            self.toast(f"Impossible d'ouvrir le dossier : {path}", "error", 6000)
+
+    def set_theme(self, name: str) -> None:
+        """Passe au thème "dark" ou "light", tout de suite, et le retient."""
+        name = "light" if name == "light" else "dark"
+        self.cfg["theme"] = name
+        self.schedule_save()
+        theme.apply(self, name, self.cfg.get("ui_scale", 1.0))
+        self.sidebar.configure(background=theme.colors["sidebar"])
+        for child in self.sidebar.winfo_children():
+            if isinstance(child, _NavItem):
+                child.paint()
+            elif isinstance(child, tk.Frame):
+                child.configure(background=theme.colors["sidebar"])
+        self.sync_vars()
+        self._refresh_band(force=True)
+        self.event_generate("<<ThemeChanged>>")
+        theme_window(self)
+        self._emit("config", "theme")
+
+    # ================================================================ fermeture
+    def close(self) -> None:
+        """Ferme proprement : pages prévenues, config sauvée, fils arrêtés."""
+        if self._closing:
+            return
+        current = self.pages.get(self.current_page) if hasattr(self, "pages") else None
+        if current is not None:
+            try:
+                current.on_hide()
+            except Exception:  # noqa: BLE001
+                log.exception("on_hide à la fermeture")
+        for key, page in list(getattr(self, "pages", {}).items()):
+            try:
+                page.on_close()
+            except Exception:  # noqa: BLE001
+                log.exception("on_close de la page %s", key)
+        self._closing = True
+        for job in (self._poll_job, self._save_job, self._rebind_job):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
+        self._poll_job = self._save_job = self._rebind_job = None
+        try:
+            self.cfg.save()
+        except (OSError, TypeError, ValueError) as exc:
+            log.warning("Sauvegarde des réglages impossible à la fermeture : %s", exc)
+        for name, stop in (("raccourcis", self.inputs.stop),
+                           ("capture", getattr(self.capture, "stop", None)),
+                           ("moteur", self.engine.stop)):
+            if stop is None:
+                continue
+            try:
+                stop()
+            except Exception:  # noqa: BLE001
+                log.exception("Arrêt impossible : %s", name)
+        deadline = time.monotonic() + CLOSE_WAIT
+        for thread in list(self._bg_threads):
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        self._closed = True
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+    def live_threads(self) -> list[str]:
+        """Fils de l'appli encore vivants (doit être vide après ``close()``)."""
+        names = [t.name for t in self._bg_threads if t.is_alive()]
+        names += [t.name for t in threading.enumerate()
+                  if t.name in ("wt-engine", "wt-raccourcis") and t.is_alive()]
+        return names
+
+
+def main() -> None:
+    """Point d'entrée de l'appli (``python run.py`` ou le .exe).
+
+    Variables d'environnement pour les essais : ``WT_SOUNDBOARD_DIR`` (dossier de l'appli à la
+    place de celui du programme), ``WT_SOUNDBOARD_OFFLINE=1`` (aucun accès à Internet au démarrage).
+    """
+    from wt_soundboard.config import app_dir
+
+    env_dir = os.environ.get("WT_SOUNDBOARD_DIR", "").strip()
+    base = Path(env_dir) if env_dir else app_dir()
+    logsetup.setup(base)
+    theme.enable_dpi_awareness()
+    try:
+        app = App(base if env_dir else None,
+                  network=os.environ.get("WT_SOUNDBOARD_OFFLINE", "") != "1")
+    except Exception:
+        log.exception("L'appli n'a pas pu démarrer")
+        try:
+            from tkinter import messagebox
+
+            messagebox.showerror(APP_NAME, "L'appli n'a pas pu démarrer.\n\nLe détail est dans le "
+                                           f"fichier {logsetup.LOG_NAME}, à côté de l'appli.")
+        except Exception:  # noqa: BLE001 - pas d'écran du tout
+            pass
+        logsetup.shutdown()
+        raise SystemExit(1) from None
+    try:
+        app.mainloop()
+    finally:
+        if not app._closed:  # noqa: SLF001 - fenêtre détruite sans passer par close()
+            try:
+                app.close()
+            except Exception:  # noqa: BLE001
+                log.exception("Fermeture")
+        logsetup.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -9,3 +9,16 @@ config.tmp
 calibration/
 .pytest_cache/
 sounds/.github_sync.json
+
+# v2
+wt_soundboard/_build.py
+wt_soundboard.log*
+*.part
+WTSoundboard-nouveau*.exe
+sounds/library.json
+sounds/library.abime.json
+sounds/.corbeille/
+sounds/pads/*
+!sounds/pads/.gitkeep
+captures/
+config.abime.json
