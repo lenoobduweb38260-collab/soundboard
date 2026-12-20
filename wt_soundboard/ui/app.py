@@ -60,6 +60,10 @@ TICK_EVERY = 3  # un « tick » de page tous les 3 tours (~8 fois par seconde)
 SAVE_DELAY_MS = 400
 MAX_EVENTS_PER_POLL = 300
 CLOSE_WAIT = 3.0  # secondes laissées aux fils de travail à la fermeture
+TICK_PAUSE = 3.0  # après 3 erreurs de suite dans on_tick : pause, puis nouvel essai
+TICK_REPORT_EVERY = 30.0  # une trace complète au plus toutes les 30 s par page
+MAX_ERRORS_KEPT = 200  # taille de app.errors
+EVENT_ERRORS_FULL = 3  # traces complètes par (page, genre d'événement) ; ensuite une ligne rare
 GENERIC_ERROR = "Une erreur est arrivée. Le détail est dans le journal."
 # erreurs dont le message est déjà une phrase en français à montrer telle quelle
 FRIENDLY_ERRORS = {"LibraryError", "NameTaken", "ClipError", "FxError", "UpdateError",
@@ -108,6 +112,7 @@ class _Bound:
         self.transform = transform
         self.show = show
         self.callbacks: list[Callable[[], None]] = []
+        self.last: Any = None  # dernière valeur rangée connue (pour ne prévenir qu'une fois)
 
 
 class _NavItem(tk.Frame):
@@ -183,7 +188,10 @@ class App(tk.Tk):
         self._rebind_job: str | None = None
         self._save_failed = False
         self._poll_count = 0
-        self._tick_errors: dict[str, int] = {}
+        # on_tick fautif, par page : [erreurs de suite, en pause jusqu'à, dernière trace écrite à]
+        self._tick_state: dict[str, list[float]] = {}
+        self._event_errors: dict[tuple[str, str], int] = {}
+        self._loop_reported = -TICK_REPORT_EVERY
         self._last_error_toast = 0.0
         self.activity: collections.deque[tuple[str, str]] = collections.deque(maxlen=400)
         self.hotkey_labels: dict[str, str] = dict(HOTKEY_LABELS)
@@ -199,7 +207,10 @@ class App(tk.Tk):
 
         self.cfg = Config(Path(base) / "config.json") if base is not None else Config()
         self.base: Path = self.cfg.base
-        theme.apply(self, self.cfg.get("theme", "dark"), self.cfg.get("ui_scale", 1.0))
+        # la taille de l'interface est celle du démarrage : la changer en route grossirait les
+        # textes mais pas les widgets déjà créés (le nouveau réglage vaut au prochain lancement)
+        self._ui_scale = self.cfg.get("ui_scale", 1.0)
+        theme.apply(self, self.cfg.get("theme", "dark"), self._ui_scale)
         self.title(APP_NAME)
         # 1060 × 720 à l'échelle de l'écran, sans jamais dépasser un petit écran de portable
         screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight() - px(80)
@@ -227,6 +238,8 @@ class App(tk.Tk):
         self.current_page: str = ""
         for key, title, _icon in pages_pkg.NAV:
             self._create_page(key, title)
+        # une page a pu déclarer un raccourci à elle (app.var("hotkeys.arty_map", default="f4"))
+        self.rebind_inputs()
         self._recount()
         self.show_page("home")
         self._refresh_band(force=True)
@@ -250,7 +263,7 @@ class App(tk.Tk):
         inner = self.report_callback_exception
 
         def report(exc_type: Any, exc: Any, tb: Any) -> None:
-            self.errors.append(f"{getattr(exc_type, '__name__', exc_type)}: {exc}")
+            self._remember_error(f"{getattr(exc_type, '__name__', exc_type)}: {exc}")
             inner(exc_type, exc, tb)
 
         self.report_callback_exception = report  # type: ignore[method-assign]
@@ -431,7 +444,7 @@ class App(tk.Tk):
             page = cls(self.content, self)
         except Exception as exc:  # noqa: BLE001 - une page cassée ne bloque pas les autres
             log.exception("La page %s ne s'ouvre pas", key)
-            self.errors.append(f"page {key}: {type(exc).__name__}: {exc}")
+            self._remember_error(f"page {key}: {type(exc).__name__}: {exc}")
             for child in self.content.winfo_children():  # restes de la page ratée
                 if child not in self.pages.values() and not isinstance(child, tk.Toplevel) \
                         and child not in self.toasts.toasts:
@@ -551,6 +564,14 @@ class App(tk.Tk):
             node[parts[-1]] = default
         return node[parts[-1]]
 
+    def _cfg_has(self, key: str) -> bool:
+        node: Any = self.cfg.data
+        for part in key.split("."):
+            if not isinstance(node, dict) or part not in node:
+                return False
+            node = node[part]
+        return True
+
     def _cfg_set(self, key: str, value: Any) -> None:
         node: Any = self.cfg.data
         parts = key.split(".")
@@ -566,31 +587,46 @@ class App(tk.Tk):
 
         - ``key`` peut viser un sous-dictionnaire : ``"hotkeys.play"``.
         - Le même ``key`` rend toujours la MÊME variable (deux pages restent d'accord) ; chaque
-          appel peut ajouter son ``on_change()`` (sans argument, appelé quand la valeur rangée
-          change vraiment ; les pages reçoivent aussi ``on_event("config", key)``).
+          appel peut ajouter son ``on_change()`` : sans argument, appelé chaque fois que la
+          valeur rangée change vraiment, que le changement vienne de l'interface ou du moteur
+          (pause par raccourci, nation suivante). Un ``on_change`` qui plante est signalé et
+          n'empêche pas les autres. Quand le changement vient de l'interface, les pages
+          reçoivent aussi ``on_event("config", key)``.
         - ``transform(valeur affichée) -> valeur rangée`` et ``show(valeur rangée) -> valeur
           affichée`` (ex. « (automatique) » ↔ «  ») : ceux du premier appel sont gardés.
+          C'est dans ``transform`` qu'on borne une valeur ; s'il lève ValueError, TypeError ou
+          ArithmeticError (champ vide passé à ``float``…), la valeur est ignorée sans message.
         - ``default`` : valeur mise dans la config si la clé n'existe pas encore.
         - Une valeur illisible (champ vide dans un nombre…) est ignorée, rien n'est rangé.
-        - Changer une touche (``fire_key``, ``ptt_key``, ``hotkeys.*``) rebranche les raccourcis.
+        - Une touche (``fire_key``, ``ptt_key``, ``hotkeys.*``) changée, ou créée par
+          ``default``, rebranche les raccourcis toute seule.
         """
         bound = self._vars.get(key)
         if bound is None:
             if default is None:
                 default = {tk.BooleanVar: False, tk.IntVar: 0, tk.DoubleVar: 0.0}.get(kind, "")
+            created = not self._cfg_has(key)
             value = self._cfg_get(key, default)
+            bound = _Bound(None, transform, show)  # type: ignore[arg-type]
+            bound.last = value
             if show is not None:
                 value = show(value)
             try:
                 variable = kind(master=self, value=value)
             except (tk.TclError, ValueError, TypeError):
                 variable = kind(master=self)
-            bound = _Bound(variable, transform, show)
+            bound.var = variable
             variable.trace_add("write", lambda *_a, k=key: self._var_changed(k))
             self._vars[key] = bound
+            if created and self._is_key_setting(key):
+                self._rebind_later()  # un raccourci tout neuf : il faut le brancher
         if on_change is not None and on_change not in bound.callbacks:
             bound.callbacks.append(on_change)
         return bound.var
+
+    @staticmethod
+    def _is_key_setting(key: str) -> bool:
+        return key in ("fire_key", "ptt_key") or key.startswith("hotkeys.")
 
     def _var_changed(self, key: str) -> None:
         if self._var_sync:
@@ -601,23 +637,40 @@ class App(tk.Tk):
         except (tk.TclError, ValueError):
             return
         if bound.transform is not None:
-            value = bound.transform(value)
+            try:
+                value = bound.transform(value)
+            except (ValueError, TypeError, ArithmeticError):
+                return  # valeur en cours de frappe, pas encore lisible : rien n'est rangé
         if self._cfg_get(key) == value:
             return
         self._cfg_set(key, value)
+        bound.last = value
         self.schedule_save()
-        if key in ("fire_key", "ptt_key") or key.startswith("hotkeys."):
+        if self._is_key_setting(key):
             self._rebind_later()
-        for callback in list(bound.callbacks):
-            callback()
+        self._run_callbacks(key, bound)
         self._emit("config", key)
 
+    def _run_callbacks(self, key: str, bound: _Bound) -> None:
+        for callback in list(bound.callbacks):
+            try:
+                callback()
+            except Exception as exc:  # noqa: BLE001 - un rappel fautif ne bloque pas les autres
+                self._report(f"on_change de « {key} »", exc)
+
     def sync_vars(self) -> None:
-        """Remet les variables liées d'accord avec la config (après un changement fait ailleurs)."""
+        """Remet les variables liées d'accord avec la config (après un changement fait ailleurs).
+
+        Les ``on_change`` des variables dont la valeur rangée a changé sont appelés.
+        """
+        changed: list[tuple[str, _Bound]] = []
         self._var_sync = True
         try:
             for key, bound in self._vars.items():
                 value = self._cfg_get(key)
+                if value != bound.last:
+                    bound.last = value
+                    changed.append((key, bound))
                 shown = bound.show(value) if bound.show is not None else value
                 try:
                     if bound.var.get() != shown:
@@ -629,6 +682,8 @@ class App(tk.Tk):
                         pass
         finally:
             self._var_sync = False
+        for key, bound in changed:
+            self._run_callbacks(key, bound)
 
     def schedule_save(self) -> None:
         """Enregistre la config dans un instant (plusieurs demandes = une seule écriture)."""
@@ -691,10 +746,16 @@ class App(tk.Tk):
         activity_log.info(text)
         self._emit("log", text)
 
+    def _remember_error(self, text: str) -> None:
+        """Note une erreur dans ``app.errors`` (les 200 dernières seulement)."""
+        self.errors.append(text)
+        if len(self.errors) > MAX_ERRORS_KEPT:
+            del self.errors[:-MAX_ERRORS_KEPT]
+
     def _report(self, where: str, exc: BaseException) -> None:
         """Erreur dans un rappel de page : au journal, et un message court (pas en rafale)."""
         log.error("Erreur dans %s", where, exc_info=exc)
-        self.errors.append(f"{where}: {type(exc).__name__}: {exc}")
+        self._remember_error(f"{where}: {type(exc).__name__}: {exc}")
         now = time.monotonic()
         if now - self._last_error_toast > 5.0 and not self._closing:
             self._last_error_toast = now
@@ -708,7 +769,16 @@ class App(tk.Tk):
             try:
                 page.on_event(kind, payload)
             except Exception as exc:  # noqa: BLE001 - une page ne doit pas bloquer les autres
-                self._report(f"on_event de la page {key} ({kind})", exc)
+                # une page fautive sur un événement fréquent ne doit pas remplir le journal :
+                # trace complète les premières fois, puis une ligne de temps en temps
+                count = self._event_errors.get((key, kind), 0) + 1
+                self._event_errors[(key, kind)] = count
+                where = f"on_event de la page {key} ({kind})"
+                if count <= EVENT_ERRORS_FULL:
+                    self._report(where, exc)
+                elif count % 200 == 0:
+                    log.error("Erreur dans %s : %d fois (%s : %s)", where, count,
+                              type(exc).__name__, exc)
 
     # ================================================================ pages
     def page(self, key: str) -> Page | None:
@@ -736,6 +806,7 @@ class App(tk.Tk):
                 self._report(f"on_hide de la page {self.current_page}", exc)
             old.grid_remove()
         self.current_page = key
+        self._tick_state.pop(key, None)  # une page mise en pause pour erreurs est réessayée
         page.grid(row=0, column=0, sticky="nsew")
         page.visible = True
         for nav_key, item in self.nav.items():
@@ -784,8 +855,9 @@ class App(tk.Tk):
         """État en clair : (genre, texte court, explication). Genre : ok | pause | warn | error."""
         audio = self.engine.audio
         if audio.error:
+            reason = str(audio.error).strip().rstrip(".").rstrip()
             return ("error", "Le son ne marche pas",
-                    f"Problème avec le son : {audio.error}. Regarde la page Accueil.")
+                    f"Problème avec le son : {reason}. Regarde la page Accueil.")
         if getattr(audio, "cable", None) is None:
             return ("error", "Faux micro introuvable",
                     "Le faux micro (VB-Cable) n'est pas installé ou pas trouvé. "
@@ -874,7 +946,12 @@ class App(tk.Tk):
         capture / play / toggle / next_nation / save_capture / stop) sont branchés aussi : ils
         arrivent aux pages par ``on_event("hotkey", nom)``. Rend les touches en double.
         """
-        self._rebind_job = None
+        if self._rebind_job is not None:
+            try:
+                self.after_cancel(self._rebind_job)
+            except tk.TclError:
+                pass
+            self._rebind_job = None
         self.engine.bind_inputs(self.inputs)
         hotkeys = self.cfg["hotkeys"] if isinstance(self.cfg["hotkeys"], dict) else {}
         extra: dict[str, Callable[[], None]] = {}
@@ -934,9 +1011,15 @@ class App(tk.Tk):
         self._drain_calls()
         self._drain_engine()
         self._poll_count += 1
-        self._update_meters()
-        if self._poll_count % TICK_EVERY == 0:
-            self._tick()
+        try:
+            self._update_meters()
+            if self._poll_count % TICK_EVERY == 0:
+                self._tick()
+        except Exception as exc:  # noqa: BLE001 - 25 tours par seconde : pas 25 traces par seconde
+            now = time.monotonic()
+            if now - self._loop_reported >= TICK_REPORT_EVERY:
+                self._loop_reported = now
+                self._report("la boucle de l'interface", exc)
 
     def _drain_calls(self) -> None:
         for _ in range(MAX_EVENTS_PER_POLL):
@@ -1013,6 +1096,8 @@ class App(tk.Tk):
             levels = self.engine.audio.levels()
         except Exception:  # noqa: BLE001 - moteur audio en cours de redémarrage
             levels = {}
+        if not isinstance(levels, dict):
+            levels = {}
         for key, meter in self._meters.items():
             meter.set(levels.get(key, 0.0))
 
@@ -1022,13 +1107,25 @@ class App(tk.Tk):
         self._refresh_band()
         key = self.current_page
         page = self.pages.get(key)
-        if page is None or self._tick_errors.get(key, 0) >= 3:
+        if page is None:
             return
+        state = self._tick_state.setdefault(key, [0, 0.0, -TICK_REPORT_EVERY])
+        now = time.monotonic()
+        if now < state[1]:
+            return  # page en pause après des erreurs : on réessaie bientôt
         try:
             page.on_tick()
         except Exception as exc:  # noqa: BLE001
-            self._tick_errors[key] = self._tick_errors.get(key, 0) + 1
-            self._report(f"on_tick de la page {key}", exc)
+            # une panne passagère (son en cours de redémarrage…) ne doit pas figer la page pour
+            # toujours : après 3 erreurs de suite, une pause, puis on réessaie
+            state[0] += 1
+            if now - state[2] >= TICK_REPORT_EVERY:
+                state[2] = now
+                self._report(f"on_tick de la page {key}", exc)
+            if state[0] >= 3:
+                state[0], state[1] = 0, now + TICK_PAUSE
+        else:
+            state[0] = 0
 
     # ================================================================ fenêtres et bibliothèque
     def open_editor(self, x: Any, sr: int, *, name: str = "", nation: str | None = None,
@@ -1043,7 +1140,8 @@ class App(tk.Tk):
         try:
             import wt_soundboard.ui.dialogs.editor as editor
         except ModuleNotFoundError as exc:
-            if exc.name != "wt_soundboard.ui.dialogs.editor":
+            # dans le .exe, tout le paquet « dialogs » manque tant qu'aucune fenêtre n'existe
+            if exc.name not in ("wt_soundboard.ui.dialogs", "wt_soundboard.ui.dialogs.editor"):
                 raise
             self.toast("L'éditeur de son arrive bientôt.", "info")
             return None
@@ -1056,7 +1154,7 @@ class App(tk.Tk):
         try:
             import wt_soundboard.ui.dialogs.record as record
         except ModuleNotFoundError as exc:
-            if exc.name != "wt_soundboard.ui.dialogs.record":
+            if exc.name not in ("wt_soundboard.ui.dialogs", "wt_soundboard.ui.dialogs.record"):
                 raise
             self.toast("L'enregistrement de ta voix arrive bientôt.", "info")
             return None
@@ -1087,7 +1185,7 @@ class App(tk.Tk):
         repo = str(self.cfg.get("github_repo", "")).strip()
         if not repo:
             if not quiet:
-                self.toast("Aucun dépôt GitHub n'est réglé.", "info")
+                self.toast("Aucune adresse GitHub n'est indiquée dans Réglages.", "info")
             return
         if self.syncing:
             return
@@ -1117,17 +1215,37 @@ class App(tk.Tk):
                 self.engine.library.clear_cache()
                 self.refresh_library()
                 changed = stats.get("downloaded", 0) or stats.get("removed", 0)
-                text = (f"Sons de GitHub à jour : {stats.get('total', 0)} en ligne, "
-                        f"{stats.get('downloaded', 0)} nouveau(x).")
+                new = int(stats.get("downloaded", 0) or 0)
+                news = ("aucun nouveau son" if new == 0 else
+                        "1 nouveau son" if new == 1 else f"{new} nouveaux sons")
+                text = f"Sons de GitHub à jour : {stats.get('total', 0)} en ligne, {news}."
                 if changed:
                     self.log(text)
                 if not quiet:
                     self.toast(text, "ok")
+                trashed = int(stats.get("trashed", 0) or 0)
+                if trashed:  # un son du joueur a été mis de côté : il faut le lui dire, toujours
+                    moved = ("GitHub a remplacé ou retiré un son que tu avais fait ou modifié : ta "
+                             "version est dans la corbeille de « Mes sons », tu peux la récupérer."
+                             if trashed == 1 else
+                             f"GitHub a remplacé ou retiré {trashed} sons que tu avais faits ou "
+                             "modifiés : tes versions sont dans la corbeille de « Mes sons », tu "
+                             "peux les récupérer.")
+                    self.log(moved)
+                    self.toast(moved, "warn", 0)
                 self._emit("sync", {"state": "done", **stats})
             if on_done:
                 on_done(stats)
 
-        self.run_bg(lambda: sync.sync_sounds(repo, dest, branch, progress=progress),
+        extra: dict[str, Any] = {}
+        try:  # la bibliothèque de l'appli : les réglages d'un son mis à la corbeille le suivent
+            import inspect
+
+            if "library" in inspect.signature(sync.sync_sounds).parameters:
+                extra["library"] = self.engine.library
+        except (TypeError, ValueError):
+            pass
+        self.run_bg(lambda: sync.sync_sounds(repo, dest, branch, progress=progress, **extra),
                     lambda stats: finish(stats, None), lambda exc: finish(None, exc))
 
     # ================================================================ mise à jour
@@ -1169,13 +1287,13 @@ class App(tk.Tk):
         if info is None or not info.available or self._updating:
             return
         when = f" du {info.date}" if info.date else ""
-        notes = (info.notes or "").strip()
-        if len(notes) > 500:
-            notes = notes[:500].rstrip() + "…"
-        message = f"Une nouvelle version{when} est disponible."
+        # les notes de la publication restent dans le fichier journal : écrites pour GitHub,
+        # elles contrediraient la question posée ici (« télécharge l'exe et lance-le »)
+        notes = " ".join((info.notes or "").split())
         if notes:
-            message += f"\n\n{notes}"
-        message += "\n\nLa télécharger maintenant ? L'appli continue de marcher pendant ce temps."
+            log.info("Notes de la nouvelle version%s : %s", when, notes[:500])
+        message = (f"Une nouvelle version{when} est disponible.\n\n"
+                   "Je la télécharge à côté de l'appli ? Tu peux continuer à jouer pendant ce temps.")
         if not confirm(self, "Mise à jour", message, ok_text="Télécharger", cancel_text="Plus tard"):
             return
         self._updating = True
@@ -1252,7 +1370,7 @@ class App(tk.Tk):
         name = "light" if name == "light" else "dark"
         self.cfg["theme"] = name
         self.schedule_save()
-        theme.apply(self, name, self.cfg.get("ui_scale", 1.0))
+        theme.apply(self, name, self._ui_scale)
         self.sidebar.configure(background=theme.colors["sidebar"])
         for child in self.sidebar.winfo_children():
             if isinstance(child, _NavItem):
@@ -1270,6 +1388,14 @@ class App(tk.Tk):
         """Ferme proprement : pages prévenues, config sauvée, fils arrêtés."""
         if self._closing:
             return
+        # la fenêtre disparaît tout de suite : l'attente des fils de travail (3 s au plus si le
+        # réseau traîne) se fait sans rien à l'écran
+        try:
+            self._busy_bar.stop()
+            self.withdraw()
+            self.update_idletasks()
+        except (tk.TclError, AttributeError):
+            pass
         current = self.pages.get(self.current_page) if hasattr(self, "pages") else None
         if current is not None:
             try:
@@ -1306,6 +1432,11 @@ class App(tk.Tk):
         for thread in list(self._bg_threads):
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
         self._closed = True
+        try:  # plus aucune minuterie en attente : rien ne doit sonner sur une fenêtre détruite
+            for job in self.tk.splitlist(self.tk.call("after", "info")):
+                self.tk.call("after", "cancel", job)
+        except tk.TclError:
+            pass
         try:
             self.destroy()
         except tk.TclError:

@@ -48,7 +48,7 @@ log = logging.getLogger(__name__)
 LEVEL_RELEASE = 0.25  # secondes pour qu'un vumètre retombe de moitié
 LEVEL_STALE = 0.6  # sans nouvelles du flux audio pendant ce temps : niveau 0
 VOICE_GRACE = 1.0  # un son encore « en cours » ce temps après sa fin : le flux ne joue plus
-SOFT_KNEE = 0.9  # en dessous, le mélange sort intact ; au-dessus, les crêtes sont arrondies
+SOFT_KNEE = 0.9  # quand le mélange dépasse 1 : les crêtes sont arrondies à partir d'ici
 MUSIC_DUCK_GAIN = 0.25  # musique pendant un son de soundboard : environ -12 dB
 MUSIC_DUCK_ATTACK = 0.08  # secondes pour baisser la musique
 MUSIC_DUCK_RELEASE = 0.4  # secondes pour la remonter
@@ -189,8 +189,9 @@ class _Meter:
 def soft_clip(out: np.ndarray, knee: float = SOFT_KNEE) -> float:
     """Arrondit SUR PLACE les crêtes au-dessus de ``knee`` ; renvoie la crête finale (≤ 1).
 
-    Tout ce qui est sous ``knee`` sort intact, au bit près (un mélange normal n'est donc pas
-    touché). Aucun retard. La courbe et sa pente sont continues : pas de cassure nette.
+    Tout ce qui est sous ``knee`` sort intact, au bit près. Aucun retard. La courbe et sa
+    pente sont continues : pas de cassure nette. Le mixeur ne l'appelle que pour un mélange
+    qui dépasse la pleine échelle (voir ``OutputMixer._finish``).
     """
     if not out.size:
         return 0.0
@@ -205,7 +206,8 @@ def soft_clip(out: np.ndarray, knee: float = SOFT_KNEE) -> float:
     room = 1.0 - knee
     mag = np.abs(out)
     over = mag > knee
-    shaped = knee + room * np.tanh((mag[over] - knee) / room)
+    with np.errstate(over="ignore"):  # une valeur énorme donne tanh(infini) = 1 : c'est voulu
+        shaped = knee + room * np.tanh((mag[over] - knee) / room)
     out[over] = np.copysign(shaped, out[over])
     return min(1.0, float(shaped.max()))
 
@@ -393,6 +395,7 @@ class OutputMixer:
         self._music_gain = 0.0  # volume réellement appliqué (rejoint music_volume en douceur)
         self._duck = 1.0  # baisse pendant un son (1 = aucune)
         self._ramps: dict[int, np.ndarray] = {}
+        self._rounding = False  # l'étage final arrondit en ce moment (voir _finish)
         self.tap: collections.deque | None = None  # copie de la voix après effet (capture_mic)
         self.problems: collections.deque = collections.deque(maxlen=8)  # (quoi, exception)
         self.stream = None
@@ -495,8 +498,28 @@ class OutputMixer:
                     self.music = None
                     self._music_gain = 0.0
                     self.problems.append(("music", exc))
-        self.out_meter.feed_peak(soft_clip(out))
+        self.out_meter.feed_peak(self._finish(out))
         return out
+
+    def _finish(self, out: np.ndarray) -> float:
+        """Étage final, SUR PLACE ; renvoie la crête de ce qui sort (≤ 1).
+
+        Tant que rien ne dépasse la pleine échelle, la sortie n'est pas touchée : un son seul
+        normalisé à 0 dBFS sort intact, au bit près. Dès qu'un bloc dépasse 1, ses crêtes sont
+        arrondies à partir de ``SOFT_KNEE`` (``soft_clip``) au lieu d'être coupées net, et on
+        continue d'arrondir tant que le signal n'est pas repassé sous le genou : la sortie de
+        l'arrondi se fait donc sans à-coup.
+        """
+        if not out.size:
+            return 0.0
+        peak = max(float(out.max()), -float(out.min()))
+        if peak <= SOFT_KNEE:
+            self._rounding = False
+            return peak
+        if peak <= 1.0 and not self._rounding:  # (un NaN ou un infini ne passe pas par ici)
+            return peak
+        self._rounding = True
+        return soft_clip(out)
 
     def _ramp(self, frames: int) -> np.ndarray:
         """Rampe 1/n … 1 (gardée en mémoire : les blocs ont presque toujours la même taille)."""
@@ -576,10 +599,17 @@ class OutputMixer:
             end = time.monotonic() + timeout
             while self._music_gain > 0.0 and self.music is not None and time.monotonic() < end:
                 time.sleep(0.005)
+        self.music_on = False  # reste coupée : un bloc encore en cours ne peut pas la remonter
+        self.music = None
+        self._music_gain = 0.0
+        return music
+
+    def attach_music(self, source: Any) -> None:
+        """Branche une source de musique : elle monte en douceur depuis zéro."""
         self.music = None
         self._music_gain = 0.0
         self.music_on = True
-        return music
+        self.music = source
 
     def _callback(self, outdata, frames, time_info, status) -> None:
         try:
@@ -675,6 +705,11 @@ class AudioEngine:
                         and not is_virtual_cable_input(devices[mon_idx]["name"])):
                     self.monitor = OutputMixer(mon_idx, cfg["monitor_volume"], latency=latency)
                     self.monitor_name = devices[mon_idx]["name"]
+            if self.mic is not None and cfg.get("radio_enabled"):
+                # Effet déjà coché : on le prépare AVANT de lancer les flux. Sa toute première
+                # mise en route charge un gros composant de calcul (une demi-seconde) ; faite
+                # pendant que le son tourne, elle retarderait le rappel audio (voix hachée).
+                self._reconcile_radio(self._live_plan())
             for part in (self.mic, self.cable, self.monitor):
                 if part is not None:
                     part.start()
@@ -690,7 +725,11 @@ class AudioEngine:
     def stop(self) -> None:
         with self._live_lock:
             self._teardown()
-        worker = self._worker  # le fil du direct finit tout seul : on l'attend (aucun fil orphelin)
+        # Le fil du direct finit tout seul : on l'attend (aucun fil orphelin). On le lit sous le
+        # verrou que _kick garde de sa création à son lancement : un fil lu ici est donc lancé
+        # (sinon join() lèverait, et le son resterait arrêté).
+        with self._kick_lock:
+            worker = self._worker
         if worker is not None and worker is not threading.current_thread():
             worker.join(5.0)
 
@@ -952,6 +991,16 @@ class AudioEngine:
         l'effet, changer d'application… est fait dans un fil à part (la première mise en route
         de l'effet radio prend environ une demi-seconde).
         """
+        self._apply_simple()
+        cable = self.cable
+        # Si un montage est déjà en cours avec les réglages d'avant (case cochée puis décochée
+        # très vite, application changée deux fois…), rien à faire ici : le fil du direct
+        # compare lui-même son travail aux réglages du moment avant de s'arrêter.
+        if self._live_stale() or (cable is not None and cable.problems):
+            self._kick()
+
+    def _apply_simple(self) -> None:
+        """Réglages pris tout de suite, sans montage : force, grésillement, clic, volumes."""
         radio, cable = self._radio, self.cable
         try:
             if radio is not None:
@@ -961,8 +1010,14 @@ class AudioEngine:
                 cable.music_duck = bool(self.cfg.get("music_duck", True))
         except Exception:  # un réglage ne doit jamais faire planter l'interface
             log.exception("Réglage du direct impossible")
-        if self._live_plan() != self._live_done or (cable is not None and cable.problems):
-            self._kick()
+
+    def _live_stale(self) -> bool:
+        """Le dernier montage fait ne correspond plus aux réglages."""
+        try:
+            return self._live_plan() != self._live_done
+        except Exception:
+            log.exception("Réglages du direct illisibles")
+            return False
 
     def _kick(self) -> None:
         """Demande un montage au fil du direct (un seul fil à la fois, qui s'arrête tout seul)."""
@@ -979,16 +1034,24 @@ class AudioEngine:
                 log.exception("Impossible de lancer le fil du direct")
 
     def _live_loop(self) -> None:
+        """Fil du direct : monte jusqu'à ce que le son corresponde aux réglages, puis s'arrête.
+
+        Il ne s'arrête jamais sur un écart : si les réglages ont changé pendant un montage (qui
+        peut durer une demi-seconde), il refait une passe avec ceux du moment.
+        """
+        failed = False
         while True:
             with self._kick_lock:
-                if not self._dirty:
+                if not self._dirty and (failed or not self._live_stale()):
                     self._worker = None
                     return
                 self._dirty = False
             try:
                 with self._live_lock:
                     self._reconcile()
+                failed = False
             except Exception:
+                failed = True  # pas de boucle folle : on attend la prochaine demande
                 log.exception("Erreur dans le montage du direct")
 
     def _emit(self, what: str, message: str) -> None:
@@ -1042,6 +1105,7 @@ class AudioEngine:
             self._reconcile_music(plan)
         finally:
             self._live_done = plan
+            self._apply_simple()  # un curseur a pu bouger pendant que l'effet se préparait
 
     def _reconcile_radio(self, plan: tuple) -> None:
         cable, want, rate = self.cable, plan[1], plan[2]
@@ -1091,7 +1155,7 @@ class AudioEngine:
         self._music, self._music_key, self._music_error = source, key, None
         cable.music_volume = self._num("music_volume", 0.25, 0.0, 1.0)
         cable.music_duck = bool(self.cfg.get("music_duck", True))
-        cable.music = source  # lue seulement par le faux micro : jamais par le casque
+        cable.attach_music(source)  # lue seulement par le faux micro : jamais par le casque
 
     def _close_music(self, cable: OutputMixer | None) -> None:
         """Débranche la source (en fondu si le flux tourne) puis la ferme, hors rappel audio."""

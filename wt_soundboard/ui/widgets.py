@@ -83,6 +83,38 @@ def fr(text: str) -> str:
     return text
 
 
+def cancel_timers(widget: tk.Misc) -> int:
+    """Annule les « after » encore en attente posés par ``widget`` ou par un de ses descendants.
+
+    À appeler juste avant de détruire un widget qui a pu poser des minuteries. Sinon la
+    minuterie sonne après la destruction, et appelle une commande qui n'existe plus — ou pire,
+    une autre commande qui a repris son nom entre-temps. ``Dialog.close()`` le fait tout seul.
+    Rend le nombre de minuteries annulées.
+    """
+    names: set[str] = set()
+    stack: list[Any] = [widget]
+    while stack:
+        current = stack.pop()
+        names.update(getattr(current, "_tclCommands", None) or ())
+        stack.extend(list(getattr(current, "children", {}).values()))
+    if not names:
+        return 0
+    cancelled = 0
+    try:
+        call = widget.tk.call
+        for job in widget.tk.splitlist(call("after", "info")):
+            try:
+                script = widget.tk.splitlist(call("after", "info", job))[0]
+                if str(script) in names:
+                    call("after", "cancel", job)
+                    cancelled += 1
+            except (tk.TclError, IndexError):
+                continue
+    except tk.TclError:
+        return cancelled
+    return cancelled
+
+
 # ---------------------------------------------------------------- molette
 _NATIVE_SCROLL = {"Text", "Listbox", "Treeview"}
 
@@ -98,17 +130,14 @@ def install_wheel(root: tk.Misc) -> None:
     if getattr(top, "_wt_wheel", False):
         return
     top._wt_wheel = True  # noqa: SLF001
+    try:
+        system = str(top.tk.call("tk", "windowingsystem"))
+    except tk.TclError:
+        system = ""
+    notch = 1.0 if system == "aqua" else 120.0  # valeur d'un cran de molette
+    rest = [0.0, 0.0]  # [reste de mouvement pas encore compté, heure du dernier mouvement]
 
-    def on_wheel(event: tk.Event) -> str | None:
-        if getattr(event, "num", None) == 4:
-            steps = -1
-        elif getattr(event, "num", None) == 5:
-            steps = 1
-        else:
-            delta = getattr(event, "delta", 0)
-            if not delta:
-                return None
-            steps = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+    def target_under(event: tk.Event) -> Any:
         try:
             widget = top.winfo_containing(event.x_root, event.y_root)
         except (tk.TclError, KeyError):
@@ -121,13 +150,42 @@ def install_wheel(root: tk.Misc) -> None:
                 return None
             target = getattr(widget, "_wt_scroll", None)
             if target is not None and target.can_scroll():
-                target.scroll(steps)
-                return "break"
+                return target
             widget = getattr(widget, "master", None)
         return None
 
-    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+    def on_wheel(event: tk.Event) -> str | None:
+        if getattr(event, "num", None) == 4:
+            steps = -1
+        elif getattr(event, "num", None) == 5:
+            steps = 1
+        else:
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return None
+            # un pavé tactile envoie beaucoup de petits mouvements : on les additionne, et on
+            # ne défile que quand le total vaut un cran entier
+            now = time.monotonic()
+            if now - rest[1] > 0.6 or (rest[0] > 0) != (delta > 0):
+                rest[0] = 0.0
+            rest[1] = now
+            rest[0] += delta
+            steps = -int(rest[0] / notch)
+            rest[0] += steps * notch
+            if not steps:
+                return "break" if target_under(event) is not None else None
+        target = target_under(event)
+        if target is None:
+            return None
+        target.scroll(steps)
+        return "break"
+
+    # <Button-4> / <Button-5> : la molette sous Linux seulement. Sous Windows ce sont les boutons
+    # latéraux de la souris (souvent la touche pour parler) : ils ne doivent rien faire défiler.
+    sequences = ("<MouseWheel>", "<Button-4>", "<Button-5>") if system == "x11" else ("<MouseWheel>",)
+    for seq in sequences:
         top.bind_all(seq, on_wheel, add="+")
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
         for cls in ("TCombobox", "TSpinbox"):
             try:
                 top.unbind_class(cls, seq)
@@ -139,10 +197,16 @@ class ScrollFrame(ttk.Frame):
     """Zone qui défile verticalement (barre + molette). Mets ton contenu dans ``.inner``.
 
     ``.inner`` prend toujours la largeur visible. La barre disparaît quand tout tient.
+    ``max_width`` (pixels réels, ex. ``px(920)``) : ``.inner`` ne dépasse pas cette largeur et
+    reste calé à gauche (des lignes de texte trop longues sont pénibles à lire).
+
+        zone = ScrollFrame(parent) ; zone.pack(fill="both", expand=True)
+        ttk.Label(zone.inner, text="…").pack(anchor="w")
     """
 
-    def __init__(self, parent: tk.Misc, *, padding: Any = 0):
+    def __init__(self, parent: tk.Misc, *, padding: Any = 0, max_width: int | None = None):
         super().__init__(parent)
+        self.max_width = max_width
         self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0,
                                 background=theme.colors["bg"], yscrollincrement=px(20))
         self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
@@ -171,7 +235,10 @@ class ScrollFrame(ttk.Frame):
                                             self.inner.winfo_reqheight()))
 
     def _on_canvas(self, event: tk.Event) -> None:
-        self.canvas.itemconfigure(self._window, width=event.width)
+        width = event.width
+        if self.max_width:
+            width = min(width, int(self.max_width))
+        self.canvas.itemconfigure(self._window, width=width)
 
     def _on_view(self, first: str, last: str) -> None:
         self.vbar.set(first, last)
@@ -284,20 +351,29 @@ class StatusDot(ttk.Frame):
 class Card(ttk.Frame):
     """Carte : cadre arrondi avec un titre. Mets ton contenu dans ``.body``.
 
+        card = Card(parent, "Tes sons", subtitle="Une phrase.", status="ok") ; card.pack(fill="x")
+        ttk.Button(card.actions, text="➕ Ajouter", style="Small.TButton").pack(side="left")
+
     ``.actions`` : zone à droite du titre (petits boutons). ``set_status("ok")`` affiche une
     pastille d'état devant le titre (liste de contrôle), ``set_status(None)`` l'enlève.
+    Dans une carte étroite, les boutons de ``.actions`` restent entiers : ils passent sous le
+    titre s'il n'y a plus la place pour les deux, et un titre trop long passe à la ligne.
     """
 
     def __init__(self, parent: tk.Misc, title: str = "", *, subtitle: str = "",
                  status: str | None = None, padding: int = 16):
         super().__init__(parent, style="Card.TFrame", padding=px(padding))
         self.header = ttk.Frame(self)
+        self.header.columnconfigure(1, weight=1)
         self._dot = ttk.Label(self.header)
         self._status: str | None = None
-        self.title_label = ttk.Label(self.header, text=title, style="Subtitle.TLabel")
-        self.title_label.pack(side="left")
+        self._stacked = False  # les actions sont passées sous le titre (carte étroite)
+        self.title_label = WrapLabel(self.header, text=title, style="Subtitle.TLabel")
+        self.title_label.grid(row=0, column=1, sticky="ew")
         self.actions = ttk.Frame(self.header)
-        self.actions.pack(side="right")
+        self.actions.grid(row=0, column=2, sticky="ne", padx=(px(8), 0))
+        self.header.bind("<Configure>", self._fit_header, add="+")
+        self.actions.bind("<Configure>", self._fit_header, add="+")
         if title:
             self.header.pack(fill="x")
         self.subtitle_label = WrapLabel(self, text=subtitle, style="Muted.TLabel")
@@ -309,8 +385,32 @@ class Card(ttk.Frame):
         if status:
             self.set_status(status)
 
+    def _fit_header(self, _event: tk.Event | None = None) -> None:
+        """Carte étroite : s'il ne reste pas assez de place pour le titre, les actions passent dessous."""
+        width = self.header.winfo_width()
+        actions = self.actions.winfo_reqwidth()
+        if width <= 1:
+            return
+        dot = self._dot.winfo_reqwidth() + px(10) if self._status else 0
+        try:
+            title = int(self.tk.call("font", "measure", theme.font("subtitle"),
+                                     str(self.title_label.cget("text"))))
+        except tk.TclError:
+            title = px(150)
+        room = width - dot - actions - px(8)
+        stacked = actions > 1 and room < min(title, px(150))
+        if stacked != self._stacked:
+            self._stacked = stacked
+            if stacked:
+                self.actions.grid(row=1, column=0, columnspan=3, sticky="w", padx=0,
+                                  pady=(px(8), 0))
+            else:
+                self.actions.grid(row=0, column=2, columnspan=1, sticky="ne", padx=(px(8), 0),
+                                  pady=0)
+
     def set_title(self, title: str) -> None:
         self.title_label.configure(text=title)
+        self._fit_header()
 
     def set_subtitle(self, text: str) -> None:
         self.subtitle_label.configure(text=text)
@@ -326,9 +426,10 @@ class Card(ttk.Frame):
         if kind:
             self._dot.configure(image=flags.status_image(kind, px(20), self))
             if not self._dot.winfo_manager():
-                self._dot.pack(side="left", padx=(0, px(10)), before=self.title_label)
+                self._dot.grid(row=0, column=0, sticky="n", padx=(0, px(10)), pady=(px(2), 0))
         elif self._dot.winfo_manager():
-            self._dot.pack_forget()
+            self._dot.grid_remove()
+        self._fit_header()
 
 
 # ---------------------------------------------------------------- vumètre, curseur
@@ -648,7 +749,7 @@ class Waveform(tk.Canvas):
         w, h = self._size()
         self.delete("all")
         if self.duration <= 0 or len(self._x) == 0:
-            self.create_text(w / 2, h / 2, text=self.empty_text, fill=c["faint"],
+            self.create_text(w / 2, h / 2, text=self.empty_text, fill=c["muted"],
                              font=theme.font("body"))
             return
         pad = self._pad()
@@ -685,20 +786,55 @@ class Waveform(tk.Canvas):
                 self.create_polygon(self._polygon(first, last, mid, h / 2 - px(16), pad, step),
                                     fill=c["wave"], outline="", tags="overlay")
         grip_w, grip_h = px(10), px(26)
-        for x, side in ((x_start, "start"), (x_end, "end")):
+        for x in (x_start, x_end):
             self.create_line(x, 0, x, h, fill=c["handle"], width=max(2, px(2)), tags="overlay")
             self.create_rectangle(x - grip_w / 2, mid - grip_h / 2, x + grip_w / 2,
                                   mid + grip_h / 2, fill=c["handle"], outline=c["wave_bg"],
                                   tags="overlay")
-            text = seconds(self._start if side == "start" else self._end)
-            anchor = "nw" if x < w - px(70) else "ne"
-            dx = px(6) if anchor == "nw" else -px(6)
-            self.create_text(x + dx, px(3), text=text, anchor=anchor, fill=c["handle"],
-                             font=theme.font("small"), tags="overlay")
-        length = seconds(self._end - self._start)
-        self.create_text(w - pad, h - px(3), text=f"Gardé : {length}", anchor="se",
-                         fill=c["muted"], font=theme.font("small"), tags="overlay")
+        # durées écrites en haut, à côté de chaque poignée, sans jamais se chevaucher
+        gap = px(6)
+        text_start, text_end = seconds(self._start), seconds(self._end)
+        w_start, w_end = self._text_width(text_start), self._text_width(text_end)
+        left_start = x_start + gap if x_start + gap + w_start <= w else x_start - gap - w_start
+        left_end = x_end + gap if x_end + gap + w_end <= w else x_end - gap - w_end
+        row_end = 0
+        if left_start < left_end + w_end + gap and left_end < left_start + w_start + gap:
+            # poignées proches : le début s'écrit à gauche de sa poignée, la fin à droite
+            if x_start - gap - w_start >= 0 and x_end + gap + w_end <= w:
+                left_start, left_end = x_start - gap - w_start, x_end + gap
+            elif x_start - gap - w_start >= 0 and left_end >= x_start:
+                left_start = x_start - gap - w_start
+            else:  # pas la place (bord de la forme d'onde) : la fin passe sur une deuxième ligne
+                row_end = 1
+        line = self._line_height()
+        self.create_text(left_start, px(3), text=text_start, anchor="nw", fill=c["handle"],
+                         font=theme.font("small"), tags="overlay")
+        self.create_text(left_end, px(3) + row_end * line, text=text_end, anchor="nw",
+                         fill=c["handle"], font=theme.font("small"), tags="overlay")
+        # « Gardé : … » en bas, là où aucune poignée ne le traverse
+        kept = f"Gardé : {seconds(self._end - self._start)}"
+        w_kept = self._text_width(kept)
+        if x_end - x_start >= w_kept + 2 * px(8):
+            left_kept = x_end - px(8) - w_kept  # dans la partie gardée, contre la poignée de fin
+        elif x_end + px(8) + w_kept <= w:
+            left_kept = x_end + px(8)  # à droite de la poignée de fin
+        else:
+            left_kept = max(0.0, x_start - px(8) - w_kept)  # à gauche de la poignée de début
+        self.create_text(left_kept, h - px(3), text=kept, anchor="sw", fill=c["muted"],
+                         font=theme.font("small"), tags="overlay")
         self._draw_playhead()
+
+    def _text_width(self, text: str) -> int:
+        try:
+            return int(self.tk.call("font", "measure", theme.font("small"), text))
+        except tk.TclError:
+            return len(text) * px(7)
+
+    def _line_height(self) -> int:
+        try:
+            return int(self.tk.call("font", "metrics", theme.font("small"), "-linespace"))
+        except tk.TclError:
+            return px(15)
 
     def _draw_playhead(self) -> None:
         self.delete("playhead")
@@ -840,13 +976,15 @@ class Toast(tk.Frame):
         self.text, self.kind = text, kind
         self._on_close = on_close
         self.job: str | None = None
-        color = c.get({"ok": "ok", "warn": "warn", "error": "error"}.get(kind, "info"), c["info"])
-        tk.Frame(self, background=color, width=px(4)).pack(side="left", fill="y")
-        icon_kind = kind if kind in ("ok", "warn", "error") else "info"
-        ttk.Label(self, image=flags.status_image(icon_kind, px(18), self),
-                  style="Toast.TLabel").pack(side="left", padx=(px(12), px(10)), pady=px(10))
-        ttk.Button(self, text="✕", style="Toast.Flat.TButton", width=2,
-                   command=self.close).pack(side="right", padx=(0, px(6)))
+        self._bar = tk.Frame(self, width=px(4))
+        self._bar.pack(side="left", fill="y")
+        self._icon = ttk.Label(self, style="Toast.TLabel")
+        self._icon.pack(side="left", padx=(px(12), px(10)), pady=px(10))
+        self._restyle()
+        self.bind("<<ThemeChanged>>", self._restyle, add="+")
+        cross = ttk.Button(self, text="✕", style="Toast.Flat.TButton", width=2, command=self.close)
+        cross.pack(side="right", padx=(0, px(6)))
+        Tooltip(cross, "Fermer ce message")
         if action:
             label, callback = action
 
@@ -859,6 +997,15 @@ class Toast(tk.Frame):
         self.label = ttk.Label(self, text=fr(text), style="Toast.TLabel", wraplength=px(460),
                                justify="left")
         self.label.pack(side="left", padx=(0, px(12)), pady=px(8))
+
+    def _restyle(self, _event: tk.Event | None = None) -> None:
+        """Couleurs du thème en cours (un message qui reste affiché suit le changement de thème)."""
+        c = theme.colors
+        self.configure(background=c["toast_bg"], highlightbackground=c["border"],
+                       highlightcolor=c["border"])
+        kind = self.kind if self.kind in ("ok", "warn", "error") else "info"
+        self._bar.configure(background=c[kind])
+        self._icon.configure(image=flags.status_image(kind, px(18), self))
 
     def close(self) -> None:
         if self._on_close:
@@ -990,8 +1137,9 @@ class _Tile(tk.Frame):
         edge = c["accent"] if self.selected else (c["faint"] if focused else bg)
         self.configure(background=bg, highlightbackground=edge, highlightcolor=edge)
         self.image_label.configure(background=bg)
+        # même taille en gras : la tuile choisie ne pousse pas ses voisines
         self.text_label.configure(background=bg, foreground=c["fg"],
-                                  font=theme.font("bold" if self.selected else "small"))
+                                  font=theme.font("smallbold" if self.selected else "small"))
         self.badge_label.configure(background=bg, foreground=c["muted"])
 
 
@@ -999,12 +1147,15 @@ class NationPicker(ttk.Frame):
     """Grille de drapeaux cliquables (+ « Auto », + « Toutes » si demandé).
 
         picker = NationPicker(parent, value="auto", command=lambda cle: …)
+        picker.pack(fill="x")                   # fill="x" : la grille suit la largeur donnée
         picker.get() / picker.set("france")     # set() n'appelle pas command
         picker.set_badges({"france": "3 sons"}) # petit texte sous le nom
         picker.set_label("auto", "Auto (France)")
 
     Clés : celles de ``nations.NATIONS``, plus "auto" (``include_auto``) et "common"
     (``include_common``, « Toutes les nations »). ``flag`` : taille des drapeaux en pixels.
+    ``columns`` : nombre MAXIMUM de colonnes ; s'il y a moins de place (carte en demi-largeur),
+    la grille se replie toute seule sur plus de rangées, aucun drapeau n'est coupé.
     ``show_names=False`` : drapeaux seuls (le nom apparaît en info-bulle), pour une barre compacte.
     """
 
@@ -1015,6 +1166,8 @@ class NationPicker(ttk.Frame):
         super().__init__(parent)
         self.command = command
         self._value = value
+        self.max_columns = max(1, int(columns))
+        self.columns = 0  # colonnes réellement affichées (suit la largeur disponible)
         self.tiles: dict[str, _Tile] = {}
         keys: list[tuple[str, str]] = []
         if include_auto:
@@ -1023,15 +1176,99 @@ class NationPicker(ttk.Frame):
         if include_common:
             keys.append(("common", "Toutes"))
         fw, fh = px(flag[0]), px(flag[1])
-        for i, (key, label) in enumerate(keys):
-            tile = _Tile(self, key, flags.flag_image(key, fw, fh, self), label, self._clicked,
+        # les tuiles vivent dans un cadre intérieur ; le cadre extérieur demande toujours la
+        # largeur de la grille complète, et se replie d'après la largeur qu'on lui donne vraiment
+        self._grid = ttk.Frame(self)
+        self._grid.place(x=0, y=0)
+        self._pad = px(2)
+        self._show_names = show_names
+        self._flag_w, self._flag_h = fw, fh
+        self._tile_pad = px(6 if show_names else 4)
+        for key, label in keys:
+            tile = _Tile(self._grid, key, flags.flag_image(key, fw, fh, self), label, self._clicked,
                          show_text=show_names, pad=6 if show_names else 4)
-            tile.grid(row=i // columns, column=i % columns, padx=px(2), pady=px(2), sticky="n")
             if not show_names:
                 Tooltip(tile, "Toutes les nations (sons de secours)" if key == "common" else label)
             self.tiles[key] = tile
-        self.bind("<<ThemeChanged>>", lambda _e: self._paint(), add="+")
+        self._widths = self._measure_tiles()
         self._paint()
+        self._reflow(self.max_columns)
+        self.bind("<Configure>", self._on_configure, add="+")
+        self._grid.bind("<Configure>", lambda _e: self._fit(), add="+")
+        self.bind("<<ThemeChanged>>", lambda _e: self._paint(), add="+")
+
+    def _measure(self, text: str, kind: str) -> int:
+        try:
+            return int(self.tk.call("font", "measure", theme.font(kind), text))
+        except tk.TclError:
+            return len(text) * px(7)
+
+    def _measure_tiles(self) -> list[int]:
+        """Largeur dont chaque tuile a besoin, son nom écrit en gras (comme quand elle est choisie).
+
+        Calculée d'après les polices, donc connue tout de suite ; chaque colonne prend la largeur
+        de sa tuile la plus large : choisir une nation ne déplace rien.
+        """
+        edge = 2 * max(2, px(2)) + 2 * self._pad  # cadre de sélection + espace entre tuiles
+        widths = []
+        for tile in self.tiles.values():
+            inner = self._flag_w + 2 * self._tile_pad
+            if self._show_names:
+                name = self._measure(str(tile.text_label.cget("text")), "smallbold")
+                inner = max(inner, name + 2 * px(4) + 4)
+            badge = str(tile.badge_label.cget("text"))
+            if badge:
+                inner = max(inner, self._measure(badge, "small") + 2 * px(4) + 4)
+            widths.append(inner + edge)
+        return widths
+
+    def _column_widths(self, columns: int) -> list[int]:
+        return [max(self._widths[col::columns]) for col in range(columns)]
+
+    def _columns_for(self, width: int) -> int:
+        """Le plus grand nombre de colonnes qui tient dans ``width`` pixels."""
+        limit = max(1, min(self.max_columns, len(self.tiles)))
+        for columns in range(limit, 1, -1):
+            if sum(self._column_widths(columns)) <= width:
+                return columns
+        return 1
+
+    def _reflow(self, columns: int, force: bool = False) -> None:
+        columns = max(1, min(self.max_columns, len(self.tiles), int(columns)))
+        if columns == self.columns and not force:
+            return
+        old = self.columns
+        self.columns = columns
+        sizes = self._column_widths(columns)
+        for col in range(max(old, columns)):
+            self._grid.columnconfigure(col, minsize=sizes[col] if col < columns else 0)
+        for i, tile in enumerate(self.tiles.values()):
+            tile.grid(row=i // columns, column=i % columns, padx=self._pad, pady=self._pad,
+                      sticky="new")
+        self._fit()
+
+    def _fit(self) -> None:
+        """Le cadre demande la largeur de la grille complète et la hauteur de la grille repliée."""
+        limit = max(1, min(self.max_columns, len(self.tiles)))
+        full = sum(self._column_widths(limit))
+        height = self._grid.winfo_reqheight()
+        if height <= 1:  # pas encore mis en page : estimation, corrigée au premier affichage
+            rows = -(-len(self.tiles) // max(1, self.columns))
+            tile = self._flag_h + 2 * self._tile_pad + (px(22) if self._show_names else 0)
+            height = rows * (tile + 2 * max(2, px(2)) + 2 * self._pad)
+        if (int(self.cget("width")), int(self.cget("height"))) != (full, height):
+            self.configure(width=full, height=height)
+
+    def _on_configure(self, event: tk.Event) -> None:
+        if event.widget is self and event.width > 1:
+            self._reflow(self._columns_for(event.width))
+
+    def _remeasure(self) -> None:
+        widths = self._measure_tiles()
+        if widths != self._widths:
+            self._widths = widths
+            wanted = self._columns_for(self.winfo_width()) if self.winfo_width() > 1 else self.columns
+            self._reflow(wanted, force=True)
 
     def _clicked(self, key: str) -> None:
         changed = key != self._value
@@ -1055,10 +1292,12 @@ class NationPicker(ttk.Frame):
     def set_badges(self, badges: dict[str, str]) -> None:
         for key, tile in self.tiles.items():
             tile.set_badge(str(badges.get(key, "")))
+        self._remeasure()
 
     def set_label(self, key: str, text: str) -> None:
         if key in self.tiles:
             self.tiles[key].text_label.configure(text=text)
+            self._remeasure()
 
 
 class EventTabs(ttk.Frame):
@@ -1136,42 +1375,68 @@ class EventTabs(ttk.Frame):
 class KeyPicker(ttk.Frame):
     """Choix d'une touche : affiche la touche, « Changer » attend l'appui, ✕ l'enlève.
 
-        KeyPicker(parent, app, app.var("hotkeys.play"))
-        KeyPicker(parent, app, app.var("ptt_key"), exclusive=True)   # refusée si déjà prise
+        KeyPicker(parent, app, app.var("hotkeys.play")).pack(fill="x")      # raccourci clavier
+        KeyPicker(parent, app, app.var("fire_key"), mouse=True)             # souris acceptée
+        KeyPicker(parent, app, app.var("ptt_key"), exclusive=True, mouse=True)  # refusée si prise
+        KeyPicker(parent, app, variable, compact=True)                      # petit, pour un pad
 
     ``variable`` : tk.StringVar qui contient le nom de la touche (« f8 », « mouse_left », « »).
     Quand la touche change : l'appli rebranche ses raccourcis (``app.rebind_inputs()``), prévient
     si la touche sert déjà ailleurs, puis appelle ``on_change(nom)``. Une touche déjà prise par
     la touche pour parler (ou n'importe quel doublon si ``exclusive``) est refusée.
-    ``mouse=False`` : les boutons de la souris ne sont pas acceptés (raccourcis clavier seulement).
+
+    ``mouse=False`` (défaut) : clavier seulement. Un clic pendant l'attente ne choisit JAMAIS
+    rien : il annule (sinon « Pause » se retrouverait sur le clic gauche sans le vouloir).
+    ``mouse=True`` (touche de tir, touche pour parler) : les boutons de la souris sont acceptés ;
+    pour le clic gauche il faut cliquer sur le texte « … clique ici », un clic ailleurs annule.
+    ``compact=True`` : un seul bouton qui porte le nom de la touche, et ✕ (pour les grilles
+    serrées ; le clic gauche ne peut pas y être choisi). ``width`` : place du texte, en lettres.
     Échap, ou un clic sur « Annuler », arrête l'attente sans rien changer.
+    Dans une carte étroite, les boutons restent entiers : c'est le texte qui se raccourcit.
     """
 
     TIMEOUT_MS = 8000
+    _active: "KeyPicker | None" = None  # celui qui attend une touche (un seul à la fois)
 
     def __init__(self, parent: tk.Misc, app: Any, variable: tk.StringVar, *,
                  on_change: Callable[[str], None] | None = None, exclusive: bool = False,
-                 allow_clear: bool = True, mouse: bool = True):
+                 allow_clear: bool = True, mouse: bool = False, compact: bool = False,
+                 width: int | None = None):
         super().__init__(parent)
         self.app = app
         self.variable = variable
         self.on_change = on_change
         self.exclusive = exclusive
         self.mouse = mouse
+        self.compact = compact
         self.listening = False
         self._timeout: str | None = None
-        self._bind_id: str | None = None
+        self._bind_ids: list[tuple[str, str]] = []
+        self._global = False  # l'écoute globale (clavier + souris) est armée
         self._last_capture = 0.0
-        # largeur fixe : les boutons ne bougent pas quand le texte change
-        self.value_label = ttk.Label(self, width=20, anchor="w", style="Strong.TLabel")
-        self.value_label.pack(side="left")
-        self.button = ttk.Button(self, text="Changer", command=self._toggle)
-        self.button.pack(side="left", padx=(px(8), 0))
         self.clear_button = ttk.Button(self, text="✕", width=2, style="Flat.TButton",
                                        command=self.clear)
+        # les boutons sont placés d'abord, à droite : s'il manque de la place, c'est le texte
+        # qui raccourcit, jamais un bouton qui disparaît
         if allow_clear:
-            self.clear_button.pack(side="left", padx=(px(4), 0))
+            self.clear_button.pack(side="right", padx=(px(4), 0))
             Tooltip(self.clear_button, "Enlever la touche")
+        if compact:
+            # largeur fixe : le bouton ne change pas de taille quand son texte change
+            self.button = ttk.Button(self, text="", width=width or 9, command=self._toggle)
+            self.button.pack(side="left", fill="x", expand=True)
+            self.value_label: ttk.Label = self.button  # type: ignore[assignment]
+            Tooltip(self.button, self._compact_tip)
+        else:
+            # largeur fixe : « Changer » et « Annuler » ne déplacent pas le bouton sous la souris
+            self.button = ttk.Button(self, text="Changer", width=8, command=self._toggle)
+            self.button.pack(side="right", padx=(px(8), 0))
+            self.value_label = ttk.Label(self, width=width or 18, anchor="w", style="Strong.TLabel")
+            self.value_label.pack(side="left", fill="x", expand=True)
+            self.value_label.bind("<Configure>", lambda _e: self._show(), add="+")
+            for number, name in ((1, "mouse_left"), (2, "mouse_middle"), (3, "mouse_right")):
+                self.value_label.bind(f"<ButtonPress-{number}>",
+                                      lambda _e, n=name: self._label_click(n), add="+")
         self._trace = variable.trace_add("write", lambda *_: self._show())
         self.bind("<Destroy>", self._on_destroy, add="+")
         self._show()
@@ -1185,6 +1450,37 @@ class KeyPicker(ttk.Frame):
         except tk.TclError:
             pass
 
+    def _compact_tip(self) -> str:
+        try:
+            name = self.variable.get()
+        except tk.TclError:
+            name = ""
+        if self.listening:
+            return "Appuie sur la touche voulue (Échap pour annuler)."
+        if not name:
+            return "Pas de touche. Clique, puis appuie sur la touche voulue."
+        return f"Touche : {key_label(name)}. Clique pour la changer."
+
+    def _prompt(self) -> str:
+        """Phrase d'attente : la plus longue qui tient dans la place du texte."""
+        if self.compact:
+            return "Appuie…"
+        if self.mouse:
+            choices = ["Appuie sur une touche, ou clique ici", "Touche, ou clique ici", "Appuie…"]
+        else:
+            choices = ["Appuie sur une touche…", "Appuie…"]
+        room = self.value_label.winfo_width()
+        if room <= 1:
+            room = self.value_label.winfo_reqwidth()
+        for text in choices:
+            try:
+                needed = int(self.tk.call("font", "measure", theme.font("bold"), text))
+            except tk.TclError:
+                needed = 0
+            if needed + px(4) <= room:
+                return text
+        return choices[-1]
+
     def _show(self) -> None:
         if not self.winfo_exists():
             return
@@ -1192,10 +1488,13 @@ class KeyPicker(ttk.Frame):
             name = self.variable.get()
         except tk.TclError:
             name = ""
-        if self.listening:
-            self.value_label.configure(text="Appuie sur une touche…")
-        else:
-            self.value_label.configure(text=key_label(name))
+        text = self._prompt() if self.listening else key_label(name)
+        if str(self.value_label.cget("text")) != text:
+            self.value_label.configure(text=text)
+        if not self.compact:
+            style = "Accent.TLabel" if self.listening else "Strong.TLabel"
+            if str(self.value_label.cget("style")) != style:
+                self.value_label.configure(style=style)
 
     def _toggle(self) -> None:
         if self.listening:
@@ -1204,18 +1503,25 @@ class KeyPicker(ttk.Frame):
             self._start_listening()
 
     def _start_listening(self) -> None:
+        other = KeyPicker._active
+        if other is not None and other is not self:
+            other._stop_listening()  # un seul choix de touche en attente à la fois
+        KeyPicker._active = self
         self.listening = True
-        self.button.configure(text="Annuler")
+        if not self.compact:
+            self.button.configure(text="Annuler")
         self._show()
-        if self._arm_global():
+        # le clavier quitte le bouton : sinon Espace « appuierait » sur Annuler avant d'être
+        # reçue comme touche choisie
+        try:
+            self.focus_set()
+        except tk.TclError:
             pass
-        else:  # pas d'écoute globale : on prend la touche tapée dans la fenêtre
+        self._global = self._arm_global()
+        if not self._global:  # pas d'écoute globale : on prend la touche tapée dans la fenêtre
             top = self.winfo_toplevel()
-            self._bind_id = top.bind("<KeyPress>", self._tk_key, add="+")
-            try:
-                self.focus_set()
-            except tk.TclError:
-                pass
+            self._bind_ids = [("<KeyPress>", top.bind("<KeyPress>", self._tk_key, add="+")),
+                              ("<ButtonPress>", top.bind("<ButtonPress>", self._tk_click, add="+"))]
         self._timeout = self.after(self.TIMEOUT_MS, self._stop_listening)
 
     def _arm_global(self) -> bool:
@@ -1226,16 +1532,24 @@ class KeyPicker(ttk.Frame):
         inputs.capture_next = lambda name: self.app.call_soon(self._got, name)
         return True
 
-    def _over_own_buttons(self) -> bool:
+    def _pointer_widget(self) -> Any:
         try:
-            under = self.winfo_containing(*self.winfo_pointerxy())
+            return self.winfo_containing(*self.winfo_pointerxy())
         except (tk.TclError, KeyError):
-            return False
-        return under in (self.button, self.clear_button)
+            return None
+
+    def _over_own_buttons(self) -> bool:
+        return self._pointer_widget() in (self.button, self.clear_button)
+
+    def _over_label(self) -> bool:
+        """La souris est sur le texte « … clique ici » (zone où le clic gauche est un choix)."""
+        return not self.compact and self._pointer_widget() is self.value_label
 
     def _stop_listening(self) -> None:
         was = self.listening
         self.listening = False
+        if KeyPicker._active is self:
+            KeyPicker._active = None
         if self._timeout is not None:
             try:
                 self.after_cancel(self._timeout)
@@ -1243,17 +1557,19 @@ class KeyPicker(ttk.Frame):
                 pass
             self._timeout = None
         inputs = getattr(self.app, "inputs", None)
-        if was and inputs is not None and getattr(self.app, "inputs_active", False):
+        if was and self._global and inputs is not None:
             inputs.capture_next = None
-        if self._bind_id is not None:
+        self._global = False
+        for sequence, bind_id in self._bind_ids:
             try:
-                self.winfo_toplevel().unbind("<KeyPress>", self._bind_id)
+                self.winfo_toplevel().unbind(sequence, bind_id)
             except tk.TclError:
                 pass
-            self._bind_id = None
+        self._bind_ids = []
         try:
             if self.winfo_exists():
-                self.button.configure(text="Changer")
+                if not self.compact:
+                    self.button.configure(text="Changer")
                 self._show()
         except tk.TclError:
             pass
@@ -1264,16 +1580,37 @@ class KeyPicker(ttk.Frame):
         self._got(_tk_key_name(event))
         return "break"
 
+    def _tk_click(self, event: tk.Event) -> None:
+        """Sans écoute globale : un clic ailleurs dans la fenêtre annule l'attente."""
+        if not self.listening or getattr(event, "num", 1) not in (1, 2, 3):
+            return
+        if event.widget in (self.button, self.clear_button):
+            return  # le bouton fait son travail tout seul
+        if event.widget is self.value_label and self.mouse:
+            return  # traité par _label_click
+        self._last_capture = time.monotonic()
+        self._stop_listening()
+
+    def _label_click(self, name: str) -> None:
+        """Sans écoute globale : un clic sur le texte d'attente choisit ce bouton de souris."""
+        if self.listening and not self._global and self.mouse:
+            self._last_capture = time.monotonic()
+            self._stop_listening()
+            self.choose(name)
+
     def _got(self, name: str) -> None:
+        """Une touche (ou un clic) vient d'être captée pendant l'attente."""
         if not self.listening or not self.winfo_exists():
             return
         name = (name or "").strip().lower().replace(" ", "_")
-        if name.startswith("mouse_"):
-            if self._over_own_buttons():  # clic sur « Annuler » ou ✕ : ce n'est pas un choix
+        if name == "mouse_left":
+            # le clic gauche sert à tout dans l'appli : il n'est un choix que fait exprès,
+            # sur le texte d'attente ; partout ailleurs il annule
+            if not (self.mouse and self._over_label()):
                 name = ""
-            elif not self.mouse:  # souris refusée : on continue d'attendre une touche
-                self._arm_global()
-                return
+        elif name.startswith("mouse_") and not self.mouse:
+            self._arm_global()  # souris refusée : on continue d'attendre une touche
+            return
         self._last_capture = time.monotonic()
         self._stop_listening()
         if name and name != "esc":
@@ -1415,6 +1752,7 @@ class Dialog(tk.Toplevel):
             self.grab_release()
         except tk.TclError:
             pass
+        cancel_timers(self)  # aucune minuterie de la fenêtre ne doit sonner après elle
         try:
             self.destroy()
         except tk.TclError:

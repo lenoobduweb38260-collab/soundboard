@@ -23,7 +23,7 @@ PROBLEMS: list[tuple[str, str]] = [
      "Dans le jeu ou Discord, le micro doit être « CABLE Output ». Regarde aussi le haut de la "
      "fenêtre : il doit dire « Prêt »."),
     ("Mes coéquipiers n'entendent plus ma voix.",
-     "Va dans Réglages, partie Son, et vérifie que « Mon micro » est bien ton vrai micro."),
+     "Va dans Réglages, onglet Audio, et vérifie que le micro choisi est bien ton vrai micro."),
     ("Le son ne part jamais quand je tire.",
      "Regarde l'Accueil : s'il dit « En bataille : non » alors que tu joues, décoche « Jouer "
      "seulement en bataille » dans Réglages."),
@@ -75,10 +75,7 @@ class HelpPage(Page):
         self._link(card, "Ouvrir « Mes sons »", "sounds")
 
         card = self.card("Le son du jeu")
-        self._text(card, "L'appli peut écouter ce que joue ton PC. Quand ton équipage dit une "
-                         "réplique qui te plaît, appuie sur la touche : les dernières secondes "
-                         "sont gardées. Tu les coupes, puis tu les ranges avec tes sons. Ça "
-                         "marche aussi avec GeForce Now.")
+        self._capture_text = self._text(card, "")  # rempli par _refresh_keys (nom de la touche)
         self._text(card, "Ces enregistrements sont pour ton usage perso.", muted=True, top=6)
         self._link(card, "Ouvrir « Son du jeu »", "capture")
 
@@ -91,6 +88,11 @@ class HelpPage(Page):
         self._text(card, "Tu peux parler comme dans une radio de char, et mettre le son d'une "
                          "application (Spotify…) derrière ta voix, au volume que tu veux.")
         self._link(card, "Ouvrir « Ma voix »", "voice")
+
+        card = self.card("Artillerie (Hell Let Loose)")
+        self._text(card, "Un calcul de tir pour un autre jeu, Hell Let Loose. Il n'a rien à voir "
+                         "avec les sons : tu donnes une distance, il te donne le réglage du canon.")
+        self._link(card, "Ouvrir « Artillerie »", "artillery")
 
         card = self.card("Les touches")
         self._keys_box = ttk.Frame(card.body)
@@ -144,6 +146,13 @@ class HelpPage(Page):
         for child in self._keys_box.winfo_children():
             child.destroy()
         hotkeys = self.app.cfg["hotkeys"]
+        capture_key = hotkeys.get("save_capture", "") if isinstance(hotkeys, dict) else ""
+        press = (f"appuie sur {key_label(capture_key)}" if capture_key
+                 else "clique sur « Garder maintenant »")
+        self._capture_text.configure(
+            text="L'appli peut écouter ce que joue ton PC. Quand ton équipage dit une réplique "
+                 f"qui te plaît, {press} : les dernières secondes sont gardées. Tu les coupes, "
+                 "puis tu les ranges avec tes sons. Ça marche aussi avec GeForce Now.")
         for name, what in KEYS:
             key = hotkeys.get(name, "") if isinstance(hotkeys, dict) else ""
             row = ttk.Frame(self._keys_box)

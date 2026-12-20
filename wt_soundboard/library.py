@@ -822,6 +822,21 @@ class SoundLibrary:
             self._move_meta(rel, dest.relative_to(self._root).as_posix())
             return dest
 
+    def moved_to_trash(self, old: Path | str, new: Path | str) -> None:
+        """La synchro GitHub a mis un son à toi à la corbeille (fichier DÉJÀ déplacé).
+
+        Ses réglages (volume, désactivé) le suivent : le son de GitHub qui prend sa place
+        arrive neuf, et le tien les retrouve si tu le récupères. Ne lève jamais.
+        """
+        with self._lock:
+            try:
+                old_rel, new_rel = self._rel(old), self._rel(new)
+            except LibraryError:
+                return
+            for path in (Path(old), self._root / old_rel):
+                self._forget(path)
+            self._move_meta(old_rel, new_rel)
+
     # ------------------------------------------------------------ renommer / déplacer
     def rename(self, path: Path | str, new_name: str) -> Path:
         """Renomme un son (l'extension est gardée). ``NameTaken`` si le nom est déjà pris.

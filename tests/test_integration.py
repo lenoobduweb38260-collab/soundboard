@@ -1066,3 +1066,308 @@ def test_core_modules_import_without_scipy_or_windows_libraries():
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr[-500:]
     assert done.stdout.strip() == "[]"
+
+
+# ====================================================================== reprise après relecture
+def wait_worker(engine, timeout=5.0):
+    """Attend seulement que le fil du direct se soit arrêté (sans rien exiger de l'état)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        with engine._kick_lock:
+            if engine._worker is None and not engine._dirty:
+                return
+        time.sleep(0.005)
+    raise AssertionError("le fil du direct ne s'arrête pas")
+
+
+class Gate:
+    """Bloque une étape lente (création de l'effet, ouverture d'une source) jusqu'au feu vert."""
+
+    def __init__(self):
+        self.entered, self.go = threading.Event(), threading.Event()
+        self.armed = True
+
+    def wait(self):
+        if self.armed:
+            self.armed = False
+            self.entered.set()
+            assert self.go.wait(5)
+
+
+def test_untick_while_the_effect_is_still_being_set_up_ends_with_no_effect(tmp_path, monkeypatch,
+                                                                           fake_apps):
+    """Double-clic : coché puis décoché pendant le montage (la 1re création dure 0,5 s)."""
+    gate = Gate()
+
+    class SlowRadio(FakeRadio):
+        def __init__(self, *a, **kw):
+            gate.wait()
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(livefx, "RadioVoice", SlowRadio)
+    cfg, engine, sd = started_engine(tmp_path, monkeypatch)
+    settle(engine)
+    cfg["radio_enabled"] = True
+    engine.apply_live_settings()
+    assert gate.entered.wait(5)  # le fil du direct est en train de créer l'effet
+    cfg["radio_enabled"] = False
+    engine.apply_live_settings()  # décoché avant la fin du montage
+    gate.go.set()
+    wait_worker(engine)
+    assert engine.cable.radio is None and engine._radio is None
+    status = engine.radio_status()
+    assert status["status"] == "Effet radio coupé." and not status["active"]
+    engine.cable.mic.push(np.full(BLOCK, 0.3, np.float32))
+    assert engine.cable.mix(BLOCK)[-1, 0] == pytest.approx(0.3)  # la voix passe sans effet
+    engine.stop()
+
+
+def test_slider_moved_while_the_effect_is_being_set_up_is_not_lost(tmp_path, monkeypatch, fake_apps):
+    gate = Gate()
+
+    class SlowRadio(FakeRadio):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)  # réglages lus AVANT l'attente
+            gate.wait()
+
+    monkeypatch.setattr(livefx, "RadioVoice", SlowRadio)
+    cfg, engine, sd = started_engine(tmp_path, monkeypatch, radio_amount=0.2)
+    settle(engine)
+    cfg["radio_enabled"] = True
+    engine.apply_live_settings()
+    assert gate.entered.wait(5)
+    cfg["radio_amount"] = 0.9  # le curseur bouge pendant que l'effet se prépare
+    engine.apply_live_settings()
+    gate.go.set()
+    wait_worker(engine)
+    assert engine.cable.radio is not None
+    assert engine.cable.radio.settings["amount"] == pytest.approx(0.9)
+    engine.stop()
+
+
+def _slow_sources(monkeypatch, gate, slow="start"):
+    class SlowSource(FakeSource):
+        def start(self):
+            if slow == "start":
+                gate.wait()
+            super().start()
+
+        def close(self):
+            if slow == "close":
+                gate.wait()
+            super().close()
+
+    FakeSource.created = []
+    monkeypatch.setattr(audio_mod, "appaudio", types.SimpleNamespace(
+        available=lambda: (True, ""), AppAudioSource=SlowSource))
+
+
+def test_untick_music_while_its_source_is_opening_sends_no_music(tmp_path, monkeypatch):
+    gate = Gate()
+    _slow_sources(monkeypatch, gate)
+    cfg, engine, sd = started_engine(tmp_path, monkeypatch, music_app="Spotify.exe")
+    settle(engine)
+    cfg["music_enabled"] = True
+    engine.apply_live_settings()
+    assert gate.entered.wait(5)
+    cfg["music_enabled"] = False
+    engine.apply_live_settings()
+    gate.go.set()
+    wait_worker(engine)
+    assert engine.cable.music is None and engine._music is None
+    assert all(s.closed for s in FakeSource.created)
+    assert not np.concatenate([engine.cable.mix(BLOCK) for _ in range(20)]).any()
+    assert engine.music_status()["status"] == "Musique coupée."
+    engine.stop()
+
+
+def test_retick_music_while_its_source_is_closing_brings_it_back(tmp_path, monkeypatch):
+    gate = Gate()
+    gate.armed = False
+    _slow_sources(monkeypatch, gate, slow="close")
+    cfg, engine, sd = started_engine(tmp_path, monkeypatch, music_app="Spotify.exe",
+                                     music_enabled=True)
+    settle(engine)
+    assert engine.cable.music is not None
+    gate.armed = True
+    cfg["music_enabled"] = False
+    engine.apply_live_settings()
+    assert gate.entered.wait(5)  # la source est en train de se fermer (jusqu'à 3 s en vrai)
+    cfg["music_enabled"] = True
+    engine.apply_live_settings()
+    gate.go.set()
+    wait_worker(engine)
+    assert engine.cable.music is not None and not engine.cable.music.closed
+    assert sum(not s.closed for s in FakeSource.created) == 1
+    assert engine.music_status()["status"] == "Spotify : son repris."
+    engine.stop()
+
+
+def test_app_changed_twice_quickly_ends_on_the_chosen_app(tmp_path, monkeypatch):
+    gate = Gate()
+    gate.armed = False
+    _slow_sources(monkeypatch, gate)
+    cfg, engine, sd = started_engine(tmp_path, monkeypatch, music_app="Spotify.exe",
+                                     music_enabled=True)
+    settle(engine)
+    gate.armed = True
+    cfg["music_app"] = "Discord.exe"  # flèche dans la liste déroulante…
+    engine.apply_live_settings()
+    assert gate.entered.wait(5)
+    cfg["music_app"] = "Spotify.exe"  # …et retour avant que Discord soit monté
+    engine.apply_live_settings()
+    gate.go.set()
+    wait_worker(engine)
+    assert engine.cable.music.exe == "Spotify.exe"
+    assert [s.exe for s in FakeSource.created if not s.closed] == ["Spotify.exe"]
+    engine.stop()
+
+
+def test_worker_never_stops_on_a_mismatch_even_without_another_call(tmp_path, monkeypatch, fake_apps):
+    """Le réglage change pendant le montage et PERSONNE ne rappelle apply_live_settings."""
+    gate = Gate()
+
+    class SlowRadio(FakeRadio):
+        def __init__(self, *a, **kw):
+            gate.wait()
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(livefx, "RadioVoice", SlowRadio)
+    cfg, engine, sd = started_engine(tmp_path, monkeypatch)
+    settle(engine)
+    cfg["radio_enabled"] = True
+    engine.apply_live_settings()
+    assert gate.entered.wait(5)
+    cfg["radio_enabled"] = False  # (l'interface a écrit le réglage mais n'a pas encore prévenu)
+    gate.go.set()
+    wait_worker(engine)
+    assert engine.cable.radio is None and engine._live_plan() == engine._live_done
+    engine.stop()
+
+
+def test_restart_while_another_thread_is_launching_the_live_worker(tmp_path, monkeypatch, fake_apps):
+    """« Relancer le son » dans un fil pendant que l'interface règle le direct dans un autre."""
+    cfg, engine, sd = started_engine(tmp_path, monkeypatch, mic_passthrough=True)
+    settle(engine)
+    real_start = threading.Thread.start
+    launching, release = threading.Event(), threading.Event()
+
+    def slow_start(self):
+        if self.name == "wt-direct" and not launching.is_set():
+            launching.set()  # le fil est rangé dans engine._worker mais pas encore lancé
+            release.wait(0.3)
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", slow_start)
+    cfg["music_enabled"], cfg["music_app"] = True, "Spotify.exe"
+    ui = threading.Thread(target=engine.apply_live_settings, name="interface")
+    real_start(ui)
+    assert launching.wait(5)
+    engine.start()  # ne doit pas lever « cannot join thread before it is started »
+    release.set()
+    ui.join(5)
+    assert engine.error is None and engine.cable is not None
+    assert sum(not s.closed for s in sd.streams) == 3  # le son est reparti
+    settle(engine)
+    assert engine.cable.music is not None
+    engine.stop()
+    assert all(s.closed for s in FakeSource.created) and all(s.closed for s in sd.streams)
+
+
+def test_a_lone_full_scale_sound_goes_out_untouched():
+    """Un son seul normalisé à 0 dBFS (beaucoup de mp3) sort intact, comme avant l'arrondi."""
+    t = np.arange(RATE) / RATE
+    sine = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
+    sine[100] = 1.0  # pile à la pleine échelle
+    sound = np.repeat(sine[:, None], 2, axis=1)
+    for mixer in (OutputMixer(None, 1.0, samplerate=RATE, channels=2, open_stream=False),
+                  bare_cable(mic=True)):
+        assert mixer.play(sound) > 0
+        out = np.concatenate([mixer.mix(BLOCK) for _ in range(100)])
+        assert np.array_equal(out, sound)  # au bit près (casque, aperçu, faux micro)
+        assert mixer.out_meter.value() > 0.9
+
+
+def test_mix_above_full_scale_is_rounded_and_leaves_the_rounding_smoothly():
+    t = np.arange(RATE) / RATE
+    wave = np.sin(2 * np.pi * 220 * t)
+    level = np.interp(t, [0.0, 0.2, 0.4, 0.6, 0.8, 1.0], [0.5, 1.15, 1.15, 0.97, 0.5, 0.5])
+    loud = np.repeat((level * wave).astype(np.float32)[:, None], 2, axis=1)
+    mixer = OutputMixer(None, 1.0, samplerate=RATE, channels=2, open_stream=False)
+    mixer.play(loud)
+    states, outs = [], []
+    for _ in range(100):
+        outs.append(mixer.mix(BLOCK))
+        states.append(mixer._rounding)
+    out = np.concatenate(outs)[:, 0]
+    assert np.abs(out).max() < 0.9995 and np.abs(loud).max() > 1.1  # arrondi, jamais à plat
+    assert np.array_equal(out[np.abs(loud[:, 0]) <= 0.9], loud[np.abs(loud[:, 0]) <= 0.9][:, 0])
+    assert not states[0] and any(states) and not states[-1]
+    first = states.index(True)
+    last = len(states) - 1 - states[::-1].index(True)
+    assert all(states[first:last + 1])  # un seul passage arrondi, sans va-et-vient
+    # entre 0,9 et 1 après le dépassement : toujours arrondi, donc aucun à-coup en sortant
+    late = slice(int(0.575 * RATE), int(0.625 * RATE))
+    assert np.abs(loud[late, 0]).max() > 0.9 and np.abs(loud[late, 0]).max() < 1.0
+    assert not np.array_equal(out[late], loud[late, 0])
+    curve = loud[:, 0].copy()[:, None]
+    soft_clip(curve)
+    rounded = slice(first * BLOCK, (last + 1) * BLOCK)
+    assert np.array_equal(out[rounded], curve[rounded, 0])
+    # l'entrée dans l'arrondi : au pire l'écart entre la courbe et la droite (0,024)
+    assert np.abs(out - curve[:, 0]).max() <= 0.024 + 1e-6
+    assert max_jump(out) <= max_jump(loud[:, 0]) + 0.024 + 1e-6
+    # un NaN venu d'une source ne passe jamais, même dans un bloc faible
+    quiet = np.full((BLOCK, 2), 0.1, np.float32)
+    quiet[5, 0] = np.nan
+    mixer.play(quiet)
+    block = mixer.mix(BLOCK)
+    assert np.isfinite(block).all() and block[5, 0] == 0.0 and block[6, 0] == np.float32(0.1)
+
+
+def test_effect_already_ticked_is_ready_before_the_streams_start(tmp_path, monkeypatch, fake_apps):
+    """Le premier chargement (lourd) de l'effet ne se fait pas pendant que le son tourne."""
+    seen: list = []
+    real_start = FakeStream.start
+
+    def start(self):
+        if self.kind == "output" and self.device == 0:  # le flux du faux micro
+            seen.append(self.callback.__self__.radio)
+        real_start(self)
+
+    monkeypatch.setattr(FakeStream, "start", start)
+    cfg, engine, sd = started_engine(tmp_path, monkeypatch, radio_enabled=True, radio_amount=0.3)
+    assert len(seen) == 1 and isinstance(seen[0], livefx.RadioVoice)  # prêt avant le flux
+    assert engine.cable.radio is seen[0] and seen[0].amount == pytest.approx(0.3)
+    assert engine.radio_status()["status"] == "Effet radio en marche."  # sans attendre le fil
+    settle(engine)
+    assert engine.cable.radio is seen[0]  # le fil du direct ne le recrée pas
+    engine.start()  # « Relancer le son » : pareil
+    assert len(seen) == 2 and isinstance(seen[1], livefx.RadioVoice)
+    engine.stop()
+    # effet non coché, ou micro non renvoyé : rien n'est préparé (pas de chargement inutile)
+    seen.clear()
+    cfg["radio_enabled"] = False
+    engine.start()
+    cfg["radio_enabled"], cfg["mic_passthrough"] = True, False
+    engine.start()
+    assert seen == [None, None]
+    engine.stop()
+
+
+def test_released_music_cannot_come_back_up_in_a_block_still_running():
+    cable = bare_cable(mic=False)
+    source = FakeSource("Spotify.exe", RATE)
+    cable.attach_music(source)
+    cable.music_volume = 1.0
+    run(cable, 10)
+    assert cable._music_gain == pytest.approx(1.0)
+    assert cable.release_music() is source and cable.music is None
+    # un rappel audio qui avait déjà lu la source finit son bloc APRÈS le débranchement
+    out = np.zeros((BLOCK, 2), np.float32)
+    cable._add_music(out, source.read(BLOCK), BLOCK, False)
+    assert not out.any() and cable._music_gain == 0.0
+    other = FakeSource("vlc.exe", RATE)
+    cable.attach_music(other)
+    out = run(cable, 10)[:, 0]
+    assert out[0] < 0.01 and out[-1] == pytest.approx(1.0) and max_jump(out) < 0.01  # remonte de zéro

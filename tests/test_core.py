@@ -379,7 +379,8 @@ def test_github_sync(tmp_path):
     # 2e fois : rien à télécharger
     calls.clear()
     stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
-    assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2, "kept": 0, "trashed": 0}
+    assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2, "kept": 0,
+                     "trashed": 0, "failed": 0}
     assert not any("raw.githubusercontent" in c for c in calls)
 
     # un son modifié et un supprimé sur GitHub ; un son perso local est conservé

@@ -203,8 +203,9 @@ def test_help_page_has_real_content(app):
 
     walk(app.pages["help"])
     blob = " ".join(texts)
-    for needle in ("CABLE", "GeForce Now", "Copier le journal", "F8", "Enregistrer ma voix"):
-        assert needle in blob
+    for needle in ("CABLE", "GeForce Now", "Copier le journal", "F8", "Enregistrer ma voix",
+                   "appuie sur F6", "Hell Let Loose", "onglet Audio"):
+        assert needle in blob.replace("\u00a0", " ")
     for word in ("WASAPI", "loopback", "buffer", "template", "latence"):
         assert word.lower() not in blob.lower()
     assert app.pages["help"].scroller.can_scroll()
@@ -631,7 +632,8 @@ def test_editor_and_recorder_are_called_when_present(app, monkeypatch):
 
 def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
     info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
-                              "01/12/2026", "Nouvelles voix.", 10, "")
+                              "01/12/2026", "Nouvelles voix. Télécharge WTSoundboard.exe et lance-le.",
+                              10, "")
     checks: list[str] = []
     monkeypatch.setattr(updater, "check", lambda repo, *a, **k: checks.append(repo) or info)
     app.check_updates(manual=False)
@@ -668,7 +670,8 @@ def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
     auto_answer(answer)
     app.start_update()
     assert wait_for(app, lambda: len(seen) >= 2 and not app._updating)
-    assert "01/12/2026" in seen[0] and "Nouvelles voix." in seen[0]
+    assert "01/12/2026" in seen[0] and "Je la télécharge" in seen[0]
+    assert "Nouvelles voix." not in seen[0]  # les notes de GitHub restent dans le journal
     assert len(checks) == 2  # revérifié juste avant de télécharger
     assert downloads[0][0] == info.url and downloads[0][1] == new_exe
     assert downloads[0][2] == {"expected_size": 10, "expected_sha256": ""}
@@ -712,6 +715,34 @@ def test_sync_sounds_reports_and_refreshes(app, monkeypatch):
     assert results[0]["downloaded"] == 1 and not app.syncing and not app._busy
     states = [payload["state"] for kind, payload in spy.events if kind == "sync"]
     assert states == ["start", "done"] and ("library", None) in spy.events
+    assert any("1 nouveau son." in t.text for t in app.toasts.toasts)
+    app.toasts.clear()
+    given: dict = {}
+
+    def with_library(repo, dest, branch, progress=None, library=None):
+        given["library"] = library
+        return {"downloaded": 3, "unchanged": 0, "removed": 0, "total": 4, "trashed": 2}
+
+    monkeypatch.setattr(sync, "sync_sounds", with_library)
+    app.sync_sounds(quiet=True, on_done=results.append)
+    assert wait_for(app, lambda: len(results) == 2)
+    assert given["library"] is app.engine.library  # la bibliothèque de l'appli, pas une autre
+    # un son du joueur mis de côté : dit même quand la synchro est silencieuse (au démarrage)
+    told = [t for t in app.toasts.toasts if "corbeille" in t.text]
+    assert len(told) == 1 and told[0].kind == "warn" and "2 sons que tu avais faits" in told[0].text
+    app.toasts.clear()
+    app.sync_sounds(on_done=results.append)
+    assert wait_for(app, lambda: len(results) == 3)
+    assert any("3 nouveaux sons." in t.text for t in app.toasts.toasts)
+    assert not any("(x)" in t.text for t in app.toasts.toasts)
+    results.pop()
+    results.pop()
+    app.toasts.clear()
+    app.cfg["github_repo"] = ""
+    app.sync_sounds()
+    assert any("adresse GitHub" in t.text for t in app.toasts.toasts)
+    assert not any("dépôt" in t.text for t in app.toasts.toasts)
+    app.cfg["github_repo"] = "x/y"
     app.toasts.clear()
 
     def offline(*a, **k):
@@ -911,8 +942,8 @@ def test_demo_page_exercises_every_widget(app):
         assert not picker.listening and app.cfg["hotkeys"]["play"] == "f7"
     else:  # pragma: no cover - pas de souris pilotable ici
         picker._stop_listening()
-    # souris refusée : on continue d'attendre, puis la touche est prise
-    picker.mouse = False
+    # souris refusée (c'est le défaut) : on continue d'attendre, puis la touche est prise
+    assert picker.mouse is False
     picker._last_capture = 0.0
     app.event_generate("<Motion>", warp=True, x=5, y=5)
     pump(app, 0.1)
@@ -923,7 +954,6 @@ def test_demo_page_exercises_every_widget(app):
     app.inputs.capture_next("f5")
     pump(app, 0.1)
     assert not picker.listening and app.cfg["hotkeys"]["play"] == "f5"
-    picker.mouse = True
     app.inputs_active = False
     # doublon simple : accepté avec un avertissement ; avec la touche pour parler : refusé
     assert picker.choose("f9") is True and app.cfg["hotkeys"]["play"] == "f9"
@@ -982,6 +1012,664 @@ def test_demo_page_exercises_every_widget(app):
     demo.tooltip.hide()
     assert demo.tooltip._tip is None
     assert widgets.fr("il dit « Prêt » : oui ?") == "il dit «\u00a0Prêt\u00a0»\u00a0: oui\u00a0?"
+
+
+# ---------------------------------------------------------------- corrections après relecture
+def test_hotkey_declared_by_a_page_is_bound_at_first_start(tmp_path, monkeypatch):
+    """Un raccourci créé par une page avec ``default=`` marche dès le premier lancement."""
+    real = pages_pkg._import
+
+    class Arty(Page):
+        key = "artillery"
+        title = "Artillerie"
+
+        def build(self) -> None:
+            self.got: list = []
+            self.key_var = self.app.var("hotkeys.arty_map", default="f4")
+            self.app.hotkey_labels["arty_map"] = "Mesurer sur la carte"
+
+        def on_event(self, kind, payload) -> None:
+            if kind == "hotkey":
+                self.got.append(payload)
+
+    monkeypatch.setattr(pages_pkg, "_import", lambda key: Arty if key == "artillery" else real(key))
+    application = make_app(tmp_path)
+    try:
+        page = application.pages["artillery"]
+        assert application.cfg["hotkeys"]["arty_map"] == "f4"
+        assert "f4" in application.inputs.dynamic  # branché sans rien demander
+        application.inputs.dynamic["f4"]()
+        assert wait_for(application, lambda: page.got == ["arty_map"])
+        # déclaré plus tard (dans un on_show, par exemple) : branché tout seul aussi
+        application.var("hotkeys.arty_quick", default="f3")
+        assert wait_for(application, lambda: "f3" in application.inputs.dynamic, 2.0)
+        application.var("hotkeys.sans_touche", default="")  # pas de touche : rien à brancher
+        pump(application, 0.1)
+        assert application.errors == [] and application.thread_violations == []
+        settle(application)
+    finally:
+        application.close()
+    assert json.loads((tmp_path / "config.json").read_text("utf-8"))["hotkeys"]["arty_map"] == "f4"
+
+
+def test_var_ignores_unreadable_values_and_survives_bad_callbacks(app):
+    spy = app.add_page(SpyPage)
+    # transform qui lève (champ vidé) : ignoré, sans message ni trace
+    delay = app.var("fire_delay", tk.StringVar, transform=lambda text: float(text.replace(",", ".")),
+                    show=lambda value: str(value).replace(".", ","))
+    delay.set("3,5")
+    assert app.cfg["fire_delay"] == 3.5
+    for unreadable in ("", "abc", "3,5,1"):
+        delay.set(unreadable)
+        assert app.cfg["fire_delay"] == 3.5
+    weird = app.var("chance", tk.StringVar, transform=lambda text: 1 / float(text))
+    weird.set("0")  # division par zéro dans transform : ignorée aussi
+    assert app.cfg["chance"] == 1.0
+    assert app.errors == [] and app.toasts.toasts == []
+
+    # un on_change qui plante : signalé, les suivants et les pages sont prévenus quand même
+    calls: list[str] = []
+    cooldown = app.var("cooldown", tk.DoubleVar, on_change=lambda: 1 / 0)
+    app.var("cooldown", tk.DoubleVar, on_change=lambda: calls.append("suivant"))
+    cooldown.set(8.0)
+    assert app.cfg["cooldown"] == 8.0 and calls == ["suivant"]
+    assert ("config", "cooldown") in spy.events
+    assert len(app.errors) == 1 and "cooldown" in app.errors[0]
+    app.errors.clear()
+    app.toasts.clear()
+
+
+def test_on_change_is_called_when_the_engine_changes_a_value(app):
+    calls: list[bool] = []
+    enabled = app.var("enabled", tk.BooleanVar, on_change=lambda: calls.append(app.cfg["enabled"]))
+    app.engine.toggle()  # comme le raccourci Pause, depuis le moteur
+    assert wait_for(app, lambda: calls == [False])
+    assert enabled.get() is False
+    pump(app, 0.2)
+    assert calls == [False]  # une seule fois
+    enabled.set(True)  # depuis l'interface : une fois aussi
+    assert calls == [False, True]
+    nations_seen: list[str] = []
+    app.var("manual_nation", on_change=lambda: nations_seen.append(app.cfg["manual_nation"]))
+    app.set_nation("japan")
+    assert nations_seen == ["japan"]
+    app.set_nation("japan")
+    assert nations_seen == ["japan"]
+
+
+def test_tick_errors_pause_the_page_then_it_is_tried_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_mod, "TICK_PAUSE", 1.0)
+    application = make_app(tmp_path)
+
+    class Flaky(Page):
+        key = "flaky"
+        title = "Capricieuse"
+
+        def build(self) -> None:
+            self.broken = False
+            self.good = self.bad = 0
+
+        def on_tick(self) -> None:
+            if self.broken:
+                self.bad += 1
+                raise RuntimeError("panne passagère")
+            self.good += 1
+
+    try:
+        page = application.add_page(Flaky)
+        application.show_page("flaky")
+        assert wait_for(application, lambda: page.good >= 2, 3.0)
+        page.broken = True
+        assert wait_for(application, lambda: page.bad >= 3, 3.0)
+        pump(application, 0.3)
+        assert page.bad == 3  # en pause : la page n'est pas rappelée en boucle
+        page.broken = False
+        good = page.good
+        assert wait_for(application, lambda: page.good > good, 3.0)  # réessayée toute seule
+        assert len(application.errors) == 1 and "flaky" in application.errors[0]  # une trace, pas 3
+        # revenir sur la page la réessaie tout de suite, sans attendre la fin de la pause
+        page.broken = True
+        bad = page.bad
+        assert wait_for(application, lambda: page.bad >= bad + 3, 3.0)
+        page.broken = False
+        application.show_page("home")
+        good = page.good
+        application.show_page("flaky")
+        assert wait_for(application, lambda: page.good > good, 0.6)
+        application.toasts.clear()
+        settle(application)
+    finally:
+        application.close()
+    assert application.thread_violations == []
+
+
+def test_loop_survives_a_sound_engine_that_answers_nonsense(app, monkeypatch):
+    spy = app.add_page(SpyPage)
+    app.show_page("spy")
+    for answer in (None, "n'importe quoi", {"mic": "fort", "out": None}, {"mic": float("nan")}):
+        monkeypatch.setattr(app.engine.audio, "levels", lambda value=answer: value)
+        ticks = spy.calls.count("tick")
+        assert wait_for(app, lambda: spy.calls.count("tick") >= ticks + 2, 3.0), answer
+    assert app.errors == []
+    # une faute dans la boucle elle-même : une seule trace, et la boucle continue
+    monkeypatch.setattr(app, "_refresh_band", lambda *a, **k: 1 / 0)
+    count = app._poll_count
+    pump(app, 0.6)
+    assert app._poll_count > count + 5
+    assert len(app.errors) == 1 and "boucle" in app.errors[0]
+    monkeypatch.undo()
+    app.errors.clear()
+    app.toasts.clear()
+
+
+def test_faulty_page_cannot_flood_the_log_with_event_errors(app):
+    class Bad(Page):
+        key = "bad"
+        title = "Fautive"
+
+        def on_event(self, kind, payload) -> None:
+            if kind == "played":
+                raise KeyError("label")
+
+    app.add_page(Bad)
+    spy = app.add_page(SpyPage)
+    for i in range(60):
+        app.engine.post("played", {"event": "pad", "file": f"{i}.wav", "label": str(i)})
+    assert wait_for(app, lambda: sum(1 for kind, _ in spy.events if kind == "played") == 60)
+    assert len(app.errors) == app_mod.EVENT_ERRORS_FULL  # 3 traces, pas 60
+    app.errors.clear()
+    for i in range(app_mod.MAX_ERRORS_KEPT + 50):  # app.errors ne grossit pas sans fin
+        app._remember_error(f"erreur {i}")
+    assert len(app.errors) == app_mod.MAX_ERRORS_KEPT and app.errors[-1].endswith("249")
+    app.errors.clear()
+    app.toasts.clear()
+
+
+def test_close_hides_the_window_before_waiting_for_workers(tmp_path, monkeypatch):
+    application = make_app(tmp_path)
+    settle(application)
+    token = application.set_busy("Je télécharge…")
+    assert token and application._busy_box.winfo_manager()
+    states: list[str] = []
+    real_stop = application.engine.stop
+
+    def stop() -> None:
+        states.append(application.state())
+        real_stop()
+
+    monkeypatch.setattr(application.engine, "stop", stop)
+    application.run_bg(lambda: time.sleep(0.5))
+    application.close()
+    assert states == ["withdrawn"]  # plus rien à l'écran pendant l'attente des fils
+    assert application.live_threads() == [] and application.errors == []
+
+
+def test_small_wheel_movements_add_up_to_one_notch(app):
+    app.show_page("help")
+    pump(app, 0.3)
+    scroller = app.pages["help"].scroller
+    assert scroller.can_scroll() and scroller.position() == 0.0
+    x = scroller.winfo_rootx() + scroller.winfo_width() // 2
+    y = scroller.winfo_rooty() + scroller.winfo_height() // 2
+    for _ in range(9):  # pavé tactile : dix petits mouvements valent UN cran
+        app.event_generate("<MouseWheel>", delta=-12, rootx=x, rooty=y)
+    pump(app, 0.05)
+    assert scroller.position() == 0.0
+    app.event_generate("<MouseWheel>", delta=-12, rootx=x, rooty=y)
+    pump(app, 0.05)
+    one_notch = scroller.position()
+    assert one_notch > 0.0
+    scroller.scroll_to_top()
+    pump(app, 0.05)
+    app.event_generate("<MouseWheel>", delta=-120, rootx=x, rooty=y)  # une vraie molette
+    pump(app, 0.05)
+    assert scroller.position() == pytest.approx(one_notch)
+    app.event_generate("<MouseWheel>", delta=240, rootx=x, rooty=y)
+    pump(app, 0.05)
+    assert scroller.position() == 0.0
+    if not sys.platform.startswith("linux"):  # boutons latéraux de la souris : rien ne défile
+        assert not app.bind_all("<Button-4>") and not app.bind_all("<Button-5>")
+
+
+def test_editor_says_soon_when_the_whole_dialogs_package_is_missing(app, monkeypatch):
+    """Dans le .exe, tant qu'aucune fenêtre n'existe, c'est tout le paquet « dialogs » qui manque."""
+    for name in list(sys.modules):
+        if name.startswith("wt_soundboard.ui.dialogs"):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "wt_soundboard.ui.dialogs", None)
+    assert app.open_editor(np.zeros(100, np.float32), 44100) is None
+    assert app.open_recorder() is None
+    assert sum("bientôt" in t.text for t in app.toasts.toasts) == 2
+    app.toasts.clear()
+
+
+def test_to_photo_keeps_colours_with_and_without_transparency(app):
+    bgr = np.zeros((40, 60, 3), np.uint8)
+    bgr[:, :] = (10, 120, 250)  # bleu 10, vert 120, rouge 250
+    photo = flags.to_photo(bgr, app)
+    assert (photo.width(), photo.height()) == (60, 40)
+    assert tuple(int(v) for v in photo.get(30, 20)) == (250, 120, 10)
+    bgra = np.dstack([bgr, np.full((40, 60), 255, np.uint8)])
+    photo2 = flags.to_photo(bgra, app)
+    assert tuple(int(v) for v in photo2.get(30, 20)) == (250, 120, 10)
+    gray = flags.to_photo(np.full((8, 9), 77, np.uint8), app)
+    assert (gray.width(), gray.height()) == (9, 8) and int(gray.get(1, 1)[0]) == 77
+
+
+def test_theme_switch_reaches_sticky_toasts_and_opened_lists(app):
+    app.show_page("help")
+    combo = tk.ttk.Combobox(app.pages["help"].body, state="readonly", values=["Casque", "Enceintes"])
+    combo.pack()
+    pump(app, 0.2)
+    listbox = f"{combo}.popdown.f.l"
+    try:  # la liste n'existe qu'après avoir été ouverte une fois
+        app.tk.call("ttk::combobox::Post", str(combo))
+        pump(app, 0.1)
+        app.tk.call("ttk::combobox::Unpost", str(combo))
+        opened = bool(int(app.tk.call("winfo", "exists", listbox)))
+    except tk.TclError:  # pragma: no cover - Tk sans ces commandes
+        opened = False
+    if opened:
+        assert str(app.tk.call(listbox, "cget", "-background")).lower() == theme.DARK["bg"]
+    app.toast("Tes réglages étaient abîmés.", "warn", 0)
+    toast = app.toasts.toasts[0]
+    size = app.tk.call("font", "configure", theme.font("body"), "-size")
+    scale = theme.scale
+    app.cfg["ui_scale"] = 1.5  # changé dans Réglages : ne vaut qu'au prochain lancement
+    app.set_theme("light")
+    pump(app, 0.3)
+    assert str(toast.cget("background")).lower() == theme.LIGHT["toast_bg"]
+    assert str(toast.cget("highlightbackground")).lower() == theme.LIGHT["border"]
+    assert str(toast._bar.cget("background")).lower() == theme.LIGHT["warn"]
+    if opened:
+        assert str(app.tk.call(listbox, "cget", "-background")).lower() == theme.LIGHT["bg"]
+    assert app.tk.call("font", "configure", theme.font("body"), "-size") == size
+    assert theme.scale == scale
+    app.set_theme("dark")
+    pump(app, 0.2)
+    assert str(toast.cget("background")).lower() == theme.DARK["toast_bg"]
+    app.cfg["ui_scale"] = 1.0
+    app.toasts.clear()
+    combo.destroy()
+
+
+def test_field_text_follows_the_interface_size(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"ui_scale": 1.25, "auto_sync": False, "check_updates": False, "config_version": 2}),
+        encoding="utf-8")
+    application = make_app(tmp_path)
+    try:
+        def line_height(font_name) -> int:
+            return int(application.tk.call("font", "metrics", str(font_name), "-linespace"))
+
+        body = line_height(theme.font("body"))
+        small = line_height(theme.font("small"))
+        assert body > small
+        parent = application.pages["home"].body
+        for widget in (tk.ttk.Entry(parent), tk.ttk.Combobox(parent), tk.ttk.Spinbox(parent)):
+            assert line_height(widget.cget("font")) == body, widget.winfo_class()
+        assert line_height(theme.font("smallbold")) == small  # la tuile choisie ne grandit pas
+        settle(application)
+    finally:
+        application.close()
+    assert application.errors == []
+
+
+def test_nation_picker_wraps_and_does_not_move_when_clicked(app):
+    page = app.pages["home"]
+    app.show_page("home")
+    narrow = tk.ttk.Frame(page.body, width=theme.px(306), height=theme.px(400))
+    narrow.pack(anchor="w")
+    narrow.pack_propagate(False)
+    picker = widgets.NationPicker(narrow, value="usa")
+    picker.pack(anchor="w")
+    pump(app, 0.3)
+    width = narrow.winfo_width()
+    assert 1 <= picker.columns < 6  # replié : moins de colonnes que le maximum
+    for key, tile in picker.tiles.items():  # aucune nation coupée
+        assert tile.winfo_ismapped(), key
+        right = tile.winfo_rootx() + tile.winfo_width()
+        assert right <= narrow.winfo_rootx() + width, key
+        assert tile.winfo_rooty() + tile.winfo_height() <= picker.winfo_rooty() + picker.winfo_height()
+
+    def places() -> dict:
+        app.update()
+        return {key: (tile.winfo_rootx(), tile.winfo_rooty(), tile.winfo_width(), tile.winfo_height())
+                for key, tile in picker.tiles.items()}
+
+    before = places()
+    for key in ("uk", "japan", "auto", "usa"):  # choisir une nation ne pousse pas ses voisines
+        picker.tiles[key].event_generate("<Button-1>")
+        assert picker.get() == key
+        assert places() == before, key
+    # plus de place : la grille reprend ses 6 colonnes, sans jamais dépasser le maximum demandé
+    narrow.configure(width=theme.px(700))
+    pump(app, 0.3)
+    assert picker.columns == 6
+    narrow.configure(width=theme.px(120))
+    pump(app, 0.3)
+    assert picker.columns == 1 and all(t.winfo_ismapped() for t in picker.tiles.values())
+    # un petit texte plus large que sa tuile élargit sa colonne : rien n'est coupé
+    narrow.configure(width=theme.px(700))
+    pump(app, 0.3)
+    before_width = picker.tiles["france"].winfo_width()
+    picker.set_badges({"france": "123 sons désactivés"})
+    pump(app, 0.3)
+    france = picker.tiles["france"]
+    assert france.winfo_width() > before_width
+    assert france.badge_label.winfo_width() >= france.badge_label.winfo_reqwidth()
+    column = france.grid_info()["column"]
+    same = {t.winfo_width() for t in picker.tiles.values() if t.grid_info()["column"] == column}
+    assert len(same) == 1  # toute la colonne a la même largeur
+    last = max(picker.tiles.values(), key=lambda t: t.winfo_rootx() + t.winfo_width())
+    assert last.winfo_rootx() + last.winfo_width() <= picker.winfo_rootx() + picker.winfo_width()
+    narrow.destroy()
+
+
+def test_dialog_timers_do_not_outlive_the_dialog(app):
+    """Une minuterie posée dans une fenêtre fermée avant l'échéance ne doit plus jamais sonner."""
+    rang: list[str] = []
+    dialog = widgets.Dialog(app, "Essai")
+    label = tk.ttk.Label(dialog.body, text="…")
+    label.pack()
+    dialog.show()
+    dialog.after(150, lambda: rang.append("fenêtre"))
+    label.after(150, lambda: rang.append("texte"))
+    app.after(150, lambda: rang.append("appli"))  # celle de l'appli, elle, doit sonner
+    pending = len(app.tk.splitlist(app.tk.call("after", "info")))
+    dialog.close()
+    assert len(app.tk.splitlist(app.tk.call("after", "info"))) == pending - 2
+    pump(app, 0.4)
+    assert rang == ["appli"]
+
+
+def test_key_picker_mouse_space_compact_and_narrow(app):
+    page = app.pages["home"]
+    app.show_page("home")
+    box = tk.ttk.Frame(page.body, width=theme.px(234), height=theme.px(200))
+    box.pack(anchor="w")
+    box.pack_propagate(False)
+    toggle = widgets.KeyPicker(box, app, app.var("hotkeys.toggle"))  # clavier seulement (défaut)
+    toggle.pack(fill="x")
+    fire = widgets.KeyPicker(box, app, app.var("fire_key"), mouse=True)
+    fire.pack(fill="x", pady=4)
+    pad_key = tk.StringVar(master=app, value="num1")
+    compact = widgets.KeyPicker(box, app, pad_key, compact=True)
+    compact.pack(anchor="w")
+    other = tk.ttk.Button(page.body, text="Un autre bouton")
+    other.pack(anchor="w")
+    pump(app, 0.3)
+
+    # carte étroite : les boutons restent entiers, c'est le texte qui raccourcit
+    for picker in (toggle, fire):
+        for button in (picker.button, picker.clear_button):
+            assert button.winfo_width() >= button.winfo_reqwidth()
+            assert button.winfo_rootx() + button.winfo_width() <= box.winfo_rootx() + box.winfo_width()
+    assert compact.winfo_reqwidth() <= theme.px(165)  # tient dans une colonne de la grille des pads
+    assert compact.button.cget("text") == "Pavé 1"
+
+    def warp_to(widget) -> bool:
+        x = widget.winfo_rootx() - app.winfo_rootx() + 6
+        y = widget.winfo_rooty() - app.winfo_rooty() + 6
+        app.event_generate("<Motion>", warp=True, x=x, y=y)
+        pump(app, 0.1)
+        return toggle._pointer_widget() is widget
+
+    app.inputs_active = True  # comme avec l'écoute globale du clavier et de la souris
+    # 1. clavier seulement : un clic ailleurs annule, il ne devient jamais « Clic gauche »
+    toggle.button.invoke()
+    assert toggle.listening and app.inputs.capture_next is not None
+    warp_to(other)
+    app.inputs.capture_next("mouse_left")
+    pump(app, 0.1)
+    assert not toggle.listening and app.cfg["hotkeys"]["toggle"] == "f9"
+    assert app.inputs.capture_next is None and app.toasts.toasts == []
+
+    # 2. Espace peut être choisie : le clavier n'est plus sur le bouton « Annuler »
+    toggle._last_capture = 0.0
+    toggle.button.focus_force()
+    app.update()
+    toggle.button.invoke()
+    app.update()
+    assert toggle.listening and app.focus_get() is not toggle.button
+    focused = app.focus_get() or app
+    focused.event_generate("<KeyPress-space>")
+    focused.event_generate("<KeyRelease-space>")
+    app.update()
+    assert toggle.listening  # Espace n'a pas « cliqué » sur Annuler
+    app.inputs.capture_next("space")
+    pump(app, 0.1)
+    assert not toggle.listening and app.cfg["hotkeys"]["toggle"] == "space"
+    assert toggle.value_label.cget("text") == "Espace"
+
+    # 3. souris acceptée : un bouton latéral est pris, même la souris restée sur « Annuler »
+    fire._last_capture = 0.0
+    fire.button.invoke()
+    assert fire.listening and "Appuie" in fire.value_label.cget("text") or "Touche" in fire.value_label.cget("text")
+    warp_to(fire.button)
+    app.inputs.capture_next("mouse_x1")
+    pump(app, 0.1)
+    assert not fire.listening and app.cfg["fire_key"] == "mouse_x1"
+    #    le clic gauche : ailleurs il annule, sur le texte d'attente il est choisi
+    fire._last_capture = 0.0
+    fire.button.invoke()
+    warp_to(other)
+    app.inputs.capture_next("mouse_left")
+    pump(app, 0.1)
+    assert not fire.listening and app.cfg["fire_key"] == "mouse_x1"
+    fire._last_capture = 0.0
+    fire.button.invoke()
+    if warp_to(fire.value_label):  # la machine d'essai a bien déplacé la souris
+        app.inputs.capture_next("mouse_left")
+        pump(app, 0.1)
+        assert not fire.listening and app.cfg["fire_key"] == "mouse_left"
+    else:  # pragma: no cover - pas de souris pilotable ici
+        fire._stop_listening()
+
+    # 4. version compacte : la touche est écrite sur le bouton, qui ne change pas de taille
+    width = compact.button.winfo_width()
+    compact.button.invoke()
+    app.update()
+    assert compact.listening and compact.button.cget("text") == "Appuie…"
+    assert compact.button.winfo_width() == width
+    app.inputs.capture_next("f2")
+    pump(app, 0.1)
+    assert pad_key.get() == "f2" and compact.button.cget("text") == "F2"
+    compact.clear()
+    assert pad_key.get() == "" and compact.button.cget("text") == "Aucune"
+
+    # deux « Changer » de suite : un seul choix de touche en attente à la fois
+    toggle._last_capture = fire._last_capture = 0.0
+    toggle.button.invoke()
+    fire.button.invoke()
+    assert fire.listening and not toggle.listening
+    assert toggle.value_label.cget("text") == "Espace" and toggle.button.cget("text") == "Changer"
+    fire._stop_listening()
+    assert app.inputs.capture_next is None
+
+    # 5. sans écoute globale : un clic ailleurs dans la fenêtre annule aussi ; un clic sur le
+    #    texte d'attente choisit le bouton de souris (si la souris est acceptée)
+    app.inputs_active = False
+    toggle._last_capture = 0.0
+    toggle.button.invoke()
+    assert toggle.listening
+    other.event_generate("<ButtonPress-1>", x=3, y=3)
+    other.event_generate("<ButtonRelease-1>", x=3, y=3)
+    app.update()
+    assert not toggle.listening and app.cfg["hotkeys"]["toggle"] == "space"
+    fire.choose("f1")
+    fire._last_capture = 0.0
+    fire.button.invoke()
+    fire.value_label.event_generate("<ButtonPress-3>", x=3, y=3)
+    app.update()
+    assert not fire.listening and app.cfg["fire_key"] == "mouse_right"
+    toggle._last_capture = 0.0
+    toggle.button.invoke()
+    toggle.value_label.event_generate("<ButtonPress-1>", x=3, y=3)  # clavier seulement : annule
+    app.update()
+    assert not toggle.listening and app.cfg["hotkeys"]["toggle"] == "space"
+    app.toasts.clear()
+    box.destroy()
+    other.destroy()
+
+
+def test_page_content_stops_growing_in_a_wide_window(app):
+    class Wide(Page):
+        key = "wide"
+        title = "Grande liste"
+        scroll = False
+        max_width = None
+
+    wide = app.add_page(Wide)
+    limit = theme.px(920)
+    app.geometry(f"{theme.px(1500)}x{theme.px(800)}+0+0")
+    app.show_page("help")
+    pump(app, 0.5)
+    page = app.pages["help"]
+    assert page.winfo_width() > limit + theme.px(200)
+    assert page.body.winfo_width() <= limit  # des lignes de 100 lettres, pas de 230
+    assert page.header.winfo_width() <= limit
+    assert page.body.winfo_rootx() == page.winfo_rootx()  # calé à gauche
+    app.show_page("wide")
+    pump(app, 0.3)
+    assert wide.body.winfo_width() == wide.winfo_width()  # max_width = None : toute la largeur
+    app.geometry(f"{theme.px(940)}x{theme.px(640)}+0+0")
+    app.show_page("help")
+    pump(app, 0.5)
+    assert page.winfo_width() < limit and page._extra == 0
+    assert page.header.winfo_width() == page.winfo_width()
+    assert page.body.winfo_width() >= page.winfo_width() - theme.px(40)
+
+
+def test_waveform_labels_never_overlap(app):
+    shots = load_shots_module()
+    page = app.pages["home"]
+    app.show_page("home")
+    wave = widgets.Waveform(page.body, height=150)
+    wave.pack(fill="x")
+    wave.set_audio(shots.demo_sound(), shots.SR)
+    pump(app, 0.3)
+
+    def boxes() -> tuple[list, list[float]]:
+        texts = [wave.bbox(item) for item in wave.find_withtag("overlay")
+                 if wave.type(item) == "text"]
+        lines = [wave.coords(item)[0] for item in wave.find_withtag("overlay")
+                 if wave.type(item) == "line"]
+        return texts, lines
+
+    def overlap(a, b) -> bool:
+        return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+    for start, end in ((0.70, 0.76), (0.0, 0.05), (1.55, 1.6), (1.45, 1.6), (0.0, 1.6),
+                       (0.3, 0.42), (0.02, 0.09), (1.2, 1.3)):
+        wave.set_selection(start, end)
+        app.update()
+        texts, lines = boxes()
+        assert len(texts) == 3 and len(lines) == 2, (start, end)
+        for i, a in enumerate(texts):
+            assert a[0] >= -1 and a[2] <= wave.winfo_width() + 1, (start, end, a)  # dans le dessin
+            for b in texts[i + 1:]:
+                assert not overlap(a, b), (start, end, a, b)
+        kept = texts[2]  # « Gardé : … » : aucune poignée ne le traverse
+        assert not any(kept[0] < x < kept[2] for x in lines), (start, end, kept, lines)
+    wave.destroy()
+
+
+def test_card_keeps_its_actions_when_the_title_is_long(app):
+    page = app.pages["home"]
+    app.show_page("home")
+    box = tk.ttk.Frame(page.body, width=theme.px(306), height=theme.px(200))
+    box.pack(anchor="w")
+    box.pack_propagate(False)
+    card = widgets.Card(box, "Enregistrements du son du jeu", status="warn")
+    card.pack(fill="x")
+    first = tk.ttk.Button(card.actions, text="📁 Dossier", style="Small.TButton")
+    first.pack(side="left")
+    second = tk.ttk.Button(card.actions, text="🔄 Actualiser", style="Small.TButton")
+    second.pack(side="left")
+    tk.ttk.Label(card.body, text="contenu").pack(anchor="w")
+    pump(app, 0.3)
+    def whole_buttons() -> None:  # les boutons restent entiers et dans la carte
+        for button in (first, second):
+            assert button.winfo_width() >= button.winfo_reqwidth()
+            assert button.winfo_rootx() + button.winfo_width() <= card.winfo_rootx() + card.winfo_width()
+
+    def measure(text: str) -> int:
+        return int(app.tk.call("font", "measure", theme.font("subtitle"), text))
+
+    whole_buttons()
+    title = card.title_label
+    # pas la place pour le titre ET les boutons : les boutons passent sous le titre
+    assert card.actions.winfo_rooty() >= title.winfo_rooty() + title.winfo_height()
+    assert title.winfo_width() >= measure("Enregistrements")  # aucun mot coupé en morceaux
+    line = int(app.tk.call("font", "metrics", theme.font("subtitle"), "-linespace"))
+    assert title.winfo_height() >= 2 * line  # le titre trop long passe à la ligne
+    card.set_title("Tes sons")
+    pump(app, 0.2)
+    whole_buttons()
+    assert title.winfo_height() < 2 * line
+    box.configure(width=theme.px(520))  # avec de la place : titre et boutons sur la même ligne
+    pump(app, 0.3)
+    whole_buttons()
+    assert card.actions.winfo_rooty() < title.winfo_rooty() + title.winfo_height()
+    assert card.actions.winfo_rootx() > title.winfo_rootx()
+    right = card.actions.winfo_rootx() + card.actions.winfo_width()
+    assert right == card.body.winfo_rootx() + card.body.winfo_width()  # calés à droite
+    card.set_status(None)
+    pump(app, 0.1)
+    assert not card._dot.winfo_ismapped()
+    box.destroy()
+
+
+def test_messages_stay_in_plain_french(tmp_path, monkeypatch):
+    real = pages_pkg._import
+
+    class Boom(Page):
+        key = "voice"
+        title = "Ma voix"
+
+        def build(self) -> None:
+            raise KeyError("radio_amount")
+
+    monkeypatch.setattr(pages_pkg, "_import", lambda key: Boom if key == "voice" else real(key))
+    application = make_app(tmp_path)
+    try:
+        # une page qui ne s'ouvre pas : pas de nom d'erreur brut, mais un bouton pour se faire aider
+        page = application.pages["voice"]
+        assert isinstance(page, ErrorPage)
+        texts: list[str] = []
+        buttons: list[str] = []
+
+        def walk(widget) -> None:
+            for child in widget.winfo_children():
+                try:
+                    (buttons if isinstance(child, tk.ttk.Button) else texts).append(
+                        str(child.cget("text")))
+                except tk.TclError:
+                    pass
+                walk(child)
+
+        walk(page)
+        assert "Copier le journal" in buttons
+        assert not any("KeyError" in text or "radio_amount" in text for text in texts)
+        assert any("KeyError" in line for line in application.errors)  # gardé pour le journal
+        # l'explication de l'état ne colle pas deux points à la suite
+        monkeypatch.setattr(application.engine.audio, "error",
+                            "Aucun appareil pour t'entendre (sinon écho).", raising=False)
+        detail = application.status()[2]
+        assert ".." not in detail and "(sinon écho). Regarde" in detail
+        settle(application)
+    finally:
+        application.close()
+
+
+def test_shots_tool_reads_a_window_size():
+    shots = load_shots_module()
+    assert shots.parse_size("940x640") == (940, 640)
+    assert shots.parse_size("1400×900") == (1400, 900)
+    for bad in ("grand", "100x100", "940"):
+        with pytest.raises(Exception):
+            shots.parse_size(bad)
 
 
 # ---------------------------------------------------------------- fermeture, point d'entrée

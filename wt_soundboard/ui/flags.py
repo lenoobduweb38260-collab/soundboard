@@ -3,7 +3,9 @@
     flag_image("france", 48, 32, master=widget) -> tk.PhotoImage   ("auto" et "common" existent aussi)
     status_image("ok", 18, master=widget)       -> tk.PhotoImage   (ok, error, warn, pause, info, off, busy)
 
-Les images sont gardées en mémoire par fenêtre principale : pas besoin de garder une référence.
+``flag_image`` et ``status_image`` gardent leurs images en mémoire (par fenêtre principale) :
+pas besoin de garder une référence. ``to_photo`` ne garde RIEN : range l'image qu'elle rend dans
+un attribut (``self._photo = to_photo(...)``), sinon elle disparaît de l'écran.
 """
 
 from __future__ import annotations
@@ -293,8 +295,28 @@ def png_bytes(bgra: np.ndarray) -> bytes:
 
 
 def to_photo(bgra: np.ndarray, master: tk.Misc | None = None) -> tk.PhotoImage:
-    """Tableau BGR ou BGRA -> image Tk (PNG en mémoire)."""
-    return tk.PhotoImage(master=master, data=base64.b64encode(png_bytes(bgra)), format="png")
+    """Tableau d'image (gris, BGR ou BGRA, uint8) -> image Tk.
+
+    ATTENTION : garde l'image rendue dans un attribut (``self._photo = to_photo(...)``). Tk ne
+    la garde pas : sans référence, elle disparaît de l'écran.
+
+    Sans transparence (gris ou BGR : capture d'écran…) l'image passe par un format sans
+    compression, environ 4 fois plus rapide qu'un PNG (0,15 s au lieu de 0,6 s pour un écran 4K).
+    """
+    array = np.asarray(bgra)
+    if array.dtype != np.uint8:
+        array = np.clip(array, 0, 255).astype(np.uint8)
+    if array.ndim == 2:
+        array = cv2.cvtColor(array, cv2.COLOR_GRAY2BGR)
+    if array.ndim == 3 and array.shape[2] == 3:
+        height, width = array.shape[:2]
+        rgb = np.ascontiguousarray(array[:, :, ::-1])
+        data = b"P6 %d %d 255\n" % (width, height) + rgb.tobytes()
+        try:
+            return tk.PhotoImage(master=master, data=data, format="ppm")
+        except tk.TclError:  # Tk trop ancien pour lire ce format depuis la mémoire
+            pass
+    return tk.PhotoImage(master=master, data=base64.b64encode(png_bytes(array)), format="png")
 
 
 def _cache(master: tk.Misc | None) -> dict:

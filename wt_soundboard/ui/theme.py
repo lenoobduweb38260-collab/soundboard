@@ -41,7 +41,7 @@ DARK: dict[str, str] = {
     "wave_dim": "#33505f",
     "handle": "#ffd166",
     "playhead": "#ffffff",
-    "vu_bg": "#333333",
+    "vu_bg": "#4a4a4a",
     "toast_bg": "#2d2d2d",
     "tooltip_bg": "#3a3a3a",
 }
@@ -70,7 +70,7 @@ LIGHT: dict[str, str] = {
     "wave_dim": "#a9c4dd",
     "handle": "#c2410c",
     "playhead": "#1c1c1c",
-    "vu_bg": "#d8d8d8",
+    "vu_bg": "#c4c4c4",
     "toast_bg": "#ffffff",
     "tooltip_bg": "#ffffff",
 }
@@ -86,6 +86,7 @@ _FONTS: dict[str, tuple[str, int, str]] = {
     "body": ("WTBody", 14, "normal"),
     "bold": ("WTBold", 14, "bold"),
     "small": ("WTSmall", 12, "normal"),
+    "smallbold": ("WTSmallBold", 12, "bold"),
     "nav": ("WTNav", 15, "normal"),
     "big": ("WTBig", 16, "bold"),
     "subtitle": ("WTSubtitle", 17, "bold"),
@@ -104,6 +105,10 @@ _SV_FONTS: dict[str, tuple[int, str]] = {
     "SunValleyTitleLargeFont": (40, "bold"),
     "SunValleyDisplayFont": (68, "bold"),
 }
+# polices de base de Tk : ce sont elles qu'utilisent les champs de saisie, listes déroulantes et
+# champs à flèches de ttk (TkTextFont) ; sans ça leur texte ne suit pas la taille de l'interface
+_TK_FONTS = ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkTooltipFont",
+             "TkCaptionFont", "TkIconFont")
 _FAMILIES = ("Segoe UI", "Inter", "Noto Sans", "DejaVu Sans", "Liberation Sans", "Arial")
 _MONO = ("Cascadia Mono", "Consolas", "JetBrains Mono", "DejaVu Sans Mono", "Courier New")
 
@@ -114,7 +119,7 @@ def px(value: float) -> int:
 
 
 def font(kind: str = "body") -> str:
-    """Nom de la police Tk : body, bold, small, nav, big, subtitle, title, huge, mono."""
+    """Nom de la police Tk : body, bold, small, smallbold, nav, big, subtitle, title, huge, mono."""
     return _FONTS.get(kind, _FONTS["body"])[0]
 
 
@@ -186,6 +191,12 @@ def apply(root: tk.Tk, theme_name: str = "dark", ui_scale: float = 1.0) -> None:
         if font_name in existing:
             root.tk.call("font", "configure", font_name, "-family", family, "-size", -px(size),
                          "-weight", weight)
+    for font_name in _TK_FONTS:
+        if font_name in existing:
+            options = ["-size", -px(14)]
+            if family != "TkDefaultFont":
+                options += ["-family", family]
+            root.tk.call("font", "configure", font_name, *options)
 
     _palette(root, previous)
     _styles(ttk.Style(root))
@@ -228,27 +239,34 @@ def _palette(root: tk.Tk, previous: dict[str, str]) -> None:
         root.option_add(f"*{cls}.font", font("body"), "widgetDefault")
     root.option_add("*TCombobox*Listbox.font", font("body"))
     if previous and previous.get("bg") != c["bg"]:
-        _recolor(root, previous)
+        _recolor(root, str(root), previous)
 
 
-def _recolor(widget: tk.Misc, previous: dict[str, str]) -> None:
+_SWAPS = {"-background": "bg", "-foreground": "fg", "-highlightbackground": "bg",
+          "-insertbackground": "fg"}
+
+
+def _recolor(root: tk.Misc, path: str, previous: dict[str, str]) -> None:
     """Changement de thème : les widgets classiques qui avaient les couleurs de base prennent les
-    nouvelles (ceux qui ont leurs propres couleurs se redessinent eux-mêmes sur <<ThemeChanged>>)."""
-    swaps = {"background": ("bg", "bg"), "foreground": ("fg", "fg"),
-             "highlightbackground": ("bg", "bg"), "insertbackground": ("fg", "fg")}
+    nouvelles (ceux qui ont leurs propres couleurs se redessinent eux-mêmes sur <<ThemeChanged>>).
+
+    On passe par les noms Tcl des widgets : la liste d'une liste déroulante déjà ouverte
+    (fenêtre « .popdown ») n'est pas connue de tkinter, mais elle doit changer aussi.
+    """
+    call = root.tk.call
     try:
-        if widget.winfo_class() in _CLASSIC:
-            for option, (old_key, new_key) in swaps.items():
+        if str(call("winfo", "class", path)) in _CLASSIC:
+            for option, key in _SWAPS.items():
                 try:
-                    if str(widget.cget(option)).lower() == previous[old_key].lower():
-                        widget.configure(**{option: colors[new_key]})
+                    if str(call(path, "cget", option)).lower() == previous[key].lower():
+                        call(path, "configure", option, colors[key])
                 except tk.TclError:
                     pass
-        children = widget.winfo_children()
+        children = root.tk.splitlist(call("winfo", "children", path))
     except tk.TclError:
         return
     for child in children:
-        _recolor(child, previous)
+        _recolor(root, str(child), previous)
 
 
 def _styles(style: ttk.Style) -> None:

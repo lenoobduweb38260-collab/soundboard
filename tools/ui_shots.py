@@ -1,9 +1,13 @@
 """Captures d'écran de l'interface : une image PNG par page (et par fenêtre), pour relecture.
 
     python tools/ui_shots.py DOSSIER [--light] [--scale 1.25] [--pages home,help] [--no-demo]
-                                     [--no-dialogs] [--empty]
+                                     [--no-dialogs] [--empty] [--size 1060x720] [--no-min]
 
-- Se relance tout seul sous Xvfb s'il n'y a pas d'écran (commande ``xvfb-run``).
+- Se relance tout seul sous Xvfb s'il n'y a pas d'écran (commande ``xvfb-run``), avec un écran à
+  100 % : la fenêtre fait exactement la taille demandée.
+- ``--size LxH`` : taille de la fenêtre (1060x720 par défaut ; le minimum de l'appli est 940x640).
+- En plus, chaque page est prise une fois à la taille minimum : ``min_<page>.png`` (``--no-min``
+  pour s'en passer). C'est là qu'on voit ce qui est coupé.
 - L'appli tourne dans un dossier temporaire (jamais dans le dépôt), sans Internet, sans écoute
   du clavier, et avec la vérification « tkinter seulement dans le fil principal ».
 - Quelques sons de démonstration (des bips) sont rangés dans ce dossier, sauf avec ``--empty``.
@@ -145,31 +149,40 @@ class DemoPage(Page):
                          subtitle="NationPicker(value=…, command=…) et EventTabs(value=…, command=…)")
         self.picker = widgets.NationPicker(card.body, value="france",
                                            command=lambda key: app.toast(f"Nation : {key}"))
-        self.picker.pack(anchor="w")
+        self.picker.pack(fill="x")
         self.picker.set_badges({"france": "3 sons", "usa": "1 son", "auto": ""})
         ttk.Label(card.body, text="Version compacte (drapeaux seuls) :",
                   style="Muted.TLabel").pack(anchor="w", pady=(px(12), px(4)))
         self.picker_small = widgets.NationPicker(card.body, value="germany", include_auto=False,
                                                  include_common=True, columns=11, flag=(36, 24),
                                                  show_names=False)
-        self.picker_small.pack(anchor="w")
+        self.picker_small.pack(fill="x")
         self.tabs = widgets.EventTabs(card.body, value="reload",
                                       command=lambda key: app.toast(f"Événement : {key}"))
         self.tabs.pack(anchor="w", pady=(px(12), 0))
         self.tabs.set_counts({"reload": 4, "ready": 0})
 
         # --- touches
-        card = self.card("Choix d'une touche", subtitle="KeyPicker(parent, app, variable)")
+        card = self.card("Choix d'une touche",
+                         subtitle="KeyPicker(parent, app, variable) ; mouse=True pour accepter "
+                                  "la souris ; compact=True pour une grille de boutons.")
         row = ttk.Frame(card.body)
         row.pack(fill="x")
         ttk.Label(row, text="Jouer un son", width=20).pack(side="left")
         self.key_picker = widgets.KeyPicker(row, app, app.var("hotkeys.play"))
-        self.key_picker.pack(side="left")
+        self.key_picker.pack(side="left", fill="x", expand=True)
         row = ttk.Frame(card.body)
         row.pack(fill="x", pady=(px(8), 0))
         ttk.Label(row, text="Touche pour parler", width=20).pack(side="left")
-        self.ptt_picker = widgets.KeyPicker(row, app, app.var("ptt_key"), exclusive=True)
-        self.ptt_picker.pack(side="left")
+        self.ptt_picker = widgets.KeyPicker(row, app, app.var("ptt_key"), exclusive=True,
+                                            mouse=True)
+        self.ptt_picker.pack(side="left", fill="x", expand=True)
+        row = ttk.Frame(card.body)
+        row.pack(fill="x", pady=(px(8), 0))
+        ttk.Label(row, text="Version compacte", width=20).pack(side="left")
+        self.pad_key = tk.StringVar(master=self, value="num1")
+        self.compact_picker = widgets.KeyPicker(row, app, self.pad_key, compact=True)
+        self.compact_picker.pack(side="left")
 
         # --- textes et champs
         left, right = self.columns(2)
@@ -357,8 +370,26 @@ def add_demo_content(app: Any) -> None:
     app.refresh_library()
 
 
+def parse_size(text: str) -> tuple[int, int]:
+    """« 1060x720 » -> (1060, 720)."""
+    try:
+        width, height = (int(part) for part in text.lower().replace("×", "x").split("x"))
+    except ValueError:
+        raise argparse.ArgumentTypeError("taille attendue : LARGEURxHAUTEUR, par exemple 940x640")
+    if width < 200 or height < 200:
+        raise argparse.ArgumentTypeError("taille trop petite")
+    return width, height
+
+
+def set_size(app: Any, size: tuple[int, int]) -> None:
+    """Donne à la fenêtre une taille en pixels « logiques » (multipliée par la taille de l'interface)."""
+    app.geometry(f"{px(size[0])}x{px(size[1])}+0+0")
+    pump(app, 0.4)
+
+
 def run(out: Path, *, light: bool = False, scale: float = 1.0, pages: list[str] | None = None,
-        demo: bool = True, dialogs: bool = True, empty: bool = False) -> int:
+        demo: bool = True, dialogs: bool = True, empty: bool = False,
+        size: tuple[int, int] = (1060, 720), min_shots: bool = True) -> int:
     from wt_soundboard.ui.app import App
     from wt_soundboard.ui.pages import NAV
 
@@ -370,7 +401,7 @@ def run(out: Path, *, light: bool = False, scale: float = 1.0, pages: list[str] 
     shots: list[Path] = []
     app = App(base, network=False, listen=False, strict_threads=True)
     try:
-        app.geometry(f"{px(1060)}x{px(720)}+0+0")
+        set_size(app, size)
         if not empty:
             add_demo_content(app)
         pump(app, 0.6)
@@ -398,6 +429,15 @@ def run(out: Path, *, light: bool = False, scale: float = 1.0, pages: list[str] 
             shots += shoot_window(app, out, "dialog_editor",
                                   lambda: app.open_editor(demo_sound(), SR, name="Rechargez"))
             app.toasts.clear()
+        if min_shots and size != (940, 640):
+            # la taille minimum de la fenêtre : là où une carte en demi-largeur coupe son contenu
+            set_size(app, (940, 640))
+            for key in (pages or list(app.pages)):
+                if key in app.pages:
+                    app.show_page(key)
+                    pump(app, 0.4)
+                    shots.append(grab(app, out / f"min_{key}.png"))
+            set_size(app, size)
         app.show_page("home")
         pump(app, 0.2)
     finally:
@@ -423,18 +463,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-demo", action="store_true", help="sans la page de démonstration")
     parser.add_argument("--no-dialogs", action="store_true", help="sans les fenêtres")
     parser.add_argument("--empty", action="store_true", help="sans sons de démonstration")
+    parser.add_argument("--size", type=parse_size, default=(1060, 720),
+                        help="taille de la fenêtre, LxH (défaut 1060x720 ; minimum de l'appli 940x640)")
+    parser.add_argument("--no-min", action="store_true",
+                        help="sans les captures à la taille minimum (min_<page>.png)")
     args = parser.parse_args(argv)
 
     if (sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
             and not os.environ.get("WT_SHOTS_NO_XVFB") and shutil.which("xvfb-run")):
         env = dict(os.environ, WT_SHOTS_NO_XVFB="1")
-        cmd = ["xvfb-run", "-a", "-s", "-screen 0 1700x1200x24", sys.executable,
+        # -dpi 96 : écran à 100 %, sinon Xvfb annonce 105 % et la fenêtre n'a pas la taille dite
+        cmd = ["xvfb-run", "-a", "-s", "-screen 0 2000x1400x24 -dpi 96", sys.executable,
                str(Path(__file__).resolve()), *(argv if argv is not None else sys.argv[1:])]
         os.execvpe(cmd[0], cmd, env)
 
     return run(args.out, light=args.light, scale=args.scale,
                pages=[p.strip() for p in args.pages.split(",") if p.strip()] or None,
-               demo=not args.no_demo, dialogs=not args.no_dialogs, empty=args.empty)
+               demo=not args.no_demo, dialogs=not args.no_dialogs, empty=args.empty,
+               size=args.size, min_shots=not args.no_min)
 
 
 if __name__ == "__main__":

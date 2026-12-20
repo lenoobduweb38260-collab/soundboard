@@ -36,12 +36,19 @@ class Page(ttk.Frame):
     icon: str = ""  # symbole simple (la barre latérale a les siens)
     subtitle: str = ""  # phrase courte sous le titre (facultatif)
     scroll: bool = True  # le contenu défile s'il dépasse ; False : la page gère toute sa hauteur
+    # largeur maximum du titre et du contenu, en pixels « logiques » : dans une fenêtre agrandie
+    # les lignes de texte restent lisibles (le reste de la place est laissé vide à droite).
+    # None : la page prend toute la largeur (grande liste, grille de boutons…).
+    max_width: int | None = 920
 
     def __init__(self, parent: tk.Misc, app: "App"):
         super().__init__(parent)
         self.app = app
         self.visible = False  # tenu à jour par le socle
         side = px(28)
+        limit = px(self.max_width) if self.max_width else None
+        self._limit = limit
+        self._extra = 0
         self.header = ttk.Frame(self, padding=(side, px(20), side, px(12)))
         self.header.pack(fill="x")
         self.header_actions = ttk.Frame(self.header)  # boutons à droite du titre
@@ -56,13 +63,28 @@ class Page(ttk.Frame):
         body_pad = (side, px(4), side - px(14) if self.scroll else side, px(24))
         self.scroller: ScrollFrame | None = None
         if self.scroll:
-            self.scroller = ScrollFrame(self, padding=body_pad)
+            # (la barre de défilement reste au bord de la fenêtre : on retire sa largeur pour
+            # que le bord droit des cartes reste aligné avec celui de l'en-tête)
+            self.scroller = ScrollFrame(self, padding=body_pad,
+                                        max_width=limit - px(14) if limit else None)
             self.scroller.pack(fill="both", expand=True)
             self.body: ttk.Frame = self.scroller.inner
         else:
             self.body = ttk.Frame(self, padding=body_pad)
             self.body.pack(fill="both", expand=True)
+        if limit:
+            self.bind("<Configure>", self._fit_width, add="+")
         self.build()
+
+    def _fit_width(self, event: tk.Event) -> None:
+        """Fenêtre agrandie : le titre et le contenu s'arrêtent à ``max_width``."""
+        if event.widget is not self or not self._limit:
+            return
+        extra = max(0, event.width - self._limit)
+        if extra != self._extra:
+            self._extra = extra
+            for widget in ([self.header] if self.scroll else [self.header, self.body]):
+                widget.pack_configure(padx=(0, extra))
 
     # --- à remplir par la page
     def build(self) -> None:
@@ -129,13 +151,13 @@ class ErrorPage(Page):
     detail: str = ""
 
     def build(self) -> None:
+        # ``detail`` (le nom technique de l'erreur) reste dans le journal : il ne dit rien au joueur
         card = self.card("Cette page n'a pas pu s'ouvrir", status="error")
-        WrapLabel(card.body, text="Le reste de l'appli marche quand même. Le détail est dans le "
-                                  "journal (page Aide, bouton « Copier le journal »).",
+        WrapLabel(card.body, text="Le reste de l'appli marche quand même. Pour te faire aider, "
+                                  "copie le journal et envoie-le à la personne qui t'aide.",
                   style="Muted.TLabel").pack(fill="x")
-        if self.detail:
-            WrapLabel(card.body, text=self.detail, style="Small.TLabel").pack(
-                fill="x", pady=(px(8), 0))
+        ttk.Button(card.body, text="Copier le journal",
+                   command=self.app.copy_log).pack(anchor="w", pady=(px(10), 0))
 
 
 __all__ = ["Page", "SoonPage", "ErrorPage", "theme", "px"]

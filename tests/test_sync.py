@@ -1,6 +1,9 @@
 """Synchro GitHub : un son créé ou modifié par le joueur n'est jamais écrasé ni effacé."""
 
 import json
+import os
+import urllib.error
+import urllib.parse
 
 import numpy as np
 import pytest
@@ -27,7 +30,7 @@ class Remote:
             tree = [{"path": "sounds/" + k, "type": "blob", "sha": sync.git_blob_sha(v)}
                     for k, v in self.files.items()]
             return json.dumps({"tree": tree + self.extra_tree}).encode()
-        return self.files[url.split("/main/sounds/", 1)[1]]
+        return self.files[urllib.parse.unquote(url.split("/main/sounds/", 1)[1])]
 
     def sync(self, dest):
         return sync.sync_sounds("me/sb", dest, fetch=self.fetch)
@@ -234,3 +237,227 @@ def test_network_error_in_the_middle_leaves_everything_in_place(tmp_path):
         sync.sync_sounds("me/sb", dest, fetch=flaky)
     assert mine.read_bytes() == b"MA VOIX" and _trash(dest) == []
     assert not list(dest.rglob("*.part"))
+
+
+# ====================================================================== reprise après relecture
+def test_sound_recorded_during_the_download_goes_to_the_trash_not_overwritten(tmp_path):
+    """Le contrôle « à moi / pas à moi » est refait juste avant de toucher au fichier."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/a.wav": b"GH-A", "usa/reload/tir.wav": b"GH-TIR"})
+    mine = dest / "usa" / "reload" / "tir.wav"
+
+    def fetch(url):
+        if url.endswith("/sounds/usa/reload/a.wav"):  # pendant que a.wav se télécharge…
+            mine.parent.mkdir(parents=True, exist_ok=True)
+            mine.write_bytes(b"MA VOIX")  # …le joueur enregistre « tir »
+        return remote.fetch(url)
+
+    stats = sync.sync_sounds("me/sb", dest, fetch=fetch)
+    assert (dest / ".corbeille" / "usa" / "reload" / "tir.wav").read_bytes() == b"MA VOIX"
+    assert mine.read_bytes() == b"GH-TIR"
+    assert stats["trashed"] == 1 and stats["downloaded"] == 2
+
+
+def test_real_recording_made_during_the_download_survives(tmp_path):
+    dest = tmp_path / "sounds"
+    lib = SoundLibrary(dest)
+    remote = Remote({"usa/reload/a.wav": _wav(value=0.1), "usa/reload/tir.wav": _wav(value=0.2)})
+    made: list = []
+
+    def fetch(url):
+        if url.endswith("/sounds/usa/reload/a.wav"):
+            made.append(lib.add_array(np.full(2205, 0.4, np.float32), 22050, "usa", "reload", "tir"))
+            made.append(made[0].read_bytes())
+        return remote.fetch(url)
+
+    sync.sync_sounds("me/sb", dest, fetch=fetch, library=lib)
+    assert [p.read_bytes() for p in lib.trash()] == [made[1]]  # récupérable dans l'appli
+    assert made[0].read_bytes() == remote.files["usa/reload/tir.wav"]
+
+
+def test_github_copy_edited_during_the_download_of_its_update_is_kept_in_the_trash(tmp_path):
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/a.wav": b"V1"})
+    remote.sync(dest)
+    local = dest / "usa" / "reload" / "a.wav"
+    remote.files["usa/reload/a.wav"] = b"V2"
+
+    def fetch(url):
+        if url.endswith("/sounds/usa/reload/a.wav"):
+            local.write_bytes(b"MA RETOUCHE")  # retouché pendant le téléchargement de V2
+        return remote.fetch(url)
+
+    stats = sync.sync_sounds("me/sb", dest, fetch=fetch)
+    assert (dest / ".corbeille" / "usa" / "reload" / "a.wav").read_bytes() == b"MA RETOUCHE"
+    assert local.read_bytes() == b"V2" and stats["trashed"] == 1
+
+
+def test_file_appearing_at_the_last_moment_is_never_replaced(tmp_path, monkeypatch):
+    """Même entre le dernier contrôle et la pose : la pose ne remplace jamais rien."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/tir.wav": b"GITHUB"})
+    mine = dest / "usa" / "reload" / "tir.wav"
+    real_state = sync._state
+
+    def state_then_record(local, sha, old):
+        result = real_state(local, sha, old)
+        if result == "absent" and local.parent.exists() and list(local.parent.glob(".*.part")):
+            local.write_bytes(b"MA VOIX")  # créé juste après le contrôle
+        return result
+
+    monkeypatch.setattr(sync, "_state", state_then_record)
+    said: list[str] = []
+    stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, progress=said.append)
+    assert mine.read_bytes() == b"MA VOIX"
+    assert stats["kept"] == 1 and stats["downloaded"] == 0 and any("Gardé" in s for s in said)
+    assert not list(dest.rglob("*.part")) and not list(dest.rglob(".*.part"))
+    monkeypatch.undo()
+    stats = remote.sync(dest)  # la synchro suivante le met de côté proprement
+    assert mine.read_bytes() == b"GITHUB" and stats["trashed"] == 1
+    assert (dest / ".corbeille" / "usa" / "reload" / "tir.wav").read_bytes() == b"MA VOIX"
+
+
+def test_stale_or_damaged_download_is_not_installed_and_is_retried(tmp_path):
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/a.wav": b"V1"})
+    remote.sync(dest)
+    local = dest / "usa" / "reload" / "a.wav"
+    remote.files["usa/reload/a.wav"] = b"V2"
+    remote.files["usa/reload/neuf.wav"] = b"NEUF"
+    lying = {"on": True}
+
+    def fetch(url):
+        if lying["on"] and url.endswith("/sounds/usa/reload/a.wav"):
+            return b"V1"  # le serveur rend encore l'ancienne version (cache)
+        if lying["on"] and url.endswith("/sounds/usa/reload/neuf.wav"):
+            return b"<html>erreur</html>"
+        return remote.fetch(url)
+
+    said: list[str] = []
+    stats = sync.sync_sounds("me/sb", dest, fetch=fetch, progress=said.append)
+    assert stats["downloaded"] == 0 and stats["failed"] == 2 and stats["kept"] == 0
+    assert local.read_bytes() == b"V1" and not (dest / "usa" / "reload" / "neuf.wav").exists()
+    assert sum("Laissé de côté" in line for line in said) == 2
+    manifest = json.loads((dest / sync.MANIFEST).read_text(encoding="utf-8"))
+    assert manifest == {"usa/reload/a.wav": sync.git_blob_sha(b"V1")}
+    lying["on"] = False  # le serveur rend enfin les bons fichiers : tout est réparé
+    stats = sync.sync_sounds("me/sb", dest, fetch=fetch)
+    assert stats["downloaded"] == 2 and stats["kept"] == 0 and stats["failed"] == 0
+    assert local.read_bytes() == b"V2"
+    assert (dest / "usa" / "reload" / "neuf.wav").read_bytes() == b"NEUF"
+    assert remote.sync(dest)["unchanged"] == 2 and _trash(dest) == []
+
+
+def test_one_impossible_remote_file_does_not_block_the_others(tmp_path):
+    dest = tmp_path / "sounds"
+    mine = dest / "usa" / "reload" / "tir.wav"
+    mine.parent.mkdir(parents=True)
+    mine.write_bytes(b"MA VOIX")
+    remote = Remote({"usa/reload/tir.wav/x.wav": b"X",  # un dossier du nom d'un son du joueur
+                     "usa/reload/parti.wav": b"P",      # retiré entre la liste et le téléchargement
+                     "usa/reload/b.wav": b"B", "usa/reload/c.wav": b"C"})
+
+    def fetch(url):
+        if url.endswith("/sounds/usa/reload/parti.wav"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        return remote.fetch(url)
+
+    said: list[str] = []
+    stats = sync.sync_sounds("me/sb", dest, fetch=fetch, progress=said.append)
+    assert (dest / "usa" / "reload" / "b.wav").read_bytes() == b"B"
+    assert (dest / "usa" / "reload" / "c.wav").read_bytes() == b"C"
+    assert mine.read_bytes() == b"MA VOIX" and _trash(dest) == []
+    assert stats["downloaded"] == 2 and stats["failed"] == 2
+    manifest = json.loads((dest / sync.MANIFEST).read_text(encoding="utf-8"))
+    assert sorted(manifest) == ["usa/reload/b.wav", "usa/reload/c.wav"]
+    assert not list(dest.rglob("*.part")) and not list(dest.rglob(".*.part"))
+    # une autre erreur du serveur (pas un 404) arrête la synchro, comme une panne de réseau
+
+    def down(url):
+        if "raw.githubusercontent" in url:
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", None, None)
+        return remote.fetch(url)
+
+    remote.files["usa/reload/d.wav"] = b"D"
+    with pytest.raises(OSError):
+        sync.sync_sounds("me/sb", dest, fetch=down)
+
+
+def test_remote_names_windows_cannot_write_are_ignored(tmp_path):
+    dest = tmp_path / "sounds"
+    bad = ["usa/reload/a?.wav", "usa/reload/a\n.wav", "usa./reload/x.wav", "usa/reload /x.wav",
+           "usa/reload/con.wav", "usa/reload/COM1.wav", "usa/reload/nul.tar.wav",
+           'usa/reload/a"b.wav', "usa/reload/a|b.wav", "usa/reload/a<b>.wav", "usa/reload/a*.wav",
+           "usa/reload/" + "é" * 250 + ".wav", "usa/reload/a\tb.wav", "usa/reload/x.wav."]
+    good = ["usa/reload/Tir n°2 (été).wav", "usa/reload/a.b.wav", "germany/ready/Feuer!.ogg",
+            "usa/reload/console.wav", "usa/reload/" + "é" * 100 + ".wav"]
+    for rel in bad:
+        assert not sync._safe_rel(rel), rel
+    for rel in good:
+        assert sync._safe_rel(rel), rel
+    remote = Remote({rel: b"OK" for rel in good})
+    for rel in bad[:-1]:  # (le dernier n'a pas une extension de son : déjà écarté avant)
+        remote.extra_tree.append({"path": "sounds/" + rel, "type": "blob", "sha": "0" * 40})
+    remote.extra_tree.append({"path": "sounds/usa/reload/sans_sha.wav", "type": "blob"})
+    said: list[str] = []
+    stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, progress=said.append)
+    assert stats["total"] == len(good) and stats["downloaded"] == len(good) and stats["failed"] == 0
+    assert sum("Ignoré" in line for line in said) == len(bad) - 1
+    names = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
+    assert names == sorted(good + [sync.MANIFEST])
+
+
+def test_case_only_rename_on_github_does_not_delete_the_sound(tmp_path):
+    """Disque qui ignore les majuscules (Windows), SIMULÉ : deux noms pour un même fichier."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/Tir.wav": b"TIR", "usa/reload/b.wav": b"B"})
+    remote.sync(dest)
+    upper, lower = dest / "usa" / "reload" / "Tir.wav", dest / "usa" / "reload" / "tir.wav"
+    if not lower.exists():  # vrai disque sensible à la casse : on fabrique le second nom
+        os.link(upper, lower)
+    assert lower.samefile(upper)
+    remote.files = {"usa/reload/tir.wav": b"TIR", "usa/reload/b.wav": b"B"}  # renommé sur GitHub
+    stats = remote.sync(dest)
+    assert stats["unchanged"] == 2 and stats["removed"] == 0 and stats["trashed"] == 0
+    assert upper.read_bytes() == b"TIR" and lower.read_bytes() == b"TIR"
+    assert sorted(json.loads((dest / sync.MANIFEST).read_text(encoding="utf-8"))) == [
+        "usa/reload/b.wav", "usa/reload/tir.wav"]
+    # un vrai retrait (aucun nom jumeau) efface toujours la copie intacte
+    del remote.files["usa/reload/b.wav"]
+    assert remote.sync(dest)["removed"] == 1 and not (dest / "usa" / "reload" / "b.wav").exists()
+
+
+def test_settings_follow_a_personal_sound_into_the_trash(tmp_path):
+    dest = tmp_path / "sounds"
+    lib = SoundLibrary(dest)
+    mine = lib.add_array(np.full(2205, 0.4, np.float32), 22050, "usa", "reload", "tir")
+    lib.set_enabled(mine, False)
+    lib.set_volume(mine, 1.7)
+    remote = Remote({"usa/reload/tir.wav": _wav(value=0.1), "usa/reload/b.wav": _wav(value=0.2)})
+    stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, library=lib)
+    assert stats["trashed"] == 1
+    for library in (lib, SoundLibrary(dest)):  # la bibliothèque ouverte, et une neuve (redémarrage)
+        entry = library.entry(mine)
+        assert entry.source == "github" and entry.enabled and entry.volume == 1.0  # arrive neuf
+    back = lib.restore(lib.trash()[0])
+    assert back.name == "tir_2.wav"
+    assert not lib.is_enabled(back) and lib.volume_of(back) == 1.7  # le mien retrouve ses réglages
+    # un son GitHub désactivé puis retouché : la nouvelle version reste désactivée
+    b = dest / "usa" / "reload" / "b.wav"
+    lib.set_enabled(b, False)
+    b.write_bytes(_wav(value=0.9))
+    remote.files["usa/reload/b.wav"] = _wav(value=0.3)
+    stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, library=lib)
+    assert stats["trashed"] == 1 and b.read_bytes() == remote.files["usa/reload/b.wav"]
+    assert not lib.is_enabled(b) and not SoundLibrary(dest).is_enabled(b)
+    # une bibliothèque qui plante ne casse pas la synchro
+
+    class Broken:
+        def moved_to_trash(self, old, new):
+            raise RuntimeError("cassée")
+
+    perso = dest / "usa" / "reload" / "neuf.wav"
+    perso.write_bytes(b"A MOI")
+    remote.files["usa/reload/neuf.wav"] = _wav(value=0.5)
+    stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, library=Broken())
+    assert stats["trashed"] == 1 and perso.read_bytes() == remote.files["usa/reload/neuf.wav"]
