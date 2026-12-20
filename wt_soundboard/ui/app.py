@@ -1368,6 +1368,8 @@ class App(tk.Tk):
     def set_theme(self, name: str) -> None:
         """Passe au thème "dark" ou "light", tout de suite, et le retient."""
         name = "light" if name == "light" else "dark"
+        if name == theme.name and self.cfg.get("theme") == name:
+            return  # déjà en place (rappel venu d'une variable liée, par exemple)
         self.cfg["theme"] = name
         self.schedule_save()
         theme.apply(self, name, self._ui_scale)

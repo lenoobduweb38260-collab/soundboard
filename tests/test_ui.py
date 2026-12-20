@@ -1233,10 +1233,21 @@ def test_small_wheel_movements_add_up_to_one_notch(app):
 
 def test_editor_says_soon_when_the_whole_dialogs_package_is_missing(app, monkeypatch):
     """Dans le .exe, tant qu'aucune fenêtre n'existe, c'est tout le paquet « dialogs » qui manque."""
+    class Missing:  # comme dans le .exe : le paquet lui-même est introuvable
+        @staticmethod
+        def find_spec(fullname, path=None, target=None):
+            if fullname.startswith("wt_soundboard.ui.dialogs"):
+                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+            return None
+
     for name in list(sys.modules):
         if name.startswith("wt_soundboard.ui.dialogs"):
             monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(sys.modules, "wt_soundboard.ui.dialogs", None)
+    monkeypatch.delattr(sys.modules["wt_soundboard.ui"], "dialogs", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [Missing, *sys.meta_path])
+    with pytest.raises(ModuleNotFoundError) as caught:
+        importlib.import_module("wt_soundboard.ui.dialogs.editor")
+    assert caught.value.name == "wt_soundboard.ui.dialogs"  # c'est bien le paquet qui manque
     assert app.open_editor(np.zeros(100, np.float32), 44100) is None
     assert app.open_recorder() is None
     assert sum("bientôt" in t.text for t in app.toasts.toasts) == 2
@@ -1445,7 +1456,9 @@ def test_key_picker_mouse_space_compact_and_narrow(app):
     # 3. souris acceptée : un bouton latéral est pris, même la souris restée sur « Annuler »
     fire._last_capture = 0.0
     fire.button.invoke()
-    assert fire.listening and "Appuie" in fire.value_label.cget("text") or "Touche" in fire.value_label.cget("text")
+    assert fire.listening
+    assert fire.value_label.cget("text") in ("Appuie sur une touche, ou clique ici",
+                                             "Touche, ou clique ici", "Appuie…")
     warp_to(fire.button)
     app.inputs.capture_next("mouse_x1")
     pump(app, 0.1)
@@ -1454,9 +1467,13 @@ def test_key_picker_mouse_space_compact_and_narrow(app):
     fire._last_capture = 0.0
     fire.button.invoke()
     warp_to(other)
-    app.inputs.capture_next("mouse_left")
-    pump(app, 0.1)
-    assert not fire.listening and app.cfg["fire_key"] == "mouse_x1"
+    if not fire._over_label():
+        app.inputs.capture_next("mouse_left")
+        pump(app, 0.1)
+        assert not fire.listening and app.cfg["fire_key"] == "mouse_x1"
+        assert app.inputs.capture_next is None
+    else:  # pragma: no cover - souris non pilotable, restée par hasard sur le texte
+        fire._stop_listening()
     fire._last_capture = 0.0
     fire.button.invoke()
     if warp_to(fire.value_label):  # la machine d'essai a bien déplacé la souris
@@ -1514,31 +1531,61 @@ def test_key_picker_mouse_space_compact_and_narrow(app):
 
 
 def test_page_content_stops_growing_in_a_wide_window(app):
+    """Le titre et le contenu d'une page s'arrêtent à ``max_width`` (lignes de texte lisibles).
+
+    Essayé avec de petites limites pour ne pas dépendre de la taille de l'écran d'essai.
+    """
+    class Narrow(Page):
+        key = "narrow"
+        title = "Texte"
+        max_width = 500
+
+        def build(self) -> None:
+            self.text = widgets.WrapLabel(self.card("Carte").body, text="mot " * 200)
+            self.text.pack(fill="x")
+
+    class Fixed(Page):
+        key = "fixed"
+        title = "Sans défilement"
+        scroll = False
+        max_width = 400
+
     class Wide(Page):
         key = "wide"
         title = "Grande liste"
         scroll = False
         max_width = None
 
-    wide = app.add_page(Wide)
-    limit = theme.px(920)
-    app.geometry(f"{theme.px(1500)}x{theme.px(800)}+0+0")
-    app.show_page("help")
-    pump(app, 0.5)
-    page = app.pages["help"]
-    assert page.winfo_width() > limit + theme.px(200)
-    assert page.body.winfo_width() <= limit  # des lignes de 100 lettres, pas de 230
-    assert page.header.winfo_width() <= limit
-    assert page.body.winfo_rootx() == page.winfo_rootx()  # calé à gauche
+    narrow, fixed, wide = app.add_page(Narrow), app.add_page(Fixed), app.add_page(Wide)
+    assert app.pages["help"]._limit == theme.px(920)  # la limite par défaut des pages
+    assert app.pages["help"].scroller.max_width == theme.px(920) - theme.px(14)
+
+    app.show_page("narrow")
+    pump(app, 0.4)
+    limit = theme.px(500)
+    assert narrow.winfo_width() > limit + theme.px(100)  # la fenêtre est plus large que la limite
+    assert narrow.body.winfo_width() <= limit and narrow.header.winfo_width() <= limit
+    assert narrow.text.winfo_width() < limit  # le texte se replie dans la limite
+    assert narrow.body.winfo_rootx() == narrow.winfo_rootx()  # calé à gauche
+    assert narrow.scroller.winfo_width() == narrow.winfo_width()  # la barre reste au bord
+
+    app.show_page("fixed")
+    pump(app, 0.3)
+    assert fixed.body.winfo_width() <= theme.px(400) and fixed.header.winfo_width() <= theme.px(400)
+    assert fixed.body.winfo_rootx() == fixed.winfo_rootx()
+
     app.show_page("wide")
     pump(app, 0.3)
     assert wide.body.winfo_width() == wide.winfo_width()  # max_width = None : toute la largeur
-    app.geometry(f"{theme.px(940)}x{theme.px(640)}+0+0")
+    assert wide.header.winfo_width() == wide.winfo_width()
+
+    # fenêtre plus étroite que la limite : rien n'est retiré, la page prend toute la place
     app.show_page("help")
-    pump(app, 0.5)
-    assert page.winfo_width() < limit and page._extra == 0
-    assert page.header.winfo_width() == page.winfo_width()
-    assert page.body.winfo_width() >= page.winfo_width() - theme.px(40)
+    pump(app, 0.3)
+    page = app.pages["help"]
+    if page.winfo_width() < page._limit:
+        assert page._extra == 0 and page.header.winfo_width() == page.winfo_width()
+        assert page.body.winfo_width() >= page.winfo_width() - theme.px(40)
 
 
 def test_waveform_labels_never_overlap(app):

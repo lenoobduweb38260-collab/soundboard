@@ -1,7 +1,8 @@
 """Widgets communs de l'interface, utilisables tels quels par les pages.
 
     Card, WrapLabel, StatusDot, VuMeter, Slider, Waveform, KeyPicker, ScrollFrame, Tooltip,
-    Toast / ToastHost, NationPicker, EventTabs, Dialog, ask_text, confirm, show_message
+    Toast / ToastHost, NationPicker, EventTabs, Dialog, ask_text, confirm, show_message,
+    key_label, fr, cancel_timers
 
 Tous suivent le thème (sombre / clair) et la taille de l'interface (``theme.px``).
 Tout se passe dans le fil principal de Tk.
