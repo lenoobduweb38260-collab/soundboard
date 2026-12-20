@@ -24,6 +24,9 @@ jobs:
       - name: Faux micro (VB-Cable)
         uses: LABSN/sound-ci-helpers@v1
       - name: Essai audio
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
         run: python tools/ci_audio_check.py audio_out
       - uses: actions/upload-artifact@v4
         if: always()

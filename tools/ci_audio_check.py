@@ -67,25 +67,47 @@ def step(name: str, required: bool = False):
     return deco
 
 
-def find_input(part: str) -> int:
+def find_inputs(part: str) -> list[int]:
     import sounddevice as sd
-    for i, d in enumerate(sd.query_devices()):
-        if d["max_input_channels"] > 0 and part.lower() in d["name"].lower():
-            return i
-    raise RuntimeError(f"aucune entrée contenant « {part} »")
+    found = [i for i, d in enumerate(sd.query_devices())
+             if d["max_input_channels"] > 0 and part.lower() in d["name"].lower()]
+    if not found:
+        raise RuntimeError(f"aucune entrée contenant « {part} »")
+    return found
 
 
-def record_while(action, device: int, seconds: float) -> tuple[np.ndarray, int]:
-    """Enregistre ``device`` pendant ``seconds`` et lance ``action()`` au bout de 0,5 s."""
+def open_input(part: str, callback):
+    """Ouvre la première entrée « part » qui accepte de s'ouvrir (essaie chaque API de Windows)."""
     import sounddevice as sd
-    rate = int(sd.query_devices(device)["default_samplerate"])
+    errors = []
+    for idx in find_inputs(part):
+        info = sd.query_devices(idx)
+        api = sd.query_hostapis(info["hostapi"])["name"]
+        rate = int(info["default_samplerate"])
+        for ch in (1, min(2, info["max_input_channels"])):
+            try:
+                stream = sd.InputStream(device=idx, channels=ch, samplerate=rate, dtype="float32",
+                                        callback=callback)
+                stream.start()
+                return stream, rate, f"{idx}: {info['name']} [{api}] {ch} canal(aux)", errors
+            except Exception as exc:
+                errors.append(f"{idx} [{api}] {ch}ch: {exc}")
+    raise RuntimeError("aucune entrée ne s'ouvre : " + " | ".join(errors))
+
+
+def record_while(action, part: str, seconds: float) -> tuple[np.ndarray, int, str]:
+    """Enregistre l'entrée « part » pendant ``seconds`` et lance ``action()`` au bout de 0,5 s."""
     chunks: list[np.ndarray] = []
-    with sd.InputStream(device=device, channels=1, samplerate=rate, dtype="float32",
-                        callback=lambda indata, *_: chunks.append(indata[:, 0].copy())):
+    stream, rate, which, errors = open_input(part, lambda indata, *_: chunks.append(indata[:, 0].copy()))
+    try:
         time.sleep(0.5)
         action()
         time.sleep(seconds)
-    return (np.concatenate(chunks) if chunks else np.zeros(0, np.float32)), rate
+    finally:
+        stream.stop()
+        stream.close()
+    note = which + (" ; refus : " + " | ".join(errors) if errors else "")
+    return (np.concatenate(chunks) if chunks else np.zeros(0, np.float32)), rate, note
 
 
 def main(out_dir: Path) -> int:
@@ -101,6 +123,14 @@ def main(out_dir: Path) -> int:
                    f"out={d['max_output_channels']} {int(d['default_samplerate'])}Hz"
                    for i, d in enumerate(devs)]
         REPORT["devices"] = listing
+        print("\n".join(listing), flush=True)
+        try:
+            print("défauts (entrée, sortie) :", sd.default.device, flush=True)
+            for a in apis:
+                print("API", a["name"], "entrée", a.get("default_input_device"), "sortie",
+                      a.get("default_output_device"), flush=True)
+        except Exception as exc:
+            print("défauts illisibles :", exc, flush=True)
         if not listing:
             raise RuntimeError("aucun appareil audio")
         return f"{len(listing)} appareils"
@@ -137,20 +167,20 @@ def main(out_dir: Path) -> int:
     @step("un son joué par l'appli arrive dans le faux micro", required=True)
     def _roundtrip():
         eng = engine_box["eng"]
-        dev = find_input("CABLE Output")
-        x, rate = record_while(lambda: eng.play_array(tone(44100, 1.5), 44100, to_mic=True, to_monitor=False),
-                               dev, 2.2)
+        x, rate, note = record_while(
+            lambda: eng.play_array(tone(44100, 1.5), 44100, to_mic=True, to_monitor=False),
+            "CABLE Output", 2.2)
         ratio, rms = tone_ratio(x, rate)
         if ratio < 0.5 or rms < 0.01:
-            raise RuntimeError(f"son absent du faux micro (part à 1 kHz {ratio:.2f}, niveau {rms:.4f})")
-        return f"part à 1 kHz {ratio:.2f}, niveau {rms:.3f}"
+            raise RuntimeError(f"son absent du faux micro (part à 1 kHz {ratio:.2f}, niveau {rms:.4f}) ; {note}")
+        return f"part à 1 kHz {ratio:.2f}, niveau {rms:.3f} ; {note}"
 
     @step("écrêtage : un son très fort ne dépasse pas 1,0")
     def _loud():
         eng = engine_box["eng"]
-        dev = find_input("CABLE Output")
-        x, rate = record_while(lambda: eng.play_array(tone(44100, 1.0, level=1.0), 44100, to_mic=True,
-                                                     to_monitor=False, volume=2.0), dev, 1.6)
+        x, rate, _note = record_while(
+            lambda: eng.play_array(tone(44100, 1.0, level=1.0), 44100, to_mic=True,
+                                   to_monitor=False, volume=2.0), "CABLE Output", 1.6)
         peak = float(np.max(np.abs(x))) if x.size else 0.0
         if peak > 1.0001:
             raise RuntimeError(f"crête {peak:.4f}")
@@ -160,43 +190,61 @@ def main(out_dir: Path) -> int:
     def _mic_recorder():
         from wt_soundboard.recorder import MicRecorder
         eng = engine_box["eng"]
-        rec = MicRecorder(device=find_input("CABLE Output"), max_seconds=5.0)
-        rec.start()
-        time.sleep(0.4)
-        eng.play_array(tone(44100, 1.2), 44100, to_mic=True, to_monitor=False)
-        time.sleep(1.8)
-        x, rate = rec.stop()
-        if rec.error:
-            raise RuntimeError(rec.error)
-        ratio, rms = tone_ratio(x, rate)
-        if ratio < 0.5:
-            raise RuntimeError(f"part à 1 kHz {ratio:.2f}, niveau {rms:.4f}, {x.size} échantillons")
-        return f"{x.size / rate:.1f} s, part à 1 kHz {ratio:.2f}"
+        errors = []
+        for idx in find_inputs("CABLE Output"):
+            rec = MicRecorder(device=idx, max_seconds=5.0)
+            try:
+                rec.start()
+            except Exception as exc:
+                errors.append(f"{idx}: {exc}")
+                continue
+            if rec.error:
+                errors.append(f"{idx}: {rec.error}")
+                rec.cancel()
+                continue
+            time.sleep(0.4)
+            eng.play_array(tone(44100, 1.2), 44100, to_mic=True, to_monitor=False)
+            time.sleep(1.8)
+            x, rate = rec.stop()
+            ratio, rms = tone_ratio(x, rate)
+            if ratio < 0.5:
+                errors.append(f"{idx}: part à 1 kHz {ratio:.2f}, niveau {rms:.4f}")
+                continue
+            return f"entrée {idx} : {x.size / rate:.1f} s, part à 1 kHz {ratio:.2f} ; refus : {errors}"
+        raise RuntimeError(" | ".join(errors))
 
     @step("capture du « son du PC » (boucle)")
     def _loopback():
         from wt_soundboard.recorder import LoopbackCapture
+        import sounddevice as sd
         ok, reason = LoopbackCapture.available()
         if not ok:
             raise RuntimeError(reason)
         names = LoopbackCapture.devices()
-        cap = LoopbackCapture(seconds=6.0)
-        cap.start()
-        try:
-            time.sleep(0.8)
-            import sounddevice as sd
-            sd.play(tone(48000, 1.5), 48000)   # sortie par défaut de Windows
-            sd.wait()
-            time.sleep(0.6)
-            x, rate = cap.snapshot(3.0)
-        finally:
-            cap.stop()
-        if cap.error:
-            raise RuntimeError(cap.error)
-        ratio, rms = tone_ratio(x, rate)
-        if ratio < 0.5 or rms < 0.005:
-            raise RuntimeError(f"rien entendu (part {ratio:.2f}, niveau {rms:.4f}) ; sorties : {names}")
-        return f"part à 1 kHz {ratio:.2f}, niveau {rms:.3f}, {rate} Hz ; sorties : {names}"
+        results = []
+        for name in [None] + names:
+            cap = LoopbackCapture(seconds=6.0, device_name=name)
+            try:
+                cap.start()
+                time.sleep(0.8)
+                eng = engine_box.get("eng")
+                if eng is not None:                 # joue dans le faux micro (sa sortie « haut-parleur »)
+                    eng.play_array(tone(44100, 1.5), 44100, to_mic=True, to_monitor=False)
+                try:
+                    sd.play(tone(48000, 1.5), 48000)    # et sur la sortie par défaut de Windows
+                    sd.wait()
+                except Exception as exc:
+                    results.append(f"sd.play: {exc}")
+                time.sleep(0.6)
+                x, rate = cap.snapshot(3.0)
+                err = cap.error
+            finally:
+                cap.stop()
+            ratio, rms = tone_ratio(x, rate) if len(x) else (0.0, 0.0)
+            results.append(f"{name or 'défaut'}: part {ratio:.2f}, niveau {rms:.4f}, {rate} Hz, erreur {err}")
+            if ratio >= 0.5 and rms >= 0.005:
+                return " | ".join(results)
+        raise RuntimeError("rien entendu : " + " | ".join(results))
 
     @step("reprise du son d'UNE application (musique de fond)")
     def _appaudio():
@@ -204,21 +252,24 @@ def main(out_dir: Path) -> int:
         ok, reason = appaudio.available()
         if not ok:
             raise RuntimeError(reason)
-        code = ("import numpy as np, sounddevice as sd, time\n"
-                "t=np.arange(48000*12,dtype=np.float32)/48000\n"
-                "sd.play((0.4*np.sin(2*np.pi*1000*t)).astype(np.float32),48000)\n"
-                "time.sleep(12)\n")
-        child = subprocess.Popen([sys.executable, "-c", code])
+        import soundfile as sf
+        wav = work / "ton.wav"
+        sf.write(str(wav), tone(48000, 14.0), 48000, subtype="PCM_16")
+        # un AUTRE programme que nous joue le son : PowerShell (l'appli refuse de se reprendre elle-même)
+        child = subprocess.Popen(["powershell", "-NoProfile", "-Command",
+                                  f"(New-Object Media.SoundPlayer '{wav}').PlaySync()"])
+        status = err = None
+        names: list[str] = []
+        x = np.zeros(0, np.float32)
         try:
-            time.sleep(2.5)
+            time.sleep(4.0)
             apps = appaudio.list_audio_apps()
-            names = [a.exe for a in apps]
-            exe = Path(sys.executable).name
-            src = appaudio.AppAudioSource(exe, 48000)
+            names = [f"{a.exe}{'*' if a.playing else ''}" for a in apps]
+            src = appaudio.AppAudioSource("powershell.exe", 48000)
             src.start()
             try:
                 got: list[np.ndarray] = []
-                end = time.time() + 5.0
+                end = time.time() + 6.0
                 while time.time() < end:
                     got.append(src.read(480))
                     time.sleep(0.01)

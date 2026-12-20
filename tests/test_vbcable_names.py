@@ -1,0 +1,36 @@
+"""Noms réels des appareils VB-Cable vus sur une machine Windows (pilote récent)."""
+
+from wt_soundboard import audio
+
+
+def dev(i, name, api="MME", inn=0, out=0):
+    return {"index": i, "name": name, "api": api, "in": inn, "out": out}
+
+
+def test_recent_driver_names_are_recognised():
+    devs = [
+        dev(0, "Microsoft Sound Mapper - Input", inn=2),
+        dev(1, "CABLE Output (VB-Audio Virtual ", inn=2),
+        dev(2, "Microsoft Sound Mapper - Output", out=2),
+        dev(3, "CABLE In 16 Ch (VB-Audio Virtua", out=16),
+        dev(4, "Speakers (VB-Audio Virtual Cabl", out=2),
+        dev(5, "Speakers (VB-Audio Virtual Cable)", api="Windows WASAPI", out=2),
+    ]
+    idx = audio.auto_cable(devs)
+    assert idx == 4, devs[idx]            # la sortie normale, en MME, pas la 16 canaux
+    assert audio.is_virtual_cable_input("Speakers (VB-Audio Virtual Cable)")
+    assert audio.is_virtual_cable("CABLE Output (VB-Audio Virtual Cable)")
+    assert not audio.is_virtual_cable_input("CABLE Output (VB-Audio Virtual Cable)")
+    assert audio.auto_mic(devs) is None   # aucun vrai micro : on ne prend jamais le câble
+
+
+def test_classic_name_still_preferred():
+    devs = [
+        dev(0, "CABLE In 16 Ch (VB-Audio Virtua", out=16),
+        dev(1, "CABLE Input (VB-Audio Virtual C", out=2),
+        dev(2, "Haut-parleurs (Realtek Audio)", out=2),
+        dev(3, "Microphone (Realtek Audio)", inn=2),
+    ]
+    assert audio.auto_cable(devs) == 1
+    assert not audio.is_virtual_cable_input("Haut-parleurs (Realtek Audio)")
+    assert not audio.is_virtual_cable("Microphone (Realtek Audio)")

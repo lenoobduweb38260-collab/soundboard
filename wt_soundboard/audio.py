@@ -114,18 +114,25 @@ def find_device(label: str, kind: str) -> int | None:
     raise ValueError(f"Appareil audio introuvable : {label} (débranché ?)")
 
 
+_CABLE_IN = re.compile(r"\bcable\b.*\bin(put)?\b")  # « CABLE In 16ch », « CABLE-A Input »…
+
+
 def is_virtual_cable(name: str) -> bool:
     """Côté « micro » du câble virtuel (à ne jamais prendre comme vrai micro)."""
     n = name.lower()
-    return ("cable" in n and "output" in n) or "voicemeeter out" in n
+    return ("cable" in n and "output" in n) or "voicemeeter out" in n or "vb-audio" in n
 
 
 def is_virtual_cable_input(name: str) -> bool:
     """Côté « haut-parleur » du câble virtuel (là où on envoie les sons)."""
-    return "cable input" in name.lower()
+    n = name.lower()
+    if "cable input" in n:
+        return True
+    # Les pilotes récents de VB-Cable appellent parfois la sortie « Speakers (VB-Audio Virtual
+    # Cable) » ou « CABLE In 16 Ch » (vu sur une vraie machine Windows) : on les reconnaît aussi.
+    return "output" not in n and ("vb-audio virtual" in n or bool(_CABLE_IN.search(n)))
 
 
-_CABLE_IN = re.compile(r"\bcable\b.*\bin(put)?\b")  # « CABLE In 16ch », « CABLE-A Input »…
 _ALIASES = ("mapper", "mappeur", "principal", "primary")  # noms qui veulent dire « sortie par défaut »
 
 
@@ -243,7 +250,9 @@ def auto_cable(devices: list[dict]) -> int | None:
     cands = [d for d in devices if d["out"] > 0 and is_virtual_cable_input(d["name"])]
     if not cands:
         cands = [d for d in devices if d["out"] > 0 and "voicemeeter input" in d["name"].lower()]
-    cands.sort(key=_api_rank)
+    # d'abord la sortie normale du câble, en dernier la variante 16 canaux
+    cands.sort(key=lambda d: ("cable input" not in d["name"].lower(), "16" in d["name"],
+                              _api_rank(d)))
     return cands[0]["index"] if cands else None
 
 
