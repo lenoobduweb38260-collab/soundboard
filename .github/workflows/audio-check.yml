@@ -1,0 +1,32 @@
+name: Essai audio Windows
+
+# Essai de bout en bout avec un vrai faux micro (VB-Cable) sur une machine Windows.
+# Lancé à la main ; ne publie rien.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audio:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Dépendances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Faux micro (VB-Cable)
+        uses: LABSN/sound-ci-helpers@v1
+      - name: Essai audio
+        run: python tools/ci_audio_check.py audio_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: essai-audio
+          path: audio_out/
