@@ -21,8 +21,8 @@ log = logging.getLogger(__name__)
 CONFIG_VERSION = 2
 READ_TRIES = 3  # config.json verrouillé un instant (antivirus, OneDrive…) : on réessaie
 READ_WAIT = 0.1
-WRITE_TRIES = 3  # remplacement de config.json refusé un instant (antivirus, OneDrive…) : on réessaie
-WRITE_WAIT = 0.1
+WRITE_TRIES = 10  # remplacement de config.json refusé un instant (antivirus, OneDrive…) : on réessaie
+WRITE_WAIT = 0.05
 
 
 def replace_retrying(src: Path, dest: Path, tries: int = WRITE_TRIES, wait: float = WRITE_WAIT) -> None:
