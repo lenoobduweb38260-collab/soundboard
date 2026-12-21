@@ -1,0 +1,89 @@
+name: Essai Windows (à la main)
+run-name: "essai ${{ inputs.tag }}"
+
+# Lance un script Python d'essai sur une vraie machine Windows, sans rien publier.
+# Se pilote depuis le dépôt avec : python tools/win_run.py MON_SCRIPT.py  (voir ce fichier).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Repère du lancement (pour le retrouver)"
+        required: true
+        type: string
+      script_b64:
+        description: "Script Python (gzip puis base64)"
+        required: true
+        type: string
+      patch_b64:
+        description: "Modifications à appliquer avant (git diff, gzip puis base64)"
+        required: false
+        type: string
+        default: ""
+      args:
+        description: "Arguments du script"
+        required: false
+        type: string
+        default: ""
+      vbcable:
+        description: "Installer le faux micro VB-Cable"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  essai:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+      PYTHONFAULTHANDLER: "1"
+    steps:
+      - name: Fins de ligne comme dans le dépôt
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Dépendances
+        run: pip install -r requirements.txt pytest pytest-timeout
+      - name: Faux micro (VB-Cable)
+        if: ${{ inputs.vbcable }}
+        uses: LABSN/sound-ci-helpers@v1
+      - name: Autoriser le micro pour les applis
+        if: ${{ inputs.vbcable }}
+        shell: pwsh
+        run: |
+          $base = "SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+          reg add "HKLM\$base" /v Value /t REG_SZ /d Allow /f
+          reg add "HKCU\$base" /v Value /t REG_SZ /d Allow /f
+          reg add "HKCU\$base\NonPackaged" /v Value /t REG_SZ /d Allow /f
+          Restart-Service -Name AudioSrv -Force -ErrorAction SilentlyContinue
+          Start-Sleep 5
+          $global:LASTEXITCODE = 0
+      - name: Essai
+        shell: python
+        env:
+          ESSAI_SCRIPT: ${{ inputs.script_b64 }}
+          ESSAI_PATCH: ${{ inputs.patch_b64 }}
+          ESSAI_ARGS: ${{ inputs.args }}
+        run: |
+          import base64, gzip, os, pathlib, shlex, subprocess, sys
+          patch = os.environ.get("ESSAI_PATCH", "")
+          if patch:
+              pathlib.Path("essai.patch").write_bytes(gzip.decompress(base64.b64decode(patch)))
+              done = subprocess.run(["git", "apply", "--whitespace=nowarn", "essai.patch"])
+              print(f"=== PATCH code {done.returncode}", flush=True)
+              if done.returncode:
+                  sys.exit(3)
+          script = pathlib.Path("essai_script.py")
+          script.write_bytes(gzip.decompress(base64.b64decode(os.environ["ESSAI_SCRIPT"])))
+          args = shlex.split(os.environ.get("ESSAI_ARGS", ""))
+          print("=== DEBUT ESSAI", flush=True)
+          done = subprocess.run([sys.executable, str(script), *args])
+          print(f"=== FIN ESSAI code {done.returncode}", flush=True)
+          sys.exit(0 if done.returncode == 0 else 1)
