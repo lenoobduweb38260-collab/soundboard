@@ -298,6 +298,7 @@ class WrapLabel(ttk.Label):
         kw.setdefault("wraplength", px(520))
         super().__init__(parent, text=fr(text), style=style, **kw)
         self._wrap = 0
+        self._chain: list[Any] | None = None  # parents, de la fenêtre vers ce texte
         self.bind("<Configure>", self._on_configure, add="+")
         self.bind("<Map>", self._on_map, add="+")
 
@@ -309,18 +310,41 @@ class WrapLabel(ttk.Label):
     config = configure  # type: ignore[assignment]
 
     def _on_configure(self, event: tk.Event) -> None:
-        # Tant que le texte n'est pas à l'écran (page cachée), sa largeur n'est fixée par rien :
-        # la suivre ferait rétrécir la page de 4 pixels à chaque passe, des dizaines de fois par
-        # texte (plusieurs secondes de calcul au démarrage sous Windows). On attend <Map>.
-        if not self.winfo_viewable():
+        # Texte dans une partie retirée de l'écran (page cachée) : sa largeur n'est fixée par rien.
+        # La suivre ferait recalculer la page des dizaines de fois par texte (plusieurs secondes
+        # au démarrage sous Windows). On attend qu'elle soit montrée (<Map>, puis <Configure>).
+        # Une fenêtre pas encore affichée (petite fenêtre qui mesure sa taille avant de
+        # s'ouvrir) n'est pas « retirée » : là, le texte suit sa largeur comme à l'écran.
+        if not self.winfo_viewable() and self._in_hidden_part():
             return
         self._fit(event.width)
 
     def _on_map(self, _event: tk.Event) -> None:
-        if self.winfo_viewable():
-            self._fit(self.winfo_width())
+        self._fit(self.winfo_width())
+
+    def _in_hidden_part(self) -> bool:
+        """Vrai si un parent (page, carte…) est retiré de sa fenêtre (``grid_remove``, jamais posé)."""
+        chain = self._chain
+        if chain is None:  # du haut vers le bas : la page cachée est tout en haut, trouvée vite
+            chain = []
+            widget: Any = self
+            while widget is not None:
+                chain.append(widget)
+                widget = widget.master
+            chain.reverse()
+            self._chain = chain
+        try:
+            for widget in chain:
+                manager = widget.winfo_manager()
+                if manager == "":
+                    return True
+        except tk.TclError:  # fenêtre en cours de fermeture
+            return True
+        return False
 
     def _fit(self, available: int) -> None:
+        if available <= 1:  # pas encore de taille
+            return
         width = max(px(60), available - 4)
         if abs(width - self._wrap) > 2:
             self._wrap = width
