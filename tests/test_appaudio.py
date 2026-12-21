@@ -1526,8 +1526,10 @@ def test_source_refuses_system_wide_fallback(world):
     world.force_system_wide = True
     source = new_source("Spotify.exe", 48000)
     source.start()
-    assert wait_until(lambda: source.error is not None and len(world.natives) >= 3)
-    assert "tout le son du PC" in source.error and not source.attached
+    # machine lente (Windows de la CI) : on attend le message final, pas le premier venu
+    assert wait_until(lambda: "tout le son du PC" in (source.error or "")
+                      and len(world.natives) >= 3, 10.0), source.error
+    assert not source.attached
     assert world.started() == []                          # jamais démarrée
     assert world.play(game, stereo_bytes(np.ones(480, dtype=np.float32))) == 0
     assert not source.read(480).any()

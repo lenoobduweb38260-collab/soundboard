@@ -739,8 +739,10 @@ def test_real_engine_without_sound_card(app):
     assert page.notice.winfo_manager()  # son en panne ou faux micro introuvable
     assert page.notice_text.cget("text")
     # musique : impossible ici, la raison de appaudio à la place des réglages
-    assert wait_for(app, lambda: bool(page.music_blocked.winfo_manager()), 10.0)
-    assert page.music_blocked_text.cget("text") == widgets.fr(appaudio.available()[1])
+    # (sous Windows 11, la machine d'essai sait reprendre le son d'une appli : rien à cacher)
+    if not appaudio.available()[0]:
+        assert wait_for(app, lambda: bool(page.music_blocked.winfo_manager()), 10.0)
+        assert page.music_blocked_text.cget("text") == widgets.fr(appaudio.available()[1])
     assert "marche quand même" not in page.notice_text.cget("text")
     # réglages : passent par le vrai apply_live_settings
     page.radio_switch.invoke()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
@@ -185,7 +186,16 @@ def apply(root: tk.Tk, theme_name: str = "dark", ui_scale: float = 1.0) -> None:
         root.tk.call("font", "configure" if font_name in existing else "create", font_name,
                      "-family", fam, "-size", -px(size), "-weight", weight)
 
-    sv_ttk.set_theme(name, root)
+    for attempt in range(3):
+        try:
+            sv_ttk.set_theme(name, root)
+            break
+        except tk.TclError:
+            # Windows : Tcl n'arrive parfois pas à lire le fichier du thème du premier coup
+            # (antivirus qui le tient) ; on réessaie avant d'abandonner
+            if attempt == 2 or getattr(root, "_sv_ttk_loaded", False):
+                raise
+            time.sleep(0.3)
     existing = set(tkfont.names(root))
     for font_name, (size, weight) in _SV_FONTS.items():
         if font_name in existing:

@@ -2032,7 +2032,8 @@ def test_crash_log_keeps_a_trace_of_a_hard_crash(tmp_path):
         f"base = Path({str(tmp_path)!r})\n"
         "assert logsetup.enable_crash_log(base) is not None\n"
         "ctypes.string_at(0)\n")
-    done = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=60)
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONFAULTHANDLER"}  # comme chez un joueur
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=60, env=env)
     assert done.returncode != 0
     from wt_soundboard import logsetup
 

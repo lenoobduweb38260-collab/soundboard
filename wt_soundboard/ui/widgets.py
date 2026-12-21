@@ -400,7 +400,9 @@ class Card(ttk.Frame):
         except tk.TclError:
             title = px(150)
         room = width - dot - actions - px(8)
-        stacked = actions > 1 and room < min(title, px(150))
+        # + marge : le titre perd quelques pixels (WrapLabel) ; sans elle, un titre court qui
+        # tient tout juste passerait quand même sur deux lignes (vu sous Windows)
+        stacked = actions > 1 and room < min(title + px(12), px(150))
         if stacked != self._stacked:
             self._stacked = stacked
             if stacked:
