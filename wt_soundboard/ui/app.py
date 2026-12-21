@@ -57,6 +57,8 @@ activity_log = logging.getLogger("wt_soundboard.activite")
 
 APP_NAME = "WT Soundboard"
 POLL_MS = 40  # file d'appels + événements du moteur + vumètres du bandeau
+# attentes (secondes) avant chaque nouvel essai quand Tcl n'arrive pas à lire ses fichiers au démarrage
+START_RETRY_WAITS = (0.3, 0.8, 1.5, 2.5)
 TICK_EVERY = 3  # un « tick » de page tous les 3 tours (~8 fois par seconde)
 SAVE_DELAY_MS = 400
 MAX_EVENTS_PER_POLL = 300
@@ -247,7 +249,7 @@ class App(tk.Tk):
         # textes mais pas les widgets déjà créés (le nouveau réglage vaut au prochain lancement)
         self._ui_scale = self.cfg.get("ui_scale", 1.0)
         mark("réglages")
-        for attempt in range(3):
+        for wait in START_RETRY_WAITS + (None,):
             try:
                 theme.apply(self, self.cfg.get("theme", "dark"), self._ui_scale)
                 break
@@ -255,7 +257,7 @@ class App(tk.Tk):
                 # Windows : Tcl rate parfois la lecture d'un fichier du thème (antivirus qui le
                 # tient…). Le thème reste alors chargé à moitié et ne se relit pas dans la même
                 # fenêtre : on repart d'une fenêtre neuve (rien d'autre n'y est encore posé).
-                if attempt == 2:
+                if wait is None:
                     raise
                 log.warning("Thème illisible (%s) : nouvel essai avec une fenêtre neuve", exc)
                 try:
@@ -264,7 +266,7 @@ class App(tk.Tk):
                     pass
                 for leftover in ("_wt_themed", "_sv_ttk_loaded", "_wt_images"):
                     self.__dict__.pop(leftover, None)
-                time.sleep(0.3)
+                time.sleep(wait)
                 self._open_window(strict_threads)
         mark("thème")
         self.title(APP_NAME)
@@ -328,16 +330,19 @@ class App(tk.Tk):
     # ================================================================ démarrage
     def _open_window(self, strict_threads: bool) -> None:
         """Crée la fenêtre Tk, encore cachée (peut être rappelé après ``tk.Tk.destroy``)."""
-        for attempt in range(3):
+        for attempt, wait in enumerate(START_RETRY_WAITS + (None,)):
             try:
                 tk.Tk.__init__(self)
                 break
             except tk.TclError as exc:
-                # Windows : Tcl n'arrive parfois pas à lire init.tcl du premier coup
-                # (« couldn't read file … No error ») ; un nouvel essai suffit
-                if "init.tcl" not in str(exc) or attempt == 2:
+                # Windows : au tout premier lancement, Tcl n'arrive parfois pas à lire ses propres
+                # fichiers (l'antivirus les examine juste après leur écriture) : « couldn't read
+                # file …init.tcl: No error », « invalid command name tcl_findLibrary », « Can't
+                # find a usable tk.tcl »… Un nouvel essai un instant plus tard suffit.
+                if wait is None:
                     raise
-                time.sleep(0.3)
+                log.warning("Fenêtre impossible à créer (%s) : nouvel essai n° %d", exc, attempt + 2)
+                time.sleep(wait)
         if strict_threads:
             self.tk = _TkGuard(self.tk, self._main_ident, self.thread_violations,
                                self.thread_releases)

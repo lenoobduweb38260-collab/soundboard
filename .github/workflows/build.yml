@@ -44,6 +44,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest pytest-timeout
+      - name: Antivirus de la machine d'essai en pause
+        # il examine les fichiers de Python juste après leur installation et fait rater à Tcl la
+        # lecture de ses propres fichiers à la première fenêtre (essais d'interface en échec)
+        shell: pwsh
+        continue-on-error: true
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
       - name: Essais
         run: python -m pytest -q -rfE --timeout 300 --timeout-method thread ${{ matrix.fichier }}
 

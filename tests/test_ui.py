@@ -840,6 +840,39 @@ def test_theme_read_failure_restarts_with_a_fresh_window(tmp_path, monkeypatch):
     assert application.live_threads() == []
 
 
+@pytest.mark.parametrize("message", [
+    'Can\'t find a usable init.tcl in the following directories: … couldn\'t read file "init.tcl": No error',
+    'invalid command name "tcl_findLibrary"',
+    'Can\'t find a usable tk.tcl in the following directories: … no such file or directory',
+])
+def test_window_creation_is_retried_when_tcl_cannot_read_its_files(tmp_path, monkeypatch, message):
+    """Premier lancement sous Windows : l'antivirus tient encore les fichiers de Tcl. Les trois
+    messages ont été vus sur la machine d'essai ; l'appli doit réessayer, pas renoncer."""
+    monkeypatch.setattr(app_mod, "START_RETRY_WAITS", (0.01, 0.01))
+    real = tk.Tk.__init__
+    calls: list[int] = []
+
+    def flaky(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) <= 2:
+            raise tk.TclError(message)
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(tk.Tk, "__init__", flaky)
+    application = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    try:
+        pump(application, 0.2)
+        assert len(calls) == 3 and application.winfo_viewable()
+        assert application.errors == [] and application.thread_violations == []
+    finally:
+        application.close()
+    # la panne dure : après le dernier essai, l'erreur remonte (main() l'explique au joueur)
+    calls.clear()
+    monkeypatch.setattr(tk.Tk, "__init__", lambda self, *a, **k: (_ for _ in ()).throw(tk.TclError(message)))
+    with pytest.raises(tk.TclError):
+        app_mod.App(tmp_path, network=False, listen=False)
+
+
 def press_key(app, keysym: str) -> None:
     """Une touche tapée dans la fenêtre. Sous Windows, Tk ne livre une touche simulée qu'à une
     fenêtre au premier plan (pas toujours vrai sur la machine d'essai) : on la donne alors à la

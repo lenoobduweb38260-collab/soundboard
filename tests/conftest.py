@@ -68,3 +68,26 @@ def pytest_cmdline_main(config):
     print(f"TOUT PASSE : {len(targets)} fichiers, un programme par fichier ({total:.0f} s)",
           flush=True)
     return 0
+
+
+def pytest_sessionstart(session):
+    """Sous Windows, la toute première fenêtre Tk d'un programme rate parfois (l'antivirus tient
+    encore les fichiers de Tcl) : on en ouvre une ici, avec patience, avant les essais. L'appli
+    elle-même réessaie aussi (voir App._open_window)."""
+    if sys.platform != "win32" or os.environ.get(ONE_PROCESS_ENV) == "1":
+        return
+    try:
+        import tkinter
+    except ImportError:
+        return
+    for wait in (0.3, 0.8, 1.5, 2.5, None):
+        try:
+            root = tkinter.Tk()
+            root.withdraw()
+            root.update_idletasks()
+            root.destroy()
+            return
+        except tkinter.TclError:
+            if wait is None:
+                return  # les essais diront ce qui ne va pas
+            time.sleep(wait)
