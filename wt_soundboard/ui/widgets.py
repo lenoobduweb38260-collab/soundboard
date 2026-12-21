@@ -299,6 +299,7 @@ class WrapLabel(ttk.Label):
         super().__init__(parent, text=fr(text), style=style, **kw)
         self._wrap = 0
         self.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Map>", self._on_map, add="+")
 
     def configure(self, cnf: Any = None, **kw: Any) -> Any:  # type: ignore[override]
         if "text" in kw:
@@ -308,10 +309,22 @@ class WrapLabel(ttk.Label):
     config = configure  # type: ignore[assignment]
 
     def _on_configure(self, event: tk.Event) -> None:
-        width = max(px(60), event.width - 4)
+        # Tant que le texte n'est pas à l'écran (page cachée), sa largeur n'est fixée par rien :
+        # la suivre ferait rétrécir la page de 4 pixels à chaque passe, des dizaines de fois par
+        # texte (plusieurs secondes de calcul au démarrage sous Windows). On attend <Map>.
+        if not self.winfo_viewable():
+            return
+        self._fit(event.width)
+
+    def _on_map(self, _event: tk.Event) -> None:
+        if self.winfo_viewable():
+            self._fit(self.winfo_width())
+
+    def _fit(self, available: int) -> None:
+        width = max(px(60), available - 4)
         if abs(width - self._wrap) > 2:
             self._wrap = width
-            self.configure(wraplength=width)
+            super().configure(wraplength=width)
 
 
 class StatusDot(ttk.Frame):
