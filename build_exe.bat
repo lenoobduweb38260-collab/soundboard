@@ -5,7 +5,7 @@ rem Fabrique dist\WTSoundboard.exe (un seul fichier, sans console), puis le vér
 where py >nul 2>nul && (set PY=py -3) || (set PY=python)
 if not exist .venv %PY% -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt pyinstaller || (pause & exit /b 1)
-.venv\Scripts\pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard ^
+.venv\Scripts\pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard --splash assets/splash.png ^
   --collect-data sv_ttk --collect-submodules pynput --hidden-import scipy.signal ^
   --hidden-import pyaudiowpatch --collect-all proctap --collect-submodules pycaw ^
   --collect-submodules comtypes --hidden-import psutil ^

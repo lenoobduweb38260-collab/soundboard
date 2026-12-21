@@ -265,7 +265,12 @@ class App(tk.Tk):
         self.title(APP_NAME)
         # 1060 × 720 à l'échelle de l'écran, sans jamais dépasser un petit écran de portable
         screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight() - px(80)
-        self.geometry(f"{min(px(1060), screen_w)}x{min(px(720), screen_h)}")
+        width, height = min(px(1060), screen_w), min(px(720), screen_h)
+        # au milieu de l'écran, un peu vers le haut : sur un petit écran, le bas de la fenêtre
+        # ne passe pas sous la barre des tâches
+        left = max(0, (self.winfo_screenwidth() - width) // 2)
+        top = max(0, (screen_h - height) // 2)
+        self.geometry(f"{width}x{height}+{left}+{top}")
         self.minsize(min(px(940), screen_w), min(px(640), screen_h))
         self._install_error_hook()
         updater.cleanup(self.base)
@@ -305,6 +310,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._poll_job = self.after(POLL_MS, self._poll)
         mark("affichage")
+        close_splash()
         self.deiconify()
         theme_window(self)
         mark("fenêtre montrée")
@@ -1697,8 +1703,21 @@ def folder_problem(base: Path) -> str:
         return READ_ONLY_TEXT.format(folder=base)
 
 
+def close_splash() -> None:
+    """Retire l'image « Démarrage en cours… » de l'exe (sans effet hors de l'exe)."""
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        import pyi_splash  # type: ignore[import-not-found]  # fourni par PyInstaller --splash
+
+        pyi_splash.close()
+    except Exception:  # noqa: BLE001 - exe compilé sans image de démarrage, ou déjà retirée
+        pass
+
+
 def _tell_before_start(text: str, kind: str = "info") -> None:
     """Petit message Windows avant la création de la fenêtre (rien ne s'affiche si pas d'écran)."""
+    close_splash()  # elle reste au-dessus de tout : le message serait caché dessous
     try:
         from tkinter import messagebox
 
@@ -1741,6 +1760,7 @@ def main() -> None:
                   network=os.environ.get("WT_SOUNDBOARD_OFFLINE", "") != "1")
     except Exception:
         log.exception("L'appli n'a pas pu démarrer")
+        close_splash()
         try:
             from tkinter import messagebox
 

@@ -65,7 +65,7 @@ jobs:
         run: python tools/write_build_info.py ${{ github.sha }}
       - name: Compilation
         run: >-
-          pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard
+          pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard --splash assets/splash.png
           --collect-data sv_ttk --collect-submodules pynput --hidden-import scipy.signal
           --hidden-import pyaudiowpatch --collect-all proctap --collect-submodules pycaw
           --collect-submodules comtypes --hidden-import psutil

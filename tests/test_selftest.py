@@ -25,6 +25,7 @@ def _has_display() -> bool:
 
 
 ROOT = Path(__file__).resolve().parent.parent
+import wt_soundboard  # noqa: E402
 from wt_soundboard import selftest  # noqa: E402
 
 
@@ -85,7 +86,7 @@ def test_selftest_runs_the_whole_app(tmp_path):
         assert step in names
     assert report["libraries"]["sv_ttk"]["present"] and report["libraries"]["scipy.signal"]["present"]
     assert "pyaudiowpatch" in report["libraries"]  # absente ici : notée, pas obligatoire
-    assert report["versions"]["wt_soundboard"] == "2.0.0"
+    assert report["versions"]["wt_soundboard"] == wt_soundboard.__version__
     assert report["app_errors"] == [] and report["thread_violations"] == []
     assert (out / "wt_soundboard.log").exists()
     assert "TOUT EST BON" in proc.stdout
