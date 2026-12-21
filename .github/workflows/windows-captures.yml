@@ -1,0 +1,40 @@
+name: Captures Windows (à la main)
+
+# Lance l'exe publié sous Windows, fait l'auto-test et écrit les captures d'écran dans le journal
+# (en base64), pour vérifier l'apparence réelle sous Windows.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  captures:
+    runs-on: windows-latest
+    steps:
+      - name: Télécharger l'exe publié
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download latest --repo ${{ github.repository }} --pattern WTSoundboard.exe --dir app
+          (Get-Item app/WTSoundboard.exe).Length
+      - name: Auto-test de l'exe (chronométré)
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process app/WTSoundboard.exe -ArgumentList '--selftest','out' -Wait -PassThru
+          "durée totale : $($sw.Elapsed.TotalSeconds) s ; code $($p.ExitCode)"
+          Get-ChildItem out | Format-Table Name, Length
+      - name: Captures en base64
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path out/selftest.json) { "=== selftest.json"; Get-Content out/selftest.json -Raw }
+          if (Test-Path out/wt_soundboard.log) { "=== journal"; Get-Content out/wt_soundboard.log -Tail 80 }
+          foreach ($f in Get-ChildItem out -Filter *.png) {
+            "=== PNG $($f.Name)"
+            $b = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            for ($i = 0; $i -lt $b.Length; $i += 4000) { "B64 " + $b.Substring($i, [Math]::Min(4000, $b.Length - $i)) }
+            "=== FIN $($f.Name)"
+          }
