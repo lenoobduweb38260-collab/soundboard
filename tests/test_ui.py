@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -809,6 +810,20 @@ def test_flag_and_status_images_are_cached(app):
         assert (image.width(), image.height()) == (18, 18)
 
 
+def press_key(app, keysym: str) -> None:
+    """Une touche tapée dans la fenêtre. Sous Windows, Tk ne livre une touche simulée qu'à une
+    fenêtre au premier plan (pas toujours vrai sur la machine d'essai) : on la donne alors à la
+    liaison <KeyPress> de la fenêtre, comme Tk le ferait."""
+    app.focus_force()
+    pump(app, 0.05)
+    if sys.platform == "win32" and app.focus_get() is None:
+        picker = widgets.KeyPicker._active
+        if picker is not None:
+            picker._tk_key(types.SimpleNamespace(keysym=keysym, char="", widget=app))
+        return
+    app.event_generate("<KeyPress>", keysym=keysym)
+
+
 def test_demo_page_exercises_every_widget(app):
     shots = load_shots_module()
     demo = app.add_page(shots.DemoPage, nav_text="Démonstration")
@@ -911,13 +926,13 @@ def test_demo_page_exercises_every_widget(app):
     assert picker.value_label.cget("text") == "F8"
     picker.button.invoke()
     assert picker.listening and "Appuie" in picker.value_label.cget("text")
-    app.event_generate("<KeyPress>", keysym="F5")
+    press_key(app, "F5")
     pump(app, 0.1)
     assert not picker.listening and app.cfg["hotkeys"]["play"] == "f5"
     assert picker.value_label.cget("text") == "F5" and "f5" in app.inputs.hotkeys
     picker._last_capture = 0.0
     picker.button.invoke()
-    app.event_generate("<KeyPress>", keysym="Escape")  # Échap annule
+    press_key(app, "Escape")  # Échap annule
     pump(app, 0.05)
     assert not picker.listening and app.cfg["hotkeys"]["play"] == "f5"
     # avec l'écoute globale (fil des raccourcis) : la touche arrive par un autre fil
@@ -1660,6 +1675,7 @@ def test_card_keeps_its_actions_when_the_title_is_long(app):
     assert title.winfo_height() >= 2 * line  # le titre trop long passe à la ligne
     card.set_title("Tes sons")
     pump(app, 0.2)
+    wait_for(app, lambda: title.winfo_height() < 2 * line, 3)  # machine lente : laisser se placer
     whole_buttons()
     assert title.winfo_height() < 2 * line
     box.configure(width=theme.px(520))  # avec de la place : titre et boutons sur la même ligne
@@ -2021,5 +2037,6 @@ def test_crash_log_keeps_a_trace_of_a_hard_crash(tmp_path):
     from wt_soundboard import logsetup
 
     text = logsetup.crash_tail(tmp_path)
-    assert "Fatal Python error" in text and "<string>" in text
+    # « Fatal Python error » sous Linux, « Windows fatal exception » sous Windows
+    assert ("Fatal Python error" in text or "fatal exception" in text) and "<string>" in text
     assert logsetup.crash_tail(tmp_path / "nulle-part") == ""

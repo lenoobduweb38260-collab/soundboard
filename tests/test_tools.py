@@ -261,9 +261,11 @@ def test_journal_qui_tourne(tmp_path, quiet):
     last = logsetup.tail(5).splitlines()
     assert [line[-35:-31] for line in last] == ["0295", "0296", "0297", "0298", "0299"]
     many = logsetup.tail(30).splitlines()
-    assert len(many) == 30
+    # les deux fichiers ne gardent qu'environ 2 × 2000 octets : sous Windows (fins de ligne
+    # \r\n), un peu moins de 30 lignes peuvent rester ; elles doivent se suivre jusqu'à 0299
+    assert 25 <= len(many) <= 30
     numbers = [int(re.search(r"numéro (\d{4})", line).group(1)) for line in many]  # type: ignore[union-attr]
-    assert numbers == list(range(270, 300))
+    assert numbers == list(range(300 - len(many), 300))
 
 
 def _refuse(*_a, **_k):

@@ -958,7 +958,8 @@ def test_new_template_full_path(app, page, monkeypatch):
     canvas.event_generate("<B1-Motion>", x=int(1850 * s), y=int(50 * s))
     canvas.event_generate("<ButtonRelease-1>", x=int(1810 * s), y=-40)
     x, y, w, h = dialog.box
-    assert y == 0 and abs(x - 1810) <= 3 and abs(w - 70) <= 4 and abs(h - 70) <= 3
+    tol = 2 + 1 / s  # un pixel de l'écran vaut 1/s pixels de la photo
+    assert y == 0 and abs(x - 1810) <= tol and abs(w - 70) <= tol + 1 and abs(h - 70) <= tol
     assert "Zone choisie" in str(dialog.info.cget("text")) and dialog._zoom_photo is not None
     # choix « nation » : la bonne question apparaît
     dialog.kind.set("nation")
@@ -1019,7 +1020,7 @@ def test_region_window_fits_a_small_screen(tmp_path, monkeypatch, ui_scale):
 def test_region_save_problem_keeps_window_open(app, page, monkeypatch):
     dialog = region.open_region(app, fake_screen(640, 360), (640, 360))
     pump(app, 0.2)
-    assert dialog.scale == 1.0
+    assert 0 < dialog.scale <= 1.0  # 1.0 sur un grand écran, moins sur un petit (machine d'essai)
     assert dialog.select(10, 10, 60, 40)
 
     def boom(path, image):

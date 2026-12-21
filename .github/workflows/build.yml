@@ -15,8 +15,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  liste:
+    runs-on: ubuntu-latest
+    outputs:
+      fichiers: ${{ steps.l.outputs.fichiers }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: l
+        run: echo "fichiers=$(python3 -c 'import glob,json;print(json.dumps(sorted(glob.glob("tests/test_*.py"))))')" >> "$GITHUB_OUTPUT"
+
+  tests:
+    needs: liste
     runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        fichier: ${{ fromJSON(needs.liste.outputs.fichiers) }}
+    env:
+      PYTHONUTF8: "1"
+      PYTHONFAULTHANDLER: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,9 +43,24 @@ jobs:
       - name: Dépendances
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller pytest
-      - name: Tests (un programme par fichier, voir tests/conftest.py)
-        run: python -m pytest -q
+          pip install -r requirements.txt pytest pytest-timeout
+      - name: Essais
+        run: python -m pytest -q -rfE --timeout 300 --timeout-method thread ${{ matrix.fichier }}
+
+  build:
+    needs: tests
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Dépendances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
       - name: Version de l'exe
         run: python tools/write_build_info.py ${{ github.sha }}
       - name: Compilation

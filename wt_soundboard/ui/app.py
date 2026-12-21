@@ -191,7 +191,16 @@ class App(tk.Tk):
 
     def __init__(self, base: Path | str | None = None, *, network: bool = True,
                  listen: bool = True, strict_threads: bool = False):
-        super().__init__()
+        for attempt in range(3):
+            try:
+                super().__init__()
+                break
+            except tk.TclError as exc:
+                # Windows : Tcl n'arrive parfois pas à lire init.tcl du premier coup
+                # (« couldn't read file … No error ») ; un nouvel essai suffit
+                if "init.tcl" not in str(exc) or attempt == 2:
+                    raise
+                time.sleep(0.3)
         self._main_ident = threading.get_ident()
         self.thread_violations: list[str] = []
         # objets Tk (images…) libérés par le ramasse-miettes dans un autre fil : pas une faute,

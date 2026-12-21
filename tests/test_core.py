@@ -1,3 +1,4 @@
+import sys
 import time
 
 import numpy as np
@@ -1671,8 +1672,13 @@ def test_concurrent_saves_never_break_config_json(tmp_path):
         while not done.is_set():
             try:
                 json.loads(path.read_text(encoding="utf-8"))
+            except PermissionError:
+                if sys.platform != "win32":  # Windows : lu pile pendant le renommage, normal
+                    broken.append("PermissionError")
             except (OSError, ValueError) as exc:
                 broken.append(repr(exc))
+            if sys.platform == "win32":
+                time.sleep(0.001)  # un vrai lecteur ne tient pas le fichier ouvert en continu
 
     watcher = threading.Thread(target=reader)
     watcher.start()

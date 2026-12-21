@@ -824,9 +824,9 @@ def test_battle_pause_and_counter_follow_the_engine(app, page, monkeypatch):
     path = add_sound(app, "common", name="Rechargez")
     engine = app.engine
     monkeypatch.setattr(engine, "_update_battle", lambda gate: None)  # l'essai tient l'état
+    time.sleep(0.5)  # le fil du moteur finit un éventuel calcul commencé avant (vrai sous Windows)
     engine.in_battle, engine.battle_reason = False, "souris visible (hangar / menu)"
-    assert wait_for(app, lambda: text_of(page.battle_dot._label).startswith("En bataille : non"), 3)
-    assert text_of(page.battle_dot._label) == "En bataille : non (hangar ou menu)"
+    assert wait_for(app, lambda: text_of(page.battle_dot._label) == "En bataille : non (hangar ou menu)", 3)
     assert text_of(page.battle_detail) == "Les sons attendent la bataille."
     assert page.battle_dot.kind == "off" and page.play_card._status == "info"
 

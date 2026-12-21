@@ -143,6 +143,7 @@ def test_save_without_overwrite_on_a_disk_without_links(tmp_path, monkeypatch):
         raise OSError("disque plein")
 
     monkeypatch.setattr(clips.os, "replace", boom)
+    monkeypatch.setattr(clips.os, "rename", boom)  # sous Windows, c'est rename qui pose le fichier
     with pytest.raises(clips.ClipError):
         clips.save_clip(tmp_path / "neuf.wav", tone(0.1), SR, overwrite=False)
     assert sorted(q.name for q in tmp_path.iterdir()) == ["tir.wav", "tir_2.wav"]  # ni reste ni vide
