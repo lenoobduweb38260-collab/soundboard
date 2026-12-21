@@ -19,7 +19,3 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Caractères spéciaux
         run: python tools/font_probe.py
-      - name: Profil (sans écoute du clavier)
-        run: python tools/profile_start.py
-      - name: Profil page par page
-        run: python tools/profile_start.py --pages
