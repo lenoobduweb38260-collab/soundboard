@@ -21,3 +21,25 @@ jobs:
         run: python tools/profile_start.py
       - name: Profil page par page
         run: python tools/profile_start.py --pages
+
+  taille:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Compilation
+        run: >-
+          pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard --splash assets/splash.png
+          --collect-data sv_ttk --collect-submodules pynput --hidden-import scipy.signal
+          --hidden-import pyaudiowpatch --collect-all proctap --collect-submodules pycaw
+          --collect-submodules comtypes --hidden-import psutil
+          run.py
+      - name: Ce qui pèse dans l'exe
+        run: |
+          (Get-Item dist/WTSoundboard.exe).Length
+          python tools/bundle_sizes.py
