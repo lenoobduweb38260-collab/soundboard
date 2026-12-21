@@ -19,5 +19,5 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Profil (sans écoute du clavier)
         run: python tools/profile_start.py
-      - name: Profil (avec écoute du clavier)
-        run: python tools/profile_start.py --listen
+      - name: Profil page par page
+        run: python tools/profile_start.py --pages

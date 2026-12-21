@@ -17,6 +17,34 @@ def main() -> None:
     from wt_soundboard.ui import app as app_mod
     print(f"import de l'interface : {time.perf_counter() - t0:.2f} s", flush=True)
     listen = "--listen" in sys.argv
+    if "--pages" in sys.argv:  # coût de mise en page de chaque page, une par une
+        real_create = app_mod.App._create_page
+        real_layout = app_mod.App._build_layout
+
+        def timed_layout(self):
+            real_layout(self)
+            a = time.perf_counter()
+            self.update_idletasks()
+            print(f"  mise en page du cadre : {time.perf_counter() - a:.2f} s", flush=True)
+
+        def timed_create(self, key, title):
+            a = time.perf_counter()
+            real_create(self, key, title)
+            b = time.perf_counter()
+            self.update_idletasks()
+            c = time.perf_counter()
+            page = self.pages[key]
+            count = 0
+            stack = [page]
+            while stack:
+                widget = stack.pop()
+                count += 1
+                stack.extend(widget.winfo_children())
+            print(f"  page {key} : création {b - a:.2f} s, mise en page {c - b:.2f} s, "
+                  f"{count} widgets", flush=True)
+
+        app_mod.App._create_page = timed_create
+        app_mod.App._build_layout = timed_layout
     if sys.platform.startswith("win"):  # détail de l'étape « fenêtre montrée »
         import ctypes
 
