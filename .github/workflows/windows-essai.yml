@@ -29,6 +29,11 @@ on:
         required: false
         type: boolean
         default: false
+      resolution:
+        description: "Taille de l'écran, par exemple 1920x1080 (vide : celle de la machine, 1024x768)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -65,6 +70,15 @@ jobs:
           Restart-Service -Name AudioSrv -Force -ErrorAction SilentlyContinue
           Start-Sleep 5
           $global:LASTEXITCODE = 0
+      - name: Taille de l'écran
+        if: ${{ inputs.resolution != '' }}
+        shell: pwsh
+        env:
+          ESSAI_RESOLUTION: ${{ inputs.resolution }}
+        run: |
+          $parts = $env:ESSAI_RESOLUTION -split 'x'
+          Set-DisplayResolution -Width ([int]$parts[0]) -Height ([int]$parts[1]) -Force
+          Get-DisplayResolution
       - name: Essai
         shell: python
         env:
@@ -86,4 +100,18 @@ jobs:
           print("=== DEBUT ESSAI", flush=True)
           done = subprocess.run([sys.executable, str(script), *args])
           print(f"=== FIN ESSAI code {done.returncode}", flush=True)
+          # fichiers rendus : tout ce que le script a écrit dans essai_out/ (8 Mo au plus)
+          out = pathlib.Path("essai_out")
+          total = 0
+          for path in sorted(p for p in out.rglob("*") if p.is_file()) if out.is_dir() else []:
+              raw = path.read_bytes()
+              total += len(raw)
+              if total > 8_000_000:
+                  print(f"=== FICHIER IGNORE {path.relative_to(out).as_posix()} (trop gros)", flush=True)
+                  continue
+              text = base64.b64encode(gzip.compress(raw, 6)).decode("ascii")
+              print(f"=== FICHIER {path.relative_to(out).as_posix()}", flush=True)
+              for i in range(0, len(text), 3000):
+                  print("B64 " + text[i:i + 3000], flush=True)
+              print("=== FIN FICHIER", flush=True)
           sys.exit(0 if done.returncode == 0 else 1)

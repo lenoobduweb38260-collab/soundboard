@@ -4,6 +4,10 @@
     python tools/win_run.py essai.py --with-diff     # + les modifications locales pas encore envoyées
     python tools/win_run.py essai.py --vbcable       # avec le faux micro VB-Cable installé
     python tools/win_run.py essai.py --args "--rapide 3"
+    python tools/win_run.py essai.py --resolution 1920x1080 --out retour/
+
+Fichiers en retour : tout ce que le script écrit dans le dossier ``essai_out/`` (captures
+d'écran, sons, json… 8 Mo au plus) est rapporté ici dans le dossier donné par ``--out``.
 
 Le script tourne à la racine du dépôt (``import wt_soundboard`` marche après
 ``sys.path.insert(0, os.getcwd())``), avec les bibliothèques de requirements.txt, pytest et
@@ -83,6 +87,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=1800, help="attente maximale en secondes")
     parser.add_argument("--ref", default="", help="branche à essayer (défaut : la branche courante)")
     parser.add_argument("--raw", action="store_true", help="montre tout le journal de la machine")
+    parser.add_argument("--resolution", default="", help="taille de l'écran, ex. 1920x1080")
+    parser.add_argument("--out", default="", help="dossier où ranger les fichiers de essai_out/")
     opts = parser.parse_args()
 
     repo = repo_name()
@@ -90,6 +96,10 @@ def main() -> int:
     tag = uuid.uuid4().hex[:10]
     inputs = {"tag": tag, "script_b64": pack(Path(opts.script).read_bytes()), "args": opts.args,
               "vbcable": "true" if opts.vbcable else "false"}
+    if opts.resolution:
+        if not re.fullmatch(r"\d{3,5}x\d{3,5}", opts.resolution):
+            raise SystemExit("--resolution s'écrit comme 1920x1080")
+        inputs["resolution"] = opts.resolution
     if opts.with_diff:
         diff = local_diff()
         if diff.strip():
@@ -98,8 +108,16 @@ def main() -> int:
     if size > LIMIT:
         raise SystemExit(f"trop gros pour GitHub ({size} caractères, limite {LIMIT}) : envoie "
                          "d'abord les modifications sur la branche, ou raccourcis le script")
-    run(["gh", "api", "-X", "POST", f"repos/{repo}/actions/workflows/{WORKFLOW}/dispatches",
-         "--input", "-"], data=json.dumps({"ref": ref, "inputs": inputs}))
+    body = json.dumps({"ref": ref, "inputs": inputs})
+    for attempt in range(4):  # GitHub répond parfois « introuvable » juste après un envoi
+        done = subprocess.run(["gh", "api", "-X", "POST",
+                               f"repos/{repo}/actions/workflows/{WORKFLOW}/dispatches", "--input", "-"],
+                              input=body, capture_output=True, text=True, cwd=ROOT)
+        if done.returncode == 0:
+            break
+        time.sleep(8)
+    else:
+        raise SystemExit(f"GitHub refuse de lancer l'essai : {done.stderr.strip()[:800]}")
     print(f"[win_run] essai {tag} demandé sur {repo}@{ref}", file=sys.stderr, flush=True)
 
     started = time.monotonic()
@@ -120,7 +138,7 @@ def main() -> int:
             break
         if time.monotonic() - started > opts.timeout:
             raise SystemExit(f"essai toujours en cours après {opts.timeout} s : {info.get('html_url')}")
-        time.sleep(12)
+        time.sleep(15)
     jobs = gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs").get("jobs", [])
     if not jobs:
         raise SystemExit("aucun travail dans cet essai")
@@ -137,7 +155,28 @@ def main() -> int:
         print("\n".join(lines))
     code = 2
     inside = False
+    current: str | None = None
+    chunks: list[str] = []
+    saved: list[str] = []
     for line in lines:
+        if line.startswith("=== FICHIER IGNORE "):
+            print(f"[win_run] fichier trop gros, pas rapporté : {line[19:]}", file=sys.stderr)
+            continue
+        if line.startswith("=== FICHIER "):
+            current, chunks = line[12:].strip(), []
+            continue
+        if current is not None:
+            if line.startswith("B64 "):
+                chunks.append(line[4:].strip())
+            elif line.startswith("=== FIN FICHIER"):
+                if opts.out:
+                    target = Path(opts.out) / current
+                    if ".." not in Path(current).parts and not Path(current).is_absolute():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(gzip.decompress(base64.b64decode("".join(chunks))))
+                        saved.append(str(target))
+                current = None
+            continue
         if line.startswith("=== PATCH code ") and not line.endswith(" 0"):
             print("[win_run] les modifications locales ne s'appliquent pas sur la branche envoyée",
                   file=sys.stderr)
@@ -154,6 +193,9 @@ def main() -> int:
             continue
         if inside and not opts.raw:
             print(line)
+    if saved:
+        print(f"[win_run] {len(saved)} fichier(s) rapporté(s) dans {opts.out} : "
+              + ", ".join(Path(name).name for name in saved[:40]), file=sys.stderr)
     if code == 2 and not opts.raw:
         steps = [f"{s['name']}: {s.get('conclusion')}" for s in jobs[0].get("steps", [])]
         print("[win_run] l'essai n'a pas tourné jusqu'au bout. Étapes : " + " | ".join(steps),
