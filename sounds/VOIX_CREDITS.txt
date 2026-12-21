@@ -1,0 +1,14 @@
+VOIX DE DÉMONSTRATION
+
+Les fichiers voix_1.mp3, voix_2.mp3… des dossiers <nation>/reload sont des voix de synthèse
+(fabriquées par ordinateur, aucune vraie personne, aucun extrait de jeu ou de film).
+Tu peux les supprimer ou les remplacer par tes propres sons quand tu veux.
+
+Moteurs de voix utilisés :
+- Kokoro (modèle Kokoro-82M, licence Apache 2.0) : la plupart des voix.
+- Supertonic 3 de Supertone Inc. (modèle sous licence OpenRAIL-M) : Allemagne, URSS, et
+  certaines voix de France, Italie, Japon, Suède.
+- Piper, voix sv_SE-nst-medium (données NST de Språkbanken, licence CC0) : Suède.
+
+Les moteurs ont tourné grâce à sherpa-onnx (licence Apache 2.0).
+Israël : voix lue par Kokoro à partir de la prononciation de l'hébreu, avec un accent étranger.
