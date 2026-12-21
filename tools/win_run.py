@@ -139,6 +139,8 @@ def main() -> int:
         if time.monotonic() - started > opts.timeout:
             raise SystemExit(f"essai toujours en cours après {opts.timeout} s : {info.get('html_url')}")
         time.sleep(15)
+    print(f"[win_run] code essayé : {str(info.get('head_sha', '?'))[:10]} ; "
+          f"résultat de la machine : {info.get('conclusion')}", file=sys.stderr, flush=True)
     jobs = gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs").get("jobs", [])
     if not jobs:
         raise SystemExit("aucun travail dans cet essai")
