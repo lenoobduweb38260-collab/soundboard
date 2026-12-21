@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import random
+import sys
 import time
 import tkinter as tk
 import webbrowser
@@ -26,8 +27,10 @@ EVENT_LABELS = widgets.EVENT_LABELS
 COMMON_LABEL = "Toutes les nations"
 
 # colonnes de la liste (pixels logiques) : case, [nom], durée, origine, volume, boutons
-COL_CHECK, COL_DURATION, COL_ORIGIN, COL_VOLUME, COL_ACTIONS = 38, 64, 66, 172, 132
-ROWS_PER_PASS = 10  # lignes créées par passe (le reste à la passe suivante : la fenêtre reste fluide)
+COL_CHECK, COL_DURATION, COL_ORIGIN, COL_VOLUME, COL_ACTIONS = 40, 58, 58, 152, 132
+CAPTURE_LONG, CAPTURE_SHORT = "🎧 Depuis le son du jeu", "🎧 Son du jeu"
+FIRST_ROWS = 16  # lignes créées tout de suite (celles qu'on voit)
+ROWS_PER_PASS = 5  # puis par petits paquets, l'écran se redessine entre deux : rien ne se fige
 VOLUME_SAVE_MS = 350  # le volume est rangé quand le curseur s'arrête
 REFRESH_TICKS = 40  # relit le dossier toutes les 5 s environ (fichiers posés à la main)
 UNDO_MS = 8000
@@ -72,10 +75,6 @@ def duration_text(seconds: float) -> str:
     return f"{int(seconds // 60)} min {int(seconds % 60):02d}"
 
 
-def count_text(n: int) -> str:
-    return "Aucun son" if n == 0 else "1 son" if n == 1 else f"{n} sons"
-
-
 def _columns(frame: ttk.Frame) -> None:
     """Mêmes colonnes pour l'en-tête et pour chaque ligne."""
     for col, width in ((0, COL_CHECK), (2, COL_DURATION), (3, COL_ORIGIN), (4, COL_VOLUME),
@@ -95,6 +94,7 @@ class _Row:
         self.flash = False
         self.vol_job: str | None = None
         self._name_shown: tuple[str, int, str] | None = None
+        self.broken = False
         self._style = ""
         f = self.frame = ttk.Frame(parent)
         _columns(f)
@@ -104,14 +104,15 @@ class _Row:
         self.name = ttk.Label(f, anchor="w")
         self.name.grid(row=0, column=1, sticky="ew", padx=(0, px(8)))
         self.duration = ttk.Label(f, anchor="e", style="Muted.TLabel")
-        self.duration.grid(row=0, column=2, sticky="e", padx=(0, px(14)))
+        self.duration.grid(row=0, column=2, sticky="e", padx=(0, px(12)))
         self.origin = ttk.Label(f, anchor="w", style="Muted.TLabel")
         self.origin.grid(row=0, column=3, sticky="w")
         self.volume = tk.DoubleVar(master=f, value=1.0)
-        self.slider = widgets.Slider(f, self.volume, to=VOLUME_MAX, step=0.05, length=88,
+        self.slider = widgets.Slider(f, self.volume, to=VOLUME_MAX, step=0.05, length=84,
                                      command=lambda _v: page.volume_moved(self))
+        self.slider.value_label.configure(width=6)
         self.slider.grid(row=0, column=4, sticky="ew", padx=(0, px(4)))
-        actions = ttk.Frame(f)
+        actions = self.actions = ttk.Frame(f)
         actions.grid(row=0, column=5, sticky="e")
         self.play = self._button(actions, "▶", lambda: page.play_sound(self),
                                  lambda: "Arrêter" if self.playing else
@@ -149,7 +150,7 @@ class _Row:
             self.page.save_volume(self)  # le curseur de l'ancien son n'avait pas fini d'être rangé
             self.flash = False
         self.entry = entry
-        broken = bool(entry.error)
+        broken = self.broken = bool(entry.error)
         if self.enabled.get() != entry.enabled:
             self.enabled.set(entry.enabled)
         if self.vol_job is None and abs(float(self.volume.get()) - entry.volume) > 1e-6:
@@ -160,6 +161,9 @@ class _Row:
             self.origin.configure(text="" if broken else
                                   "GitHub" if entry.source == "github" else "à toi")
         if old is None or bool(old.error) != broken:
+            # un fichier illisible : son nom et la raison prennent aussi la place de la durée
+            # et de l'origine (qu'il n'a pas)
+            self.name.grid_configure(columnspan=3 if broken else 1)
             state = ["disabled"] if broken else ["!disabled"]
             for widget in (self.check, self.play, self.edit):
                 widget.state(state)
@@ -184,12 +188,15 @@ class _Row:
         entry = self.entry
         if entry is None:
             return
-        text = f"{entry.name} — {entry.error}" if entry.error else entry.name
-        key = (text, self.page.name_width, self._style)
+        text, width = entry.name, self.page.name_width
+        if entry.error:
+            text = f"{entry.name} — {entry.error}"
+            width += px(COL_DURATION + COL_ORIGIN)
+        key = (text, width, self._style)
         if key != self._name_shown:
             self._name_shown = key
             bold = self._style in ("Error.TLabel", "Accent.TLabel")
-            self.name.configure(text=self.page.ellipsize(text, self.page.name_width, bold))
+            self.name.configure(text=self.page.ellipsize(text, width, bold))
 
     def set_playing(self, playing: bool) -> None:
         if playing != self.playing:
@@ -227,7 +234,6 @@ class SoundsPage(Page):
         self._picked = False  # le joueur a choisi une nation ici : on ne suit plus celle du jeu
         self._loading = False
         self._dirty = False
-        self._stale = True
         self._loaded_once = False
         self._focus: Path | None = None
         self._fill_job: str | None = None
@@ -274,17 +280,18 @@ class SoundsPage(Page):
         self.trash_button.pack(side="right")
         widgets.Tooltip(self.trash_button, "Les sons supprimés sont gardés ici : tu peux les récupérer.")
 
-        bar = ttk.Frame(body)
+        bar = self.bar = ttk.Frame(body)
         bar.pack(fill="x", pady=(px(10), 0))
+        bar.bind("<Configure>", self._fit_bar, add="+")
         self.record_button = ttk.Button(bar, text="🎙 Enregistrer ma voix", style="Accent.TButton",
                                         command=self.record_voice)
         self.record_button.pack(side="left")
         self.files_button = ttk.Button(bar, text="📁 Ajouter des fichiers…", command=self.add_files)
         self.files_button.pack(side="left", padx=(px(8), 0))
-        self.capture_button = ttk.Button(bar, text="🎧 Depuis le son du jeu", command=self.go_capture)
+        self.capture_button = ttk.Button(bar, text=CAPTURE_LONG, command=self.go_capture)
         self.capture_button.pack(side="left", padx=(px(8), 0))
         widgets.Tooltip(self.capture_button, "Garder une réplique entendue dans le jeu")
-        self.fx_button = ttk.Menubutton(bar, text="➕ Bruitages")
+        self.fx_button = ttk.Button(bar, text="➕ Bruitages", command=self.open_fx_menu)
         self.fx_button.pack(side="left", padx=(px(8), 0))
         widgets.Tooltip(self.fx_button, "Fabriquer un bruitage (canon, culasse, alarme…)")
         self.fx_menu = tk.Menu(self.fx_button, tearoff=0)
@@ -299,7 +306,6 @@ class SoundsPage(Page):
             self.fx_groups[group].add_command(label=str(info.get("label", key)),
                                               command=lambda k=key: self.make_effect(k))
             self.fx_keys[group].append(key)
-        self.fx_button.configure(menu=self.fx_menu)
 
         self.info = widgets.WrapLabel(body, text="", style="Muted.TLabel")
         self.info.pack(fill="x", pady=(px(10), px(6)))
@@ -312,7 +318,7 @@ class SoundsPage(Page):
         _columns(self.columns_head)
         for col, text, opts in ((0, "Actif", {"sticky": "w", "padx": (px(4), 0)}),
                                 (1, "Nom", {"sticky": "w"}),
-                                (2, "Durée", {"sticky": "e", "padx": (0, px(14))}),
+                                (2, "Durée", {"sticky": "e", "padx": (0, px(12))}),
                                 (3, "Origine", {"sticky": "w"}),
                                 (4, "Volume", {"sticky": "w"})):
             ttk.Label(self.columns_head, text=text, style="Small.TLabel").grid(row=0, column=col, **opts)
@@ -320,7 +326,6 @@ class SoundsPage(Page):
         self.head_line = ttk.Frame(self.list_box, style="Line.TFrame", height=1)
         self.head_line.pack(fill="x", pady=(px(3), px(2)))
         self.list.pack(fill="both", expand=True)
-        self.list.inner.bind("<Configure>", self._on_list_width, add="+")
 
         # --- quand il n'y a aucun son
         self.empty = ttk.Frame(body)
@@ -368,11 +373,12 @@ class SoundsPage(Page):
 
     def on_close(self) -> None:
         self.save_volumes()
-        try:
-            from wt_soundboard.ui.dialogs import record
-        except ImportError:
-            return
-        record.close_all()
+        # une fenêtre « Enregistrer ma voix » encore ouverte tient le micro : elle le rend
+        # (si elle n'a jamais été ouverte, son module n'est pas chargé : rien à faire)
+        record = sys.modules.get("wt_soundboard.ui.dialogs.record")
+        close_all = getattr(record, "close_all", None)
+        if callable(close_all):
+            close_all()
 
     def on_tick(self) -> None:
         if self.playing is not None and self._play_until is not None \
@@ -384,10 +390,8 @@ class SoundsPage(Page):
 
     def on_event(self, kind: str, payload: Any) -> None:
         if kind == "library":
-            if self.visible:
+            if self.visible:  # (cachée : la page relit de toute façon quand elle revient)
                 self.reload()
-            else:
-                self._stale = True
         elif kind == "sync" and isinstance(payload, dict):
             self._set_sync_state(payload.get("state") == "start")
         elif kind == "config" and payload in (None, "ready_enabled"):
@@ -401,7 +405,7 @@ class SoundsPage(Page):
         if self._loading:
             self._dirty = True
             return
-        self._loading, self._dirty, self._stale = True, False, False
+        self._loading, self._dirty = True, False
         nation, event, lib = self.nation, self.event, self.app.engine.library
 
         def work() -> tuple:
@@ -430,7 +434,7 @@ class SoundsPage(Page):
         if changed:
             self._fill()
         self._show_info()
-        self._show_focus()
+        self._show_focus(last=not again)
         if again:
             self.reload()
 
@@ -449,21 +453,28 @@ class SoundsPage(Page):
             row.hide()
         self._show_empty(not entries)
         if len(self.rows) < len(entries):
-            self._fill_more()
+            self._fill_more(FIRST_ROWS - len(self.rows))
 
-    def _fill_more(self) -> None:
+    def _fill_more(self, count: int = ROWS_PER_PASS) -> None:
         self._fill_job = None
         entries = self.entries
-        stop = min(len(entries), len(self.rows) + ROWS_PER_PASS)
+        stop = min(len(entries), len(self.rows) + max(ROWS_PER_PASS, count))
         for index in range(len(self.rows), stop):
             row = _Row(self, self.list.inner)
+            if not self.rows:  # la première ligne donne ses largeurs à l'en-tête et aux noms
+                row.actions.bind("<Configure>", self._on_actions_width, add="+")
+                row.name.bind("<Configure>", self._on_name_width, add="+")
             self.rows.append(row)
             row.bind(entries[index])
             row.show()
         if len(self.rows) < len(entries):
-            self._fill_job = self.after(5, self._fill_more)
+            # d'abord ce qui attend (redessiner, souris), ensuite seulement le paquet suivant
+            self._fill_job = self.after_idle(self._fill_soon)
         else:
-            self._show_focus()
+            self._show_focus(last=not self._loading)
+
+    def _fill_soon(self) -> None:
+        self._fill_job = self.after(2, self._fill_more)
 
     def _show_empty(self, empty: bool) -> None:
         if empty == self._empty_shown:
@@ -476,8 +487,12 @@ class SoundsPage(Page):
             self.empty.pack_forget()
             self.list_box.pack(fill="both", expand=True)
 
-    def _show_focus(self) -> None:
-        """Montre (et colore un instant) le son qui vient d'être ajouté ou modifié."""
+    def _show_focus(self, last: bool = True) -> None:
+        """Montre (et colore un instant) le son qui vient d'être ajouté ou modifié.
+
+        ``last`` : aucune autre lecture du dossier n'est en route ; un son introuvable n'est
+        alors plus cherché (il a été rangé ailleurs).
+        """
         if self._focus is None or self._fill_job is not None:
             return
         for row in self.rows[:len(self.entries)]:
@@ -488,6 +503,8 @@ class SoundsPage(Page):
                 self.list.see(row.frame)
                 self.after(1800, lambda r=row: self._unflash(r))
                 return
+        if last:
+            self._focus = None
 
     @staticmethod
     def _unflash(row: _Row) -> None:
@@ -505,8 +522,9 @@ class SoundsPage(Page):
     def _show_counts(self) -> None:
         mine = self._counts.get(self.nation, {})
         self.tabs.set_counts({key: int(mine.get(key, 0)) for key in EVENT_LABELS})
-        self.picker.set_badges({nation: str(sum(per.values())) for nation, per in self._counts.items()
-                                if sum(per.values())})
+        # (un nombre sous chaque drapeau, même zéro : la rangée garde toujours la même hauteur)
+        self.picker.set_badges({nation: str(sum(self._counts.get(nation, {}).values()))
+                                for nation in (*NATIONS, COMMON)})
         n = self._trash_count
         self.trash_button.configure(text=f"🗑 Corbeille ({n})" if n else "🗑 Corbeille (vide)")
         self.trash_button.state(["!disabled"] if n else ["disabled"])
@@ -538,7 +556,10 @@ class SoundsPage(Page):
         if self.event == "ready" and not self.app.cfg.get("ready_enabled", False):
             off = ("« Canon prêt » est éteint pour l'instant : allume-le dans Réglages, onglet "
                    "Déclenchement.")
-            text, hint = f"{off} {text}", f"{off} {hint}"
+            hint = f"{off} {hint}"
+            # (éteint : dire que l'appli « en choisit un au hasard » serait faux)
+            text = ("« Canon prêt » est éteint pour l'instant : ces sons ne sont pas joués. Pour "
+                    "l'allumer : Réglages, onglet Déclenchement.")
         if broken:
             text += (" Un fichier est illisible (en rouge)." if broken == 1 else
                      f" {broken} fichiers sont illisibles (en rouge).")
@@ -552,9 +573,27 @@ class SoundsPage(Page):
             self.info.pack(fill="x", pady=(px(10), px(6)), before=self.list_box)
 
     # ================================================================ largeur de la colonne « Nom »
-    def _on_list_width(self, event: tk.Event) -> None:
-        fixed = px(COL_CHECK + COL_DURATION + COL_ORIGIN + COL_VOLUME + COL_ACTIONS + 10)
-        width = max(px(60), event.width - fixed)
+    def _fit_bar(self, event: tk.Event) -> None:
+        """Fenêtre étroite : le bouton « son du jeu » prend son nom court, rien n'est coupé."""
+        if event.widget is not self.bar:
+            return
+        long = str(self.capture_button.cget("text")) == CAPTURE_LONG
+        needed = self.bar.winfo_reqwidth()
+        if not long:
+            try:
+                font = theme.font("body")
+                needed += (int(self.tk.call("font", "measure", font, CAPTURE_LONG))
+                           - int(self.tk.call("font", "measure", font, CAPTURE_SHORT)))
+            except tk.TclError:
+                needed += px(70)
+        if (event.width >= needed) != long:
+            self.capture_button.configure(text=CAPTURE_SHORT if long else CAPTURE_LONG)
+
+    def _on_actions_width(self, event: tk.Event) -> None:
+        self.columns_head.columnconfigure(5, minsize=event.width)
+
+    def _on_name_width(self, event: tk.Event) -> None:
+        width = max(px(40), event.width - px(2))
         if width != self.name_width:
             self.name_width = width
             if self._fit_job is None:
@@ -844,7 +883,8 @@ class SoundsPage(Page):
 
         dlg.add_button("Ranger ici", accept, style="Accent.TButton")
         dlg.add_button("Annuler", dlg.cancel)
-        dlg.picker, dlg.tabs, dlg.accept, dlg.error = picker, tabs, accept, error  # type: ignore[attr-defined]
+        dlg.picker, dlg.tabs = picker, tabs  # type: ignore[attr-defined]
+        dlg.accept, dlg.error = accept, error  # type: ignore[attr-defined]
         dlg.show()
         return dlg
 
@@ -1014,6 +1054,11 @@ class SoundsPage(Page):
     def go_capture(self) -> None:
         self.app.show_page("capture")
 
+    def open_fx_menu(self) -> None:
+        """Le menu des bruitages, sous son bouton."""
+        button = self.fx_button
+        post_menu(self.fx_menu, button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
     def make_effect(self, key: str) -> None:
         """Fabrique un bruitage (dans un fil de travail) puis l'ouvre dans l'éditeur."""
         if not fx.available() or self.app.fx_ok is False:
@@ -1051,12 +1096,13 @@ class SoundsPage(Page):
             self.app.toast("Aucune adresse GitHub n'est indiquée dans Réglages.", "info")
             return
         url = sync.upload_url(repo, str(cfg.get("github_branch", "") or ""), self.nation, self.event)
+        place = place_label(self.nation, self.event)
 
         def done(opened: bool) -> None:
             if opened:
-                self.app.toast(f"J'ouvre GitHub dans ton navigateur, dossier {place_label(self.nation, self.event)}. "
-                               "Dépose tes sons sur la page, valide, puis reviens cliquer sur "
-                               "« 🔄 GitHub ».", "info", 9000)
+                self.app.toast(f"J'ouvre GitHub dans ton navigateur, dossier {place}. Dépose tes "
+                               "sons sur la page, valide, puis reviens cliquer sur « 🔄 GitHub ».",
+                               "info", 9000)
             else:
                 failed(None)
 
@@ -1089,7 +1135,7 @@ class SoundsPage(Page):
                 self.picker.set(self.nation)
                 self.tabs.set(self.event)
                 self._show_place()
-                self._focus, self._stale = entry.path, True
+                self._focus = entry.path
         else:
             self.reload()
 

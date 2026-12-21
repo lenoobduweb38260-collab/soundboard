@@ -8,6 +8,7 @@ dans ``ui/dialogs/region.py`` (chargé seulement quand on s'en sert).
 from __future__ import annotations
 
 import logging
+import re
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -32,6 +33,7 @@ TABS: dict[str, str] = {
 }
 
 AUTO = "Automatique"
+MISSING = "(introuvable)"
 # même ordre de préférence que le moteur audio quand un appareil existe en plusieurs exemplaires
 _API_ORDER = ("MME", "Windows DirectSound", "Windows WASAPI")
 
@@ -39,6 +41,16 @@ RELOAD_MODES: dict[str, str] = {
     "fire_key": "Quand je tire (simple, rien à régler)",
     "screen": "Quand l'image de rechargement apparaît à l'écran (il faut un modèle d'image)",
     "both": "Les deux",
+}
+
+# raisons données par le moteur -> mots simples
+BATTLE_REASONS: dict[str, str] = {
+    "API du jeu": "c'est le jeu qui le dit",
+    "modèle « en bataille »": "d'après ton modèle d'image",
+    "le jeu n'est pas au premier plan": "le jeu n'est pas la fenêtre active",
+    "souris visible (hangar / menu)": "la souris est visible, comme dans le hangar ou un menu",
+    "souris cachée (en bataille)": "la souris est cachée, comme quand tu vises",
+    "non vérifié": "elle ne peut pas le vérifier sur ce PC",
 }
 
 UI_SCALES: list[tuple[float, str]] = [
@@ -49,10 +61,14 @@ UI_SCALES: list[tuple[float, str]] = [
     (1.5, "Très grande (150 %)"),
 ]
 
+HOTKEY_ORDER = ("play", "toggle", "stop", "next_nation", "save_capture")
+HOTKEY_LAST = ("capture",)
+
 CAPTURE_WAIT = 5  # secondes de « Capturer dans 5 s »
 CAPTURE_TIMEOUT_MS = 2500  # sans réponse du moteur après ce temps : on dit que ça n'a pas marché
+CHECK_TIMEOUT_MS = 30000
 RESTART_DELAY_MS = 350  # plusieurs changements d'appareil de suite = une seule relance
-RESTART_TIMEOUT_MS = 20000
+RESTART_TIMEOUT_MS = 12000  # la relance ne répond pas : le bouton redevient utilisable
 
 
 # ---------------------------------------------------------------- appareils audio
@@ -62,6 +78,14 @@ def _split_label(label: str) -> tuple[str, str]:
     if sep and api.endswith("]"):
         return name, api[:-1]
     return label, ""
+
+
+_API_TAG = re.compile(r"\s*\[(?:MME|ASIO|ALSA|JACK[^\]]*|Core Audio|Windows [^\]]*)\]")
+
+
+def plain(text: str) -> str:
+    """Retire d'un message les précisions techniques entre crochets (« [MME] »…)."""
+    return _API_TAG.sub("", str(text))
 
 
 def _same_device(a: str, b: str) -> bool:
@@ -75,13 +99,15 @@ def _same_device(a: str, b: str) -> bool:
 
 def device_choices(labels: list[str], current: str = "", *,
                    hide: Callable[[str], bool] | None = None,
-                   first: Callable[[str], bool] | None = None) -> tuple[list[str], dict[str, str]]:
+                   first: Callable[[str], bool] | None = None,
+                   loaded: bool = True) -> tuple[list[str], dict[str, str]]:
     """Liste d'appareils à montrer au joueur : ``(textes affichés, {affiché: valeur rangée})``.
 
     Le moteur audio connaît chaque appareil en plusieurs exemplaires (« Nom [technique] ») : on
     n'en montre qu'un par appareil, sous son nom seul, et on range l'exemplaire que le moteur
     préfère. ``current`` (valeur déjà rangée) est toujours proposé, même s'il n'est plus branché.
     ``hide(nom)`` : appareils à ne pas proposer. ``first(nom)`` : appareils à mettre en tête.
+    ``loaded=False`` : la liste n'est pas encore lue, on ne dit donc pas « introuvable ».
     """
     groups: list[tuple[list[str], list[tuple[int, int, str]]]] = []
     for index, label in enumerate(labels):
@@ -114,7 +140,7 @@ def device_choices(labels: list[str], current: str = "", *,
         shown.append(text)
         mapping[text] = stored
     if current and current not in mapping.values():
-        text = f"{_split_label(current)[0]} (introuvable)"
+        text = _split_label(current)[0] + (f" {MISSING}" if loaded else "")
         shown.append(text)
         mapping[text] = current
     return shown, mapping
@@ -142,6 +168,14 @@ def parse_number(text: str) -> float:
     return value
 
 
+def has_focus(widget: tk.Misc) -> bool:
+    """Le clavier est dans ``widget`` (ne lève jamais : Tk se trompe quand une liste est ouverte)."""
+    try:
+        return widget.focus_get() is widget
+    except (KeyError, tk.TclError):
+        return False
+
+
 class NumberField(ttk.Frame):
     """Petit champ nombre : « − [ 5,5 ] + s ». Bornes tenues, virgule acceptée.
 
@@ -154,6 +188,7 @@ class NumberField(ttk.Frame):
                  integer: bool = False, width: int = 6):
         super().__init__(parent)
         self._get, self._put = get, put
+        self._unit = unit
         self.low, self.high, self.step = low, high, step
         self.decimals = 0 if integer else decimals
         self.integer = integer
@@ -165,7 +200,7 @@ class NumberField(ttk.Frame):
         self.entry.pack(side="left", padx=px(4))
         self.plus = ttk.Button(self, text="+", width=2, command=lambda: self.bump(1))
         self.plus.pack(side="left")
-        self.unit_label = ttk.Label(self, text=unit, style="Muted.TLabel")
+        self.unit_label = ttk.Label(self, text=unit, style="Muted.TLabel", width=len(unit) + 1)
         if unit:
             self.unit_label.pack(side="left", padx=(px(8), 0))
         self.var.trace_add("write", lambda *_: self._typed())
@@ -195,6 +230,7 @@ class NumberField(ttk.Frame):
         self.entry.state(["!invalid"])
         if value != self.value():
             self._put(value)
+            self._show_unit()
 
     def set(self, value: float) -> None:
         """Range une valeur (bornée) et l'affiche."""
@@ -210,7 +246,7 @@ class NumberField(ttk.Frame):
 
     def refresh(self, force: bool = False) -> None:
         """Remet le texte d'accord avec la valeur rangée (sauf pendant qu'on tape dedans)."""
-        if not force and self.focus_get() is self.entry:
+        if not force and has_focus(self.entry):
             return
         text = format_number(self.value(), self.decimals)
         self._writing = True
@@ -220,6 +256,15 @@ class NumberField(ttk.Frame):
         finally:
             self._writing = False
         self.entry.state(["!invalid"])
+        self._show_unit()
+
+    def _show_unit(self) -> None:
+        """« seconde » jusqu'à 1,99 ; « secondes » à partir de 2."""
+        unit = self._unit
+        if unit.endswith("s") and len(unit) > 2 and abs(self.value()) < 2:
+            unit = unit[:-1]
+        if str(self.unit_label.cget("text")) != unit:
+            self.unit_label.configure(text=unit)
 
     def set_state(self, enabled: bool) -> None:
         for widget in (self.minus, self.entry, self.plus):
@@ -239,7 +284,7 @@ class Form(ttk.Frame):
         """Ajoute une ligne et rend la case où poser le réglage (``pack`` dedans)."""
         top = px(12) if self._rows else 0
         text = WrapLabel(self, text=label, wraplength=px(200))
-        text.grid(row=self._rows, column=0, sticky="new", padx=(0, px(14)), pady=(top + px(5), 0))
+        text.grid(row=self._rows, column=0, sticky="new", padx=(0, px(14)), pady=(top + px(8), 0))
         cell = ttk.Frame(self)
         cell.grid(row=self._rows, column=1, sticky="ew", pady=(top, 0))
         control = ttk.Frame(cell)
@@ -297,6 +342,7 @@ class SettingsPage(Page):
         self._restarting = False
         self._restart_again = False
         self._testing = False
+        self._ready_missing = False  # « Canon prêt » coché, mais aucun son à jouer
         # raccourcis
         self._key_names: list[str] = []
         self._key_notes: dict[str, ttk.Label] = {}
@@ -312,7 +358,7 @@ class SettingsPage(Page):
         self._monitors: int | None = None
         self._monitors_loading = False
         self._template_rows: dict[str, dict[str, Any]] = {}
-        self._templates_seen: list[str] = []
+        self._templates_seen: list[str] | None = None  # None : liste jamais remplie
         self._region_dialog: Any = None
 
         side = px(28)
@@ -338,6 +384,11 @@ class SettingsPage(Page):
         if self.scroller is not None:
             self.scroller.scroll_to_top()
         self._refresh(key)
+        if self._ready(key):  # ce qui se lit sur le disque ou le matériel : à l'ouverture seulement
+            if key == "audio":
+                self._load_devices()
+            elif key == "trigger":
+                self._check_ready_sound()
 
     def _ensure(self, key: str) -> ttk.Frame:
         frame = self._frames.get(key)
@@ -376,14 +427,17 @@ class SettingsPage(Page):
     def on_tick(self) -> None:
         if self._tab == "audio" and self._ready("audio"):
             self._show_audio_state()
+        elif self._tab == "trigger" and self._ready("trigger"):
+            self._show_battle()
 
     def on_event(self, kind: str, payload: Any) -> None:
         if kind == "config":
-            for key in self._frames:
-                self._refresh(key)
+            if self.visible:  # les autres onglets sont relus quand on les ouvre
+                self._refresh(self._tab)
         elif kind == "audio":
+            was_restarting = self._restarting
             self._restart_finished()
-            if self._ready("audio"):
+            if self._ready("audio") and not was_restarting:
                 self._load_devices()
                 self._show_audio_state(force=True)
         elif kind == "audio_problem":
@@ -399,8 +453,8 @@ class SettingsPage(Page):
             if self._ready("app"):
                 self._refresh_app()
         elif kind in ("library", "nation"):
-            if self._ready("trigger"):
-                self._refresh_trigger()
+            if self.visible and self._tab == "trigger":
+                self._check_ready_sound()
 
     # ---------------------------------------------------------------- config
     def _set_cfg(self, key: str, value: Any) -> bool:
@@ -410,7 +464,8 @@ class SettingsPage(Page):
             return False
         app.cfg[key] = value
         app.schedule_save()
-        app.sync_vars()  # les autres pages qui montrent ce réglage suivent
+        app.sync_vars()  # les variables liées à ce réglage (ici ou ailleurs) suivent tout de suite
+        app.engine.post("config", None)  # et les pages sont prévenues au prochain tour de boucle
         return True
 
     def _number(self, parent: tk.Misc, key: str, *, low: float, high: float, step: float,
@@ -501,7 +556,6 @@ class SettingsPage(Page):
         self.ptt_picker.pack(fill="x")
 
     def _refresh_audio(self) -> None:
-        self._load_devices()
         self._fill_devices()
         self._show_audio_state(force=True)
 
@@ -520,8 +574,8 @@ class SettingsPage(Page):
 
     def _load_devices(self) -> None:
         """Lit la liste des appareils audio, en arrière-plan."""
-        if self._devices_loading:
-            return
+        if self._devices_loading or self._restarting:
+            return  # pendant une relance du son, on attend qu'elle soit finie
         self._devices_loading = True
 
         def work() -> dict[str, list[str]]:
@@ -557,7 +611,8 @@ class SettingsPage(Page):
         }
         for key, (labels, hide, first) in plans.items():
             current = str(cfg.get(key, "") or "")
-            shown, mapping = device_choices(labels, current, hide=hide, first=first)
+            shown, mapping = device_choices(labels, current, hide=hide, first=first,
+                                            loaded=self._devices is not None)
             self._device_maps[key] = mapping
             box = self.device_boxes[key]
             if list(box.cget("values")) != shown:
@@ -565,6 +620,7 @@ class SettingsPage(Page):
             text = next((t for t, stored in mapping.items() if stored == current), AUTO)
             if box.get() != text:
                 box.set(text)
+        self._show_audio_state()
 
     def _device_chosen(self, key: str) -> None:
         box = self.device_boxes[key]
@@ -577,14 +633,15 @@ class SettingsPage(Page):
         """Sous chaque liste : l'appareil vraiment utilisé en ce moment (ou ce qui manque)."""
         app = self.app
         audio, cfg = app.engine.audio, app.cfg
-        error = str(getattr(audio, "error", "") or "").strip()
+        error = plain(str(getattr(audio, "error", "") or "")).strip()
         cable = getattr(audio, "cable", None) is not None
         cable_name = str(getattr(audio, "cable_name", "") or "")
         monitor_name = str(getattr(audio, "monitor_name", "") or "")
         mic_name = str(getattr(audio, "mic_name", "") or "")
         monitor_on, mic_on = bool(cfg.get("monitor_enabled")), bool(cfg.get("mic_passthrough"))
+        missing = {key: box.get().endswith(MISSING) for key, box in self.device_boxes.items()}
         state = (error, cable, cable_name, monitor_name, mic_name, monitor_on, mic_on,
-                 self._restarting, tuple(app.audio_problem))
+                 self._restarting, tuple(app.audio_problem), tuple(missing.values()))
         if state == self._audio_state and not force:
             return
         self._audio_state = state
@@ -631,6 +688,11 @@ class SettingsPage(Page):
             else:
                 dots["mic_device"].set("error", "Aucun micro trouvé : tes coéquipiers n'entendent "
                                                 "pas ta voix.")
+            for key, gone in missing.items():
+                if gone and self._devices is not None:  # choisi, mais plus branché
+                    dots[key].set("error", "Cet appareil n'est plus branché. Rebranche-le puis "
+                                           "clique sur « Relancer le son », ou choisis "
+                                           f"« {AUTO} ».")
         self.monitor_slider.set_state(monitor_on)
         self.mic_slider.set_state(mic_on)
         self.restart_button.state(["disabled"] if self._restarting else ["!disabled"])
@@ -671,6 +733,7 @@ class SettingsPage(Page):
         self._restarting = False
         if self._ready("audio"):
             self._show_audio_state(force=True)
+            self._load_devices()
         if self._restart_again:
             self._restart_again = False
             self._restart_soon()
@@ -698,7 +761,7 @@ class SettingsPage(Page):
                 kind, _text, detail = app.status()
                 reason = detail if kind == "error" else (
                     "Clique sur « Relancer le son », puis réessaie.")
-                app.toast(f"Le son de test n'est pas parti. {reason}", "error", 7000)
+                app.toast(f"Le son de test n'est pas parti. {plain(reason)}", "error", 7000)
             elif cable and monitor:
                 app.toast("Son de test parti : tu dois l'entendre dans ton casque, et tes "
                           "coéquipiers l'entendent aussi.", "ok", 5000)
@@ -731,7 +794,7 @@ class SettingsPage(Page):
         self.fire_picker.pack(fill="x")
         cell = form.row("Délai après le tir", "Le temps d'attente entre ton tir et le son.")
         self.fire_delay = self._number(cell, "fire_delay", low=0.0, high=10.0, step=0.05,
-                                       unit="seconde", decimals=2)
+                                       unit="secondes", decimals=2)
         self.fire_delay.pack(anchor="w")
         cell = form.row("Temps minimum entre deux sons",
                         "Si tu tires plus vite que ça, les tirs en trop ne lancent pas de son.")
@@ -746,7 +809,11 @@ class SettingsPage(Page):
         self.battle_check = ttk.Checkbutton(cell, text="Jouer seulement en bataille",
                                             variable=self.battle_var, command=self._battle_changed)
         self.battle_check.pack(anchor="w")
-        cell = form.wide("Un nouveau son attend que le précédent soit fini.")
+        self.battle_dot = widgets.StatusDot(form, "off", "", size=14, wrap=True)
+        self.battle_dot.grid(row=form._rows, column=0, columnspan=2, sticky="ew",  # noqa: SLF001
+                             pady=(px(6), 0), padx=(px(26), 0))
+        form._rows += 1  # noqa: SLF001
+        cell = form.wide("Tant qu'un son joue encore, un nouveau tir n'en lance pas un autre.")
         ttk.Checkbutton(cell, text="Un seul son à la fois",
                         variable=app.var("one_at_a_time", tk.BooleanVar)).pack(anchor="w")
 
@@ -776,15 +843,47 @@ class SettingsPage(Page):
 
     def _refresh_trigger(self) -> None:
         self.battle_var.set(self.app.cfg.get("battle_detect", "auto") != "off")
-        self._ready_changed()
+        self._show_battle()
+        self.ready_delay.set_state(bool(self.app.cfg.get("ready_enabled")))
+        self._show_advice()
 
     def _battle_changed(self) -> None:
         self._set_cfg("battle_detect", "auto" if self.battle_var.get() else "off")
+        self._show_battle()
+
+    def _show_battle(self) -> None:
+        """Sous la case : ce que l'appli croit en ce moment (pour comprendre un son qui ne part pas)."""
+        app = self.app
+        if app.cfg.get("battle_detect", "auto") == "off":
+            kind, text = "off", "Décoché : le son part à chaque tir, même dans le hangar."
+        else:
+            reason = BATTLE_REASONS.get(str(getattr(app.engine, "battle_reason", "") or ""), "")
+            if getattr(app.engine, "in_battle", True):
+                kind, text = "ok", "En ce moment : l'appli te croit en bataille"
+            else:
+                kind, text = "pause", "En ce moment : l'appli ne te croit pas en bataille"
+            text += f" ({reason})." if reason else "."
+        if (kind, text) != (self.battle_dot.kind, self.battle_dot.text):
+            self.battle_dot.set(kind, text)
 
     def _ready_changed(self) -> None:
         if not self._ready("trigger"):
             return
         self.ready_delay.set_state(bool(self.app.cfg.get("ready_enabled")))
+        self._check_ready_sound()
+
+    def _check_ready_sound(self) -> None:
+        """Y a-t-il un son « Canon prêt » à jouer ? (lecture de dossier : pas à chaque réglage)"""
+        if not self._ready("trigger"):
+            return
+        app = self.app
+        missing = False
+        if app.cfg.get("ready_enabled"):
+            try:
+                missing = not app.engine.library.files(app.engine.nation, "ready")
+            except Exception:  # noqa: BLE001 - dossier illisible : pas de conseil
+                log.debug("Sons « Canon prêt » illisibles", exc_info=True)
+        self._ready_missing = missing
         self._show_advice()
 
     def _show_advice(self) -> None:
@@ -794,19 +893,12 @@ class SettingsPage(Page):
         app = self.app
         cfg = app.cfg
         enabled = bool(cfg.get("ready_enabled"))
-        missing = False
-        if enabled:
-            try:
-                nation = app.current_nation()
-                missing = not any(not e.error and e.enabled for e in
-                                  app.engine.library.entries(nation, "ready")) and not any(
-                    not e.error and e.enabled for e in app.engine.library.entries("common", "ready"))
-            except Exception:  # noqa: BLE001 - dossier illisible : pas de conseil
-                log.debug("Sons « Canon prêt » illisibles", exc_info=True)
-        if missing:
-            self.ready_note.set("warn", f"Tu n'as pas encore de son « Canon prêt » pour "
-                                        f"{nation_label(app.current_nation())}. Ajoutes-en un dans "
-                                        "« Mes sons », onglet « Canon prêt ».")
+        if enabled and self._ready_missing:
+            nation = app.engine.nation
+            where = f" pour {nation_label(nation)}" if nation in NATIONS else ""
+            self.ready_note.set("warn", f"Tu n'as pas encore de son « Canon prêt »{where} : rien "
+                                        "ne sera joué. Ajoutes-en un dans « Mes sons », onglet "
+                                        "« Canon prêt ».")
             if not self.ready_note.winfo_manager():
                 self.ready_note.pack(fill="x", pady=(px(12), 0))
                 self.sounds_link.pack(anchor="w", pady=(px(4), 0), padx=(px(26), 0))
@@ -880,7 +972,11 @@ class SettingsPage(Page):
         hotkeys = self.app.cfg["hotkeys"] if isinstance(self.app.cfg["hotkeys"], dict) else {}
         names = [n for n in self.app.hotkey_labels if n in hotkeys or n not in DEFAULTS["hotkeys"]]
         names += [n for n in hotkeys if n not in names]
-        return [n for n in names if isinstance(n, str) and n]
+        names = [n for n in names if isinstance(n, str) and n]
+        # les plus utiles d'abord, ceux des pages ensuite, le raccourci « avancé » à la fin
+        rank = {name: i for i, name in enumerate(HOTKEY_ORDER)}
+        return sorted(names, key=lambda n: (2 if n in HOTKEY_LAST else 0 if n in rank else 1,
+                                            rank.get(n, 0)))
 
     def _hotkey_label(self, name: str) -> str:
         return self.app.hotkey_labels.get(name) or name.replace("_", " ").capitalize()
@@ -897,7 +993,7 @@ class SettingsPage(Page):
             for i, name in enumerate(names):
                 top = px(10) if i else 0
                 WrapLabel(self.keys_box, text=self._hotkey_label(name), wraplength=px(200)).grid(
-                    row=i, column=0, sticky="new", padx=(0, px(14)), pady=(top + px(5), 0))
+                    row=i, column=0, sticky="new", padx=(0, px(14)), pady=(top + px(8), 0))
                 cell = ttk.Frame(self.keys_box)
                 cell.grid(row=i, column=1, sticky="ew", pady=(top, 0))
                 picker = widgets.KeyPicker(cell, app, app.var(f"hotkeys.{name}", default=""),
@@ -950,7 +1046,7 @@ class SettingsPage(Page):
             return
         hotkeys = app.cfg["hotkeys"]
         skipped: list[str] = []
-        for name, key in DEFAULTS["hotkeys"].items():
+        for name in DEFAULTS["hotkeys"]:
             hotkeys[name] = ""  # d'abord vidé : la touche ne se gêne pas elle-même
         for name, key in DEFAULTS["hotkeys"].items():
             if key and any(who == "ptt_key" for who, _ in app.key_users(key)):
@@ -1031,11 +1127,12 @@ class SettingsPage(Page):
                         "change que si on te l'a demandé.")
         self.repo_var = tk.StringVar(master=self)
         self.repo_entry = ttk.Entry(cell, textvariable=self.repo_var)
-        self.repo_entry.pack(side="left", fill="x", expand=True)
+        self.repo_entry.pack(fill="x")
         self.repo_entry.bind("<FocusOut>", lambda _e: self._repo_typed(), add="+")
         self.repo_entry.bind("<Return>", lambda _e: self._repo_typed(), add="+")
-        self.sync_button = ttk.Button(cell, text="🔄 Récupérer maintenant", command=self.sync_now)
-        self.sync_button.pack(side="left", padx=(px(8), 0))
+        self.sync_button = ttk.Button(card.body, text="🔄 Récupérer les sons maintenant",
+                                      command=self.sync_now)
+        self.sync_button.pack(anchor="w", pady=(px(12), 0))
 
     def _refresh_app(self) -> None:
         app = self.app
@@ -1075,7 +1172,7 @@ class SettingsPage(Page):
         elif not available and self.update_button.winfo_manager():
             self.update_button.pack_forget()
         self.check_button.state(["disabled"] if self._checking else ["!disabled"])
-        if self.focus_get() is not self.repo_entry:
+        if not has_focus(self.repo_entry):
             self.repo_var.set(str(cfg.get("github_repo", "") or ""))
 
     def _theme_chosen(self) -> None:
@@ -1093,7 +1190,7 @@ class SettingsPage(Page):
         if self._checking:
             return
         self._checking = True
-        self._check_guard = self.after(30000, self._check_finished)
+        self._check_guard = self.after(CHECK_TIMEOUT_MS, self._check_finished)
         self._refresh_app()
         try:
             self.app.check_updates(manual=True)
@@ -1130,10 +1227,10 @@ class SettingsPage(Page):
             text = text[:-4]
         parts = [p for p in text.split("/") if p]
         if text and (len(parts) < 2 or any(c.isspace() for c in text)):
-            self.repo_entry.state(["invalid"])
             self.app.toast("Adresse GitHub pas comprise. Il faut « nom/projet », par exemple "
                            f"« {DEFAULTS['github_repo']} ».", "error", 6000)
             self.repo_var.set(str(self.app.cfg.get("github_repo", "") or ""))
+            self.repo_entry.state(["!invalid"])  # l'ancienne adresse est remise
             return
         self.repo_entry.state(["!invalid"])
         text = "/".join(parts[:2])
@@ -1192,11 +1289,11 @@ class SettingsPage(Page):
         self.templates_empty = WrapLabel(card.body, style="Muted.TLabel",
                                          text="Aucun modèle d'image pour l'instant.")
         self.templates_box = ttk.Frame(card.body)
-        self.templates_box.columnconfigure(1, weight=1)
         self.templates_hint = WrapLabel(
             card.body, style="Small.TLabel",
-            text="Le score dit à quel point l'image est reconnue en ce moment (de 0 à 1). Il doit "
-                 "dépasser le seuil quand l'image est à l'écran, et rester en dessous sinon.")
+            text="Le score dit à quel point l'image est vue à l'écran en ce moment (de 0 à 1). "
+                 "Il doit dépasser le seuil quand l'image est là, et rester en dessous sinon : "
+                 "règle le seuil entre les deux.")
 
         card = self.card("Quand lancer le son de rechargement ?", parent=tab)
         self.mode_var = tk.StringVar(master=self, value="fire_key")
@@ -1224,7 +1321,7 @@ class SettingsPage(Page):
                         "L'image doit être vue ce nombre de fois de suite : ça évite les "
                         "fausses alertes.")
         self._number(cell, "confirm_frames", low=1, high=10, step=1, integer=True,
-                     on_change=app.engine.reload_templates).pack(anchor="w")
+                     on_change=lambda: app.engine.reload_templates()).pack(anchor="w")
 
     def _refresh_screen(self) -> None:
         app = self.app
@@ -1437,7 +1534,8 @@ class SettingsPage(Page):
     def _fill_templates(self, force: bool = False) -> None:
         """Une ligne par modèle : actif, ce qu'il fait, seuil, score en direct, aperçu, supprimer."""
         templates = self._templates()
-        seen = [f"{t['id']}:{t.get('kind')}:{t.get('event')}:{t.get('nation')}" for t in templates]
+        seen = [f"{t['id']}:{id(t)}:{t.get('kind')}:{t.get('event')}:{t.get('nation')}"
+                for t in templates]
         if seen == self._templates_seen and not force:
             for spec in templates:
                 row = self._template_rows.get(spec["id"])
@@ -1460,39 +1558,40 @@ class SettingsPage(Page):
         if not box.winfo_manager():
             box.pack(fill="x")
             self.templates_hint.pack(fill="x", pady=(px(10), 0))
-        for column, text in ((0, "Actif"), (1, "Ce que fait le modèle"), (2, "Seuil"), (3, "Score")):
-            ttk.Label(box, text=text, style="Small.TLabel").grid(
-                row=0, column=column, sticky="w", padx=(0, px(12)), pady=(0, px(4)))
-        for i, spec in enumerate(templates, 1):
+        for i, spec in enumerate(templates):
             tid = spec["id"]
             enabled = tk.BooleanVar(master=box, value=bool(spec.get("enabled", True)))
 
             def toggled(s: dict = spec, v: tk.BooleanVar = enabled) -> None:
                 s["enabled"] = bool(v.get())
                 self._templates_changed()
+                self._paint_score(s["id"])
 
             def put(value: float, s: dict = spec) -> None:
                 s["threshold"] = round(float(value), 3)
                 self._templates_changed()
                 self._paint_score(s["id"])
 
-            ttk.Checkbutton(box, variable=enabled, command=toggled).grid(
-                row=i, column=0, sticky="w", pady=px(3))
-            WrapLabel(box, text=template_text(spec), wraplength=px(230)).grid(
-                row=i, column=1, sticky="ew", padx=(0, px(12)), pady=px(3))
-            threshold = NumberField(box, get=lambda s=spec: s.get("threshold", 0.8), put=put,
+            block = ttk.Frame(box)
+            block.pack(fill="x", pady=(px(12) if i else 0, 0))
+            ttk.Checkbutton(block, text=widgets.fr(template_text(spec)), variable=enabled,
+                            command=toggled).pack(anchor="w")
+            line = ttk.Frame(block)
+            line.pack(fill="x", pady=(px(4), 0), padx=(px(30), 0))
+            ttk.Button(line, text="🗑 Supprimer", style="Small.TButton",
+                       command=lambda s=spec: self.delete_template(s)).pack(side="right")
+            ttk.Button(line, text="Aperçu", style="Small.TButton",
+                       command=lambda s=spec: self.preview_template(s)).pack(
+                side="right", padx=(0, px(6)))
+            ttk.Label(line, text="Seuil").pack(side="left", padx=(0, px(8)))
+            threshold = NumberField(line, get=lambda s=spec: s.get("threshold", 0.8), put=put,
                                     low=0.3, high=0.99, step=0.01, decimals=2, width=5)
-            threshold.grid(row=i, column=2, sticky="w", padx=(0, px(12)), pady=px(3))
-            score = ttk.Label(box, text="—", width=6, style="Muted.TLabel")
-            score.grid(row=i, column=3, sticky="w", padx=(0, px(8)), pady=px(3))
-            ttk.Button(box, text="Aperçu", style="Small.TButton",
-                       command=lambda s=spec: self.preview_template(s)).grid(
-                row=i, column=4, padx=(0, px(4)), pady=px(3))
-            ttk.Button(box, text="🗑 Supprimer", style="Small.TButton",
-                       command=lambda s=spec: self.delete_template(s)).grid(
-                row=i, column=5, pady=px(3))
+            threshold.pack(side="left")
+            score = ttk.Label(line, text="", style="Muted.TLabel")
+            score.pack(side="left", padx=(px(16), 0))
             self._template_rows[tid] = {"enabled": enabled, "threshold": threshold, "score": score,
                                         "spec": spec, "value": None}
+            self._paint_score(tid)
 
     def _show_scores(self, scores: dict) -> None:
         for tid, value in scores.items():
@@ -1506,16 +1605,23 @@ class SettingsPage(Page):
             self._paint_score(tid)
 
     def _paint_score(self, tid: str) -> None:
+        """Score en direct d'un modèle, avec ce qu'il veut dire."""
         row = self._template_rows.get(tid)
-        if row is None or row["value"] is None:
+        if row is None:
             return
-        value = row["value"]
-        try:
-            reached = value >= float(row["spec"].get("threshold", 0.8))
-        except (TypeError, ValueError):
-            reached = False
-        text = format_number(value, 2)
-        style = "Ok.TLabel" if reached else "Muted.TLabel"
+        value, spec = row["value"], row["spec"]
+        if not spec.get("enabled", True):
+            text, style = "Éteint", "Muted.TLabel"
+        elif value is None:
+            text, style = "Score : pas encore mesuré", "Muted.TLabel"
+        else:
+            try:
+                reached = value >= float(spec.get("threshold", 0.8))
+            except (TypeError, ValueError):
+                reached = False
+            text = f"Score : {format_number(value, 2)} · " + ("image vue" if reached
+                                                              else "image pas vue")
+            style = "Ok.TLabel" if reached else "Muted.TLabel"
         label = row["score"]
         if str(label.cget("text")) != text:
             label.configure(text=text)
@@ -1536,7 +1642,7 @@ class SettingsPage(Page):
         """Bouton « Supprimer » : enlève le modèle et son image (après confirmation)."""
         app = self.app
         if not widgets.confirm(self, "Supprimer le modèle",
-                               f"Supprimer ce modèle d'image ?\n\n{template_text(spec)}",
+                               f"Supprimer ce modèle d'image ?\n\n« {template_text(spec)} »",
                                ok_text="Supprimer", danger=True):
             return
         templates = app.cfg.get("templates", []) or []
@@ -1553,10 +1659,6 @@ class SettingsPage(Page):
         app.toast("Modèle d'image supprimé.", "info")
 
     # ================================================================ fermeture
-    def on_hide(self) -> None:
-        if self._capture_job is not None:  # le compte à rebours continue : c'est fait pour
-            return
-
     def on_close(self) -> None:
         for name in ("_restart_job", "_restart_guard", "_check_guard", "_capture_job",
                      "_capture_guard"):
@@ -1570,4 +1672,4 @@ class SettingsPage(Page):
 
 
 __all__ = ["SettingsPage", "NumberField", "Form", "device_choices", "format_number",
-           "parse_number", "template_text", "TABS", "AUTO"]
+           "parse_number", "plain", "template_text", "TABS", "AUTO"]

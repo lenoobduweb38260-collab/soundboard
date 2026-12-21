@@ -1,0 +1,1034 @@
+"""Essais de la fenêtre « Éditeur de son » (sous Xvfb ; sautés proprement sans écran).
+
+Pas de carte son ici : ``engine.audio`` reçoit de fausses fonctions d'écoute. Les effets
+longs sont remplacés par de faux effets quand l'essai ne porte pas sur eux.
+
+    xvfb-run -a -s "-screen 0 1700x1200x24" python -m pytest -q tests/test_ui_editor.py
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import subprocess
+import sys
+import threading
+import time
+import weakref
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+tk = pytest.importorskip("tkinter")
+pytest.importorskip("sv_ttk")
+
+
+def _has_display() -> bool:
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return False
+    root.destroy()
+    return True
+
+
+if not _has_display():
+    pytest.skip("pas d'écran", allow_module_level=True)
+
+import soundfile as sf  # noqa: E402
+
+from wt_soundboard import clips, fx  # noqa: E402
+from wt_soundboard.library import LibraryError  # noqa: E402
+from wt_soundboard.ui import app as app_mod, widgets  # noqa: E402
+from wt_soundboard.ui.dialogs import editor  # noqa: E402
+
+SR = 44100
+
+
+# ---------------------------------------------------------------- aides
+def pump(app, seconds: float = 0.2) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        app.update()
+        time.sleep(0.005)
+
+
+def wait_idle(app, dlg, seconds: float = 30.0) -> None:
+    """Attend la fin du travail de fond de l'éditeur, puis laisse l'interface se poser."""
+    end = time.monotonic() + seconds
+    while dlg.busy and time.monotonic() < end:
+        app.update()
+        time.sleep(0.005)
+    assert not dlg.busy, "le travail de fond ne finit pas"
+    pump(app, 0.1)
+
+
+def voice(seconds: float = 1.0, lead: float = 0.5, tail: float = 0.6, level: float = 0.3) -> np.ndarray:
+    """Du silence, une « voix » (son modulé), du silence."""
+    t = np.arange(int(seconds * SR)) / SR
+    body = level * np.sin(2 * np.pi * 220 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 5 * t))
+    return np.concatenate([np.zeros(int(lead * SR)), body, np.zeros(int(tail * SR))]).astype(np.float32)
+
+
+def disabled(widget) -> bool:
+    return widget.instate(["disabled"])
+
+
+def toasts(app) -> list[str]:
+    return [t.text for t in app.toasts.toasts]
+
+
+class FakeAudio:
+    """À la place de la carte son : note ce qu'on lui fait écouter."""
+
+    def __init__(self) -> None:
+        self.previews: list[tuple[np.ndarray, int]] = []
+        self.stops = 0
+        self.mic: list[str] = []  # tout ce qui serait parti dans le micro (doit rester vide)
+        self.until = 0.0
+        self.answer: float | None = None  # durée rendue par preview (None : la vraie durée)
+        self.preview_error: str | None = None
+
+    def preview(self, x, sr=None) -> float:
+        self.previews.append((np.array(x, copy=True), int(sr)))
+        duration = len(x) / float(sr) if self.answer is None else self.answer
+        self.until = time.monotonic() + duration
+        return duration
+
+    def stop_preview(self) -> None:
+        self.stops += 1
+        self.until = 0.0
+
+    @property
+    def playing(self) -> bool:
+        return time.monotonic() < self.until
+
+
+@pytest.fixture
+def app(tmp_path):
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    pump(a, 0.15)
+    yield a
+    widgets.Dialog.auto = None
+    end = time.monotonic() + 60  # fin des fils de fond du démarrage
+    while a._bg_threads and time.monotonic() < end:
+        a.update()
+        time.sleep(0.005)
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()
+    assert a.live_threads() == [] and errors == [] and violations == []
+
+
+@pytest.fixture
+def audio(app, monkeypatch):
+    fake = FakeAudio()
+    real = app.engine.audio
+    monkeypatch.setattr(real, "preview", fake.preview)
+    monkeypatch.setattr(real, "stop_preview", fake.stop_preview)
+    monkeypatch.setattr(type(real), "previewing", property(lambda _self: fake.playing))
+    monkeypatch.setattr(real, "preview_error", None, raising=False)
+    monkeypatch.setattr(real, "play_array", lambda *a, **k: fake.mic.append("play_array") or 0.0)
+    monkeypatch.setattr(real, "play_file", lambda *a, **k: fake.mic.append("play_file") or 0.0)
+    fake.real = real
+    yield fake
+    assert fake.mic == [], "l'éditeur ne doit jamais rien envoyer dans le micro"
+
+
+@pytest.fixture
+def fast_fx(monkeypatch):
+    """Faux effets, rapides et comptés (les vrais sont essayés dans tests/test_fx.py)."""
+    calls: list[tuple] = []
+
+    def style(x, sr, key, amount=0.5, seed=0):
+        calls.append(("style", key, round(float(amount), 3), len(x)))
+        return (np.asarray(x, np.float32) * 0.5), int(sr)
+
+    def scene(x, sr, key, seed=0, intensity=1.0):
+        calls.append(("scene", key, round(float(intensity), 3), len(x)))
+        pad = np.full(int(0.2 * sr), 0.1, np.float32)
+        return np.concatenate([pad, np.asarray(x, np.float32), pad]), int(sr)
+
+    monkeypatch.setattr(fx, "apply_voice_style", style)
+    monkeypatch.setattr(fx, "apply_scene", scene)
+    return calls
+
+
+def open_editor(app, x=None, sr=SR, **kw):
+    dlg = app.open_editor(voice() if x is None else x, sr, **kw)
+    pump(app, 0.2)
+    assert isinstance(dlg, editor.EditorDialog)
+    return dlg
+
+
+def choose_effect(app, dlg, label: str) -> None:
+    assert label in dlg.effect_box.cget("values")
+    dlg.effect_var.set(label)
+    dlg.effect_box.event_generate("<<ComboboxSelected>>")
+    pump(app, 0.05)
+
+
+def files_in(folder: Path) -> list[str]:
+    return sorted(p.name for p in folder.iterdir() if p.is_file()) if folder.is_dir() else []
+
+
+# ---------------------------------------------------------------- construction
+def test_opens_from_the_app_with_sensible_defaults(app, audio):
+    app.set_nation("france")
+    dlg = open_editor(app, name="Chargez")
+    assert dlg.winfo_viewable() and dlg.title() == "Éditeur de son"
+    assert dlg.wave.get_selection() == pytest.approx((0.0, 2.1), abs=0.01)
+    assert dlg.name_var.get() == "Chargez"
+    assert dlg.level_var.get() is True and dlg.volume_var.get() == 1.0
+    assert dlg.effect_var.get() == "Aucun effet"
+    assert dlg.destination() == ("france", "reload")
+    assert dlg.nation_var.get() == "France"
+    # textes des boutons : ceux que la page Aide peut citer
+    assert dlg.play_button.cget("text") == "▶ Écouter"
+    assert dlg.stop_button.cget("text") == "⏹ Arrêter"
+    assert dlg.trim_button.cget("text") == "Rogner tout seul"
+    assert dlg.effect_button.cget("text") == "🎧 Écouter avec l'effet"
+    assert dlg.save_button.cget("text") == "Enregistrer"
+    assert dlg.cancel_button.cget("text") == "Annuler"
+    assert dlg.level_check.cget("text") == "Mettre au bon niveau"
+    # la liste des effets : aucun, les styles de voix, les mises en scène
+    values = list(dlg.effect_box.cget("values"))
+    assert values[0] == "Aucun effet"
+    assert len(values) == 1 + len(fx.VOICE_STYLES) + len(fx.SCENES)
+    for info in fx.VOICE_STYLES.values():
+        assert f"Voix : {info['label']}" in values
+    for info in fx.SCENES.values():
+        assert f"Scène : {info['label']}" in values
+    # au repos : pas d'effet donc pas d'écoute « avec l'effet », rien à arrêter
+    assert disabled(dlg.effect_button) and disabled(dlg.stop_button)
+    assert not disabled(dlg.play_button) and not disabled(dlg.save_button)
+    # rien n'a changé : Annuler ferme sans poser de question
+    asked: list = []
+    widgets.Dialog.auto = asked.append
+    dlg.cancel_button.invoke()
+    pump(app, 0.15)
+    assert dlg.closed and dlg.result is None and asked == []
+    assert audio.previews == []
+
+
+def test_pads_and_ready_are_preselected(app, audio):
+    dlg = open_editor(app, nation="pads", name="Rire")
+    assert dlg.use_var.get() == "pad" and dlg.destination() == ("pads", "")
+    assert str(dlg.nation_box.cget("state")) == "disabled"
+    assert "Boutons" in dlg.store_hint.cget("text")
+    dlg.use_buttons["ready"].invoke()
+    assert str(dlg.nation_box.cget("state")) == "readonly"
+    assert dlg.destination()[1] == "ready"
+    dlg.close()
+    dlg = open_editor(app, nation="common", event="ready")
+    assert dlg.destination() == ("common", "ready")
+    assert dlg.nation_var.get() == "Toutes les nations (secours)"
+    dlg.close()
+    dlg = open_editor(app, nation="pays inconnu", event="truc")  # valeurs bizarres : repli propre
+    assert dlg.destination() == (app.current_nation(), "reload")
+    dlg.close()
+
+
+def test_accepts_stereo_and_integer_sound(app, audio):
+    stereo = (np.stack([voice(), voice()], axis=1) * 20000).astype(np.int16)
+    dlg = open_editor(app, stereo, 48000)
+    assert not dlg.broken and dlg.x.ndim == 1 and dlg.x.dtype == np.float32
+    assert dlg.duration == pytest.approx(len(stereo) / 48000)
+    assert float(np.max(np.abs(dlg.x))) <= 1.0
+    dlg.close()
+
+
+# ---------------------------------------------------------------- rogner
+def test_auto_trim_then_keep_all(app, audio):
+    dlg = open_editor(app, voice(1.0, lead=0.5, tail=0.6))
+    dlg.trim_button.invoke()
+    start, end = dlg.wave.get_selection()
+    assert 0.40 <= start <= 0.52 and 1.48 <= end <= 1.60
+    assert dlg.status.kind == "ok" and "Silence enlevé" in dlg.status.text
+    assert dlg.changed()
+    dlg.all_button.invoke()
+    assert dlg.wave.get_selection() == pytest.approx((0.0, dlg.duration))
+    assert not dlg.changed()
+    dlg.close()
+
+
+def test_auto_trim_says_when_nothing_to_remove(app, audio):
+    dlg = open_editor(app, voice(1.0, lead=0.0, tail=0.0))
+    dlg.trim_button.invoke()
+    assert dlg.wave.get_selection() == pytest.approx((0.0, 1.0))
+    assert dlg.status.kind == "info" and "pas trouvé de silence" in dlg.status.text
+    dlg.close()
+
+
+# ---------------------------------------------------------------- écouter
+def test_listen_plays_selection_in_headphones_only(app, audio):
+    dlg = open_editor(app, voice(1.0, lead=0.5, tail=0.6))
+    dlg.wave.set_selection(0.5, 1.5)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert len(audio.previews) == 1
+    x, sr = audio.previews[0]
+    assert sr == fx.SR and len(x) / sr == pytest.approx(1.0, abs=0.02)
+    assert dlg.playing and dlg.status.kind == "ok" and "Toi seul" in dlg.status.text
+    assert not disabled(dlg.stop_button) and not dlg.progress.winfo_manager()
+    pump(app, 0.25)
+    assert dlg.wave._playhead is not None and 0.5 < dlg.wave._playhead < 1.5
+    dlg.stop_button.invoke()
+    pump(app, 0.1)
+    assert audio.stops >= 1 and not dlg.playing and dlg.wave._playhead is None
+    assert disabled(dlg.stop_button)
+    dlg.close()
+
+
+def test_listen_ends_by_itself(app, audio):
+    dlg = open_editor(app, voice(0.3, lead=0.0, tail=0.0))
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.playing
+    pump(app, 0.6)
+    assert not dlg.playing and dlg.wave._playhead is None and dlg.status.kind == "info"
+    dlg.close()
+
+
+def test_listen_applies_level_and_volume(app, audio):
+    quiet = voice(1.0, lead=0.0, tail=0.0, level=0.02)
+    dlg = open_editor(app, quiet)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    levelled = float(np.max(np.abs(audio.previews[-1][0])))
+    assert levelled > 0.1  # remonté au bon niveau
+    assert levelled <= 10 ** (editor.CEILING_DB / 20) + 1e-3
+    dlg.volume_var.set(0.5)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert float(np.max(np.abs(audio.previews[-1][0]))) == pytest.approx(levelled * 0.5, rel=0.02)
+    dlg.level_var.set(False)
+    dlg.volume_var.set(1.0)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    x, sr = audio.previews[-1]
+    assert sr == SR and float(np.max(np.abs(x))) == pytest.approx(0.02, rel=0.05)  # tel quel
+    dlg.volume_var.set(2.0)
+    dlg.close()
+
+
+def test_preview_impossible_shows_the_reason(app, audio):
+    audio.answer = 0.0
+    audio.real.preview_error = "Je ne trouve pas ton casque ou tes haut-parleurs."
+    dlg = open_editor(app)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.status.kind == "error"
+    assert dlg.status.text == "Je ne trouve pas ton casque ou tes haut-parleurs."
+    assert not dlg.playing and not disabled(dlg.play_button) and not disabled(dlg.save_button)
+    audio.real.preview_error = None
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.status.kind == "error" and "casque" in dlg.status.text  # message de secours
+    dlg.close()
+
+
+# ---------------------------------------------------------------- effets
+def test_effect_is_computed_once_then_cached(app, audio, fast_fx):
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Voix : Radio du char")
+    assert dlg.amount_var.get() == 0.5 and not disabled(dlg.effect_button)
+    assert fx.VOICE_STYLES["radio"]["desc"][:20] in dlg.effect_desc.cget("text").replace("\u00a0", " ")
+    dlg.effect_button.invoke()
+    assert dlg.busy and disabled(dlg.play_button) and disabled(dlg.save_button)
+    assert dlg.progress.winfo_manager() and dlg.status.kind == "busy"  # indicateur d'attente
+    wait_idle(app, dlg)
+    assert not dlg.progress.winfo_manager()
+    assert fast_fx == [("style", "radio", 0.5, len(dlg.x))]
+    dlg.effect_button.invoke()  # rien n'a changé : pas de nouveau calcul
+    wait_idle(app, dlg)
+    dlg.play_button.invoke()  # « Écouter » fait entendre la même chose
+    wait_idle(app, dlg)
+    assert len(fast_fx) == 1 and len(audio.previews) == 3
+    assert np.array_equal(audio.previews[0][0], audio.previews[2][0])
+    dlg.volume_var.set(1.5)  # le volume ne redemande pas l'effet
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert len(fast_fx) == 1
+    dlg.amount_var.set(0.8)  # la force, si
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert fast_fx[-1] == ("style", "radio", 0.8, len(dlg.x)) and len(fast_fx) == 2
+    dlg.wave.set_selection(0.5, 1.5)  # la partie gardée aussi
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert len(fast_fx) == 3 and fast_fx[-1][3] == pytest.approx(SR, abs=50)
+    dlg.close()
+
+
+def test_scene_plays_full_strength_and_back_to_none(app, audio, fast_fx):
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Scène : Coup de canon")
+    assert dlg.amount_var.get() == 1.0
+    dlg.effect_button.invoke()
+    wait_idle(app, dlg)
+    assert fast_fx == [("scene", "tir", 1.0, len(dlg.x))]
+    assert len(audio.previews[-1][0]) / audio.previews[-1][1] == pytest.approx(dlg.duration + 0.4, abs=0.03)
+    choose_effect(app, dlg, "Aucun effet")
+    assert disabled(dlg.effect_button) and disabled(dlg.amount_slider.scale)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert len(fast_fx) == 1
+    assert len(audio.previews[-1][0]) / audio.previews[-1][1] == pytest.approx(dlg.duration, abs=0.03)
+    dlg.close()
+
+
+def test_fx_error_is_shown_as_is(app, audio, monkeypatch):
+    def boom(*a, **k):
+        raise fx.FxError("Ce son est trop long pour un effet. Rogne-le d'abord.")
+
+    monkeypatch.setattr(fx, "apply_scene", boom)
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Scène : Film de guerre")
+    dlg.effect_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.status.kind == "error"
+    assert dlg.status.text == "Ce son est trop long pour un effet. Rogne-le d'abord."
+    assert audio.previews == [] and not dlg.playing
+    assert not disabled(dlg.play_button) and not disabled(dlg.save_button)
+    dlg.save_button.invoke()  # même erreur à l'enregistrement : rien n'est écrit, la fenêtre reste
+    wait_idle(app, dlg)
+    assert not dlg.closed and dlg.status.kind == "error"
+    assert app.engine.library.entries() == []
+    dlg.close()
+
+
+def test_real_fx_error_on_silent_sound(app, audio):
+    dlg = open_editor(app, np.zeros(SR, np.float32))
+    choose_effect(app, dlg, "Voix : Mégaphone")
+    dlg.effect_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.status.kind == "error" and "silencieux" in dlg.status.text
+    dlg.close()
+
+
+def test_unexpected_error_gets_a_french_sentence(app, audio, monkeypatch):
+    monkeypatch.setattr(fx, "apply_voice_style", lambda *a, **k: 1 / 0)
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Voix : Chef de char")
+    dlg.effect_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.status.kind == "error"
+    assert dlg.status.text == "Une erreur est arrivée. Le détail est dans le journal."
+    assert not disabled(dlg.play_button)
+    dlg.close()
+
+
+def test_button_error_never_stays_silent(app, audio, monkeypatch):
+    dlg = open_editor(app)
+    monkeypatch.setattr(clips, "auto_trim", lambda *a, **k: 1 / 0)
+    dlg.trim_button.invoke()
+    assert dlg.status.kind == "error" and "journal" in dlg.status.text
+    monkeypatch.setattr(dlg, "settings", lambda: 1 / 0)
+    dlg.play_button.invoke()
+    assert dlg.status.kind == "error" and not dlg.busy
+    dlg.close()
+
+
+def test_effects_greyed_when_unavailable(app, audio, monkeypatch):
+    pump(app, 0.3)
+    app.fx_ok = False
+    monkeypatch.setattr(fx, "normalize", lambda *a, **k: pytest.fail("fx.normalize ne doit pas servir"))
+    dlg = open_editor(app, voice(level=0.02))
+    assert str(dlg.effect_box.cget("state")) == "disabled"
+    assert disabled(dlg.effect_button) and disabled(dlg.amount_slider.scale)
+    text = dlg.effect_desc.cget("text").replace("\u00a0", " ")
+    assert "Les effets ne marchent pas sur ce PC" in text
+    assert dlg.settings().effect == "" and dlg.settings().use_fx is False
+    # le reste marche : écouter (niveau fait par clips.normalize, fréquence d'origine) et enregistrer
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    x, sr = audio.previews[-1]
+    assert sr == SR and 0.1 < float(np.max(np.abs(x))) <= 10 ** (editor.CEILING_DB / 20) + 1e-3
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.closed and isinstance(dlg.result, Path) and dlg.result.is_file()
+
+
+def test_effects_come_back_and_break_while_open(app, audio, monkeypatch):
+    pump(app, 0.3)
+    app.fx_ok = False
+    dlg = open_editor(app)
+    assert str(dlg.effect_box.cget("state")) == "disabled"
+    app.fx_ok = True  # la vérification de fond vient de finir
+    pump(app, 1.3)
+    assert str(dlg.effect_box.cget("state")) == "readonly"
+    choose_effect(app, dlg, "Voix : Voix doublée")
+    # scipy casse en plein calcul : FxError, puis fx.available() répond non
+    state = {"ok": True}
+
+    def broken(*a, **k):
+        state["ok"] = False
+        raise fx.FxError("Les effets ne sont pas disponibles sur ce PC.")
+
+    monkeypatch.setattr(fx, "apply_voice_style", broken)
+    monkeypatch.setattr(fx, "available", lambda load=False: state["ok"])
+    dlg.effect_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.status.text == "Les effets ne sont pas disponibles sur ce PC."
+    assert str(dlg.effect_box.cget("state")) == "disabled" and dlg.effect_var.get() == "Aucun effet"
+    dlg.close()
+
+
+# ---------------------------------------------------------------- travail de fond
+class SlowFx:
+    """Faux effet qui attend qu'on le libère (pour agir pendant le calcul)."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+        monkeypatch.setattr(fx, "apply_voice_style", self)
+
+    def __call__(self, x, sr, key, amount=0.5, seed=0):
+        self.started.set()
+        self.release.wait(10)
+        return np.asarray(x, np.float32), int(sr)
+
+
+def test_stop_during_computation_cancels_the_listening(app, audio, monkeypatch):
+    slow = SlowFx(monkeypatch)
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.effect_button.invoke()
+    assert slow.started.wait(5)
+    pump(app, 0.1)
+    assert dlg.busy and not disabled(dlg.stop_button)
+    # pendant le calcul l'interface répond : on peut encore bouger les réglages
+    dlg.volume_var.set(1.4)
+    dlg.stop_button.invoke()
+    slow.release.set()
+    wait_idle(app, dlg)
+    assert audio.previews == [] and not dlg.playing and dlg.status.kind == "info"
+    assert not disabled(dlg.play_button)
+    dlg.close()
+
+
+def test_cancel_during_computation_closes_cleanly(app, audio, monkeypatch):
+    slow = SlowFx(monkeypatch)
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.effect_button.invoke()
+    assert slow.started.wait(5)
+    widgets.Dialog.auto = lambda d: d.close(True)  # « Fermer sans enregistrer »
+    dlg.cancel_button.invoke()
+    pump(app, 0.2)
+    assert dlg.closed
+    slow.release.set()
+    end = time.monotonic() + 10
+    while app._bg_threads and time.monotonic() < end:
+        pump(app, 0.05)
+    pump(app, 0.2)
+    assert audio.previews == [] and not audio.playing  # rien ne joue après la fermeture
+    assert app.engine.library.entries() == []
+
+
+def test_closing_while_playing_stops_the_sound(app, audio):
+    dlg = open_editor(app)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert audio.playing
+    dlg.close()
+    assert not audio.playing and audio.stops >= 1
+    pump(app, 0.3)  # plus aucune minuterie de la fenêtre ne sonne
+
+
+def test_app_closes_while_the_editor_computes(tmp_path, monkeypatch):
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    pump(a, 0.3)
+    stops: list[int] = []
+    monkeypatch.setattr(a.engine.audio, "preview", lambda *args, **k: pytest.fail("écoute après fermeture"))
+    monkeypatch.setattr(a.engine.audio, "stop_preview", lambda: stops.append(1))
+    slow = SlowFx(monkeypatch)
+    dlg = a.open_editor(voice(), SR, name="Tir")
+    pump(a, 0.2)
+    choose_effect(a, dlg, "Voix : Radio du char")
+    dlg.effect_button.invoke()
+    assert slow.started.wait(5)
+    end = time.monotonic() + 60
+    while len(a._bg_threads) > 1 and time.monotonic() < end:  # fils de fond du démarrage
+        pump(a, 0.05)
+    threading.Timer(0.4, slow.release.set).start()
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()  # ne plante pas, n'attend pas indéfiniment
+    assert a.live_threads() == [] and errors == [] and violations == []
+    assert dlg.closed
+
+
+def test_app_closes_while_the_editor_plays(tmp_path, monkeypatch):
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    pump(a, 0.3)
+    fake = FakeAudio()
+    monkeypatch.setattr(a.engine.audio, "preview", fake.preview)
+    monkeypatch.setattr(a.engine.audio, "stop_preview", fake.stop_preview)
+    dlg = a.open_editor(voice(), SR)
+    pump(a, 0.2)
+    dlg.play_button.invoke()
+    wait_idle(a, dlg)
+    assert dlg.playing
+    end = time.monotonic() + 60
+    while a._bg_threads and time.monotonic() < end:
+        pump(a, 0.05)
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()
+    assert a.live_threads() == [] and errors == [] and violations == []
+    assert dlg.closed and fake.stops >= 1
+
+
+def test_closed_window_can_be_cleaned_up_from_another_thread(app, audio, monkeypatch):
+    """Le ménage de Python peut tomber dans un autre fil : il ne doit alors plus toucher à Tk."""
+    seen: list = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda info: seen.append(repr(info.exc_value)))
+    gc.collect()
+    dlg = open_editor(app)
+    dlg.volume_var.set(0.8)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    dlg.close()
+    pump(app, 0.1)
+    gone = weakref.ref(dlg)
+    del dlg
+    worker = threading.Thread(target=gc.collect)
+    worker.start()
+    worker.join(10)
+    pump(app, 0.1)
+    assert gone() is None and seen == []
+
+
+def test_thirty_seconds_do_not_freeze_the_window(app, audio):
+    """Vrai effet sur 30 s : l'interface continue de tourner pendant le calcul."""
+    if not fx.available(load=True):
+        pytest.skip("effets indisponibles ici")
+    long = np.tile(voice(2.6, lead=0.2, tail=0.2), 10)[: 30 * SR]
+    t0 = time.perf_counter()
+    dlg = open_editor(app, long)
+    assert time.perf_counter() - t0 < 1.5  # l'ouverture (0,2 s d'attente comprise)
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.effect_button.invoke()
+    worst, last = 0.0, time.perf_counter()
+    end = time.monotonic() + 60
+    while dlg.busy and time.monotonic() < end:
+        app.update()
+        now = time.perf_counter()
+        worst, last = max(worst, now - last), now
+        time.sleep(0.005)
+    assert not dlg.busy and dlg.status.kind == "ok", dlg.status.text
+    assert worst < 0.5, f"interface figée {worst:.2f} s"
+    x, sr = audio.previews[-1]
+    assert sr == fx.SR and 27 < len(x) / sr < 31
+    dlg.close()
+
+
+# ---------------------------------------------------------------- enregistrer
+def test_save_new_sound(app, audio):
+    events: list = []
+    app.pages["home"].on_event = lambda kind, payload: events.append(kind)  # type: ignore[method-assign]
+    saved: list[Path] = []
+    dlg = open_editor(app, voice(1.0, lead=0.5, tail=0.6, level=0.05), on_saved=saved.append)
+    dlg.trim_button.invoke()
+    dlg.name_var.set("Obus en place")
+    dlg.nation_var.set("Allemagne")
+    dlg.use_buttons["ready"].invoke()
+    dlg.save_button.invoke()
+    assert disabled(dlg.save_button)
+    wait_idle(app, dlg)
+    folder = app.cfg.sounds_path / "germany" / "ready"
+    assert dlg.closed and dlg.result == folder / "Obus en place.wav"
+    assert saved == [dlg.result] and files_in(folder) == ["Obus en place.wav"]
+    assert "library" in events
+    x, sr = sf.read(str(dlg.result), dtype="float32")
+    assert sr == fx.SR and x.ndim == 1
+    assert len(x) / sr == pytest.approx(1.06, abs=0.08)  # la partie gardée seulement
+    assert 0.1 < float(np.max(np.abs(x))) <= 10 ** (editor.CEILING_DB / 20) + 1e-3  # au bon niveau
+    assert any("Obus en place" in t and "Allemagne" in t for t in toasts(app))
+    entry = app.engine.library.entry(dlg.result)
+    assert (entry.nation, entry.event, entry.enabled) == ("germany", "ready", True)
+    assert audio.previews == []
+    assert app.cfg["pads"] == []
+
+
+def test_save_what_was_heard(app, audio, fast_fx):
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Scène : Alerte !")
+    dlg.volume_var.set(0.7)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    heard, heard_sr = audio.previews[-1]
+    dlg.stop_button.invoke()
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert len(fast_fx) == 1  # l'effet n'est pas recalculé pour enregistrer
+    x, sr = sf.read(str(dlg.result), dtype="float32")
+    assert sr == heard_sr and len(x) == len(heard)
+    assert np.max(np.abs(x - heard)) < 2e-4  # au pas du wav 16 bits près
+
+
+def test_save_needs_a_name(app, audio):
+    dlg = open_editor(app, name="Tir")
+    for bad in ("", "   ", "..."):
+        dlg.name_var.set(bad)
+        dlg.save_button.invoke()
+        pump(app, 0.05)
+        assert not dlg.busy and not dlg.closed
+        assert dlg.status.kind == "error" and "nom" in dlg.status.text
+    assert app.engine.library.entries() == []
+    dlg.close()
+
+
+def test_save_never_overwrites_a_same_name(app, audio):
+    lib = app.engine.library
+    first = lib.add_array(voice(), SR, "usa", "reload", "Tir")
+    before = first.read_bytes()
+    dlg = open_editor(app, voice(0.5), name="Tir", nation="usa")
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.result == first.with_name("Tir_2.wav")
+    assert first.read_bytes() == before
+    assert files_in(first.parent) == ["Tir.wav", "Tir_2.wav"]
+
+
+def test_save_as_soundboard_button_creates_the_pad(app, audio):
+    rebinds: list[int] = []
+    real = app.rebind_inputs
+    app.rebind_inputs = lambda: rebinds.append(1) or real()  # type: ignore[method-assign]
+    dlg = open_editor(app, name="Rire du chef")
+    dlg.use_buttons["pad"].invoke()
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    path = app.cfg.pads_path / "Rire du chef.wav"
+    assert dlg.result == path and path.is_file()
+    pads = app.cfg["pads"]
+    assert len(pads) == 1 and pads[0]["label"] == "Rire du chef"
+    assert pads[0]["file"] == "pads/Rire du chef.wav" and pads[0]["key"] == ""
+    assert app.engine.pad_path(pads[0]) == path
+    assert rebinds == [1]
+    assert any("Boutons" in t for t in toasts(app))
+    pump(app, 0.7)  # sauvegarde différée des réglages
+    stored = json.loads((app.base / "config.json").read_text(encoding="utf-8"))
+    assert [p["label"] for p in stored["pads"]] == ["Rire du chef"]
+
+
+def test_library_error_on_save_is_shown(app, audio, monkeypatch):
+    def full(*a, **k):
+        raise LibraryError("Impossible d'enregistrer le son (disque plein).")
+
+    monkeypatch.setattr(app.engine.library, "add_array", full)
+    saved: list = []
+    dlg = open_editor(app, on_saved=saved.append)
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert not dlg.closed and saved == []
+    assert dlg.status.kind == "error"
+    assert dlg.status.text == "Impossible d'enregistrer le son (disque plein)."
+    assert not disabled(dlg.save_button)
+    dlg.close()
+
+
+def test_pad_trouble_after_writing_still_closes(app, audio, monkeypatch):
+    monkeypatch.setattr(app.cfg, "add_pad", lambda *a, **k: 1 / 0)
+    dlg = open_editor(app, name="Rire", nation="pads")
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.closed and dlg.result.is_file()  # pas de deuxième enregistrement en double
+    assert any("Son enregistré" in t and "bouton n'a pas pu" in t for t in toasts(app))
+
+
+def test_job_that_cannot_start_does_not_block_the_window(app, audio, monkeypatch):
+    dlg = open_editor(app)
+    real = app.run_bg
+    monkeypatch.setattr(app, "run_bg", lambda *a, **k: 1 / 0)
+    dlg.play_button.invoke()
+    assert dlg.status.kind == "error" and not dlg.busy and not disabled(dlg.play_button)
+    monkeypatch.setattr(app, "run_bg", real)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.playing
+    dlg.close()
+
+
+def test_on_saved_that_fails_does_not_lose_the_sound(app, audio):
+    dlg = open_editor(app, name="Tir", on_saved=lambda path: 1 / 0)
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.closed and dlg.result.is_file()
+    assert any("Son enregistré" in t for t in toasts(app))
+
+
+# ---------------------------------------------------------------- modifier un son existant
+def existing(app, name: str = "Rechargez", nation: str = "usa") -> Path:
+    return app.engine.library.add_array(voice(1.0, level=0.4), SR, nation, "reload", name)
+
+
+def test_existing_sound_replace_sends_old_to_trash(app, audio):
+    lib = app.engine.library
+    old = existing(app)
+    old_bytes = old.read_bytes()
+    pad = app.cfg.add_pad(label="Vieux", file=app.cfg.pad_file(old))
+    asked: list = []
+
+    def answer(dlg):
+        asked.append(dlg.title())
+        assert dlg.replace_button.cget("text") == "Remplacer ce son"
+        assert dlg.both_button.cget("text") == "Garder les deux"
+        dlg.replace_button.invoke()
+
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    assert edited.source == old
+    widgets.Dialog.auto = answer
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert asked == ["Tu modifies un son qui existe déjà"]
+    assert edited.closed and edited.result == old  # le nouveau a repris le nom
+    assert files_in(old.parent) == ["Rechargez.wav"] and old.read_bytes() != old_bytes
+    trash = lib.trash()
+    assert len(trash) == 1 and trash[0].read_bytes() == old_bytes  # l'ancien est récupérable
+    assert pad["file"] == "usa/reload/Rechargez.wav" and len(app.cfg["pads"]) == 1
+    assert any("corbeille" in t for t in toasts(app))
+
+
+def test_existing_sound_keep_both(app, audio):
+    lib = app.engine.library
+    old = existing(app)
+    old_bytes = old.read_bytes()
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    widgets.Dialog.auto = lambda dlg: dlg.both_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert edited.closed and edited.result == old.with_name("Rechargez_2.wav")
+    assert old.read_bytes() == old_bytes and lib.trash() == []
+    assert files_in(old.parent) == ["Rechargez.wav", "Rechargez_2.wav"]
+
+
+def test_existing_sound_question_cancelled_saves_nothing(app, audio):
+    old = existing(app)
+    old_bytes = old.read_bytes()
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    widgets.Dialog.auto = lambda dlg: dlg.cancel()
+    edited.save_button.invoke()
+    pump(app, 0.3)
+    assert not edited.closed and not edited.busy
+    assert files_in(old.parent) == ["Rechargez.wav"] and old.read_bytes() == old_bytes
+    assert not disabled(edited.save_button)
+    widgets.Dialog.auto = None
+    edited.close()
+
+
+def test_replace_with_new_name_and_place(app, audio):
+    lib = app.engine.library
+    old = existing(app)
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    edited.name_var.set("Feu")
+    edited.nation_var.set("France")
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert edited.result == app.cfg.sounds_path / "france" / "reload" / "Feu.wav"
+    assert files_in(old.parent) == [] and len(lib.trash()) == 1
+
+
+def test_replace_keeps_suffix_when_name_still_taken(app, audio):
+    old = existing(app, "Rechargez")
+    other = existing(app, "Feu")
+    other_bytes = other.read_bytes()
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    edited.name_var.set("Feu")  # nom d'un AUTRE son : il ne doit pas être écrasé
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert edited.result == other.with_name("Feu_2.wav")
+    assert other.read_bytes() == other_bytes
+    assert files_in(old.parent) == ["Feu.wav", "Feu_2.wav"]
+
+
+def test_replace_a_pad_sound_keeps_its_button(app, audio):
+    lib = app.engine.library
+    old = lib.add_array(voice(), SR, "pads", "", "Rire")
+    pad = app.cfg.add_pad(label="Rire", file=app.cfg.pad_file(old), key="num1")
+    edited = open_editor(app, voice(0.5), name="Rire", nation="pads", source_path=old)
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert edited.result == old and len(lib.trash()) == 1
+    assert app.cfg["pads"] == [pad] and pad["file"] == "pads/Rire.wav" and pad["key"] == "num1"
+
+
+def test_replace_a_github_sound_only_disables_it(app, audio):
+    lib = app.engine.library
+    old = existing(app)
+    (app.cfg.sounds_path / ".github_sync.json").write_text(
+        json.dumps({"usa/reload/Rechargez.wav": "abc"}), encoding="utf-8")
+    assert lib.source_of(old) == "github"
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert edited.result == old.with_name("Rechargez_2.wav")
+    assert old.is_file() and lib.is_enabled(old) is False and lib.trash() == []
+    assert any("GitHub" in t and "désactivé" in t for t in toasts(app))
+
+
+def test_replace_when_old_cannot_be_removed(app, audio, monkeypatch):
+    lib = app.engine.library
+    old = existing(app)
+    pad = app.cfg.add_pad(label="Vieux", file=app.cfg.pad_file(old))
+
+    def locked(path):
+        raise LibraryError("Impossible de déplacer le son (fichier utilisé).")
+
+    monkeypatch.setattr(lib, "remove", locked)
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert edited.closed and edited.result == old.with_name("Rechargez_2.wav")  # rien n'est perdu
+    assert old.is_file() and pad["file"] == "usa/reload/Rechargez.wav"
+    assert any("resté à sa place" in t and "fichier utilisé" in t for t in toasts(app))
+
+
+def test_source_outside_the_library_is_a_new_sound(app, audio, tmp_path):
+    capture = app.cfg.captures_path / "capture.wav"
+    capture.parent.mkdir(parents=True, exist_ok=True)
+    clips.save_clip(capture, voice(), SR)
+    asked: list = []
+    edited = open_editor(app, voice(), name="Capture", source_path=capture)
+    assert edited.source is None
+    widgets.Dialog.auto = asked.append
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert edited.closed and asked == [] and capture.is_file()  # la capture n'est pas touchée
+
+
+# ---------------------------------------------------------------- annuler
+@pytest.mark.parametrize("change", ["volume", "name", "selection", "effect", "place", "level"])
+def test_cancel_asks_before_dropping_changes(app, audio, change):
+    dlg = open_editor(app, name="Tir")
+    if change == "volume":
+        dlg.volume_var.set(0.6)
+    elif change == "name":
+        dlg.name_var.set("Autre nom")
+    elif change == "selection":
+        dlg.wave.set_selection(0.2, 1.0)
+    elif change == "effect":
+        choose_effect(app, dlg, "Voix : Mégaphone")
+    elif change == "place":
+        dlg.use_buttons["pad"].invoke()
+    else:
+        dlg.level_var.set(False)
+    assert dlg.changed()
+    asked: list[str] = []
+
+    def stay(question):
+        asked.append(question.title())
+        question.cancel()
+
+    widgets.Dialog.auto = stay
+    dlg.cancel_button.invoke()
+    pump(app, 0.15)
+    assert asked == ["Fermer sans enregistrer ?"] and not dlg.closed
+    dlg.focus_force()
+    dlg.update()
+    dlg.event_generate("<Escape>")  # Échap pose la même question
+    pump(app, 0.15)
+    assert len(asked) == 2 and not dlg.closed
+    widgets.Dialog.auto = lambda question: question.ok_button.invoke()
+    dlg.cancel_button.invoke()
+    pump(app, 0.15)
+    assert dlg.closed and dlg.result is None
+    assert app.engine.library.entries() == [] and app.cfg["pads"] == []
+
+
+def test_always_confirm_for_a_sound_that_exists_nowhere_else(app, audio):
+    dlg = open_editor(app, name="Ma voix")
+    dlg.always_confirm = True
+    asked: list = []
+    widgets.Dialog.auto = lambda q: (asked.append(q), q.cancel())
+    dlg.cancel_button.invoke()
+    pump(app, 0.15)
+    assert len(asked) == 1 and not dlg.closed
+    widgets.Dialog.auto = None
+    dlg.close()
+
+
+def test_cancel_waits_for_a_running_save(app, audio, monkeypatch):
+    slow = SlowFx(monkeypatch)
+    dlg = open_editor(app, name="Tir")
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.save_button.invoke()
+    assert slow.started.wait(5)
+    asked: list = []
+    widgets.Dialog.auto = asked.append
+    dlg.cancel_button.invoke()  # l'enregistrement est parti : on ne le coupe pas en route
+    pump(app, 0.1)
+    assert not dlg.closed and asked == [] and dlg.status.kind == "busy"
+    assert disabled(dlg.name_entry)
+    slow.release.set()
+    wait_idle(app, dlg)
+    assert dlg.closed and dlg.result.is_file()
+
+
+# ---------------------------------------------------------------- son vide
+@pytest.mark.parametrize("x, sr", [(np.zeros(0, np.float32), SR), (None, SR), (voice(), 0),
+                                   ("pas un son", SR)])
+def test_empty_or_invalid_sound(app, audio, x, sr):
+    import wt_soundboard.ui.dialogs.editor as editor_mod
+
+    dlg = editor_mod.open_editor(app, x, sr, name="Vide", nation="usa")
+    pump(app, 0.2)
+    assert dlg.broken and dlg.status.kind == "error" and "vide" in dlg.status.text
+    for button in (dlg.play_button, dlg.stop_button, dlg.trim_button, dlg.all_button,
+                   dlg.save_button, dlg.effect_button):
+        assert disabled(button)
+        button.invoke()  # sans effet, sans erreur
+    assert not disabled(dlg.cancel_button)
+    asked: list = []
+    widgets.Dialog.auto = asked.append
+    dlg.cancel_button.invoke()
+    pump(app, 0.1)
+    assert dlg.closed and asked == [] and audio.previews == []
+
+
+# ---------------------------------------------------------------- calcul seul (sans fenêtre)
+def test_render_uses_one_level_rule():
+    loud, quiet = voice(1.0, 0, 0, level=0.9), voice(1.0, 0, 0, level=0.01)
+    s = editor.Settings(0.0, 1.0)
+    outs = [editor.render(x, SR, s) for x in (loud, quiet)]
+    assert all(sr == fx.SR for _, sr in outs)
+    rms = [float(np.sqrt(np.mean(y ** 2))) for y, _ in outs]
+    assert rms[0] == pytest.approx(rms[1], rel=0.05)  # même force à l'arrivée
+    # sans les effets : secours clips.normalize, fréquence d'origine, même plafond de crête
+    y, sr = editor.render(quiet, SR, editor.Settings(0.0, 1.0, use_fx=False))
+    assert sr == SR and float(np.max(np.abs(y))) <= 10 ** (editor.CEILING_DB / 20) + 1e-3
+    # volume poussé au maximum : jamais au-dessus de 1
+    y, _ = editor.render(loud, SR, editor.Settings(0.0, 1.0, level=False, volume=2.0))
+    assert 0.9 < float(np.max(np.abs(y))) <= 1.0 and y.dtype == np.float32
+    y, _ = editor.render(loud, SR, editor.Settings(0.0, 1.0, volume=2.0))
+    assert float(np.max(np.abs(y))) <= 1.0
+    y, _ = editor.render(loud, SR, editor.Settings(0.0, 1.0, level=False, volume=0.0))
+    assert float(np.max(np.abs(y))) == 0.0
+    with pytest.raises(clips.ClipError):
+        editor.render(loud, SR, editor.Settings(5.0, 5.0))
+
+
+def test_render_falls_back_when_fx_breaks(monkeypatch):
+    def broken(*a, **k):
+        raise fx.FxError("Les effets ne sont pas disponibles sur ce PC.")
+
+    monkeypatch.setattr(fx, "normalize", broken)
+    y, sr = editor.render(voice(1.0, 0, 0, level=0.01), SR, editor.Settings(0.0, 1.0))
+    assert sr == SR and float(np.max(np.abs(y))) > 0.1
+
+
+def test_import_stays_light():
+    code = ("import sys; import wt_soundboard.ui.dialogs.editor; "
+            "print(sorted(m for m in ('scipy', 'pyaudiowpatch', 'sounddevice') if m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                         cwd=str(Path(__file__).resolve().parents[1]))
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "[]"

@@ -17,6 +17,7 @@ import logging
 import threading
 import time
 import tkinter as tk
+import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import ttk
@@ -28,7 +29,7 @@ from wt_soundboard import clips, fx
 from wt_soundboard import library as library_mod
 from wt_soundboard.library import LibraryError
 from wt_soundboard.nations import COMMON, EVENTS, NATIONS, PADS, folder_label
-from wt_soundboard.ui import flags, widgets
+from wt_soundboard.ui import flags, theme, widgets
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import Dialog
 
@@ -42,8 +43,8 @@ PAD_USE = "pad"  # choix « Bouton de soundboard » de la zone Ranger
 
 NO_EFFECT_LABEL = "Aucun effet"
 NO_EFFECT_DESC = "Le son reste comme il est."
-FX_MISSING = ("Les effets ne marchent pas sur ce PC pour l'instant : il manque un morceau de "
-              "l'appli. Tu peux quand même rogner, régler le volume et enregistrer.")
+FX_MISSING = ("⚠ Les effets ne marchent pas sur ce PC : il manque un morceau de l'appli. "
+              "Tout le reste marche.")
 HINT = ("Tire les deux poignées pour couper le début et la fin. "
         "Quand tu écoutes, toi seul entends le son.")
 EMPTY_SOUND = "Ce son est vide : il n'y a rien à modifier."
@@ -138,6 +139,13 @@ class _Done:
     play_error: str = ""
 
 
+def _stop_preview(audio: Any) -> None:
+    try:
+        audio.stop_preview()
+    except Exception:  # noqa: BLE001 - couper le son ne doit jamais faire planter
+        log.exception("Arrêt de l'écoute impossible")
+
+
 def ask_replace(parent: tk.Misc, name: str) -> str | None:
     """« Remplacer ce son » ou « Garder les deux » ? Rend "replace", "both" ou None (annulé)."""
     dlg = Dialog(parent, "Tu modifies un son qui existe déjà")
@@ -160,7 +168,7 @@ class EditorDialog(Dialog):
     """L'éditeur de son. ``result`` : chemin du son enregistré, ou None si on a annulé."""
 
     WAVE_WIDTH = 720
-    WAVE_HEIGHT = 124
+    WAVE_HEIGHT = 112
 
     def __init__(self, app: Any, x: Any, sr: Any, *, name: str = "", nation: str | None = None,
                  event: str = "reload", source_path: Path | str | None = None,
@@ -170,7 +178,8 @@ class EditorDialog(Dialog):
         self.on_saved = on_saved
         # --- le son
         try:
-            self.x = np.ascontiguousarray(clips.to_mono(x), dtype=np.float32)
+            self.x = (np.zeros(0, np.float32) if x is None
+                      else np.ascontiguousarray(clips.to_mono(x), dtype=np.float32))
         except (clips.ClipError, ValueError, TypeError):
             self.x = np.zeros(0, np.float32)
         self.sr = int(sr) if library_mod.valid_rate(sr) else 0
@@ -191,7 +200,11 @@ class EditorDialog(Dialog):
         self._effect_cache: tuple[tuple[float, float, str, float], np.ndarray, int] | None = None
         self._final_cache: tuple[Settings, np.ndarray, int] | None = None
         self._fx_enabled = True
+        self._waiting = False  # le travail en cours mérite un indicateur d'attente
         self._ticks = 0
+        # à mettre à True par qui ouvre l'éditeur sur un son qui n'existe nulle part ailleurs
+        # (un enregistrement tout frais) : on demandera toujours avant de fermer sans enregistrer
+        self.always_confirm = False
         self._flag: tk.PhotoImage | None = None
         # --- variables
         start_nation = nation if nation in NATIONS or nation == COMMON else app.current_nation()
@@ -213,8 +226,7 @@ class EditorDialog(Dialog):
     # ------------------------------------------------------------ construction
     def _build(self) -> None:
         body = self.body
-        self.wave = widgets.Waveform(body, height=self.WAVE_HEIGHT,
-                                     on_change=lambda _a, _b: self._settings_changed())
+        self.wave = widgets.Waveform(body, height=self.WAVE_HEIGHT)
         self.wave.configure(width=px(self.WAVE_WIDTH))
         self.wave.empty_text = "Ce son est vide"
         self.wave.pack(fill="x")
@@ -238,14 +250,16 @@ class EditorDialog(Dialog):
         widgets.Tooltip(self.all_button, "Remet les poignées aux deux bouts")
 
         # une seule ligne de messages : conseil, calcul en cours, erreur
-        info = ttk.Frame(body)
-        info.pack(fill="x", pady=(px(10), 0))
+        # (hauteur fixe de deux lignes : la fenêtre ne bouge pas quand le message change)
+        info = ttk.Frame(body, height=self._lines(2, "body") + px(4))
+        info.pack(fill="x", pady=(px(8), 0))
+        info.pack_propagate(False)
         self.progress = ttk.Progressbar(info, mode="indeterminate", length=px(110))
         self.status = widgets.StatusDot(info, "info", HINT, wrap=True)
-        self.status.pack(side="left", fill="x", expand=True)
+        self.status.pack(side="left", fill="x", expand=True, anchor="n")
 
         columns = ttk.Frame(body)
-        columns.pack(fill="x", pady=(px(12), 0))
+        columns.pack(fill="x", pady=(px(4), 0))
         columns.columnconfigure(0, weight=1, uniform="col")
         columns.columnconfigure(1, weight=1, uniform="col")
         left = widgets.Card(columns, "Volume et effet", padding=14)
@@ -263,10 +277,10 @@ class EditorDialog(Dialog):
         parent.columnconfigure(1, weight=1)
         ttk.Label(parent, text="Volume").grid(row=0, column=0, sticky="w", padx=(0, px(10)))
         self.volume_slider = widgets.Slider(parent, self.volume_var, to=VOLUME_MAX, step=0.05,
-                                            length=120, command=lambda _v: self._settings_changed())
+                                            length=120)
         self.volume_slider.grid(row=0, column=1, sticky="ew")
         self.level_check = ttk.Checkbutton(parent, text="Mettre au bon niveau",
-                                           variable=self.level_var, command=self._settings_changed)
+                                           variable=self.level_var)
         self.level_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
         widgets.Tooltip(self.level_check, "Tous tes sons auront la même force : ni trop bas, ni trop fort")
 
@@ -279,15 +293,14 @@ class EditorDialog(Dialog):
         self.effect_box.grid(row=3, column=1, sticky="ew")
         self.effect_box.bind("<<ComboboxSelected>>", lambda _e: self._effect_chosen(), add="+")
         # hauteur fixe : la fenêtre ne bouge pas quand la phrase change de longueur
-        desc_box = ttk.Frame(parent, height=self._lines(3))
+        desc_box = ttk.Frame(parent, height=self._lines(2))
         desc_box.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(px(6), 0))
         desc_box.pack_propagate(False)
         self.effect_desc = widgets.WrapLabel(desc_box, text=NO_EFFECT_DESC, style="Small.TLabel")
         self.effect_desc.pack(fill="x", anchor="n")
         ttk.Label(parent, text="Force").grid(row=5, column=0, sticky="w", padx=(0, px(10)),
                                              pady=(px(4), 0))
-        self.amount_slider = widgets.Slider(parent, self.amount_var, step=0.05, length=120,
-                                            command=lambda _v: self._settings_changed())
+        self.amount_slider = widgets.Slider(parent, self.amount_var, step=0.05, length=120)
         self.amount_slider.grid(row=5, column=1, sticky="ew", pady=(px(4), 0))
         self.effect_button = ttk.Button(parent, text="🎧 Écouter avec l'effet",
                                         command=self._guard(self.listen))
@@ -321,12 +334,10 @@ class EditorDialog(Dialog):
         self.store_hint = widgets.WrapLabel(parent, text="", style="Small.TLabel")
         self.store_hint.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(px(10), 0))
 
-    def _lines(self, count: int) -> int:
-        """Hauteur de ``count`` lignes de petit texte."""
+    def _lines(self, count: int, font: str = "small") -> int:
+        """Hauteur de ``count`` lignes de texte."""
         try:
-            from wt_soundboard.ui import theme
-
-            line = int(self.tk.call("font", "metrics", theme.font("small"), "-linespace"))
+            line = int(self.tk.call("font", "metrics", theme.font(font), "-linespace"))
         except (tk.TclError, ValueError):
             line = px(16)
         return count * line + px(2)
@@ -405,23 +416,15 @@ class EditorDialog(Dialog):
             except Exception as exc:  # noqa: BLE001
                 log.exception("Éditeur de son : action en échec")
                 if not self.closed:
-                    self._job = None
                     self.set_status("error", self.app.error_text(exc))
                     self._refresh()
         return run
-
-    def _settings_changed(self) -> None:
-        """Un réglage a bougé : une écoute en attente de calcul n'a plus de sens."""
-        job = self._job
-        if job is not None and job.action == "play":
-            job.cancel.set()
 
     def _effect_chosen(self) -> None:
         effect = self._effect()
         # une voix transformée se dose à moitié, une mise en scène se joue à fond
         self.amount_var.set(1.0 if effect.startswith("scene:") else 0.5)
         self.effect_box.selection_clear()
-        self._settings_changed()
         self._refresh()
 
     def _refresh(self) -> None:
@@ -456,16 +459,16 @@ class EditorDialog(Dialog):
         self.amount_slider.set_state(can_fx and effect != NO_EFFECT)
         state(self.effect_button, idle and fx_ok and effect != NO_EFFECT)
         if not fx_ok:
-            self.effect_desc.configure(text=FX_MISSING, style="Warn.TLabel")
+            self.effect_desc.configure(text=FX_MISSING, foreground=theme.colors["warn"])
         else:
             desc = next((d for key, _, d in self._choices if key == effect), NO_EFFECT_DESC)
-            self.effect_desc.configure(text=desc, style="Small.TLabel")
+            self.effect_desc.configure(text=desc, foreground="")
         # zone Ranger
         pad = self.use_var.get() == PAD_USE
         self.nation_box.configure(state="disabled" if pad or not usable or saving else "readonly")
-        nation = PADS if pad else self.destination()[0]
+        nation = self._nation_keys.get(self.nation_var.get()) or self.app.current_nation()
         try:
-            self._flag = flags.flag_image("common" if pad else nation, px(36), px(24), self, dim=pad)
+            self._flag = flags.flag_image(nation, px(36), px(24), self, dim=pad)
             self.flag_label.configure(image=self._flag)
         except Exception:  # noqa: BLE001 - le drapeau n'est qu'un décor
             log.debug("Drapeau indisponible", exc_info=True)
@@ -477,10 +480,11 @@ class EditorDialog(Dialog):
             hint = f"Ce son sera joué quand tu joues : {folder_label(nation)}."
         self.store_hint.configure(text=hint)
         # indicateur d'attente
-        if self.busy and not self.progress.winfo_manager():
-            self.progress.pack(side="right", padx=(px(12), 0))
+        waiting = self.busy and self._waiting
+        if waiting and not self.progress.winfo_manager():
+            self.progress.pack(side="right", anchor="n", padx=(px(12), 0), pady=(px(8), 0))
             self.progress.start(14)
-        elif not self.busy and self.progress.winfo_manager():
+        elif not waiting and self.progress.winfo_manager():
             self.progress.stop()
             self.progress.pack_forget()
         if self.broken:
@@ -511,14 +515,12 @@ class EditorDialog(Dialog):
             start, end = self.wave.get_selection()
             self.set_status("ok", f"Silence enlevé : je garde de {widgets.seconds(start)} "
                                   f"à {widgets.seconds(end)}.")
-        self._settings_changed()
 
     def keep_all(self) -> None:
         if self.broken:
             return
         self.wave.select_all()
         self.set_status("info", "Tout le son est gardé.")
-        self._settings_changed()
 
     # ------------------------------------------------------------ écouter
     def listen(self) -> None:
@@ -543,10 +545,7 @@ class EditorDialog(Dialog):
         if self._play is None:
             return
         self._play = None
-        try:
-            self.app.engine.audio.stop_preview()
-        except Exception:  # noqa: BLE001
-            log.exception("Arrêt de l'écoute impossible")
+        self._silence()
         if not self.closed:
             self.wave.set_playhead(None)
 
@@ -557,7 +556,8 @@ class EditorDialog(Dialog):
         self._job = job
         x, sr = self.x, self.sr
         effect_cache, final_cache = self._effect_cache, self._final_cache
-        audio = self.app.engine.audio
+        app = self.app
+        audio = app.engine.audio
         slow = bool(s.effect) and not (final_cache is not None and final_cache[0] == s) and not (
             effect_cache is not None and effect_cache[0] == s.effect_key())
 
@@ -574,23 +574,42 @@ class EditorDialog(Dialog):
                     effect = (s.effect_key(), part, part_rate)
                 y, rate = finish(part, part_rate, s)
             done = _Done(job, y, rate, effect)
-            if action == "play" and not job.cancel.is_set():
+            if action == "play" and not job.cancel.is_set() and not getattr(app, "_closing", False):
                 done.played = float(audio.preview(y, rate) or 0.0)
                 done.started = time.monotonic()
                 if done.played <= 0:
                     done.play_error = str(getattr(audio, "preview_error", "") or "")
             return done
 
+        self._waiting = slow or action == "save"  # sinon c'est trop court pour un indicateur
         if action == "save":
             self.set_status("busy", "J'enregistre ton son…")
         elif slow:
             self.set_status("busy", "Je calcule l'effet… Ça peut prendre quelques secondes.")
-        self._refresh()
         busy_text = "J'enregistre ton son…" if action == "save" else (
             "Je calcule l'effet…" if slow else None)
-        self.app.run_bg(work, on_done=self._job_done,
-                        on_error=lambda exc, job=job: self._job_failed(job, exc),
-                        busy_text=busy_text)
+        # le fil de travail ne tient la fenêtre que par un lien faible : elle n'est jamais
+        # libérée (avec ses variables Tk) depuis un autre fil que le fil principal
+        me = weakref.ref(self)
+
+        def on_done(done: _Done) -> None:
+            dlg = me()
+            if dlg is not None:
+                dlg._job_done(done)
+            elif done.played > 0:
+                _stop_preview(audio)
+
+        def on_error(exc: BaseException) -> None:
+            dlg = me()
+            if dlg is not None:
+                dlg._job_failed(job, exc)
+
+        try:
+            self._refresh()
+            app.run_bg(work, on_done=on_done, on_error=on_error, busy_text=busy_text)
+        except Exception:
+            self._job = None  # le travail n'est pas parti : la fenêtre ne reste pas bloquée
+            raise
 
     def _job_done(self, done: _Done) -> None:
         job = done.job
@@ -639,10 +658,7 @@ class EditorDialog(Dialog):
         self._refresh()
 
     def _silence(self) -> None:
-        try:
-            self.app.engine.audio.stop_preview()
-        except Exception:  # noqa: BLE001
-            log.exception("Arrêt de l'écoute impossible")
+        _stop_preview(self.app.engine.audio)
 
     # ------------------------------------------------------------ minuterie (tête de lecture)
     def _tick(self) -> None:
@@ -694,33 +710,35 @@ class EditorDialog(Dialog):
         lib, cfg = app.engine.library, app.cfg
         name = self.name_var.get().strip()
         nation, event = self.destination()
-        new = lib.add_array(y, sr, nation, event, name)
+        new = lib.add_array(y, sr, nation, event, name)  # d'abord le nouveau : rien n'est perdu
         notes: list[str] = []
         moved_pads = 0
+        replaced = False
         old = self.source
         if mode == "replace" and old is not None:
             try:
-                old_volume = lib.volume_of(old)
                 gone = lib.remove(old)
             except LibraryError as exc:
                 notes.append(f"L'ancien son est resté à sa place : {exc}")
             else:
+                replaced = True
                 if gone == old:
                     notes.append("L'ancien son vient de GitHub : il est seulement désactivé.")
                 else:
                     notes.append("L'ancien son est dans la corbeille.")
                     new = self._take_name(new, name)
-                try:
-                    if abs(old_volume - 1.0) > 1e-6:
-                        lib.set_volume(new, old_volume)  # le réglage du son suit le nouveau
-                except LibraryError:
-                    log.warning("Volume de l'ancien son non repris", exc_info=True)
-            moved_pads = int(cfg.retarget_pads(old, new) or 0)
-        if nation == PADS and not moved_pads:
-            cfg.add_pad(label=new.stem, file=cfg.pad_file(new))
-        if nation == PADS or moved_pads:
-            app.rebind_inputs()
-            app.schedule_save()
+        try:  # le son est écrit : un souci de bouton ne doit pas faire croire le contraire
+            if replaced and old is not None:
+                # un bouton qui jouait l'ancien son joue maintenant le nouveau
+                moved_pads = int(cfg.retarget_pads(old, new) or 0)
+            if nation == PADS and not moved_pads:
+                cfg.add_pad(label=name or new.stem, file=cfg.pad_file(new))
+            if nation == PADS or moved_pads:
+                app.rebind_inputs()
+                app.schedule_save()
+        except Exception:  # noqa: BLE001
+            log.exception("Éditeur de son : bouton non mis à jour")
+            notes.append("Le bouton n'a pas pu être mis à jour : regarde dans « Boutons ».")
         self._saved(new, nation, event, notes)
 
     def _take_name(self, new: Path, name: str) -> Path:
@@ -754,9 +772,10 @@ class EditorDialog(Dialog):
             return
         if self._job is not None and self._job.action == "save":
             return  # l'enregistrement est en route : il finit dans un instant
-        if not self.broken and self.changed():
+        if not self.broken and (self.changed() or self.always_confirm):
             sure = widgets.confirm(self, "Fermer sans enregistrer ?",
-                                   "Tes changements ne seront pas gardés.",
+                                   "Tes changements ne seront pas gardés." if self.changed()
+                                   else "Ce son n'est pas encore enregistré : il sera perdu.",
                                    ok_text="Fermer sans enregistrer", cancel_text="Continuer",
                                    danger=True)
             self._regrab()
@@ -768,7 +787,25 @@ class EditorDialog(Dialog):
         if self.closed:
             return
         self._release()
+        on_closed, self.on_closed = self.on_closed, None
         super().close(result)
+        self._drop_variables()
+        if on_closed is not None:
+            on_closed(result)
+
+    def _drop_variables(self) -> None:
+        """Rend les variables Tk tout de suite, dans le fil principal.
+
+        Sinon Python les rendrait plus tard, quand il fait le ménage, et ce ménage peut tomber
+        dans un autre fil (moteur, calcul) : tkinter ne le supporte pas.
+        """
+        for var in (self.name_var, self.volume_var, self.level_var, self.effect_var,
+                    self.amount_var, self.use_var, self.nation_var):
+            try:
+                var.__del__()
+            except Exception:  # noqa: BLE001 - l'appli est peut-être déjà fermée
+                pass
+            var._tk = None  # type: ignore[attr-defined]  # son __del__ ne fera plus rien
 
     def _release(self) -> None:
         """Arrête l'écoute et renonce au calcul en cours (son résultat sera ignoré).
@@ -787,6 +824,7 @@ class EditorDialog(Dialog):
         if event.widget is self and not self.closed:  # l'appli se ferme avec l'éditeur ouvert
             self.closed = True
             self._release()
+            self._drop_variables()
 
 
 def open_editor(app: Any, x: Any, sr: Any, *, name: str = "", nation: str | None = None,

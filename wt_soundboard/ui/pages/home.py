@@ -2,7 +2,7 @@
 
 1. Faux micro · 2. Tes sons · 3. Ta nation · 4. En jeu. Chaque carte a une pastille d'état et une
 phrase ; la phrase sous le titre de la page dit ce qu'il reste à faire, et le bouton à cliquer en
-premier est mis en couleur.
+premier est mis en couleur. À la taille normale de la fenêtre tout tient sans défiler.
 
 Les phrases sont calculées par de petites fonctions sans interface (``mic_step``, ``sounds_step``,
 ``nation_step``, ``battle_line``…) : elles s'essaient sans écran.
@@ -31,6 +31,9 @@ VBCABLE_SHORT = "vb-audio.com/Cable"
 CABLE_HINT = "Dans War Thunder ou Discord, choisis « CABLE Output » comme micro."
 RECOUNT_EVERY = 4.0  # secondes entre deux comptages des sons (lecture de dossiers)
 LOG_LINES = 400  # lignes gardées dans le journal affiché
+PACK_BUSY_TEXT = "Je fabrique les bruitages… Ça prend quelques secondes."
+TEST_TEXT = "▶ Tester un son"
+STOP_TEXT = "⏹ Couper le son"
 
 INSTALL_STEPS: list[str] = [
     "Clique sur « Ouvrir la page de téléchargement », en bas. Sur la page, télécharge VB-CABLE "
@@ -59,11 +62,6 @@ class Counts(NamedTuple):
     common: int = 0  # ceux de « toutes les nations »
     ready: int = 0  # tous les sons de rechargement prêts, toutes nations confondues
     total: int = 0  # tous les fichiers de sons, même désactivés
-
-    @property
-    def playable(self) -> int:
-        """Nombre de sons parmi lesquels l'appli choisira au prochain tir."""
-        return self.own or self.common
 
 
 def plural(n: int, word: str = "son") -> str:
@@ -101,8 +99,9 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
     if getattr(audio, "mic", None) is not None:
         return Step("ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")
     if cfg.get("mic_passthrough", True):
-        return Step("warn", "Les sons passent, mais pas ta voix : ton vrai micro n'est pas trouvé. "
-                            "Regarde dans Réglages.", "", "novoice")
+        return Step("warn", "Les sons passent, mais pas ta voix : ton micro n'est pas trouvé. "
+                            "Branche-le et réessaie, ou choisis-le dans Réglages.",
+                    "fais passer ta voix", "novoice")
     return Step("ok", "Prêt : les sons passent par le faux micro. Ta voix n'y est pas renvoyée "
                       "(c'est ton réglage).", "", "ok")
 
@@ -121,8 +120,9 @@ def sounds_step(counts: Counts, nation: str | None) -> Step:
         return Step("ok", f"{plural(counts.own)} pour {name}. Un des sons part à chaque tir."
                     if counts.own > 1 else f"1 son pour {name}. Il part à chaque tir.", "", "ok")
     if nation and counts.common:
-        return Step("ok", f"Pas de son spécial pour {name} : l'appli joue tes "
-                          f"{plural(counts.common)} « toutes nations ».", "", "ok")
+        mine = ("ton son" if counts.common == 1 else f"tes {plural(counts.common)}")
+        return Step("ok", f"Pas de son spécial pour {name} : l'appli joue {mine} « toutes "
+                          "nations ».", "", "ok")
     if nation:
         return Step("warn", f"Aucun son pour {name} (tu en as {counts.ready} pour d'autres "
                             "nations). Enregistre ta voix, ou ajoute des bruitages.",
@@ -142,38 +142,38 @@ def sounds_step(counts: Counts, nation: str | None) -> Step:
 def nation_step(mode: str, nation: str | None, counts: Counts, next_key: str = "") -> Step:
     """Étape 3 : la nation (Auto ou choisie à la main)."""
     if mode == "manual" and nation:
-        key = f", ou appuie sur {key_label(next_key)} en jeu" if next_key else ""
-        return Step("ok", f"Tu as choisi : {nation_label(nation)}. Quand tu changes de nation "
-                          f"dans le jeu, change aussi de drapeau ici{key}.", "", "manual")
+        key = f" (ou appuie sur {key_label(next_key)})" if next_key else ""
+        return Step("ok", f"Choisie par toi : {nation_label(nation)}. Si tu changes de nation "
+                          f"en jeu, change de drapeau ici{key}.", "", "manual")
     if nation:
         return Step("ok", f"Trouvée toute seule : {nation_label(nation)}. Pour la choisir "
                           "toi-même, clique sur un drapeau.", "", "found")
-    text = ("Auto : l'appli trouve ta nation toute seule pendant la bataille, si War Thunder est "
-            "installé sur ce PC. Avec GeForce Now, clique sur ton drapeau.")
+    text = ("Auto : l'appli trouve ta nation toute seule si le jeu est sur ce PC. Avec GeForce "
+            "Now, clique sur ton drapeau.")
     if counts.ready and not counts.common:  # des sons, mais aucun jouable sans connaître la nation
         return Step("warn", text, "choisis ton drapeau", "unknown")
     return Step("info", text, "", "unknown")
 
 
-def battle_line(in_battle: bool, reason: str, detect: str = "auto") -> tuple[str, str]:
-    """(pastille, phrase) de la ligne « En bataille : oui / non »."""
+def battle_line(in_battle: bool, reason: str, detect: str = "auto") -> tuple[str, str, str]:
+    """(pastille, titre, précision) de la ligne « En bataille : oui / non »."""
     reason = (reason or "").lower()
+    everywhere = "Les sons partent partout, même au hangar."
+    if detect == "off" or "désactivée" in reason:
+        return "info", "En bataille : pas vérifié", everywhere + " C'est ton réglage."
+    if "non vérifié" in reason:
+        return "info", "En bataille : impossible à vérifier ici", everywhere
     if in_battle:
-        if detect == "off" or "désactivée" in reason:
-            return "ok", "En bataille : oui (l'appli ne vérifie pas : les sons partent partout)"
-        if "non vérifié" in reason:
-            return "ok", ("En bataille : oui (l'appli ne peut pas le vérifier ici : les sons "
-                          "partent partout)")
-        return "ok", "En bataille : oui"
+        return "ok", "En bataille : oui", ""
     if "premier plan" in reason:
         why = " (le jeu n'est pas la fenêtre active)"
     elif "souris visible" in reason:
-        why = " (tu es au hangar ou dans un menu)"
+        why = " (hangar ou menu)"
     elif "api" in reason:
         why = " (tu n'es pas dans un véhicule)"
     else:
         why = ""
-    return "off", f"En bataille : non{why}. Les sons attendent la bataille."
+    return "off", f"En bataille : non{why}", "Les sons attendent la bataille."
 
 
 def trigger_text(cfg: Any) -> str:
@@ -214,6 +214,14 @@ def last_text(last: Any) -> str:
     return f"Dernier son : {name}{where}" + (f", à {when}." if when else ".")
 
 
+def session_text(last: Any, total: int) -> str:
+    """Dernier son joué + compteur de la session, en une ligne."""
+    if last is None and total <= 0:
+        return "Aucun son joué depuis le lancement."
+    count = f"{plural(total)} joué{'s' if total > 1 else ''} depuis le lancement."
+    return f"{last_text(last)} {count}" if last is not None else count
+
+
 def headline(steps: list[Step], paused: bool) -> str:
     """La phrase du haut de la page : ce qu'il reste à faire, ou « tout est prêt »."""
     todos = [(number, step.todo) for number, step in enumerate(steps, 1) if step.todo]
@@ -252,6 +260,10 @@ class Flow(ttk.Frame):
             self._items = wanted
             self._rows = ()
         self._arrange(self.winfo_width())
+
+    @property
+    def empty(self) -> bool:
+        return not self._items
 
     def _on_configure(self, event: tk.Event) -> None:
         if event.widget is self:
@@ -307,24 +319,34 @@ class HomePage(Page):
         # la phrase du haut dit ce qu'il reste à faire : elle doit se lire, pas rester en gris
         self.subtitle_label.configure(style="TLabel")
 
-        left, right = self.columns(2)
+        # rangée du haut : la carte des sons est un peu plus large (ses deux boutons côte à côte)
+        row = ttk.Frame(self.body)
+        row.pack(fill="x")
+        columns: list[ttk.Frame] = []
+        for index, weight in enumerate((9, 10)):
+            row.columnconfigure(index, weight=weight, uniform="haut")
+            column = ttk.Frame(row)
+            column.grid(row=0, column=index, sticky="nsew",
+                        padx=(0, px(7)) if index == 0 else (px(7), 0))
+            columns.append(column)
+        left, right = columns
 
         # --- 1. faux micro
         card = self.mic_card = self.card("1. Faux micro", parent=left)
         card.pack_configure(fill="both", expand=True)
+        self.audio_settings_button = ttk.Button(card.actions, text="Réglages du son  →",
+                                                style="Link.TButton",
+                                                command=lambda: self._go("settings"))
+        self.audio_settings_button.pack(side="left")
         self.mic_text = WrapLabel(card.body, text="")
         self.mic_text.pack(fill="x")
         self.mic_hint = WrapLabel(card.body, text=CABLE_HINT, style="Muted.TLabel")
         self.mic_hint.pack(fill="x", pady=(px(4), 0))
         self.mic_buttons = Flow(card.body)
-        self.mic_buttons.pack(fill="x", pady=(px(10), 0))
         self.install_button = ttk.Button(self.mic_buttons, text="Installer VB-Cable",
                                          command=self.install_vbcable)
         self.retry_button = ttk.Button(self.mic_buttons, text="🔄 Réessayer",
                                        command=self.retry_audio)
-        self.audio_settings_button = ttk.Button(self.mic_buttons, text="Réglages du son  →",
-                                                style="Link.TButton",
-                                                command=lambda: self._go("settings"))
         widgets.Tooltip(self.install_button, "Le faux micro est un petit programme gratuit. "
                                              "Je t'explique comment l'installer.")
         widgets.Tooltip(self.retry_button, "Cherche à nouveau le faux micro et relance le son.")
@@ -332,6 +354,9 @@ class HomePage(Page):
         # --- 2. sons
         card = self.sounds_card = self.card("2. Tes sons", parent=right)
         card.pack_configure(fill="both", expand=True)
+        self.sounds_link = ttk.Button(card.actions, text="Voir mes sons  →",
+                                      style="Link.TButton", command=lambda: self._go("sounds"))
+        self.sounds_link.pack(side="left")
         self.sounds_text = WrapLabel(card.body, text="")
         self.sounds_text.pack(fill="x")
         self.sound_buttons = Flow(card.body)
@@ -340,40 +365,41 @@ class HomePage(Page):
                                         command=self.record_voice)
         self.pack_button = ttk.Button(self.sound_buttons, text="➕ Ajouter des bruitages",
                                       command=self.add_default_pack)
-        self.sounds_link = ttk.Button(self.sound_buttons, text="Voir mes sons  →",
-                                      style="Link.TButton", command=lambda: self._go("sounds"))
-        self.sound_buttons.show(self.record_button, self.pack_button, self.sounds_link)
+        self.sound_buttons.show(self.record_button, self.pack_button)
         widgets.Tooltip(self.record_button, "Tu parles dans ton micro, l'appli garde ta phrase.")
         widgets.Tooltip(self.pack_button, lambda: self._pack_tip())
 
-        # --- 3. nation
+        # --- 3. nation : les drapeaux sur une seule ligne si la place le permet, sinon sur deux
         card = self.nation_card = self.card("3. Ta nation")
         self.nation_text = WrapLabel(card.body, text="")
         self.nation_text.pack(fill="x")
-        self.picker = widgets.NationPicker(card.body, value=self._picker_value(),
-                                           command=self.pick_nation, flag=(45, 30))
+        value = self._picker_value()
+        self.picker_line = widgets.NationPicker(card.body, value=value, command=self.pick_nation,
+                                                columns=len(NATIONS) + 1, flag=(42, 28))
+        self.picker_grid = widgets.NationPicker(card.body, value=value, command=self.pick_nation,
+                                                flag=(45, 30))
+        self.picker = self.picker_grid  # celui qui est affiché
         self.picker.pack(fill="x", pady=(px(8), 0))
+        card.body.bind("<Configure>", self._fit_picker, add="+")
 
         # --- 4. en jeu
         card = self.play_card = self.card("4. En jeu", subtitle=trigger_text(app.cfg))
-        row = ttk.Frame(card.body)
-        row.pack(fill="x")
-        buttons = ttk.Frame(row)
-        buttons.pack(side="right", anchor="n", padx=(px(12), 0))
-        self.test_button = ttk.Button(buttons, text="▶ Tester un son", command=self.test_sound)
-        self.test_button.pack(fill="x")
-        self.stop_button = ttk.Button(buttons, text="⏹ Couper le son", command=self.stop_sounds)
-        self.stop_button.pack(fill="x", pady=(px(8), 0))
-        widgets.Tooltip(self.test_button, "Joue un son de ta nation tout de suite, comme si tu "
-                                          "venais de tirer.")
-        info = ttk.Frame(row)
+        # un seul bouton : « Tester un son », qui devient « Couper le son » pendant qu'un son joue
+        self.test_button = ttk.Button(card.body, text=TEST_TEXT, width=15, command=self.test_or_stop)
+        self.test_button.pack(side="right", padx=(px(16), 0))
+        widgets.Tooltip(self.test_button, lambda: (
+            "Arrête tout de suite le son qui joue." if self._playing() else
+            "Joue un son de ta nation tout de suite, comme si tu venais de tirer."))
+        info = ttk.Frame(card.body)
         info.pack(side="left", fill="x", expand=True)
-        self.battle_dot = widgets.StatusDot(info, "off", "En bataille : …", strong=True, wrap=True)
-        self.battle_dot.pack(fill="x")
-        self.last_label = WrapLabel(info, text=last_text(None))
+        row = ttk.Frame(info)
+        row.pack(fill="x")
+        self.battle_dot = widgets.StatusDot(row, "off", "En bataille : …", strong=True)
+        self.battle_dot.pack(side="left", anchor="n")
+        self.battle_detail = WrapLabel(row, text="", style="Muted.TLabel")
+        self.battle_detail.pack(side="left", fill="x", expand=True, padx=(px(10), 0))
+        self.last_label = WrapLabel(info, text=session_text(None, 0))  # dernier son + compteur
         self.last_label.pack(fill="x", pady=(px(6), 0))
-        self.count_label = WrapLabel(info, text="", style="Muted.TLabel")
-        self.count_label.pack(fill="x", pady=(px(2), 0))
 
         # --- journal d'activité (replié au départ)
         row = self.log_row = ttk.Frame(self.body)
@@ -408,6 +434,7 @@ class HomePage(Page):
         self.refresh(force=True, recount=True)
         if self._log_open and self._log_stale:
             self._fill_log()
+        self._fit_log_last()
 
     def on_tick(self) -> None:
         recount = self._count_stale or time.monotonic() - self._counted_at > RECOUNT_EVERY
@@ -438,6 +465,17 @@ class HomePage(Page):
             return nation if nation in NATIONS else "auto"
         return "auto"
 
+    def _fit_picker(self, event: tk.Event) -> None:
+        """Les drapeaux tiennent-ils sur une seule ligne ? (sinon : la grille sur deux lignes)"""
+        if event.widget is not self.nation_card.body or event.width <= 1:
+            return
+        wanted = (self.picker_line if event.width >= self.picker_line.winfo_reqwidth()
+                  else self.picker_grid)
+        if wanted is not self.picker:
+            self.picker.pack_forget()
+            self.picker = wanted
+            wanted.pack(fill="x", pady=(px(8), 0))
+
     def _recount(self) -> None:
         self._counted_at = time.monotonic()
         self._count_stale = False
@@ -454,6 +492,13 @@ class HomePage(Page):
 
             return bool(fx.available())
         except Exception:  # noqa: BLE001
+            return False
+
+    def _playing(self) -> bool:
+        """Un son est en train de jouer (dans le faux micro ou dans le casque)."""
+        try:
+            return bool(self.app.engine.audio.busy)
+        except Exception:  # noqa: BLE001 - son en cours de redémarrage
             return False
 
     def _snapshot(self) -> tuple:
@@ -474,7 +519,8 @@ class HomePage(Page):
             int(engine.stats.get("total", 0)), engine.last_played,
             cfg.get("reload_mode"), cfg.get("fire_key"),
             tuple(hotkeys.get(name, "") for name in ("play", "toggle", "next_nation")),
-            self._counts, self._fx_ok(), self._pack_busy, self._test_busy, theme.name)
+            self._counts, self._fx_ok(), self._pack_busy, self._test_busy, self._playing(),
+            theme.name)
 
     def refresh(self, force: bool = False, recount: bool = False) -> None:
         """Remet la page d'accord avec l'appli (ne touche aux widgets que si quelque chose change)."""
@@ -508,40 +554,45 @@ class HomePage(Page):
         self.retry_button.configure(text="🔄 Relancer le son" if mic.mode == "stopped"
                                     else "🔄 Réessayer")
         if mic.mode == "missing":
-            self.mic_buttons.show(self.install_button, self.retry_button,
-                                  self.audio_settings_button)
+            self.mic_buttons.show(self.install_button, self.retry_button)
         elif mic.mode in ("error", "stopped", "novoice"):
-            self.mic_buttons.show(self.retry_button, self.audio_settings_button)
+            self.mic_buttons.show(self.retry_button)
         else:
-            self.mic_buttons.show(self.audio_settings_button)
+            self.mic_buttons.show()
+        if self.mic_buttons.empty and self.mic_buttons.winfo_manager():
+            self.mic_buttons.pack_forget()  # (un cadre vidé garderait sa hauteur)
+        elif not self.mic_buttons.empty and not self.mic_buttons.winfo_manager():
+            self.mic_buttons.pack(fill="x", pady=(px(10), 0))
 
         # --- 2. sons
         self.sounds_card.set_status(sounds.kind)
-        self.sounds_text.configure(text=sounds.text)
+        # (pendant la fabrication le bouton garde son texte : la rangée de boutons ne bouge pas)
+        self.sounds_text.configure(text=PACK_BUSY_TEXT if self._pack_busy else sounds.text)
         fx_ok = self._fx_ok()
-        self.pack_button.configure(
-            text="Je fabrique les bruitages…" if self._pack_busy else "➕ Ajouter des bruitages",
-            state="disabled" if self._pack_busy or not fx_ok else "normal")
+        self.pack_button.configure(state="disabled" if self._pack_busy or not fx_ok else "normal")
 
         # --- 3. nation
         self.nation_card.set_status(where.kind)
         self.nation_text.configure(text=where.text)
-        self.picker.set(self._picker_value())
+        for picker in (self.picker_line, self.picker_grid):
+            picker.set(self._picker_value())
 
         # --- 4. en jeu
         blocked = mic.kind == "error" or sounds.mode in ("none", "nation", "unknown")
-        kind, text = battle_line(bool(engine.in_battle), str(getattr(engine, "battle_reason", "")),
-                                 str(cfg.get("battle_detect", "auto")))
+        kind, text, detail = battle_line(bool(engine.in_battle),
+                                         str(getattr(engine, "battle_reason", "")),
+                                         str(cfg.get("battle_detect", "auto")))
         self.battle_dot.set(kind, text)
+        self.battle_detail.configure(text=detail)
         self.play_card.set_status("pause" if paused else "off" if blocked else
-                                  "ok" if engine.in_battle else "info")
-        self.play_card.set_subtitle(
-            "En pause : aucun son ne part tout seul. Clique sur « ▶ Reprendre », en haut à droite."
-            if paused else trigger_text(cfg))
-        self.last_label.configure(text=last_text(engine.last_played))
-        self.count_label.configure(
-            text=f"Sons joués depuis le lancement : {int(engine.stats.get('total', 0))}")
-        self.test_button.configure(state="disabled" if self._test_busy else "normal")
+                                  "ok" if kind == "ok" else "info")
+        self.play_card.set_subtitle("En pause : les sons automatiques sont arrêtés. Le bouton "
+                                    "de test marche quand même." if paused else trigger_text(cfg))
+        self.last_label.configure(
+            text=session_text(engine.last_played, int(engine.stats.get("total", 0))))
+        playing = self._playing()
+        self.test_button.configure(text=STOP_TEXT if playing else TEST_TEXT,
+                                   state="disabled" if self._test_busy else "normal")
 
         # --- le bouton à cliquer en premier est en couleur
         if mic.todo:
@@ -551,7 +602,7 @@ class HomePage(Page):
         elif where.todo:
             first = None  # il faut cliquer sur un drapeau
         else:
-            first = self.test_button
+            first = None if playing else self.test_button
         for button in (self.install_button, self.retry_button, self.record_button,
                        self.pack_button, self.test_button):
             style = "Accent.TButton" if button is first else "TButton"
@@ -747,6 +798,13 @@ class HomePage(Page):
             self._fail("choix de la nation", exc)
 
     # --- étape 4
+    def test_or_stop(self) -> None:
+        """Le bouton de la carte « En jeu » : coupe le son qui joue, sinon en lance un."""
+        if self._playing():
+            self.stop_sounds()
+        else:
+            self.test_sound()
+
     def test_sound(self) -> None:
         """Joue un son tout de suite (hors du fil principal : la lecture du fichier peut durer)."""
         if self._test_busy:
@@ -790,8 +848,12 @@ class HomePage(Page):
             return
         last = app.engine.last_played
         path = getattr(last, "path", None)
-        what = f"Son joué : « {Path(path).stem} »." if path else (
-            "Bip de test joué (tu n'as pas encore de son).")
+        if path:
+            what = f"Son joué : « {Path(path).stem} »."
+        elif self._counts.total == 0:
+            what = "Bip de test joué (tu n'as pas encore de son)."
+        else:
+            what = "Bip de test joué (aucun son n'est prêt pour ta nation)."
         cable = getattr(audio, "cable", None) is not None
         monitor = getattr(audio, "monitor", None) is not None
         if cable and monitor:
@@ -806,6 +868,7 @@ class HomePage(Page):
     def stop_sounds(self) -> None:
         try:
             self.app.stop_sounds()
+            self.refresh()
         except Exception as exc:  # noqa: BLE001
             self._fail("arrêt des sons", exc)
 
@@ -909,5 +972,6 @@ class HomePage(Page):
 
 
 __all__ = ["HomePage", "Step", "Counts", "Flow", "VBCABLE_URL", "mic_step", "sounds_step",
-           "nation_step", "battle_line", "trigger_text", "last_text", "headline", "count_sounds",
+           "nation_step", "battle_line", "trigger_text", "last_text", "session_text", "headline",
+           "count_sounds",
            "plural"]

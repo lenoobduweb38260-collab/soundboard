@@ -19,15 +19,15 @@ from typing import Any
 import numpy as np
 
 from wt_soundboard import appaudio
-from wt_soundboard.audio import LiveError
+from wt_soundboard.audio import MUSIC_PROBLEM, RADIO_PROBLEM, LiveError
 from wt_soundboard.ui import widgets
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
 
 log = logging.getLogger(__name__)
 
-LISTEN_DEFAULT = ("L'appli enregistre ta voix, puis te la fait réécouter dans ton casque. "
-                  "Personne d'autre n'entend la réécoute.")
+LISTEN_DEFAULT = ("Tu parles, puis tu te réentends dans ton casque. Personne d'autre ne "
+                  "l'entend.")
 LISTEN_FAILED = "Impossible d'écouter ton micro. Le détail est dans le journal."
 REPLAY_FAILED = "Impossible de te faire réécouter ta voix dans ton casque."
 QUIET_PEAK = 0.004  # en dessous : on n'a presque rien entendu
@@ -41,6 +41,13 @@ CHOOSE_APP = "Choisis une application…"
 NO_APP = "Aucune application trouvée"
 RADIO_UNAVAILABLE = "L'effet radio n'est pas disponible sur cette installation."
 MUSIC_UNAVAILABLE = "La musique de fond n'est pas possible sur ce PC"
+# L'interrupteur est remis à l'arrêt par la page : on dit « rallume », pas « décoche puis recoche ».
+PROBLEM_TEXTS = {
+    RADIO_PROBLEM: ("L'effet radio a eu un problème : je l'ai coupé, ta voix passe normalement. "
+                    "Rallume l'interrupteur pour réessayer."),
+    MUSIC_PROBLEM: ("La musique de fond a eu un problème : je l'ai coupée, ta voix passe "
+                    "normalement. Rallume l'interrupteur pour réessayer."),
+}
 
 
 def _unit(value: Any) -> float:
@@ -163,9 +170,9 @@ class VoicePage(Page):
         self.notice = self.card("Faux micro introuvable", status="warn", pack=False)
         self.notice_text = widgets.WrapLabel(self.notice.body, text="", style="Muted.TLabel")
         self.notice_text.pack(fill="x")
-        self.notice_button = ttk.Button(self.notice.body, text="Ouvrir l'accueil",
-                                        command=self._open_notice_target)
-        self.notice_button.pack(anchor="w", pady=(px(10), 0))
+        self.notice_button = ttk.Button(self.notice.actions, text="Ouvrir l'accueil",
+                                        style="Small.TButton", command=self._open_notice_target)
+        self.notice_button.pack(side="left")
 
     def _split(self, parent: tk.Misc) -> tuple[ttk.Frame, ttk.Frame]:
         """Deux colonnes dans une carte : les réglages à gauche, le contrôle à droite."""
@@ -244,7 +251,7 @@ class VoicePage(Page):
         ttk.Label(row, text="Application").pack(side="left", padx=(0, px(12)))
         self.refresh_button = ttk.Button(row, text="🔄 Actualiser", command=self.refresh_apps)
         self.refresh_button.pack(side="right")
-        self.app_combo = ttk.Combobox(row, state="readonly", values=[], width=24)
+        self.app_combo = ttk.Combobox(row, state="disabled", values=[], width=24)
         self.app_combo.set(NO_APP)
         self.app_combo.pack(side="left", fill="x", expand=True, padx=(0, px(10)))
         self.app_combo.bind("<<ComboboxSelected>>", self._app_selected, add="+")
@@ -267,7 +274,7 @@ class VoicePage(Page):
         ttk.Label(row, text="Musique", style="Muted.TLabel").pack(side="left")
         self.music_meter = widgets.VuMeter(row, width=110, height=10)
         self.music_meter.pack(side="left", padx=(px(10), 0))
-        widgets.WrapLabel(right, text="Ce que tes coéquipiers reçoivent, volume compris.",
+        widgets.WrapLabel(right, text="Ce que tes coéquipiers reçoivent.",
                           style="Small.TLabel").pack(fill="x", pady=(px(6), 0))
 
     # ------------------------------------------------------------------ rendez-vous du socle
@@ -299,7 +306,7 @@ class VoicePage(Page):
 
     # ------------------------------------------------------------------ réglages -> son
     def _apply_live(self) -> None:
-        """Fait prendre les réglages radio_* et music_* par le son (peu coûteux, jamais bloquant)."""
+        """Fait prendre les réglages radio_* et music_* par le son (jamais bloquant)."""
         try:
             self.app.engine.audio.apply_live_settings()
         except Exception:  # noqa: BLE001 - un réglage ne doit jamais faire planter la page
@@ -327,7 +334,7 @@ class VoicePage(Page):
         return bool(self.app.cfg.get(key))
 
     def _on_live_problem(self, payload: Any) -> None:
-        """Le cœur a coupé l'effet ou la musique : on le dit, et l'interrupteur repasse à l'arrêt."""
+        """Le cœur a coupé l'effet ou la musique : on le dit, l'interrupteur repasse à l'arrêt."""
         info = payload if isinstance(payload, dict) else {}
         what = info.get("what")
         message = str(info.get("message") or "").strip()
@@ -338,6 +345,7 @@ class VoicePage(Page):
         if not message:
             message = ("L'effet radio a eu un problème : il est coupé." if what == "radio"
                        else "La musique de fond a eu un problème : elle est coupée.")
+        message = PROBLEM_TEXTS.get(message, message)
         self._problems[what] = message
         variable = self.radio_on if what == "radio" else self.music_on
         try:
@@ -356,10 +364,11 @@ class VoicePage(Page):
         cable = getattr(audio, "cable", None)
         return error, cable is not None, getattr(cable, "mic", None) is not None
 
-    def _refresh_notice(self, hardware: tuple[str, bool, bool]) -> None:
+    def _refresh_notice(self, hardware: tuple[str, bool, bool], music_ok: bool) -> None:
         error, has_cable, has_mic = hardware
         passthrough = bool(self.app.cfg.get("mic_passthrough", True))
-        key = (error, has_cable, has_mic, passthrough)
+        key = (error, has_cable, has_mic, passthrough, music_ok)
+        music_note = " La musique, elle, marche quand même." if music_ok else ""
         if key == self._notice_key:
             return
         self._notice_key = key
@@ -375,12 +384,11 @@ class VoicePage(Page):
         elif not has_mic and passthrough:
             title = "Micro introuvable"
             text = ("Je ne trouve pas ton micro : l'effet radio n'a rien à traiter. Branche ton "
-                    "micro, puis vérifie-le sur la page d'accueil. La musique, elle, marche "
-                    "quand même.")
+                    "micro, puis vérifie-le sur la page d'accueil." + music_note)
         elif not has_mic:
             title = "Ton micro n'est pas envoyé dans le faux micro"
             text = ("L'effet radio n'a donc rien à traiter. Active l'envoi de ton micro dans "
-                    "les réglages du son. La musique, elle, marche quand même.")
+                    "les réglages du son." + music_note)
             target, button = "settings", "Ouvrir les réglages"
         else:
             if self.notice.winfo_manager():
@@ -410,7 +418,7 @@ class VoicePage(Page):
         levels = levels if isinstance(levels, dict) else {}
         radio = radio if isinstance(radio, dict) else {}
         music = music if isinstance(music, dict) else {}
-        self._refresh_notice(hardware)
+        self._refresh_notice(hardware, bool(music.get("available", True)))
 
         mic_level = self._number(levels.get("mic"))
         self.mic_meter.set(mic_level)
@@ -479,7 +487,7 @@ class VoicePage(Page):
             self.listen_dot.set(kind, text)
 
     def listen(self) -> None:
-        """Bouton « M'écouter » : enregistre la voix (avec l'effet) puis la rejoue dans le casque."""
+        """Bouton « M'écouter » : enregistre la voix (avec l'effet), la rejoue dans le casque."""
         if self._listen_state == "playing":
             self._stop_replay()
             return
@@ -622,7 +630,7 @@ class VoicePage(Page):
         chosen = str(self.app.cfg.get("music_app") or "").strip()
         self._apps = order_apps(self._found, chosen)
         labels = [label for _exe, label in self._apps]
-        self.app_combo.configure(values=labels)
+        self.app_combo.configure(values=labels, state="readonly" if labels else "disabled")
         for index, (exe, _label) in enumerate(self._apps):
             if exe.lower() == chosen.lower():
                 self.app_combo.current(index)

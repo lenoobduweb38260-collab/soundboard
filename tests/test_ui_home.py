@@ -1,0 +1,936 @@
+"""Essais de la page « Accueil » (sous Xvfb ; sautés proprement sans écran).
+
+    xvfb-run -a -s "-screen 0 1700x1200x24" python -m pytest -q tests/test_ui_home.py
+
+Pas de carte son ici : une fausse (``FakeSD``) remplace ``sounddevice`` dans le moteur audio.
+Chaque appli tourne avec ``strict_threads=True`` : la moindre touche à tkinter hors du fil
+principal fait échouer l'essai (vérifié à la fermeture par ``app``).
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+tk = pytest.importorskip("tkinter")
+pytest.importorskip("sv_ttk")
+
+
+def _has_display() -> bool:
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return False
+    root.destroy()
+    return True
+
+
+if not _has_display():
+    pytest.skip("pas d'écran", allow_module_level=True)
+
+import wt_soundboard.audio as audio_mod  # noqa: E402
+from wt_soundboard import fx  # noqa: E402
+from wt_soundboard.engine import LastPlayed  # noqa: E402
+from wt_soundboard.nations import NATIONS  # noqa: E402
+from wt_soundboard.ui import app as app_mod  # noqa: E402
+from wt_soundboard.ui import theme, widgets  # noqa: E402
+from wt_soundboard.ui.pages import home  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+SR = 44100
+
+
+# ---------------------------------------------------------------- aides
+def pump(app, seconds: float = 0.2) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        app.update()
+        time.sleep(0.005)
+
+
+def wait_for(app, condition, timeout: float = 10.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        app.update()
+        if condition():
+            return True
+        time.sleep(0.005)
+    return bool(condition())
+
+
+def settle(app, timeout: float = 60.0) -> None:
+    """Attend la fin des travaux de fond (chargement des effets au démarrage…)."""
+    wait_for(app, lambda: not app._bg_threads, timeout)
+
+
+def toasts(app, kind: str | None = None) -> list[str]:
+    return [t.text for t in app.toasts.toasts if kind is None or t.kind == kind]
+
+
+def tone(seconds: float = 0.4, freq: float = 220.0) -> np.ndarray:
+    t = np.arange(int(SR * seconds)) / SR
+    return (0.4 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+def text_of(widget) -> str:
+    """Texte d'un label, espaces insécables ramenés à des espaces simples."""
+    return str(widget.cget("text")).replace("\u00a0", " ")
+
+
+def shown(widget) -> bool:
+    return bool(widget.winfo_manager()) and bool(widget.winfo_ismapped())
+
+
+# --- fausse carte son (même principe que tests/test_integration.py)
+class FakeStream:
+    def __init__(self, kind, device=None, samplerate=None, channels=None, dtype=None,
+                 callback=None, latency=None):
+        self.kind, self.device, self.samplerate, self.channels = kind, device, samplerate, channels
+        self.callback = callback
+        self.active = self.closed = False
+
+    def start(self):
+        self.active = True
+
+    def stop(self):
+        self.active = False
+
+    def close(self):
+        self.closed = True
+
+
+class FakeSD:
+    """Faux sounddevice : une liste de périphériques, aucun son réel."""
+
+    def __init__(self, devices, default_out=-1, default_in=-1, rate=48000.0):
+        self.devices = [{"name": name, "hostapi": 0, "max_input_channels": ins,
+                         "max_output_channels": outs, "default_samplerate": rate}
+                        for name, ins, outs in devices]
+        self.default = types.SimpleNamespace(device=[default_in, default_out])
+
+    def query_devices(self, device=None, kind=None):
+        return self.devices if device is None else self.devices[device]
+
+    def query_hostapis(self, index=None):
+        apis = [{"name": "MME", "default_input_device": self.default.device[0]}]
+        return apis if index is None else apis[index]
+
+    def OutputStream(self, **kw):  # noqa: N802
+        return FakeStream("output", **kw)
+
+    def InputStream(self, **kw):  # noqa: N802
+        return FakeStream("input", **kw)
+
+
+CABLE_IN = ("CABLE Input (VB-Audio Virtual Cable)", 0, 2)
+CABLE_OUT = ("CABLE Output (VB-Audio Virtual Cable)", 2, 0)
+HEADSET = ("Casque (Realtek(R) Audio)", 0, 2)
+MIC = ("Microphone (Realtek(R) Audio)", 1, 0)
+
+
+def fake_sd(cable: bool = True, mic: bool = True, headset: bool = True) -> FakeSD:
+    devices = ([CABLE_IN] if cable else []) + ([HEADSET] if headset else []) + (
+        [MIC] if mic else []) + ([CABLE_OUT] if cable else [])
+    names = [d[0] for d in devices]
+    return FakeSD(devices, default_out=names.index(HEADSET[0]) if headset else -1,
+                  default_in=names.index(MIC[0]) if mic else -1)
+
+
+def soundcard(app, monkeypatch, *, cable: bool = True, mic: bool = True, headset: bool = True,
+              broken: bool = False) -> None:
+    """Remplace la carte son du moteur par une fausse, puis relance le son."""
+    monkeypatch.setattr(audio_mod, "sd", None if broken else fake_sd(cable, mic, headset))
+    app.engine.restart_audio()
+    pump(app, 0.15)
+    app.toasts.clear()
+    app.pages["home"].refresh(force=True, recount=True)
+
+
+def add_sound(app, nation: str = "common", event: str = "reload", name: str = "Rechargez",
+              seconds: float = 0.4) -> Path:
+    path = app.engine.library.add_array(tone(seconds), SR, nation, event, name)
+    app.refresh_library()
+    pump(app, 0.1)
+    return path
+
+
+def make_app(tmp_path, **kw):
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True, **kw)
+    a.geometry("+0+0")
+    pump(a, 0.15)
+    return a
+
+
+@pytest.fixture
+def app(tmp_path):
+    a = make_app(tmp_path)
+    yield a
+    widgets.Dialog.auto = None
+    settle(a)
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()
+    assert a.live_threads() == [] and errors == [] and violations == []
+
+
+@pytest.fixture
+def page(app):
+    app.show_page("home")
+    pump(app, 0.1)
+    return app.pages["home"]
+
+
+# ---------------------------------------------------------------- phrases (sans widgets)
+def test_mic_step_says_what_is_wrong():
+    cfg = {"mic_passthrough": True, "output_device": ""}
+    audio = types.SimpleNamespace(error=None, cable=None, mic=None)
+    step = home.mic_step(audio, cfg)
+    assert (step.kind, step.mode, step.todo) == ("error", "missing", "installe le faux micro")
+    step = home.mic_step(audio, {"output_device": "CABLE Input (ancien)"})
+    assert step.mode == "missing" and "CABLE Input (ancien)" in step.text
+    audio.error = "carte son introuvable."
+    step = home.mic_step(audio, cfg)
+    assert (step.kind, step.mode) == ("error", "error")
+    assert step.text == "Le son ne marche pas : carte son introuvable."
+    audio.error, audio.cable = None, object()
+    step = home.mic_step(audio, cfg)
+    assert (step.kind, step.mode) == ("warn", "novoice") and step.todo
+    assert home.mic_step(audio, {"mic_passthrough": False}).kind == "ok"
+    audio.mic = object()
+    assert home.mic_step(audio, cfg) == home.Step(
+        "ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")
+    step = home.mic_step(audio, cfg, ["cable"])
+    assert (step.kind, step.mode) == ("warn", "stopped") and "Relancer le son" in step.text
+
+
+def test_sounds_step_counts_for_the_current_nation():
+    counts = home.Counts
+    assert home.sounds_step(counts(), None).kind == "error"
+    assert home.sounds_step(counts(), "france").todo == "ajoute des sons"
+    step = home.sounds_step(counts(total=2), "france")  # deux sons, tous désactivés
+    assert step.kind == "warn" and "Tu as 2 sons" in step.text
+    assert home.sounds_step(counts(own=1, ready=1, total=1), "france").text == (
+        "1 son pour France. Il part à chaque tir.")
+    assert home.sounds_step(counts(own=3, ready=4, total=4), "france").text.startswith(
+        "3 sons pour France.")
+    step = home.sounds_step(counts(common=1, ready=1, total=1), "japan")
+    assert step.kind == "ok" and "ton son « toutes nations »" in step.text
+    step = home.sounds_step(counts(common=2, ready=2, total=2), "japan")
+    assert "tes 2 sons « toutes nations »" in step.text
+    step = home.sounds_step(counts(ready=6, total=6), "japan")
+    assert (step.kind, step.mode) == ("warn", "nation") and "Aucun son pour Japon" in step.text
+    step = home.sounds_step(counts(common=1, ready=7, total=7), None)
+    assert step.kind == "ok" and "Tes 6 autres sons" in step.text
+    step = home.sounds_step(counts(common=1, ready=2, total=2), None)
+    assert "Ton autre son" in step.text
+    step = home.sounds_step(counts(ready=3, total=3), None)  # tout est rangé par nation
+    assert (step.kind, step.mode) == ("warn", "unknown") and "Choisis ton drapeau" in step.text
+
+
+def test_nation_battle_and_headline_texts():
+    counts = home.Counts
+    step = home.nation_step("manual", "france", counts(), "f10")
+    assert step.kind == "ok" and "France" in step.text and "F10" in step.text
+    assert "appuie" not in home.nation_step("manual", "france", counts(), "").text
+    assert "Trouvée toute seule : Allemagne" in home.nation_step("auto", "germany", counts()).text
+    assert home.nation_step("auto", None, counts()).kind == "info"
+    step = home.nation_step("auto", None, counts(ready=3, total=3))
+    assert (step.kind, step.todo) == ("warn", "choisis ton drapeau")
+
+    assert home.battle_line(True, "souris cachée (en bataille)") == ("ok", "En bataille : oui", "")
+    kind, title, detail = home.battle_line(False, "souris visible (hangar / menu)")
+    assert (kind, title) == ("off", "En bataille : non (hangar ou menu)")
+    assert detail == "Les sons attendent la bataille."
+    assert "fenêtre active" in home.battle_line(False, "le jeu n'est pas au premier plan")[1]
+    assert "véhicule" in home.battle_line(False, "API du jeu")[1]
+    assert home.battle_line(True, "vérification désactivée", "off")[1] == "En bataille : pas vérifié"
+    assert home.battle_line(True, "non vérifié")[0] == "info"
+
+    ok = home.Step("ok", "")
+    assert home.headline([ok, ok, ok], False).startswith("Tout est prêt.")
+    assert home.headline([ok, ok, ok], True).startswith("En pause")
+    todo = home.Step("error", "", "installe le faux micro")
+    assert home.headline([todo, ok, ok], False) == (
+        "Il reste une chose à faire, à l'étape 1 : installe le faux micro.")
+    assert home.headline([ok, todo, todo], True).startswith(
+        "Il reste 2 choses à faire. Commence par l'étape 2 :")
+
+
+def test_session_and_trigger_texts():
+    assert home.session_text(None, 0) == "Aucun son joué depuis le lancement."
+    last = LastPlayed(Path("sounds/france/reload/Chargez.wav"), "france", "reload", 0.0)
+    text = home.session_text(last, 1)
+    assert "« Chargez » (France)" in text and text.endswith("1 son joué depuis le lancement.")
+    assert home.session_text(last, 7).endswith("7 sons joués depuis le lancement.")
+    assert "le bip de test" in home.last_text(LastPlayed(None, None, "reload", 0.0))
+    assert "(bouton)" in home.last_text(LastPlayed(Path("pads/Rire.wav"), None, "pad", 0.0))
+
+    cfg = {"fire_key": "mouse_left", "reload_mode": "fire_key",
+           "hotkeys": {"play": "f8", "toggle": "f9"}}
+    assert home.trigger_text(cfg) == (
+        "Un son part tout seul quand tu tires (Clic gauche). F8 : jouer un son · F9 : pause.")
+    assert "à l'écran" in home.trigger_text({"reload_mode": "screen", "hotkeys": {}})
+    assert home.trigger_text({"fire_key": "space", "hotkeys": None}).endswith(")."), "sans raccourci"
+
+
+def test_vbcable_address_is_the_one_of_the_old_interface():
+    source = (ROOT / "wt_soundboard" / "gui_v1.py").read_text(encoding="utf-8")
+    old = re.search(r'^VBCABLE_URL\s*=\s*"([^"]+)"', source, re.M)
+    assert old and home.VBCABLE_URL == old.group(1) == "https://vb-audio.com/Cable/"
+
+
+# ---------------------------------------------------------------- la page se construit
+def test_first_launch_says_what_is_missing(app, page, monkeypatch):
+    soundcard(app, monkeypatch, cable=False)
+    assert isinstance(page, home.HomePage) and app.current_page == "home"
+    titles = [text_of(c.title_label) for c in (page.mic_card, page.sounds_card,
+                                                page.nation_card, page.play_card)]
+    assert titles == ["1. Faux micro", "2. Tes sons", "3. Ta nation", "4. En jeu"]
+    assert [page.steps[k].kind for k in ("mic", "sounds", "nation")] == ["error", "error", "info"]
+    assert text_of(page.subtitle_label) == (
+        "Il reste 2 choses à faire. Commence par l'étape 1 : installe le faux micro.")
+    assert "pas installé" in text_of(page.mic_text)
+    assert text_of(page.mic_hint) == (
+        "Dans War Thunder ou Discord, choisis « CABLE Output » comme micro.")
+    assert "aucun son" in text_of(page.sounds_text)
+    # le bouton à cliquer en premier est le seul en couleur
+    assert shown(page.install_button) and shown(page.retry_button)
+    styles = {name: str(getattr(page, name).cget("style")) for name in (
+        "install_button", "retry_button", "record_button", "pack_button", "test_button")}
+    assert [n for n, s in styles.items() if s == "Accent.TButton"] == ["install_button"]
+    assert text_of(page.install_button) == "Installer VB-Cable"
+    assert text_of(page.record_button).endswith("Enregistrer ma voix")
+    assert text_of(page.pack_button).endswith("Ajouter des bruitages")
+    assert text_of(page.test_button).endswith("Tester un son")
+    # drapeaux : Auto + toutes les nations, Auto choisi
+    for picker in (page.picker_line, page.picker_grid):
+        assert list(picker.tiles) == ["auto", *NATIONS] and picker.get() == "auto"
+    assert shown(page.picker) and page.picker in (page.picker_line, page.picker_grid)
+    # journal replié, avec sa dernière ligne à côté du lien
+    assert not page.log_card.winfo_manager()
+    assert text_of(page.log_toggle) == "Afficher le journal d'activité"
+    assert text_of(page.last_label) == "Aucun son joué depuis le lancement."
+
+
+def test_everything_ready_state(app, page, monkeypatch):
+    soundcard(app, monkeypatch)
+    add_sound(app, "france", name="Chargez")
+    add_sound(app, "france", name="On recharge")
+    app.set_nation("france")
+    pump(app, 0.2)
+    assert [page.steps[k].kind for k in ("mic", "sounds", "nation")] == ["ok", "ok", "ok"]
+    assert text_of(page.subtitle_label).startswith("Tout est prêt.")
+    assert text_of(page.mic_text) == "Prêt : les sons et ta voix passent par le faux micro."
+    assert text_of(page.sounds_text).startswith("2 sons pour France.")
+    assert "Choisie par toi : France" in text_of(page.nation_text)
+    assert not page.mic_buttons.winfo_manager()  # plus rien à installer ni à réessayer
+    assert str(page.test_button.cget("style")) == "Accent.TButton"
+    assert str(page.pack_button.cget("style")) == "TButton"
+    assert app.status()[0] == "ok"
+
+
+def test_voice_not_passing_and_no_sound_card(app, page, monkeypatch):
+    soundcard(app, monkeypatch, mic=False)
+    assert page.steps["mic"].mode == "novoice"
+    assert "pas ta voix" in text_of(page.mic_text)
+    assert shown(page.retry_button) and not page.install_button.winfo_manager()
+    assert "étape 1 : fais passer ta voix" in text_of(page.subtitle_label)
+
+    soundcard(app, monkeypatch, broken=True)
+    assert page.steps["mic"].mode == "error"
+    assert text_of(page.mic_text) == "Le son ne marche pas : carte son introuvable."
+    assert shown(page.retry_button) and not page.install_button.winfo_manager()
+    assert str(page.retry_button.cget("style")) == "Accent.TButton"
+
+
+# ---------------------------------------------------------------- étape 1 : boutons
+def test_install_button_explains_and_opens_the_download_page(app, page, monkeypatch):
+    soundcard(app, monkeypatch, cable=False)
+    opened: list[tuple[str, str]] = []
+    import webbrowser
+
+    monkeypatch.setattr(webbrowser, "open",
+                        lambda url, *a, **k: opened.append((url, threading.current_thread().name))
+                        or True)
+    page.install_button.invoke()
+    dlg = page._install_dialog
+    assert dlg is not None and wait_for(app, lambda: dlg.winfo_viewable(), 3)
+    assert dlg.title() == "Installer le faux micro"
+    texts = " ".join(text_of(w) for row in dlg.body.winfo_children()
+                     for w in ([row] if row.winfo_class() == "TLabel" else row.winfo_children()))
+    for word in ("VB-Cable", "gratuit", "Extraire tout", "administrateur", "Redémarre le PC",
+                 "CABLE Output"):
+        assert word in texts, word
+    page.install_button.invoke()  # un deuxième clic ne rouvre pas une deuxième fenêtre
+    assert page._install_dialog is dlg
+    assert len([w for w in app.winfo_children() if isinstance(w, widgets.Dialog)]) == 1
+
+    dlg.open_button.invoke()
+    assert wait_for(app, lambda: bool(opened) and bool(toasts(app, "info")), 5)
+    assert opened[0][0] == home.VBCABLE_URL
+    assert opened[0][1].startswith("wt-ui-travail")  # le navigateur est lancé hors du fil principal
+    assert "navigateur" in toasts(app, "info")[0]
+    dlg.cancel()
+    assert dlg.closed
+    page.install_button.invoke()  # refermée : elle se rouvre
+    assert page._install_dialog is not dlg
+    page._install_dialog.cancel()
+
+
+@pytest.mark.parametrize("failure", ["refuse", "plante"])
+def test_browser_that_does_not_open_gives_the_address(app, page, monkeypatch, failure):
+    import webbrowser
+
+    def fake_open(url, *a, **k):
+        if failure == "plante":
+            raise OSError("pas de navigateur")
+        return False
+
+    monkeypatch.setattr(webbrowser, "open", fake_open)
+    page.open_vbcable_page()
+    assert wait_for(app, lambda: bool(toasts(app, "warn")), 5)
+    message = toasts(app, "warn")[0]
+    assert "navigateur" in message and ("copiée" in message or "vb-audio.com/Cable" in message)
+    try:
+        assert app.clipboard_get() == home.VBCABLE_URL
+    except tk.TclError:
+        pass  # pas de presse-papiers sur cet écran : le message donne alors l'adresse
+    assert any("vb-audio.com/Cable" in text for _, text in app.activity)
+    assert app.errors == []
+
+
+def test_retry_finds_the_fake_mic_after_install(app, page, monkeypatch):
+    soundcard(app, monkeypatch, cable=False)
+    # toujours rien : on le dit
+    page.retry_button.invoke()
+    assert wait_for(app, lambda: any("toujours introuvable" in t for t in toasts(app, "warn")), 10)
+    assert page.steps["mic"].mode == "missing"
+    app.toasts.clear()
+    # VB-Cable vient d'être installé
+    monkeypatch.setattr(audio_mod, "sd", fake_sd())
+    page.retry_button.invoke()
+    assert wait_for(app, lambda: page.steps["mic"].kind == "ok", 10)
+    assert not any("introuvable" in t for t in toasts(app))
+    assert not page.mic_buttons.winfo_manager()
+    assert "étape 2" in text_of(page.subtitle_label)  # il ne reste que les sons
+
+
+def test_stopped_device_offers_to_restart(app, page, monkeypatch):
+    soundcard(app, monkeypatch)
+    add_sound(app)
+    app.engine.post("audio_problem", ["cable"])
+    assert wait_for(app, lambda: page.steps["mic"].mode == "stopped", 5)
+    assert text_of(page.retry_button).endswith("Relancer le son") and shown(page.retry_button)
+    assert "relance le son" in text_of(page.subtitle_label)
+    app.toasts.clear()
+    page.retry_button.invoke()
+    assert wait_for(app, lambda: page.steps["mic"].kind == "ok", 10)
+    assert app.audio_problem == []
+
+
+def test_links_go_to_the_right_pages(app, page):
+    page.sounds_link.invoke()
+    assert app.current_page == "sounds"
+    app.show_page("home")
+    page.audio_settings_button.invoke()
+    assert app.current_page == "settings"
+    app.show_page("home")
+    pump(app, 0.1)
+
+
+# ---------------------------------------------------------------- étape 2 : sons
+def test_record_button_opens_the_recorder_for_the_current_nation(app, page, monkeypatch):
+    calls: list[dict] = []
+    monkeypatch.setattr(app, "open_recorder", lambda **kw: calls.append(kw))
+    page.record_button.invoke()
+    assert calls == [{"nation": "common", "event": "reload"}]  # nation pas encore connue
+    app.set_nation("uk")
+    page.record_button.invoke()
+    assert calls[-1] == {"nation": "uk", "event": "reload"}
+
+    def boom(**kw):
+        raise RuntimeError("micro en feu")
+
+    monkeypatch.setattr(app, "open_recorder", boom)
+    page.record_button.invoke()
+    assert toasts(app, "error") == [app_mod.GENERIC_ERROR]
+    assert app.errors == []  # l'erreur est attrapée par la page, avec un message
+
+
+def test_add_default_pack_writes_sounds_and_refreshes(app, page, monkeypatch):
+    pytest.importorskip("scipy")
+    soundcard(app, monkeypatch)
+    settle(app)
+    assert page.steps["sounds"].kind == "error"
+    assert str(page.pack_button.cget("style")) == "Accent.TButton"  # c'est le prochain clic
+    events: list[str] = []
+    monkeypatch.setattr(app.pages["sounds"], "on_event",
+                        lambda kind, payload: events.append(kind))
+    page.pack_button.invoke()
+    assert page._pack_busy and str(page.pack_button.cget("state")) == "disabled"
+    assert text_of(page.sounds_text) == home.PACK_BUSY_TEXT
+    page.pack_button.invoke()  # bouton grisé : pas de deuxième fabrication
+    assert len([t for t in app._bg_threads]) <= 2
+    assert wait_for(app, lambda: not page._pack_busy, 60)
+    # nation pas encore connue : rangés pour toutes les nations (ils jouent tout de suite)
+    root = app.cfg.sounds_path / "common"
+    reload_files = sorted(p.name for p in (root / "reload").glob("*.wav"))
+    assert len(reload_files) == 9 and "Rechargement mécanique 1.wav" in reload_files
+    assert len(list((root / "ready").glob("*.wav"))) == 3
+    assert "library" in events  # refresh_library a prévenu les autres pages
+    assert page.steps["sounds"].kind == "ok"
+    assert text_of(page.sounds_text).startswith("9 sons pour toutes les nations.")
+    assert str(page.pack_button.cget("state")) == "normal"
+    assert app.cfg["default_pack_done"] is True
+    message = toasts(app, "ok")[0]
+    assert message.startswith("12 bruitages ajoutés pour toutes les nations")
+    assert any("12 bruitages ajoutés" in text for _, text in app.activity)
+    assert text_of(page.subtitle_label).startswith("Tout est prêt.")
+    assert app.status()[0] == "ok"
+
+    # deuxième clic : rien n'est écrasé, on le dit
+    app.toasts.clear()
+    page.pack_button.invoke()
+    assert wait_for(app, lambda: not page._pack_busy and bool(toasts(app, "info")), 60)
+    assert "déjà là" in toasts(app, "info")[0]
+    assert len(list((root / "reload").glob("*.wav"))) == 9
+
+    # nation choisie : rangés dans son dossier
+    app.toasts.clear()
+    app.set_nation("japan")
+    page.pack_button.invoke()
+    assert wait_for(app, lambda: not page._pack_busy and bool(toasts(app, "ok")), 60)
+    assert len(list((app.cfg.sounds_path / "japan" / "reload").glob("*.wav"))) == 9
+    assert "pour Japon" in toasts(app, "ok")[0]
+    assert text_of(page.sounds_text).startswith("9 sons pour Japon.")
+
+
+def test_pack_errors_are_told_in_french(app, page, monkeypatch):
+    settle(app)
+    monkeypatch.setattr(page, "_fx_ok", lambda: True)
+
+    def refuse(dest, *a, **k):
+        raise fx.FxError("Je n'arrive pas à écrire dans ce dossier.")
+
+    monkeypatch.setattr(fx, "write_default_pack", refuse)
+    page.refresh(force=True)
+    page.pack_button.invoke()
+    assert wait_for(app, lambda: not page._pack_busy and bool(toasts(app, "error")), 10)
+    assert toasts(app, "error")[0] == ("Les bruitages n'ont pas pu être fabriqués. "
+                                      "Je n'arrive pas à écrire dans ce dossier.")
+    assert str(page.pack_button.cget("state")) == "normal"  # on peut réessayer
+    assert "aucun son" in text_of(page.sounds_text)
+    app.toasts.clear()
+
+    def crash(dest, *a, **k):
+        raise ZeroDivisionError("oups")
+
+    monkeypatch.setattr(fx, "write_default_pack", crash)
+    page.pack_button.invoke()
+    assert wait_for(app, lambda: not page._pack_busy and bool(toasts(app, "error")), 10)
+    assert toasts(app, "error")[0].endswith(app_mod.GENERIC_ERROR)
+    assert "oups" not in toasts(app, "error")[0]  # pas de charabia à l'écran
+    assert app.cfg["default_pack_done"] is False
+    assert app.errors == []
+
+
+def test_pack_button_is_greyed_when_effects_are_missing(app, page, monkeypatch):
+    soundcard(app, monkeypatch)
+    settle(app)
+    calls: list[Path] = []
+    monkeypatch.setattr(fx, "write_default_pack", lambda dest, *a, **k: calls.append(dest) or [])
+    monkeypatch.setattr(app, "fx_ok", False)
+    app._emit("fx", False)
+    pump(app, 0.1)
+    assert str(page.pack_button.cget("state")) == "disabled"
+    assert page._pack_tip() == "Les bruitages ne peuvent pas être fabriqués sur ce PC."
+    assert str(page.record_button.cget("style")) == "Accent.TButton"  # l'autre façon d'avoir un son
+    page.pack_button.invoke()
+    page.add_default_pack()  # même appelé par le code : un message, pas de fabrication
+    pump(app, 0.2)
+    assert calls == [] and not page._pack_busy
+    assert any("ne peuvent pas" in t for t in toasts(app, "warn"))
+
+
+# ---------------------------------------------------------------- étape 3 : nation
+def test_clicking_a_flag_chooses_the_nation(app, page, monkeypatch):
+    soundcard(app, monkeypatch)
+    add_sound(app, "france", name="Chargez")
+    assert page.steps["sounds"].mode == "unknown"  # un son, mais rangé par nation
+    assert "étape 3 : choisis ton drapeau" in text_of(page.subtitle_label)
+    assert page.steps["nation"].kind == "warn"
+
+    page.picker.tiles["france"].event_generate("<Button-1>", x=5, y=5)
+    pump(app, 0.2)
+    assert app.cfg["nation_mode"] == "manual" and app.cfg["manual_nation"] == "france"
+    assert app.engine.nation == "france"
+    assert page.picker_line.get() == page.picker_grid.get() == "france"
+    assert "Choisie par toi : France" in text_of(page.nation_text)
+    assert text_of(page.sounds_text) == "1 son pour France. Il part à chaque tir."
+    assert text_of(page.subtitle_label).startswith("Tout est prêt.")
+
+    page.picker.tiles["japan"].event_generate("<Button-1>", x=5, y=5)
+    pump(app, 0.2)
+    assert app.engine.nation == "japan" and page.steps["sounds"].mode == "nation"
+    assert "Aucun son pour Japon" in text_of(page.sounds_text)
+    assert page.sounds_card._status == "warn"
+
+    page.picker.tiles["auto"].event_generate("<Button-1>", x=5, y=5)
+    pump(app, 0.2)
+    assert app.cfg["nation_mode"] == "auto" and app.engine.nation is None
+    assert text_of(page.nation_text).startswith("Auto :")
+
+    # le jeu donne la nation tout seul (fil du moteur) : la page suit
+    monkeypatch.setattr(app.engine.api, "poll", lambda: {
+        "reachable": True, "in_vehicle": True, "type": "germ_tiger", "nation": "germany"})
+    assert wait_for(app, lambda: "Trouvée toute seule : Allemagne" in text_of(page.nation_text), 8)
+    assert page.picker.get() == "auto"  # le choix reste « Auto »
+    assert text_of(page.battle_dot._label) == "En bataille : oui"
+
+    # nation suivante par le raccourci (fil des raccourcis) : le drapeau suit
+    monkeypatch.setattr(app.engine.api, "poll", lambda: {
+        "reachable": False, "in_vehicle": False, "type": None, "nation": None})
+    threading.Thread(target=app.engine.cycle_nation, name="wt-raccourcis-essai").start()
+    assert wait_for(app, lambda: page.picker.get() == "ussr", 5)
+    assert "Choisie par toi : URSS" in text_of(page.nation_text)
+
+
+# ---------------------------------------------------------------- étape 4 : en jeu
+def test_test_button_plays_then_cuts_a_sound(app, page, monkeypatch):
+    soundcard(app, monkeypatch)
+    add_sound(app, "common", name="Rechargez", seconds=4.0)  # assez long pour le couper
+    callers: list[str] = []
+    real_trigger = app.engine.trigger
+
+    def spy(*a, **k):
+        callers.append(threading.current_thread().name)
+        return real_trigger(*a, **k)
+
+    monkeypatch.setattr(app.engine, "trigger", spy)
+    assert text_of(page.last_label) == "Aucun son joué depuis le lancement."
+    page.test_button.invoke()
+    assert wait_for(app, lambda: bool(toasts(app, "ok")), 10)
+    assert callers and callers[0].startswith("wt-ui-travail")  # lecture hors du fil principal
+    assert toasts(app, "ok")[0].startswith("Son joué : « Rechargez ».")
+    assert "faux micro" in toasts(app, "ok")[0] and "casque" in toasts(app, "ok")[0]
+    assert "« Rechargez »" in text_of(page.last_label)
+    assert text_of(page.last_label).endswith("1 son joué depuis le lancement.")
+    assert app.engine.stats["total"] == 1
+
+    # pendant que le son joue, le même bouton sert à le couper
+    assert app.engine.audio.busy
+    assert wait_for(app, lambda: text_of(page.test_button).endswith("Couper le son"), 3)
+    page.test_button.invoke()
+    assert not app.engine.audio.busy and callers == callers[:1]
+    assert wait_for(app, lambda: text_of(page.test_button).endswith("Tester un son"), 3)
+    assert app.engine.stats["total"] == 1
+
+
+def test_test_button_without_sound_or_output(app, page, monkeypatch):
+    # aucun son encore : un bip, et on le dit
+    soundcard(app, monkeypatch)
+    page.test_button.invoke()
+    assert wait_for(app, lambda: bool(toasts(app, "ok")), 10)
+    assert "Bip de test joué (tu n'as pas encore de son)" in toasts(app, "ok")[0]
+    assert "le bip de test" in text_of(page.last_label)
+    app.stop_sounds()
+    app.toasts.clear()
+
+    # des sons, mais aucun pour la nation choisie : un bip aussi, avec la bonne raison
+    add_sound(app, "france", name="Chargez")
+    app.set_nation("japan")
+    pump(app, 0.2)
+    page.test_button.invoke()
+    assert wait_for(app, lambda: bool(toasts(app, "ok")), 10)
+    assert "aucun son n'est prêt pour ta nation" in toasts(app, "ok")[0]
+    app.stop_sounds()
+    app.toasts.clear()
+
+    # casque seul : le joueur entend, pas ses coéquipiers
+    soundcard(app, monkeypatch, cable=False)
+    page.test_button.invoke()
+    assert wait_for(app, lambda: bool(toasts(app, "warn")), 10)
+    assert "coéquipiers" in toasts(app, "warn")[0] and "étape 1" in toasts(app, "warn")[0]
+    app.stop_sounds()
+    app.toasts.clear()
+
+    # « m'entendre » décoché : le son part, mais on prévient qu'il ne s'entend pas ici
+    soundcard(app, monkeypatch, headset=False)
+    page.test_button.invoke()
+    assert wait_for(app, lambda: bool(toasts(app, "ok")), 10)
+    assert "Tu ne l'entends pas" in toasts(app, "ok")[0]
+    app.stop_sounds()
+    app.toasts.clear()
+
+    # ni faux micro ni casque
+    soundcard(app, monkeypatch, cable=False, headset=False)
+    page.test_button.invoke()
+    assert wait_for(app, lambda: bool(toasts(app, "error")), 10)
+    assert toasts(app, "error")[0].startswith("Le son n'est pas parti.")
+    assert "étape 1" in toasts(app, "error")[0]
+    app.toasts.clear()
+
+    # pas de carte son du tout
+    soundcard(app, monkeypatch, broken=True)
+    page.test_button.invoke()
+    assert wait_for(app, lambda: bool(toasts(app, "error")), 10)
+    assert "carte son introuvable" in toasts(app, "error")[0]
+    assert str(page.test_button.cget("state")) == "normal"
+    app.toasts.clear()
+
+    # le moteur plante : message court, pas de trace à l'écran
+    def boom(*a, **k):
+        raise RuntimeError("moteur cassé")
+
+    monkeypatch.setattr(app.engine, "trigger", boom)
+    page.test_button.invoke()
+    assert wait_for(app, lambda: bool(toasts(app, "error")), 10)
+    assert toasts(app, "error") == [app_mod.GENERIC_ERROR]
+    assert str(page.test_button.cget("state")) == "normal" and not page._test_busy
+    assert app.errors == []
+
+
+def test_battle_pause_and_counter_follow_the_engine(app, page, monkeypatch):
+    soundcard(app, monkeypatch)
+    path = add_sound(app, "common", name="Rechargez")
+    engine = app.engine
+    monkeypatch.setattr(engine, "_update_battle", lambda gate: None)  # l'essai tient l'état
+    engine.in_battle, engine.battle_reason = False, "souris visible (hangar / menu)"
+    assert wait_for(app, lambda: text_of(page.battle_dot._label).startswith("En bataille : non"), 3)
+    assert text_of(page.battle_dot._label) == "En bataille : non (hangar ou menu)"
+    assert text_of(page.battle_detail) == "Les sons attendent la bataille."
+    assert page.battle_dot.kind == "off" and page.play_card._status == "info"
+
+    engine.in_battle, engine.battle_reason = True, "souris cachée (en bataille)"
+    assert wait_for(app, lambda: text_of(page.battle_dot._label) == "En bataille : oui", 3)
+    assert page.battle_dot.kind == "ok" and page.play_card._status == "ok"
+    assert text_of(page.battle_detail) == ""
+
+    # un son part en jeu (fil du moteur) : dernier son et compteur suivent
+    engine.stats["total"] = 3
+    engine.last_played = LastPlayed(path, None, "reload", time.time())
+    engine.post("played", {"event": "reload", "file": path.name, "source": "tir", "nation": None,
+                           "path": path, "duration": 0.4})
+    assert wait_for(app, lambda: "3 sons joués" in text_of(page.last_label), 3)
+    assert "Dernier son : « Rechargez »" in text_of(page.last_label)
+
+    # pause par le raccourci (fil des raccourcis)
+    threading.Thread(target=engine.toggle, name="wt-raccourcis-essai").start()
+    assert wait_for(app, lambda: page.play_card._status == "pause", 3)
+    assert text_of(page.subtitle_label).startswith("En pause")
+    assert text_of(page.play_card.subtitle_label).startswith("En pause")
+    app.toggle_pause()
+    assert wait_for(app, lambda: page.play_card._status == "ok", 3)
+    assert "quand tu tires" in text_of(page.play_card.subtitle_label)
+
+    # « Jouer seulement en bataille » décoché
+    app.cfg["battle_detect"] = "off"
+    assert wait_for(app, lambda: text_of(page.battle_dot._label) == "En bataille : pas vérifié", 3)
+    assert "partout" in text_of(page.battle_detail)
+
+
+# ---------------------------------------------------------------- journal d'activité
+def test_activity_log_opens_fills_and_copies(app, page):
+    app.log("Première ligne d'essai")
+    pump(app, 0.1)
+    assert text_of(page.log_last).endswith("Première ligne d'essai")
+    page.log_toggle.invoke()
+    pump(app, 0.2)
+    assert shown(page.log_card) and text_of(page.log_toggle) == "Cacher le journal d'activité"
+    assert text_of(page.log_last) == ""  # la dernière ligne est dans le journal ouvert
+    content = page.log_view.get("1.0", "end")
+    assert "Prêt." in content and "Première ligne d'essai" in content
+    assert str(page.log_view.cget("state")) == "disabled"  # on lit, on n'écrit pas dedans
+
+    # une ligne venue d'un autre fil arrive par call_soon
+    worker = threading.Thread(target=lambda: app.log("Ligne d'un autre fil"), name="essai-journal")
+    worker.start()
+    worker.join()
+    assert wait_for(app, lambda: "Ligne d'un autre fil" in page.log_view.get("1.0", "end"), 3)
+
+    # page cachée : rien n'est écrit dans le widget, tout est rattrapé au retour
+    app.show_page("help")
+    app.log("Pendant que je regardais l'aide")
+    pump(app, 0.1)
+    assert "regardais l'aide" not in page.log_view.get("1.0", "end")
+    app.show_page("home")
+    pump(app, 0.1)
+    assert "regardais l'aide" in page.log_view.get("1.0", "end")
+
+    # le journal affiché garde au plus LOG_LINES lignes
+    for i in range(home.LOG_LINES + 40):
+        app.log(f"ligne {i}")
+    pump(app, 0.2)
+    lines = page.log_view.get("1.0", "end-1c").splitlines()
+    assert len(lines) == home.LOG_LINES and lines[-1].endswith(f"ligne {home.LOG_LINES + 39}")
+
+    copy = next(w for w in page.log_card.actions.winfo_children())
+    assert text_of(copy) == "Copier le journal"
+    copy.invoke()
+    assert any("Journal copié" in t for t in toasts(app, "ok")) or toasts(app, "error")
+
+    page.log_toggle.invoke()
+    pump(app, 0.1)
+    assert not page.log_card.winfo_manager()
+    assert text_of(page.log_toggle) == "Afficher le journal d'activité"
+    assert text_of(page.log_last) != ""
+
+
+def test_long_last_line_is_cut_cleanly(app, page):
+    app.log("mot " * 80)
+    pump(app, 0.2)
+    text = text_of(page.log_last)
+    assert text.endswith("…") and len(text) < 200
+    label = page.log_last
+    width = int(app.tk.call("font", "measure", theme.font("small"), str(label.cget("text"))))
+    assert width <= label.winfo_width()
+
+
+# ---------------------------------------------------------------- mise en page
+def edges(widget) -> tuple[int, int]:
+    left = widget.winfo_rootx()
+    return left, left + widget.winfo_width()
+
+
+def assert_nothing_cut(page) -> None:
+    """Aucun bouton, texte ou drapeau ne dépasse de sa carte."""
+    for card in (page.mic_card, page.sounds_card, page.nation_card, page.play_card):
+        left, right = edges(card)
+        stack = list(card.winfo_children())
+        while stack:
+            widget = stack.pop()
+            if not widget.winfo_ismapped():
+                continue
+            w_left, w_right = edges(widget)
+            assert left <= w_left and w_right <= right, (
+                f"{widget.winfo_class()} « {widget.cget('text') if 'text' in widget.keys() else ''} » "
+                f"dépasse de la carte « {text_of(card.title_label)} »")
+            assert widget.winfo_width() >= widget.winfo_reqwidth() - 1 or isinstance(
+                widget, (widgets.WrapLabel, widgets.NationPicker)) or widget.winfo_class() in (
+                "TFrame", "Frame"), f"{widget.winfo_class()} est écrasé"
+            stack.extend(widget.winfo_children())
+
+
+@pytest.mark.parametrize("size", [(940, 640), (1060, 720), (1500, 900)])
+def test_nothing_is_cut_at_any_size(app, page, monkeypatch, size):
+    app.geometry(f"{theme.px(size[0])}x{theme.px(size[1])}+0+0")
+    for cable in (False, True):
+        soundcard(app, monkeypatch, cable=cable)
+        pump(app, 0.4)
+        assert_nothing_cut(page)
+        # les drapeaux : une seule ligne quand elle tient, sinon la grille repliée
+        body = page.nation_card.body.winfo_width()
+        fits = body >= page.picker_line.winfo_reqwidth()
+        assert page.picker is (page.picker_line if fits else page.picker_grid)
+        assert shown(page.picker)
+        other = page.picker_grid if fits else page.picker_line
+        assert not other.winfo_manager()
+        if page.picker is page.picker_line:
+            assert page.picker.columns == len(NATIONS) + 1  # vraiment sur une ligne
+    # les deux cartes du haut ont la même hauteur
+    assert abs(page.mic_card.winfo_height() - page.sounds_card.winfo_height()) <= 1
+    add_sound(app, "common", name="Un nom de son vraiment très long pour voir si la ligne se replie")
+    app.engine.last_played = LastPlayed(
+        next(iter(app.engine.library.files(None, "reload"))), None, "reload", time.time())
+    app.engine.stats["total"] = 12
+    page.refresh(force=True)
+    pump(app, 0.3)
+    assert_nothing_cut(page)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"),
+                    reason="dépend des polices : vérifié à l'œil sous Windows")
+def test_whole_checklist_fits_the_default_window(app, page, monkeypatch):
+    """À 1060 × 720 un débutant voit les 4 étapes sans faire défiler, même au premier lancement."""
+    app.geometry(f"{theme.px(1060)}x{theme.px(720)}+0+0")
+    soundcard(app, monkeypatch, cable=False)
+    pump(app, 0.5)
+    assert page.picker is page.picker_line
+    assert not page.scroller.can_scroll()
+    soundcard(app, monkeypatch)
+    add_sound(app, "france", name="Chargez")
+    app.set_nation("france")
+    pump(app, 0.4)
+    assert not page.scroller.can_scroll()
+    # à la taille minimum la page défile, et le lien du journal reste atteignable
+    app.geometry(f"{theme.px(940)}x{theme.px(640)}+0+0")
+    pump(app, 0.5)
+    assert page.picker is page.picker_grid and page.scroller.can_scroll()
+    page.scroller.scroll_to_bottom()
+    pump(app, 0.2)
+    bottom = page.scroller.winfo_rooty() + page.scroller.winfo_height()
+    assert page.log_toggle.winfo_rooty() + page.log_toggle.winfo_height() <= bottom
+    page.scroller.scroll_to_top()
+
+
+def test_light_theme_repaints_the_log(app, page):
+    page.log_toggle.invoke()
+    app.set_theme("light")
+    pump(app, 0.3)
+    assert str(page.log_view.cget("background")) == theme.colors["wave_bg"] == theme.LIGHT["wave_bg"]
+    assert str(page.log_view.cget("foreground")) == theme.LIGHT["fg"]
+    app.set_theme("dark")
+    pump(app, 0.2)
+    assert str(page.log_view.cget("background")) == theme.DARK["wave_bg"]
+
+
+# ---------------------------------------------------------------- fils et fermeture
+def test_hidden_page_does_not_work_for_nothing(app, page, monkeypatch):
+    app.show_page("help")
+    renders: list[int] = []
+    monkeypatch.setattr(page, "_render", lambda: renders.append(1))
+    app.refresh_library()
+    app.engine.post("played", {"event": "reload", "file": "x.wav", "source": "tir",
+                               "nation": None, "path": None, "duration": 0.1})
+    app.log("une ligne")
+    pump(app, 0.5)
+    assert renders == []  # rien n'est redessiné tant que la page est cachée
+    app.show_page("home")
+    assert renders == [1]  # tout est remis d'accord au retour
+
+
+@pytest.mark.parametrize("action", ["bruitages", "essai", "navigateur"])
+def test_closing_during_background_work_does_not_crash(tmp_path, monkeypatch, action):
+    application = make_app(tmp_path)
+    page = application.pages["home"]
+    settle(application)
+    started, release = threading.Event(), threading.Event()
+    finished: list[str] = []
+
+    def slow(*a, **k):
+        started.set()
+        release.wait(0.6)
+        finished.append(action)
+        return [] if action == "bruitages" else True
+
+    try:
+        if action == "bruitages":
+            monkeypatch.setattr(page, "_fx_ok", lambda: True)
+            monkeypatch.setattr(fx, "write_default_pack", slow)
+            page.refresh(force=True)
+            page.pack_button.invoke()
+        elif action == "essai":
+            monkeypatch.setattr(application.engine, "trigger", slow)
+            page.test_button.invoke()
+        else:
+            import webbrowser
+
+            monkeypatch.setattr(webbrowser, "open", slow)
+            page.install_button.invoke()
+            page._install_dialog.open_button.invoke()
+        assert started.wait(5)
+        errors, violations = list(application.errors), list(application.thread_violations)
+    finally:
+        application.close()  # le travail tourne encore : la fermeture l'attend sans planter
+    # (les bruitages appellent deux fois la fabrication : rechargement, puis « canon prêt »)
+    assert finished == [action] * (2 if action == "bruitages" else 1)
+    assert application.live_threads() == []
+    assert errors == [] and violations == [] and application.thread_violations == []
+    with pytest.raises(tk.TclError):
+        application.winfo_exists()  # la fenêtre est bien détruite

@@ -17,16 +17,13 @@ activer la fenêtre, puis de redonner le clavier à la fenêtre d'avant (ctypes,
 
 from __future__ import annotations
 
-import logging
 import sys
 import tkinter as tk
 from typing import Any, Callable
 
 from wt_soundboard import artillery
-from wt_soundboard.ui import theme
+from wt_soundboard.ui import theme, widgets
 from wt_soundboard.ui.theme import px
-
-log = logging.getLogger(__name__)
 
 # couleurs fixes (lisibles par-dessus un jeu, quel que soit le thème de l'appli)
 BG = "#101214"
@@ -38,44 +35,51 @@ WARN = "#f0c24b"
 EDGE = "#3d444b"
 ALPHA = 0.86
 MARGIN = 24  # écart avec le bord de l'écran quand aucune place n'est mémorisée
+KEEP_ON_TOP_MS = 2000  # certains jeux repassent devant : on se remet au premier plan
+WIDTH = 300  # largeur fixe : la fenêtre ne s'élargit pas (elle sortirait de l'écran)
+
+# styles de fenêtre Windows
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000  # un clic ne donne pas le clavier à la fenêtre
+WS_EX_TOOLWINDOW = 0x00000080  # pas d'icône dans la barre des tâches
 
 HINT_IDLE = "Glisse-moi où tu veux."
 HINT_QUICK = "Tape la distance, puis Entrée (Échap : annuler)."
 
 
 # ------------------------------------------------------------------ Windows (ctypes, facultatif)
-def _user32() -> Any | None:
+def _win() -> Any | None:
+    """``ctypes.windll`` sous Windows, None ailleurs (ou si ctypes ne répond pas)."""
     if not sys.platform.startswith("win"):
         return None
     try:
         import ctypes
 
-        return ctypes.windll.user32
+        return ctypes.windll
     except Exception:  # noqa: BLE001 - jamais bloquant
         return None
 
 
 def window_handle(window: tk.Misc) -> int | None:
     """Poignée Windows de la fenêtre (None ailleurs ou en cas d'échec)."""
-    user32 = _user32()
-    if user32 is None:
+    win = _win()
+    if win is None:
         return None
     try:
-        return int(user32.GetAncestor(int(window.winfo_id()), 2)) or None  # 2 = GA_ROOT
+        return int(win.user32.GetAncestor(int(window.winfo_id()), 2)) or None  # 2 = GA_ROOT
     except Exception:  # noqa: BLE001
         return None
 
 
 def never_activate(window: tk.Misc) -> bool:
     """Sous Windows : un clic sur la fenêtre ne lui donne plus le clavier (le jeu le garde)."""
-    user32 = _user32()
+    win = _win()
     hwnd = window_handle(window)
-    if user32 is None or hwnd is None:
+    if win is None or hwnd is None:
         return False
     try:
-        style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
-        # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW (pas d'icône dans la barre des tâches) | WS_EX_TOPMOST
-        user32.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x00000080 | 0x00000008)
+        style = int(win.user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+        win.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -83,34 +87,35 @@ def never_activate(window: tk.Misc) -> bool:
 
 def foreground_window() -> int | None:
     """La fenêtre qui a le clavier en ce moment (Windows seulement)."""
-    user32 = _user32()
-    if user32 is None:
+    win = _win()
+    if win is None:
         return None
     try:
-        return int(user32.GetForegroundWindow()) or None
+        return int(win.user32.GetForegroundWindow()) or None
     except Exception:  # noqa: BLE001
         return None
 
 
 def give_keyboard(hwnd: int | None) -> bool:
-    """Donne le clavier à la fenêtre ``hwnd`` (Windows seulement). N'envoie aucune touche."""
-    user32 = _user32()
-    if user32 is None or not hwnd:
+    """Donne le clavier à la fenêtre ``hwnd`` (Windows seulement). N'envoie aucune touche.
+
+    Windows ne laisse passer la demande que si notre fil est « attaché » à celui de la fenêtre
+    qui a le clavier : on s'y attache juste le temps de l'appel.
+    """
+    win = _win()
+    if win is None or not hwnd:
         return False
     try:
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32
-        mine = kernel32.GetCurrentThreadId()
+        user32 = win.user32
+        mine = win.kernel32.GetCurrentThreadId()
         front = user32.GetForegroundWindow()
         other = user32.GetWindowThreadProcessId(front, None) if front else 0
         attached = bool(other and other != mine and user32.AttachThreadInput(mine, other, True))
         try:
-            ok = bool(user32.SetForegroundWindow(hwnd))
+            return bool(user32.SetForegroundWindow(hwnd))
         finally:
             if attached:
                 user32.AttachThreadInput(mine, other, False)
-        return ok
     except Exception:  # noqa: BLE001
         return False
 
@@ -130,6 +135,8 @@ class Overlay(tk.Toplevel):
         self._drag: tuple[int, int] | None = None
         self._previous: int | None = None  # fenêtre à qui rendre le clavier
         self._parked = False  # cachée le temps d'une capture d'écran
+        self._last_message: tuple[str, str] = ("", "ok")
+        self._top_job: str | None = None
         self.title("Artillerie")
         self.configure(background=EDGE)
         try:
@@ -145,8 +152,11 @@ class Overlay(tk.Toplevel):
         box = tk.Frame(self, background=BG, padx=px(12), pady=px(8))
         box.pack(fill="both", expand=True, padx=1, pady=1)
         self.box = box
+        inner = px(WIDTH) - 2 * px(12) - 2
+        tk.Frame(box, background=BG, width=inner, height=1).pack()  # tient la largeur
         self.gun_label = tk.Label(box, text="", background=BG, foreground=MUTED,
-                                  font=theme.font("small"), anchor="w")
+                                  font=theme.font("small"), anchor="w", justify="left",
+                                  wraplength=inner)
         self.gun_label.pack(fill="x")
         line = tk.Frame(box, background=BG)
         line.pack(fill="x")
@@ -161,7 +171,7 @@ class Overlay(tk.Toplevel):
         self.mil_label.pack(side="right", anchor="s", padx=(px(14), px(6)))
         self.message_label = tk.Label(box, text="", background=BG, foreground=BAD,
                                       font=theme.font("small"), anchor="w", justify="left",
-                                      wraplength=px(300))
+                                      wraplength=inner)
         # saisie rapide (cachée d'habitude)
         self.entry_row = tk.Frame(box, background=BG)
         tk.Label(self.entry_row, text="Distance :", background=BG, foreground=FG,
@@ -175,7 +185,8 @@ class Overlay(tk.Toplevel):
         tk.Label(self.entry_row, text="m", background=BG, foreground=MUTED,
                  font=theme.font("body")).pack(side="left")
         self.hint_label = tk.Label(box, text=HINT_IDLE, background=BG, foreground=MUTED,
-                                   font=theme.font("small"), anchor="w")
+                                   font=theme.font("small"), anchor="w", justify="left",
+                                   wraplength=inner)
         self.hint_label.pack(fill="x")
 
         self.entry.bind("<Return>", lambda _e: self.submit_quick())
@@ -201,18 +212,37 @@ class Overlay(tk.Toplevel):
         self.deiconify()
         self.shown = True
         self._parked = False
+        self._raise()
+        never_activate(self)
+        self._keep_on_top()
+
+    def _raise(self) -> None:
         try:
-            self.lift()
             self.attributes("-topmost", True)
+            self.lift()
         except tk.TclError:
             pass
-        never_activate(self)
+
+    def _keep_on_top(self) -> None:
+        """Tant qu'elle est affichée, la mini-fenêtre se remet devant de temps en temps."""
+        if self._top_job is not None:
+            try:
+                self.after_cancel(self._top_job)
+            except tk.TclError:
+                pass
+            self._top_job = None
+        if not self.shown:
+            return
+        if not self._parked and self._drag is None:
+            self._raise()
+        self._top_job = self.after(KEEP_ON_TOP_MS, self._keep_on_top)
 
     def hide(self) -> None:
         if self.quick:
             self.end_quick()
         self.shown = False
         self._parked = False
+        self._keep_on_top()  # arrête la minuterie
         try:
             self.withdraw()
         except tk.TclError:
@@ -231,15 +261,14 @@ class Overlay(tk.Toplevel):
             self._parked = False
             if self.shown:
                 self.deiconify()
-                try:
-                    self.lift()
-                except tk.TclError:
-                    pass
+                self._raise()
                 never_activate(self)
 
     def close(self) -> None:
         self.shown = False
         self.quick = False
+        self._top_job = None
+        widgets.cancel_timers(self)  # aucune minuterie ne doit sonner après la fenêtre
         try:
             self.destroy()
         except tk.TclError:
@@ -277,6 +306,16 @@ class Overlay(tk.Toplevel):
         self._last_message = (message, kind)
         if not self.quick:
             self._show_message(message, kind)
+        self._keep_inside()
+
+    def _keep_inside(self) -> None:
+        """Le contenu a changé de taille : la fenêtre reste entière dans l'écran."""
+        if not self.shown or self._parked or self._drag is not None:
+            return
+        self.update_idletasks()
+        x, y = self._clamp((self.winfo_x(), self.winfo_y()))
+        if (x, y) != (self.winfo_x(), self.winfo_y()):
+            self.geometry(f"+{x}+{y}")
 
     def _show_message(self, message: str, kind: str = "error") -> None:
         if message:
@@ -320,7 +359,7 @@ class Overlay(tk.Toplevel):
         self._show_message("")
         self.entry_row.pack(fill="x", pady=(px(4), px(2)), before=self.hint_label)
         self.hint_label.configure(text=HINT_QUICK, foreground=FG)
-        self.update_idletasks()
+        self._keep_inside()
         give_keyboard(window_handle(self))
         try:
             self.entry.focus_force()
@@ -348,7 +387,7 @@ class Overlay(tk.Toplevel):
         self.quick = False
         self.entry_row.pack_forget()
         self.hint_label.configure(text=HINT_IDLE, foreground=MUTED)
-        self._show_message(*getattr(self, "_last_message", ("", "ok")))
+        self._show_message(*self._last_message)
         previous, self._previous = self._previous, None
         if not give_keyboard(previous):
             try:  # ailleurs que sous Windows : on lâche simplement le clavier

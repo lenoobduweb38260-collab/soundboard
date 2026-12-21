@@ -1,0 +1,1182 @@
+"""Essais des pages « Son du jeu » et « Boutons ». À lancer avec un écran :
+``xvfb-run -a pytest tests/test_ui_capture_pads.py``. Sans écran, tout le fichier est sauté.
+
+Pas de carte son ni de Windows ici : la capture du son du PC, la lecture des sons, l'éditeur et
+l'enregistreur sont remplacés par de faux objets qui notent ce qu'on leur demande (et depuis
+quel fil). Chaque essai tourne avec la vérification « tkinter seulement dans le fil principal »
+et finit par : aucune erreur attrapée, aucun fil encore vivant.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+tk = pytest.importorskip("tkinter")
+pytest.importorskip("sv_ttk")
+
+
+def _has_display() -> bool:
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return False
+    root.destroy()
+    return True
+
+
+if not _has_display():
+    pytest.skip("pas d'écran : essais de l'interface sautés", allow_module_level=True)
+
+import numpy as np  # noqa: E402
+
+from wt_soundboard import clips  # noqa: E402
+from wt_soundboard.ui import app as app_mod  # noqa: E402
+from wt_soundboard.ui import widgets  # noqa: E402
+from wt_soundboard.ui.pages import capture as capture_mod  # noqa: E402
+from wt_soundboard.ui.pages import pads as pads_mod  # noqa: E402
+from wt_soundboard.ui.theme import px  # noqa: E402
+
+SR = 44100
+
+
+# ---------------------------------------------------------------- aides
+def pump(app, seconds: float = 0.2) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        app.update()
+        time.sleep(0.005)
+
+
+def wait_for(app, condition, timeout: float = 5.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        app.update()
+        if condition():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def idle(app, timeout: float = 5.0) -> None:
+    """Attend la fin des travaux de fond lancés par l'essai."""
+    assert wait_for(app, lambda: not app._bg_threads, timeout)
+    pump(app, 0.08)
+
+
+def tone(seconds: float = 1.0, freq: float = 330.0, sr: int = SR, level: float = 0.4) -> np.ndarray:
+    t = np.arange(int(sr * seconds)) / sr
+    return (level * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+def auto_answer(answer) -> None:
+    """Répond tout seul aux fenêtres ; une fenêtre restée ouverte est annulée au bout de 2 s."""
+    def run(dialog) -> None:
+        dialog.after(2000, lambda: None if dialog.closed else dialog.cancel())
+        answer(dialog)
+
+    widgets.Dialog.auto = run
+
+
+class Toasts:
+    """Note tous les messages courts (l'appli n'en garde que 3 à l'écran)."""
+
+    def __init__(self, app, monkeypatch):
+        self.items: list[tuple[str, str, object]] = []
+        real = app.toast
+
+        def toast(text, kind="info", ms=3500, *, action=None):
+            self.items.append((str(text), kind, action))
+            return real(text, kind, ms, action=action)
+
+        monkeypatch.setattr(app, "toast", toast)
+
+    def texts(self, kind: str | None = None) -> list[str]:
+        return [t for t, k, _ in self.items if kind is None or k == kind]
+
+    def has(self, part: str, kind: str | None = None) -> bool:
+        return any(part in t for t in self.texts(kind))
+
+    def action(self, part: str):
+        for text, _kind, action in reversed(self.items):
+            if part in text and action is not None:
+                return action
+        raise AssertionError(f"pas de message avec bouton contenant {part!r} : {self.texts()}")
+
+    def clear(self) -> None:
+        self.items.clear()
+
+
+class FakeCapture:
+    """Faux ``LoopbackCapture`` : note chaque appel et s'il vient du fil principal."""
+
+    def __init__(self, seconds: float = 6.0, device_name: str | None = None):
+        self.seconds = seconds
+        self.device_name = device_name
+        self.device = ""
+        self.samplerate = 48000
+        self.error: str | None = None
+        self.level = 0.35
+        self._running = False
+        self.calls: list[tuple[str, bool]] = []
+        self.fail = 0  # nombre de démarrages qui échouent
+        self.delay = 0.0
+        self.buffer = tone(30.0, sr=48000)
+        self._main = threading.get_ident()
+
+    @staticmethod
+    def devices() -> list[str]:
+        return ["Casque (Realtek Audio)", "Haut-parleurs (USB Audio)"]
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def _note(self, name: str) -> None:
+        self.calls.append((name, threading.get_ident() == self._main))
+
+    def names(self) -> list[str]:
+        return [name for name, _ in self.calls]
+
+    def start(self) -> None:
+        self._note("start")
+        time.sleep(self.delay)
+        if self.fail > 0:
+            self.fail -= 1
+            self.error = "Impossible de capturer le son du PC. Vérifie que ton casque est branché."
+            return
+        self.error = None
+        self.device = self.device_name or "Casque (Realtek Audio)"
+        self._running = True
+
+    def stop(self) -> None:
+        self._note("stop")
+        self._running = False
+
+    def snapshot(self, last_seconds: float | None = None):
+        self._note("snapshot")
+        n = len(self.buffer) if last_seconds is None else int(last_seconds * self.samplerate)
+        return self.buffer[len(self.buffer) - min(n, len(self.buffer)):].copy(), self.samplerate
+
+
+class FakeAudio:
+    """Remplace ``engine.audio.preview`` / ``stop_preview`` (pas de casque ici)."""
+
+    def __init__(self, app, monkeypatch, length: float = 0.4, error: str = ""):
+        self.previews: list[tuple[int, int, bool]] = []
+        self.stops = 0
+        self.length = length
+        main = threading.get_ident()
+        audio = app.engine.audio
+
+        def preview(x, sr=None):
+            self.previews.append((len(x), int(sr or 0), threading.get_ident() == main))
+            audio.preview_error = error or None
+            return self.length
+
+        def stop_preview():
+            self.stops += 1
+
+        monkeypatch.setattr(audio, "preview", preview)
+        monkeypatch.setattr(audio, "stop_preview", stop_preview)
+
+
+@pytest.fixture
+def app(tmp_path):
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    pump(a, 0.15)
+    yield a
+    widgets.Dialog.auto = None
+    end = time.monotonic() + 60  # fin des fils de fond du démarrage
+    while a._bg_threads and time.monotonic() < end:
+        a.update()
+        time.sleep(0.005)
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()
+    assert a.live_threads() == [] and errors == [] and violations == []
+
+
+@pytest.fixture
+def toasts(app, monkeypatch):
+    return Toasts(app, monkeypatch)
+
+
+@pytest.fixture
+def cap(app, monkeypatch):
+    """Page « Son du jeu » avec une fausse capture qui marche."""
+    fake = FakeCapture()
+    app.capture, app.capture_reason = fake, ""
+    monkeypatch.setattr(capture_mod, "WATCH_MS", 40)
+    monkeypatch.setattr(capture_mod, "RETRY_SECONDS", 0.15)
+    app.show_page("capture")
+    pump(app, 0.2)
+    return fake
+
+
+def no_capture(app) -> None:
+    """Comme hors Windows : pas de capture du son du PC (même si l'essai tourne sous Windows)."""
+    app.capture = None
+    app.capture_reason = "La capture du son du PC ne marche que sous Windows."
+
+
+def capture_page(app):
+    return app.pages["capture"]
+
+
+def captures(app) -> list[Path]:
+    folder = app.cfg.captures_path
+    return sorted(p for p in folder.glob("*.wav")) if folder.is_dir() else []
+
+
+def add_pad(app, label: str, key: str = "", seconds: float = 0.6, volume: float = 1.0) -> dict:
+    path = app.engine.library.add_array(tone(seconds), SR, "pads", "", label)
+    pad = app.cfg.add_pad(label=label, file=app.cfg.pad_file(path), key=key, volume=volume)
+    app.rebind_inputs()
+    return pad
+
+
+def pad_keys(app) -> set[str]:
+    """Touches du pavé numérique réellement branchées (les autres pages ont leurs raccourcis)."""
+    return {key for key in app.inputs.dynamic if key.startswith("num")}
+
+
+def pads_page(app):
+    app.show_page("pads")
+    pump(app, 0.2)
+    return app.pages["pads"]
+
+
+class FakePlayer:
+    """Remplace ``engine.play_pad`` : note l'identifiant et le fil."""
+
+    def __init__(self, app, monkeypatch, result: bool = True, delay: float = 0.0):
+        self.calls: list[tuple[str, bool]] = []
+        self.result = result
+        main = threading.get_ident()
+
+        def play_pad(pad_id):
+            self.calls.append((pad_id, threading.get_ident() == main))
+            time.sleep(delay)
+            return self.result
+
+        monkeypatch.setattr(app.engine, "play_pad", play_pad)
+
+
+# ================================================================ Son du jeu
+def test_capture_page_explains_when_capture_is_unavailable(app, toasts):
+    """Hors Windows : la page dit pourquoi, propose d'ajouter des fichiers, et rien ne plante."""
+    assert isinstance(app.pages["capture"], capture_mod.CapturePage)
+    no_capture(app)
+    app.show_page("capture")
+    pump(app, 0.3)
+    page = capture_page(app)
+    texts = [str(w.cget("text")).replace("\u00a0", " ") for w in _labels(page)]
+    assert any(app.capture_reason in t for t in texts)
+    assert any("usage perso" in t for t in texts)
+    assert page.keep_button is None and str(page.add_button_big.cget("text")).startswith("📁")
+    assert not page.add_button.winfo_manager()  # pas deux fois le même bouton
+    # le raccourci et le bouton répondent quand même, par une phrase
+    app.engine.post("hotkey", "save_capture")
+    assert wait_for(app, lambda: toasts.has("Rien n'est gardé", "warn"))
+    page.set_listening(True)
+    assert page._cap_want is False and len(toasts.texts("warn")) == 2
+    assert captures(app) == []
+
+
+def _labels(widget):
+    out = []
+    for child in widget.winfo_children():
+        if child.winfo_class() in ("TLabel", "Label"):
+            out.append(child)
+        out.extend(_labels(child))
+    return out
+
+
+def test_unavailable_buttons_add_files_and_record_voice(app, toasts, tmp_path, monkeypatch):
+    no_capture(app)
+    app.show_page("capture")
+    pump(app, 0.2)
+    page = capture_page(app)
+    good = clips.save_clip(tmp_path / "ailleurs" / "Réplique du jeu.wav", tone(1.5), SR)
+    bad = tmp_path / "ailleurs" / "notes.txt"
+    bad.write_text("pas un son", encoding="utf-8")
+    broken = tmp_path / "ailleurs" / "abîmé.wav"
+    broken.write_bytes(b"RIFF pas vraiment")
+    monkeypatch.setattr(page, "_ask_files", lambda: [str(good), str(bad), str(broken)])
+    page.add_button_big.invoke()
+    idle(app)
+    assert [p.name for p in captures(app)] == ["Réplique du jeu.wav"]
+    assert toasts.has("1 fichier ajouté", "ok")
+    assert toasts.has("notes.txt", "error") and toasts.has("autre(s) problème(s)", "error")
+    assert wait_for(app, lambda: len(page._rows) == 1)
+    # le même fichier une deuxième fois : jamais d'écrasement
+    monkeypatch.setattr(page, "_ask_files", lambda: [str(good)])
+    page.add_button_big.invoke()
+    idle(app)
+    assert [p.name for p in captures(app)] == ["Réplique du jeu.wav", "Réplique du jeu_2.wav"]
+    # annuler la fenêtre de choix : rien
+    monkeypatch.setattr(page, "_ask_files", lambda: [])
+    page.add_button_big.invoke()
+    idle(app)
+    assert len(captures(app)) == 2
+    # « Enregistrer ma voix » passe par le socle ; une fenêtre qui plante donne une phrase
+    seen = []
+    monkeypatch.setattr(app, "open_recorder", lambda **kw: seen.append(kw))
+    page.voice_button.invoke()
+    assert seen == [{}]
+
+    def boom(**_kw):
+        raise RuntimeError("micro cassé")
+
+    monkeypatch.setattr(app, "open_recorder", boom)
+    page.voice_button.invoke()
+    assert toasts.has("L'enregistrement ne s'ouvre pas", "error")
+
+
+def test_listening_switch_starts_and_stops_off_the_main_thread(app, cap, toasts):
+    page = capture_page(app)
+    assert page.keep_button is not None and page._state.text == "Écoute arrêtée."
+    assert page.add_button.winfo_manager()
+    page._switch.invoke()
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    page.on_tick()
+    assert page._state.kind == "ok" and "Casque (Realtek Audio)" in page._state.text
+    assert cap.seconds >= 30 and page._meter.level > 0
+    page._switch.invoke()
+    assert wait_for(app, lambda: not cap.running)
+    idle(app)
+    assert page._state.text == "Écoute arrêtée."
+    assert cap.calls == [("start", False), ("stop", False)]  # jamais dans le fil principal
+    assert toasts.texts("error") == []
+
+
+def test_keep_now_saves_in_captures_and_never_overwrites(app, cap, toasts, monkeypatch):
+    page = capture_page(app)
+    assert capture_mod.new_name().startswith("Capture ") and ":" not in capture_mod.new_name()
+    monkeypatch.setattr(capture_mod, "new_name", lambda: "Capture 20-12-2026 21h05m09")
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    app.cfg["capture_seconds"] = 4.0
+    page.keep_button.invoke()
+    idle(app)
+    files = captures(app)
+    assert [p.name for p in files] == ["Capture 20-12-2026 21h05m09.wav"]
+    x, sr = clips.load_clip(files[0])
+    assert sr == 48000 and abs(len(x) / sr - 4.0) < 0.01  # les 4 dernières secondes, pas plus
+    assert toasts.has("Gardé : 4,0 s", "ok")
+    assert ("snapshot", False) in cap.calls and ("snapshot", True) not in cap.calls
+    page.keep_button.invoke()  # même seconde : un autre nom
+    idle(app)
+    assert [p.name for p in captures(app)] == ["Capture 20-12-2026 21h05m09.wav",
+                                               "Capture 20-12-2026 21h05m09_2.wav"]
+    assert wait_for(app, lambda: len(page._rows) == 2)
+    assert str(page.list_card.title_label.cget("text")).replace("\u00a0", " ") == "Tes captures (2)"
+
+
+def test_hotkey_keeps_the_sound_while_the_page_is_hidden(app, cap, toasts):
+    page = capture_page(app)
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running)
+    app.show_page("home")
+    pump(app, 0.1)
+    assert cap.running  # l'écoute continue quand la page est cachée
+    app.engine.post("hotkey", "save_capture")
+    assert wait_for(app, lambda: len(captures(app)) == 1)
+    idle(app)
+    assert toasts.has("Ça t'attend dans « Son du jeu »", "ok")
+    toasts.action("Gardé")[1]()  # bouton « Voir » du message
+    pump(app, 0.1)
+    assert app.current_page == "capture"
+    assert wait_for(app, lambda: len(page._rows) == 1)
+
+
+def test_keep_says_why_nothing_is_kept(app, cap, toasts):
+    page = capture_page(app)
+    page.keep_button.invoke()  # écoute arrêtée
+    assert toasts.has("L'écoute du son du PC est arrêtée", "warn")
+    toasts.action("arrêtée")[1]()  # « Lancer l'écoute »
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    cap.buffer = np.zeros(48000 * 8, np.float32)  # rien ne sortait du PC
+    page.keep_button.invoke()
+    idle(app)
+    assert toasts.has("aucun son ne sortait de ton PC", "warn")
+    cap.buffer = np.zeros(0, np.float32)  # l'écoute vient de démarrer
+    page.keep_button.invoke()
+    idle(app)
+    assert toasts.has("Il n'y a encore rien à garder", "warn")
+    assert captures(app) == [] and toasts.texts("error") == []
+
+
+def test_keep_error_is_told_in_french(app, cap, toasts, monkeypatch):
+    page = capture_page(app)
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running)
+
+    def full(*_a, **_k):
+        raise clips.ClipError("Impossible d'écrire le fichier : le disque est plein.")
+
+    monkeypatch.setattr(capture_mod.clips, "save_clip", full)
+    page.keep_button.invoke()
+    idle(app)
+    assert toasts.has("La capture n'est pas gardée. Impossible d'écrire le fichier", "error")
+
+    def crash(*_a, **_k):
+        raise RuntimeError("boum technique")
+
+    monkeypatch.setattr(capture_mod.clips, "save_clip", crash)
+    page.keep_button.invoke()
+    idle(app)
+    last = toasts.texts("error")[-1]
+    assert "boum technique" not in last and "journal" in last  # pas de jargon à l'écran
+    assert page._keeping is False and captures(app) == []
+
+
+def test_listening_restarts_after_an_error(app, cap, toasts):
+    page = capture_page(app)
+    cap.fail = 1
+    page.set_listening(True)
+    assert wait_for(app, lambda: toasts.has("Nouvel essai tout seul", "warn"))
+    assert wait_for(app, lambda: cap.running, 5.0)  # nouvel essai tout seul
+    idle(app)
+    assert wait_for(app, lambda: toasts.has("est repartie", "ok"))
+    # la sortie audio disparaît en route : la page le dit et relance
+    cap._running, cap.error = False, "La sortie audio a été débranchée."
+    assert wait_for(app, lambda: toasts.has("débranchée", "warn"))
+    assert wait_for(app, lambda: cap.running, 5.0)
+    idle(app)
+    assert cap.names().count("start") == 3 and all(not main for _, main in cap.calls)
+
+
+def test_start_that_raises_is_reported(app, cap, toasts, monkeypatch):
+    page = capture_page(app)
+    state = {"n": 0}
+    real = cap.start
+
+    def start():
+        state["n"] += 1
+        if state["n"] == 1:
+            raise OSError("pilote audio")
+        real()
+
+    monkeypatch.setattr(cap, "start", start)
+    page.set_listening(True)
+    assert wait_for(app, lambda: toasts.has("L'écoute du son du PC ne démarre pas", "error"))
+    assert wait_for(app, lambda: cap.running, 5.0)
+    idle(app)
+
+
+def test_choose_device_restarts_listening_on_it(app, cap, toasts):
+    page = capture_page(app)
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    seen = {}
+
+    def answer(dlg):
+        seen["values"] = list(dlg.combo.cget("values"))
+        dlg.var.set("Haut-parleurs (USB Audio)")
+        dlg.accept()
+
+    auto_answer(answer)
+    page.device_button.invoke()
+    assert wait_for(app, lambda: app.cfg["capture_device"] == "Haut-parleurs (USB Audio)")
+    assert seen["values"][0].startswith("Automatique") and len(seen["values"]) == 3
+    assert wait_for(app, lambda: cap.names() == ["start", "stop", "start"] and cap.running)
+    idle(app)
+    page.on_tick()
+    assert cap.device_name == "Haut-parleurs (USB Audio)"
+    assert "Haut-parleurs (USB Audio)" in page._state.text
+    # annuler ne change rien
+    auto_answer(lambda dlg: dlg.cancel())
+    page.device_button.invoke()
+    idle(app)
+    pump(app, 0.2)
+    assert app.cfg["capture_device"] == "Haut-parleurs (USB Audio)"
+    assert cap.names() == ["start", "stop", "start"]
+
+
+def test_seconds_and_key_settings_update_the_explanation(app, cap):
+    page = capture_page(app)
+    step = lambda: str(page._step3.cget("text")).replace("\u00a0", " ")  # noqa: E731
+    assert "appuie sur F6" in step() and "les 6 dernières secondes" in step()
+    page._seconds.set(12.0)
+    pump(app, 0.1)
+    assert app.cfg["capture_seconds"] == 12.0 and "les 12 dernières secondes" in step()
+    page._seconds.set(500.0)  # borné
+    assert app.cfg["capture_seconds"] == 30.0
+    assert page.key_picker.choose("f3")
+    pump(app, 0.1)
+    assert app.cfg["hotkeys"]["save_capture"] == "f3" and "appuie sur F3" in step()
+    page.key_picker.clear()
+    pump(app, 0.1)
+    assert "clique sur « Garder maintenant »" in step()  # le libellé que cite la page Aide
+    assert str(page.keep_button.cget("text")) == "● Garder maintenant"
+
+
+def test_capture_list_listen_edit_trash(app, cap, toasts, monkeypatch):
+    page = capture_page(app)
+    audio = FakeAudio(app, monkeypatch)
+    folder = app.cfg.captures_path
+    folder.mkdir(parents=True, exist_ok=True)
+    one = clips.save_clip(folder / "Capture 01.wav", tone(2.0), SR)
+    two = clips.save_clip(folder / "Chargez.wav", tone(1.0), SR)
+    (folder / "abîmé.wav").write_bytes(b"RIFF????")
+    page.reload()
+    assert wait_for(app, lambda: len(page._rows) == 3)
+    broken = folder / "abîmé.wav"
+    assert page._rows[broken]["listen"].instate(["disabled"])
+    assert page._rows[broken]["edit"].instate(["disabled"])
+
+    # écouter : dans le casque, lecture préparée hors du fil principal ; un 2e clic arrête
+    page._rows[one]["listen"].invoke()
+    idle(app)
+    assert audio.previews == [(2 * SR, SR, False)]
+    assert str(page._rows[one]["listen"].cget("text")) == "⏹ Arrêter"
+    page._rows[one]["listen"].invoke()
+    assert audio.stops == 1 and str(page._rows[one]["listen"].cget("text")) == "▶ Écouter"
+    # le son se termine tout seul : le bouton revient
+    audio.length = 0.05
+    page._rows[two]["listen"].invoke()
+    idle(app)
+    assert page._playing == two
+    pump(app, 0.3)
+    page.on_tick()
+    assert page._playing is None
+    # pas de casque : une phrase
+    audio.length = 0.0
+    page._rows[two]["listen"].invoke()
+    idle(app)
+    assert toasts.has("je ne trouve pas ton casque", "warn") and page._playing is None
+
+    # rogner et ranger : l'éditeur reçoit le son et un nom propre
+    opened = []
+    monkeypatch.setattr(app, "open_editor",
+                        lambda x, sr, **kw: opened.append((len(x), sr, kw)))
+    page._rows[one]["edit"].invoke()
+    page._rows[one]["edit"].invoke()  # double clic : une seule fenêtre
+    idle(app)
+    page._rows[two]["edit"].invoke()
+    idle(app)
+    assert [(n, sr, kw["name"]) for n, sr, kw in opened] == [(2 * SR, SR, "Réplique"),
+                                                             (SR, SR, "Chargez")]
+    assert callable(opened[0][2]["on_saved"])
+
+    def boom(*_a, **_k):
+        raise RuntimeError("fenêtre cassée")
+
+    monkeypatch.setattr(app, "open_editor", boom)
+    page._rows[one]["edit"].invoke()
+    idle(app)
+    assert toasts.has("L'éditeur ne s'ouvre pas", "error")
+
+    # corbeille : le fichier est déplacé, jamais effacé ; « Annuler » le remet
+    page._rows[one]["trash"].invoke()
+    assert not one.exists() and (folder / ".corbeille" / "Capture 01.wav").is_file()
+    assert wait_for(app, lambda: len(page._rows) == 2)
+    toasts.action("corbeille")[1]()
+    assert one.is_file() and toasts.has("Capture remise", "ok")
+    assert wait_for(app, lambda: len(page._rows) == 3)
+    idle(app)
+
+
+def test_capture_file_removed_behind_our_back(app, cap, toasts):
+    page = capture_page(app)
+    folder = app.cfg.captures_path
+    folder.mkdir(parents=True, exist_ok=True)
+    one = clips.save_clip(folder / "Capture 01.wav", tone(1.0), SR)
+    page.reload()
+    assert wait_for(app, lambda: len(page._rows) == 1)
+    row = page._rows[one]
+    one.unlink()  # supprimé à la main dans l'explorateur
+    row["listen"].invoke()
+    idle(app)
+    assert toasts.has("Fichier introuvable", "error")
+    row["trash"].invoke()
+    assert toasts.has("Impossible de jeter", "error")
+    assert wait_for(app, lambda: len(page._rows) == 0)
+    # même chose pour « Rogner et ranger » : une phrase, puis la ligne disparaît
+    two = clips.save_clip(folder / "Capture 02.wav", tone(1.0), SR)
+    page.reload()
+    assert wait_for(app, lambda: len(page._rows) == 1)
+    row = page._rows[two]
+    two.unlink()
+    toasts.clear()
+    row["edit"].invoke()
+    idle(app)
+    assert toasts.has("Fichier introuvable", "error") and page._opening is False
+    assert wait_for(app, lambda: len(page._rows) == 0)
+    idle(app)
+
+
+def test_open_folder_button(app, cap, toasts, monkeypatch):
+    page = capture_page(app)
+    opened = []
+    monkeypatch.setattr(app, "open_folder", lambda path: opened.append(Path(path)))
+    page.folder_button.invoke()
+    assert opened == [app.cfg.captures_path] and app.cfg.captures_path.is_dir()
+
+    def boom(_path):
+        raise OSError("pas d'explorateur")
+
+    monkeypatch.setattr(app, "open_folder", boom)
+    page.folder_button.invoke()
+    assert toasts.has("Impossible d'ouvrir le dossier", "error")
+
+
+def test_closing_while_listening_starts(tmp_path, monkeypatch):
+    """Fermer l'appli pendant le démarrage de l'écoute et un enregistrement : ni plantage ni fil oublié."""
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    pump(a, 0.15)
+    fake = FakeCapture()
+    fake.delay = 0.5
+    a.capture, a.capture_reason = fake, ""
+    a.show_page("capture")
+    pump(a, 0.1)
+    page = a.pages["capture"]
+    page.set_listening(True)
+    pump(a, 0.05)
+    assert page._cap_op == "start" and not fake.running
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()
+    assert a.live_threads() == [] and errors == [] and violations == []
+    assert fake.running is False and "stop" in fake.names()  # rien ne continue d'écouter
+
+
+def test_closing_while_a_capture_is_being_saved(tmp_path, monkeypatch):
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    pump(a, 0.15)
+    fake = FakeCapture()
+    a.capture, a.capture_reason = fake, ""
+    a.show_page("capture")
+    page = a.pages["capture"]
+    page.set_listening(True)
+    assert wait_for(a, lambda: fake.running)
+    real = clips.save_clip
+
+    def slow(*args, **kwargs):
+        time.sleep(0.4)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(capture_mod.clips, "save_clip", slow)
+    page.keep_now()
+    pump(a, 0.05)
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()
+    assert a.live_threads() == [] and errors == [] and violations == []
+    assert len(list(a.cfg.captures_path.glob("*.wav"))) == 1  # l'enregistrement est allé au bout
+
+
+# ================================================================ Boutons
+def test_fit_lines_cuts_long_names():
+    measure = lambda text: len(text) * 10  # noqa: E731
+    assert pads_mod.fit_lines("Rire", 100, measure) == "Rire"
+    assert pads_mod.fit_lines("Rechargement mécanique", 130, measure) == "Rechargement\nmécanique"
+    assert pads_mod.fit_lines("un deux trois quatre cinq six", 100, measure) == "un deux\ntrois…"
+    assert pads_mod.fit_lines("Anticonstitutionnellement", 100, measure) == "Anticonst…"
+    assert pads_mod.fit_lines("", 100, measure) == ""
+    assert pads_mod.clean_label("  Mon\n  bouton  ") == "Mon bouton"
+    assert len(pads_mod.clean_label("x" * 200)) == pads_mod.MAX_LABEL
+
+
+def test_pads_page_empty_then_filled(app):
+    page = pads_page(app)
+    assert isinstance(page, pads_mod.PadsPage)
+    assert page.empty_card.winfo_manager() and not page.grid_box.winfo_manager()
+    assert page.tiles == {}
+    for name in ("Rire", "Hourra", "Rechargement mécanique", "Cri", "Musique"):
+        add_pad(app, name)
+    app.refresh_library()
+    pump(app, 0.3)
+    assert not page.empty_card.winfo_manager() and page.grid_box.winfo_manager()
+    assert [page.tiles[i].button.full_text for i in page._order] == [
+        "Rire", "Hourra", "Rechargement mécanique", "Cri", "Musique"]
+    # 4 colonnes dans la fenêtre normale : le 5e bouton passe à la ligne
+    assert page._columns == 4
+    rows = [int(page.tiles[i].grid_info()["row"]) for i in page._order]
+    assert rows == [0, 0, 0, 0, 1]
+    # (tailles en pixels « logiques » : l'écran d'essai n'est pas toujours à 100 %)
+    assert page._columns_for(px(690)) == 3 and page._columns_for(px(810)) == 4
+    assert page._columns_for(px(5000)) == pads_mod.MAX_COLUMNS and page._columns_for(10) == 2
+
+
+def test_click_plays_the_pad_off_the_main_thread(app, toasts, monkeypatch):
+    pad = add_pad(app, "Rire")
+    page = pads_page(app)
+    player = FakePlayer(app, monkeypatch)
+    tile = page.tiles[pad["id"]]
+    tile.button.invoke()
+    idle(app)
+    assert player.calls == [(pad["id"], False)]
+    assert toasts.items == []
+    # le moteur annonce le son : le bouton s'allume, puis s'éteint à la fin
+    app.engine.post("played", {"event": "pad", "pad": pad["id"], "label": "Rire",
+                               "file": "Rire.wav", "duration": 0.3, "nation": None,
+                               "source": "bouton", "path": None})
+    assert wait_for(app, lambda: tile.button.playing)
+    pump(app, 0.45)
+    page.on_tick()
+    assert tile.button.playing is False
+    # un son de tir ou le raccourci « couper » éteignent le bouton tout de suite
+    for kind, payload in (("played", {"event": "reload", "file": "x.wav", "duration": 1.0,
+                                      "nation": "usa", "source": "tir", "path": None}),
+                          ("hotkey", "stop")):
+        page._mark_playing(pad["id"], 30.0)
+        assert tile.button.playing
+        app.engine.post(kind, payload)
+        assert wait_for(app, lambda: not tile.button.playing)
+
+
+def test_play_failure_and_missing_file_are_explained(app, toasts, monkeypatch):
+    pad = add_pad(app, "Rire")
+    gone = add_pad(app, "Perdu")
+    app.engine.pad_path(gone).unlink()
+    empty = app.cfg.add_pad(label="Vide")
+    page = pads_page(app)
+    player = FakePlayer(app, monkeypatch, result=False)
+    # pas de faux micro : l'appli le dit en haut de la page et dans le message
+    monkeypatch.setattr(app, "status", lambda: (
+        "error", "Faux micro introuvable",
+        "Le faux micro (VB-Cable) n'est pas installé ou pas trouvé. Regarde la page Accueil."))
+    page.on_tick()
+    assert page.audio_box.winfo_manager() and "Faux micro introuvable" in page.audio_dot.text
+    page.home_button.invoke()
+    assert app.current_page == "home"
+    app.show_page("pads")
+    page.tiles[pad["id"]].button.invoke()
+    idle(app)
+    assert toasts.has("Le son n'est pas parti : faux micro introuvable", "error")
+    # avec un faux micro, c'est le fichier qu'on soupçonne
+    monkeypatch.setattr(app, "status", lambda: ("ok", "Prêt", ""))
+    page.tiles[pad["id"]].button.invoke()
+    idle(app)
+    assert toasts.has("Le fichier est peut-être abîmé", "error")
+    page.on_tick()
+    assert not page.audio_box.winfo_manager()
+
+    # fichier disparu : montré comme tel, et le clic l'explique sans rien lancer
+    tile = page.tiles[gone["id"]]
+    note = str(tile.note.cget("text")).replace("\u00a0", " ")
+    assert tile.button.missing and note == "⚠ Son introuvable" and tile.note.winfo_manager()
+    tile.button.invoke()
+    assert toasts.has("est introuvable (Perdu.wav)", "warn")
+    tile = page.tiles[empty["id"]]
+    assert str(tile.note.cget("text")).replace("\u00a0", " ") == "⚠ Pas encore de son"
+    tile.button.invoke()
+    assert toasts.has("n'a pas encore de son", "warn")
+    assert [c[0] for c in player.calls] == [pad["id"], pad["id"]]
+
+    def crash(_pad_id):
+        raise RuntimeError("boum")
+
+    monkeypatch.setattr(app.engine, "play_pad", crash)
+    page.tiles[pad["id"]].button.invoke()
+    idle(app)
+    assert toasts.has("n'est pas parti. Une erreur est arrivée", "error")
+
+
+def test_mouse_click_on_the_big_button(app, monkeypatch):
+    pad = add_pad(app, "Rire")
+    page = pads_page(app)
+    player = FakePlayer(app, monkeypatch)
+    button = page.tiles[pad["id"]].button
+    button.event_generate("<Enter>")
+    button.event_generate("<ButtonPress-1>", x=10, y=10)
+    button.event_generate("<ButtonRelease-1>", x=10, y=10)
+    idle(app)
+    assert [c[0] for c in player.calls] == [pad["id"]]
+    # bouton relâché en dehors : rien
+    button.event_generate("<ButtonPress-1>", x=10, y=10)
+    button.event_generate("<Leave>")
+    button.event_generate("<ButtonRelease-1>", x=900, y=900)
+    idle(app)
+    assert len(player.calls) == 1
+
+
+def test_key_change_rebinds_and_reports_conflicts(app, toasts, monkeypatch):
+    pad = add_pad(app, "Rire")
+    other = add_pad(app, "Hourra", key="num2")
+    page = pads_page(app)
+    rebinds = []
+    real = app.rebind_inputs
+    monkeypatch.setattr(app, "rebind_inputs", lambda: rebinds.append(1) or real())
+    tile = page.tiles[pad["id"]]
+    assert tile.key_picker.choose("num5")
+    assert app.cfg.pad(pad["id"])["key"] == "num5" and rebinds
+    assert pad_keys(app) == {"num2", "num5"}  # la touche est vraiment branchée
+    assert not tile.note.winfo_manager() and toasts.items == []
+    # touche déjà prise par un raccourci : prévenu tout de suite, et rappelé sur le bouton
+    assert tile.key_picker.choose("f8")
+    assert toasts.has("F8 sert aussi pour « Jouer un son »", "warn")
+    note = str(tile.note.cget("text")).replace("\u00a0", " ")
+    assert note == "⚠ F8 sert aussi pour « Jouer un son »" and tile.note.winfo_manager()
+    # deux boutons sur la même touche : les deux le disent
+    assert tile.key_picker.choose("num2")
+    assert "le bouton « Hourra »" in str(tile.note.cget("text")).replace("\u00a0", " ")
+    assert "le bouton « Rire »" in str(page.tiles[other["id"]].note.cget("text")).replace("\u00a0", " ")
+    # la touche pour parler est refusée
+    app.cfg["ptt_key"] = "v"
+    assert tile.key_picker.choose("v") is False
+    assert app.cfg.pad(pad["id"])["key"] == "num2" and toasts.has("Choisis une autre touche", "error")
+    # enlever la touche
+    tile.key_picker.clear()
+    assert app.cfg.pad(pad["id"])["key"] == "" and pad_keys(app) == {"num2"}
+    assert not tile.note.winfo_manager() and not page.tiles[other["id"]].note.winfo_manager()
+    # une touche changée ailleurs (Réglages) met les avertissements à jour
+    app.var("hotkeys.play").set("num2")
+    pump(app, 0.2)
+    assert "« Jouer un son »" in str(page.tiles[other["id"]].note.cget("text")).replace("\u00a0", " ")
+
+
+def test_volume_slider_is_saved(app):
+    pad = add_pad(app, "Rire")
+    page = pads_page(app)
+    tile = page.tiles[pad["id"]]
+    assert str(tile.volume_label.cget("text")).replace("\u00a0", " ") == "100 %"
+    tile.set_volume(0.52)
+    assert app.cfg.pad(pad["id"])["volume"] == pytest.approx(0.5)  # par pas de 5 %
+    assert str(tile.volume_label.cget("text")).replace("\u00a0", " ") == "50 %"
+    tile.set_volume(9.0)
+    assert app.cfg.pad(pad["id"])["volume"] == pytest.approx(2.0)
+    assert wait_for(app, lambda: app._save_job is None, 2.0)
+    assert '"volume": 2.0' in (app.base / "config.json").read_text(encoding="utf-8")
+
+
+def test_stop_all_button(app, toasts, monkeypatch):
+    pad = add_pad(app, "Rire")
+    page = pads_page(app)
+    stops = []
+    monkeypatch.setattr(app.engine, "stop_sounds", lambda *a, **k: stops.append(1))
+    page._mark_playing(pad["id"], 5.0)
+    assert page.tiles[pad["id"]].button.playing
+    page.stop_button.invoke()
+    assert stops == [1] and not page.tiles[pad["id"]].button.playing
+
+    def boom(*_a, **_k):
+        raise RuntimeError("son en panne")
+
+    monkeypatch.setattr(app.engine, "stop_sounds", boom)
+    page.stop_button.invoke()
+    assert toasts.has("Impossible de couper les sons", "error")
+
+
+def test_new_pad_from_files(app, toasts, tmp_path, monkeypatch):
+    page = pads_page(app)
+    good = clips.save_clip(tmp_path / "ailleurs" / "cri_de_guerre.wav", tone(0.8), SR)
+    bad = tmp_path / "ailleurs" / "image.png"
+    bad.write_bytes(b"\x89PNG")
+    monkeypatch.setattr(pads_mod, "ask_files", lambda parent, multiple=True: [str(good), str(bad)])
+    auto_answer(lambda dlg: dlg.file_button.invoke())
+    page.empty_new_button.invoke()
+    idle(app)
+    pads = app.cfg["pads"]
+    assert [p["label"] for p in pads] == ["cri de guerre"]
+    assert pads[0]["file"] == "pads/cri_de_guerre.wav"  # copié dans le dossier de l'appli
+    assert app.engine.pad_path(pads[0]).is_file() and good.is_file()
+    assert toasts.has("1 bouton ajouté", "ok") and toasts.has("image.png", "error")
+    assert list(page.tiles) == [pads[0]["id"]] and not page.empty_card.winfo_manager()
+    # annuler la fenêtre, ou n'y choisir aucun fichier : rien ne change
+    auto_answer(lambda dlg: dlg.cancel())
+    page.new_button.invoke()
+    monkeypatch.setattr(pads_mod, "ask_files", lambda parent, multiple=True: [])
+    auto_answer(lambda dlg: dlg.file_button.invoke())
+    page.new_button.invoke()
+    idle(app)
+    assert len(app.cfg["pads"]) == 1
+    assert wait_for(app, lambda: app._save_job is None, 2.0)
+    assert "cri de guerre" in (app.base / "config.json").read_text(encoding="utf-8")
+
+
+def test_new_pad_from_voice_and_effect(app, toasts, monkeypatch):
+    page = pads_page(app)
+    recorder, editor = [], []
+    monkeypatch.setattr(app, "open_recorder", lambda **kw: recorder.append(kw))
+    monkeypatch.setattr(app, "open_editor", lambda x, sr, **kw: editor.append((len(x), sr, kw)))
+    auto_answer(lambda dlg: dlg.voice_button.invoke())
+    page.new_button.invoke()
+    assert len(recorder) == 1 and recorder[0]["nation"] == "pads"
+    # bruitage : fabriqué hors du fil principal, puis ouvert dans l'éditeur, rangé en bouton
+    made = []
+    main = threading.get_ident()
+
+    def generate(effect, seed=0):
+        made.append((effect, threading.get_ident() == main))
+        return tone(0.5), SR
+
+    monkeypatch.setattr(pads_mod.fx, "generate", generate)
+    monkeypatch.setattr(pads_mod.fx, "available", lambda *a, **k: True)
+    app.fx_ok = True
+    seen = {}
+
+    def answer(dlg):
+        seen["values"] = list(dlg.fx_combo.cget("values"))
+        dlg.fx_var.set("Alarme" if "Alarme" in seen["values"] else seen["values"][1])
+        dlg.fx_button.invoke()
+
+    auto_answer(answer)
+    page.new_button.invoke()
+    idle(app)
+    assert len(seen["values"]) == len(pads_mod.fx.EFFECTS)
+    assert len(made) == 1 and made[0][1] is False
+    assert len(editor) == 1 and editor[0][2]["nation"] == "pads"
+    label = pads_mod.fx.EFFECTS[made[0][0]]["label"]
+    assert editor[0][2]["name"] == label
+    # l'éditeur enregistre le son dans « Boutons » : un bouton apparaît (une seule fois)
+    saved = app.engine.library.add_array(tone(0.5), SR, "pads", "", label)
+    for on_saved in (editor[0][2]["on_saved"], recorder[0]["on_saved"]):
+        on_saved(saved)
+    assert [p["label"] for p in app.cfg["pads"]] == [label]
+    assert len(page.tiles) == 1
+    # un son rangé ailleurs (une nation) ne crée pas de bouton
+    elsewhere = app.engine.library.add_array(tone(0.5), SR, "france", "reload", "Chargez")
+    editor[0][2]["on_saved"](elsewhere)
+    assert len(app.cfg["pads"]) == 1
+
+    # effets en panne : le choix est grisé, et la fabrication explique pourquoi
+    app.fx_ok = False
+    state = {}
+
+    def look(dlg):
+        state["disabled"] = dlg.fx_button.instate(["disabled"])
+        dlg.cancel()
+
+    auto_answer(look)
+    page.new_button.invoke()
+    assert state["disabled"] is True
+    page.make_effect("canon")
+    assert toasts.has("Les bruitages ne marchent pas sur ce PC", "warn")
+    app.fx_ok = True
+
+    def broken(effect, seed=0):
+        raise pads_mod.fx.FxError("Les effets ne sont pas disponibles.")
+
+    monkeypatch.setattr(pads_mod.fx, "generate", broken)
+    page.make_effect("canon")
+    idle(app)
+    assert toasts.has("Le bruitage n'a pas pu être fabriqué. Les effets ne sont pas disponibles.",
+                      "error")
+
+    def boom(**_kw):
+        raise RuntimeError("micro cassé")
+
+    monkeypatch.setattr(app, "open_recorder", boom)
+    page.record_voice()
+    assert toasts.has("L'enregistrement ne s'ouvre pas", "error")
+    idle(app)
+
+
+def test_edit_dialog_rename_listen_trim(app, toasts, monkeypatch):
+    pad = add_pad(app, "Rire", key="num1", volume=0.5)
+    page = pads_page(app)
+    audio = FakeAudio(app, monkeypatch)
+    tile = page.tiles[pad["id"]]
+    seen = {}
+
+    def rename(dlg):
+        seen["error_before"] = str(dlg.error.cget("style"))
+        dlg.var.set("   ")
+        dlg.accept()  # nom vide : la fenêtre reste, avec une phrase
+        seen["error"] = str(dlg.error.cget("text")) + " / " + str(dlg.error.cget("style"))
+        seen["open"] = not dlg.closed
+        dlg.listen_button.invoke()
+        dlg.var.set("Gros rire")
+        dlg.after(250, dlg.accept)
+
+    auto_answer(rename)
+    tile.edit_button.invoke()
+    idle(app)
+    assert seen == {"error_before": "Small.TLabel", "open": True,
+                    "error": "Donne un nom au bouton. / Error.TLabel"}
+    assert app.cfg.pad(pad["id"])["label"] == "Gros rire" and tile.button.full_text == "Gros rire"
+    assert app.cfg.pad(pad["id"])["key"] == "num1"  # le reste n'a pas bougé
+    assert len(audio.previews) == 1 and audio.previews[0][2] is False  # casque, hors fil principal
+    assert audio.stops >= 1  # l'écoute s'arrête quand la fenêtre se ferme
+
+    opened = []
+    monkeypatch.setattr(app, "open_editor", lambda x, sr, **kw: opened.append((len(x), sr, kw)))
+    auto_answer(lambda dlg: dlg.trim_button.invoke())
+    tile.edit_button.invoke()
+    idle(app)
+    assert len(opened) == 1
+    n, sr, kw = opened[0]
+    assert kw["nation"] == "pads" and kw["name"] == "Gros rire"
+    assert Path(kw["source_path"]) == app.engine.pad_path(app.cfg.pad(pad["id"]))
+    # annuler ne change rien
+    auto_answer(lambda dlg: (dlg.var.set("Autre"), dlg.cancel()))
+    tile.edit_button.invoke()
+    idle(app)
+    assert app.cfg.pad(pad["id"])["label"] == "Gros rire"
+
+
+def test_edit_dialog_change_file(app, toasts, tmp_path, monkeypatch):
+    pad = add_pad(app, "Rire")
+    twin = app.cfg.add_pad(label="Rire bis", file=pad["file"])
+    page = pads_page(app)
+    old = app.engine.pad_path(pad)
+    new_src = clips.save_clip(tmp_path / "ailleurs" / "Autre rire.wav", tone(0.7, 500.0), SR)
+    monkeypatch.setattr(pads_mod, "ask_files", lambda parent, multiple=True: [str(new_src)])
+    auto_answer(lambda dlg: dlg.file_button.invoke())
+    page.tiles[pad["id"]].edit_button.invoke()
+    idle(app)
+    assert app.cfg.pad(pad["id"])["file"] == "pads/Autre rire.wav"
+    assert old.is_file()  # un autre bouton s'en sert encore : il reste en place
+    assert toasts.has("a son nouveau son.", "ok") and not toasts.has("corbeille")
+    # le deuxième bouton change aussi : l'ancien son ne sert plus, il part à la corbeille
+    auto_answer(lambda dlg: dlg.file_button.invoke())
+    page.tiles[twin["id"]].edit_button.invoke()
+    idle(app)
+    assert not old.exists() and [p.name for p in app.engine.library.trash()] == ["Rire.wav"]
+    assert toasts.has("L'ancien est dans la corbeille", "ok")
+    # un fichier illisible est refusé avec une phrase, le bouton garde son son
+    bad = tmp_path / "ailleurs" / "faux.wav"
+    bad.write_bytes(b"pas un son")
+    monkeypatch.setattr(pads_mod, "ask_files", lambda parent, multiple=True: [str(bad)])
+    before = app.cfg.pad(pad["id"])["file"]
+    auto_answer(lambda dlg: dlg.file_button.invoke())
+    page.tiles[pad["id"]].edit_button.invoke()
+    idle(app)
+    assert app.cfg.pad(pad["id"])["file"] == before
+    assert toasts.has("Ce fichier n'a pas pu être ajouté. faux.wav", "error")
+
+
+def test_edit_dialog_for_a_missing_sound(app, toasts):
+    pad = add_pad(app, "Perdu")
+    app.engine.pad_path(pad).unlink()
+    page = pads_page(app)
+    seen = {}
+
+    def look(dlg):
+        seen["listen"] = dlg.listen_button.instate(["disabled"])
+        seen["trim"] = dlg.trim_button.instate(["disabled"])
+        seen["file"] = dlg.file_button.instate(["disabled"])
+        dlg.cancel()
+
+    auto_answer(look)
+    page.tiles[pad["id"]].edit_button.invoke()
+    assert seen == {"listen": True, "trim": True, "file": False}
+
+
+def test_delete_goes_to_trash_and_can_be_undone(app, toasts, monkeypatch):
+    first = add_pad(app, "Rire", key="num1")
+    second = add_pad(app, "Hourra", key="num2")
+    page = pads_page(app)
+    path = app.engine.pad_path(first)
+    page.tiles[first["id"]].delete_button.invoke()
+    assert [p["id"] for p in app.cfg["pads"]] == [second["id"]]
+    assert not path.exists() and [p.name for p in app.engine.library.trash()] == ["Rire.wav"]
+    assert pad_keys(app) == {"num2"}  # sa touche ne fait plus rien
+    assert list(page.tiles) == [second["id"]]
+    assert toasts.has("Bouton « Rire » enlevé. Son fichier est dans la corbeille.", "info")
+    toasts.action("enlevé")[1]()  # « Annuler »
+    assert [p["id"] for p in app.cfg["pads"]] == [first["id"], second["id"]]  # à sa place
+    assert path.is_file() and app.engine.library.trash() == []
+    assert pad_keys(app) == {"num1", "num2"}
+    assert page._order == [first["id"], second["id"]] and not page.tiles[first["id"]].button.missing
+    # un bouton dont le fichier est ailleurs sur le disque : le fichier n'est pas touché
+    outside = clips.save_clip(app.base / "ailleurs" / "dehors.wav", tone(0.3), SR)
+    far = app.cfg.add_pad(label="Dehors", file=str(outside))
+    page.reload()
+    page.tiles[far["id"]].delete_button.invoke()
+    assert outside.is_file() and toasts.has("Bouton « Dehors » enlevé.", "info")
+    assert not toasts.has("Bouton « Dehors » enlevé. Son fichier")
+    idle(app)
+
+
+def test_pads_follow_changes_made_elsewhere(app):
+    pad = add_pad(app, "Rire")
+    page = pads_page(app)
+    app.show_page("home")
+    # une autre page (l'éditeur, Mes sons) ajoute, renomme, enlève
+    other = add_pad(app, "Hourra")
+    app.cfg.pad(pad["id"])["label"] = "Rire gras"
+    app.refresh_library()
+    pump(app, 0.1)
+    assert list(page.tiles) == [pad["id"], other["id"]]
+    assert page.tiles[pad["id"]].button.full_text == "Rire gras"
+    app.engine.pad_path(other).unlink()
+    app.cfg.remove_pad(pad["id"])
+    app.show_page("pads")
+    pump(app, 0.2)
+    assert list(page.tiles) == [other["id"]] and page.tiles[other["id"]].button.missing
+
+
+def test_closing_while_a_pad_is_starting(tmp_path, monkeypatch):
+    """Fermer l'appli pendant qu'un son se lance et qu'un fichier se copie : ni plantage ni fil oublié."""
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    pump(a, 0.15)
+    pad = add_pad(a, "Rire")
+    page = pads_page(a)
+    FakePlayer(a, monkeypatch, delay=0.4)
+    src = clips.save_clip(tmp_path / "ailleurs" / "long.wav", tone(1.0), SR)
+    real = a.engine.library.add_file
+
+    def slow(*args, **kwargs):
+        time.sleep(0.4)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(a.engine.library, "add_file", slow)
+    monkeypatch.setattr(pads_mod, "ask_files", lambda parent, multiple=True: [str(src)])
+    page.tiles[pad["id"]].button.invoke()
+    page.add_files()
+    pump(a, 0.05)
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()
+    assert a.live_threads() == [] and errors == [] and violations == []
+
+
+# ================================================================ avec le vrai éditeur de son
+def _real_editor(app):
+    """La fenêtre de l'éditeur qui vient de s'ouvrir (essai sauté si l'éditeur n'est pas là)."""
+    editor = pytest.importorskip("wt_soundboard.ui.dialogs.editor")
+    assert wait_for(app, lambda: isinstance(widgets.Dialog.current, editor.EditorDialog), 10.0)
+    return widgets.Dialog.current
+
+
+def test_capture_goes_through_the_real_editor(app, cap, toasts, monkeypatch):
+    pytest.importorskip("wt_soundboard.ui.dialogs.editor")
+    FakeAudio(app, monkeypatch)
+    page = capture_page(app)
+    folder = app.cfg.captures_path
+    folder.mkdir(parents=True, exist_ok=True)
+    one = clips.save_clip(folder / "Capture 20-12-2026 21h05m09.wav", tone(2.0), 48000)
+    page.reload()
+    assert wait_for(app, lambda: len(page._rows) == 1)
+    page._rows[one]["edit"].invoke()
+    dlg = _real_editor(app)
+    assert dlg.name_var.get() == "Réplique"
+    dlg.save_button.invoke()
+    assert wait_for(app, lambda: dlg.closed, 30.0)
+    idle(app)
+    nation = app.current_nation()
+    stored = sorted(p.name for p in (app.cfg.sounds_path / nation / "reload").glob("*.wav"))
+    assert stored == ["Réplique.wav"]  # rangé avec les sons de la nation en cours
+    assert one.is_file()  # la capture d'origine reste dans la liste
+    assert app.cfg["pads"] == []
+
+
+def test_new_effect_pad_through_the_real_editor(app, toasts, monkeypatch):
+    pytest.importorskip("wt_soundboard.ui.dialogs.editor")
+    FakeAudio(app, monkeypatch)
+    page = pads_page(app)
+    monkeypatch.setattr(pads_mod.fx, "generate", lambda effect, seed=0: (tone(0.8), SR))
+    monkeypatch.setattr(pads_mod.fx, "available", lambda *a, **k: True)
+    app.fx_ok = True
+    page.make_effect("culasse")
+    dlg = _real_editor(app)
+    dlg.save_button.invoke()
+    assert wait_for(app, lambda: dlg.closed, 30.0)
+    idle(app)
+    label = pads_mod.fx.EFFECTS["culasse"]["label"]
+    pads = app.cfg["pads"]
+    assert [p["label"] for p in pads] == [label]  # un seul bouton, pas deux
+    assert app.engine.pad_path(pads[0]).is_file()
+    assert list(page.tiles) == [pads[0]["id"]] and not page.tiles[pads[0]["id"]].button.missing

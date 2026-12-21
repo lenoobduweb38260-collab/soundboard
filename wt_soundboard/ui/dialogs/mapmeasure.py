@@ -16,17 +16,14 @@ Réglages gardés dans la config :
 
 from __future__ import annotations
 
-import logging
 import math
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
 
 from wt_soundboard import artillery
-from wt_soundboard.ui import flags, theme, widgets
+from wt_soundboard.ui import flags, overlay, theme, widgets
 from wt_soundboard.ui.theme import px
-
-log = logging.getLogger(__name__)
 
 MIN_SCALE_PX = 20  # un trait plus court ne peut pas être un côté de case
 GRAB_RADIUS = 16  # à moins de ça du rond de la pièce, on l'attrape pour la déplacer
@@ -158,9 +155,12 @@ class MapMeasure(tk.Toplevel):
         self.set_mode("scale" if self.m_per_px is None else
                       "gun" if self.gun_pos is None else "target")
         MapMeasure.current = self
+        # (Windows : on retient la fenêtre qui avait le clavier, le jeu, pour le lui rendre)
+        self._previous = overlay.foreground_window()
         self.deiconify()
         try:
             self.lift()
+            overlay.give_keyboard(overlay.window_handle(self))  # pour qu'Échap arrive ici
             self.focus_force()
         except tk.TclError:
             pass
@@ -194,7 +194,7 @@ class MapMeasure(tk.Toplevel):
         self.gun_button = ttk.Button(buttons, text="Replacer ma pièce", style="Small.TButton",
                                      command=self.move_gun)
         self.gun_button.pack(side="left", padx=px(8))
-        self.corner_button = ttk.Button(buttons, text="Changer ce cadre de coin",
+        self.corner_button = ttk.Button(buttons, text="Déplacer ce cadre",
                                         style="Small.TButton", command=self.next_corner)
         self.corner_button.pack(side="left")
         self.scale_label = ttk.Label(inner, text="", style="Small.TLabel", wraplength=width,
@@ -386,17 +386,30 @@ class MapMeasure(tk.Toplevel):
         self.canvas.create_line(x - radius - 5, y, x + radius + 5, y, fill=color, tags="draw")
         self.canvas.create_line(x, y - radius - 5, x, y + radius + 5, fill=color, tags="draw")
 
-    def _label(self, pos: tuple[float, float], text: str, color: str = LABEL_FG) -> None:
-        """Étiquette à côté d'un point, toujours dans l'écran."""
+    def _label(self, pos: tuple[float, float], text: str, color: str = LABEL_FG,
+               away: tuple[float, float] | None = None) -> None:
+        """Étiquette à côté d'un point, toujours dans l'écran, du côté opposé à ``away``."""
         font = theme.font("big")
         item = self.canvas.create_text(0, 0, text=text, fill=color, font=font, anchor="nw",
                                        tags="draw")
         x0, y0, x1, y1 = self.canvas.bbox(item)
         w, h = x1 - x0, y1 - y0
         pad, gap = px(6), px(18)
-        x = pos[0] + gap if pos[0] + gap + w + 2 * pad <= self.size[0] else pos[0] - gap - w
-        y = pos[1] + gap if pos[1] + gap + h + 2 * pad <= self.size[1] else pos[1] - gap - h
-        x, y = max(pad, x), max(pad, y)
+        # (du côté opposé à la pièce, pour ne pas cacher le trait ; sinon de l'autre côté)
+        left = away is not None and away[0] > pos[0]
+        above = away is not None and away[1] > pos[1]
+        if left and pos[0] - gap - w - pad < 0:
+            left = False
+        elif not left and pos[0] + gap + w + 2 * pad > self.size[0]:
+            left = True
+        if above and pos[1] - gap - h - pad < 0:
+            above = False
+        elif not above and pos[1] + gap + h + 2 * pad > self.size[1]:
+            above = True
+        x = pos[0] - gap - w if left else pos[0] + gap
+        y = pos[1] - gap - h if above else pos[1] + gap
+        x = min(max(pad, x), max(pad, self.size[0] - w - pad))
+        y = min(max(pad, y), max(pad, self.size[1] - h - pad))
         box = self.canvas.create_rectangle(x - pad, y - pad, x + w + pad, y + h + pad,
                                            fill=LABEL_BG, outline=color, tags="draw")
         self.canvas.coords(item, x, y)
@@ -427,7 +440,7 @@ class MapMeasure(tk.Toplevel):
                 metres = self._measure(point)
                 if metres is not None:
                     short, _detail, ok = self.describe(metres)
-                    self._label(point, short, LABEL_FG if ok else TARGET)
+                    self._label(point, short, LABEL_FG if ok else TARGET, away=self.gun_pos)
             self._dot(self.gun_pos, GUN, radius=9)
             if self.mode != "target" or (self.target is None and self._cursor is None):
                 self._label(self.gun_pos, "Ta pièce", GUN)
@@ -444,6 +457,7 @@ class MapMeasure(tk.Toplevel):
             self.destroy()
         except tk.TclError:
             pass
+        overlay.give_keyboard(self._previous)  # sans effet ailleurs que sous Windows
         if self.on_closed is not None:
             self.on_closed()
 

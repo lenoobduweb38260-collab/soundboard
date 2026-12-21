@@ -9,6 +9,7 @@ Clés de config (créées ici) : ``arty_gun``, ``arty_distance``, ``arty_tilt``,
 from __future__ import annotations
 
 import math
+import re
 import tkinter as tk
 from tkinter import ttk
 from typing import Any
@@ -41,6 +42,8 @@ QUICK_HELP = ("Saisie rapide : en jeu, appuie sur cette touche, tape la distance
               "Le clavier revient au jeu tout seul.")
 DISCLAIMER = ("Calcul valable pour Hell Let Loose. Les chiffres viennent de calculateurs faits "
               "par des joueurs : rien n'a été vérifié dans le jeu. Fais un tir d'essai et corrige.")
+RESULT_TITLE = "Règle ton viseur sur"
+IMPOSSIBLE_TITLE = "Tir impossible"
 NO_KEYS = "Cette page ne fait que calculer : elle n'appuie sur aucune touche à ta place."
 
 
@@ -63,6 +66,11 @@ def parse_number(text: Any) -> float:
     return value if math.isfinite(value) else math.nan
 
 
+def keep_units(text: str) -> str:
+    """« 334 m » ne doit pas être coupé en fin de ligne : espace insécable avant l'unité."""
+    return re.sub(r"(\d) m\b", "\\1\u00a0m", text)
+
+
 def show_number(value: Any) -> str:
     try:
         number = float(value)
@@ -82,6 +90,7 @@ class ArtilleryPage(Page):
     # ================================================================ construction
     def build(self) -> None:
         app = self.app
+        self._built = False  # les rappels de la config attendent que tout soit construit
         self.overlay: Overlay | None = None
         self.measure: mapmeasure.MapMeasure | None = None
         self.solution: artillery.Solution | None = None
@@ -112,7 +121,13 @@ class ArtilleryPage(Page):
         for variable in (self.distance_var, self.tilt_var, self.height_var):
             variable.trace_add("write", lambda *_a: self.refresh())
 
-        left, right = self.columns(2)
+        top = ttk.Frame(self.body)
+        top.pack(fill="x")
+        top.columnconfigure(0, weight=6, uniform="arty")
+        top.columnconfigure(1, weight=5, uniform="arty")
+        left, right = ttk.Frame(top), ttk.Frame(top)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(7)))
+        right.grid(row=0, column=1, sticky="nsew", padx=(px(7), 0))
         self._build_gun_card(left)
         self._build_result_card(right)
         self._build_map_card()
@@ -120,6 +135,7 @@ class ArtilleryPage(Page):
         self._build_table_card()
         self._build_overlay_card()
         self._build_footer()
+        self._built = True
 
         self._select_gun(self.gun_var.get())
         self.refresh()
@@ -129,19 +145,16 @@ class ArtilleryPage(Page):
         card = self.card("Ta pièce et la distance", parent=parent)
         self.gun_card = card
         body = card.body
-        grid = ttk.Frame(body)
-        grid.pack(fill="x")
-        grid.columnconfigure(1, weight=1)
-        ttk.Label(grid, text="Faction").grid(row=0, column=0, sticky="w", padx=(0, px(10)))
+        ttk.Label(body, text="Faction", style="Muted.TLabel").pack(anchor="w")
         self.faction_var = tk.StringVar(master=self)
-        self.faction_box = ttk.Combobox(grid, textvariable=self.faction_var, state="readonly",
+        self.faction_box = ttk.Combobox(body, textvariable=self.faction_var, state="readonly",
                                         values=list(artillery.FACTIONS.values()))
-        self.faction_box.grid(row=0, column=1, sticky="ew", pady=(0, px(6)))
+        self.faction_box.pack(fill="x", pady=(px(2), px(8)))
         self.faction_box.bind("<<ComboboxSelected>>", lambda _e: self._faction_picked(), add="+")
-        ttk.Label(grid, text="Pièce").grid(row=1, column=0, sticky="w", padx=(0, px(10)))
+        ttk.Label(body, text="Pièce", style="Muted.TLabel").pack(anchor="w")
         self.piece_var = tk.StringVar(master=self)
-        self.piece_box = ttk.Combobox(grid, textvariable=self.piece_var, state="readonly")
-        self.piece_box.grid(row=1, column=1, sticky="ew")
+        self.piece_box = ttk.Combobox(body, textvariable=self.piece_var, state="readonly")
+        self.piece_box.pack(fill="x", pady=(px(2), 0))
         self.piece_box.bind("<<ComboboxSelected>>", lambda _e: self._piece_picked(), add="+")
         self.range_label = widgets.WrapLabel(body, text="", style="Small.TLabel")
         self.range_label.pack(fill="x", pady=(px(6), 0))
@@ -178,7 +191,7 @@ class ArtilleryPage(Page):
         widgets.WrapLabel(self.spa_box, text=HEIGHT_HELP, style="Small.TLabel").pack(fill="x")
 
     def _build_result_card(self, parent: tk.Misc) -> None:
-        card = self.card("Règle ton viseur sur", parent=parent)
+        card = self.card(RESULT_TITLE, parent=parent)
         self.result_card = card
         body = card.body
         row = ttk.Frame(body)
@@ -298,7 +311,12 @@ class ArtilleryPage(Page):
     @staticmethod
     def _to_metres(text: Any) -> int:
         """Champ de distance -> mètres entiers rangés dans la config (ValueError : rien n'est rangé)."""
-        metres = artillery.parse_distance(str(text))
+        try:
+            metres = artillery.parse_distance(str(text))
+        except ValueError:
+            if parse_number(text) != 0.0 or not str(text).strip():
+                raise
+            metres = 0.0  # « 0 » se range (le calcul dira qu'il faut plus que zéro)
         if not math.isfinite(metres):
             raise ValueError("distance illisible")
         return int(round(max(0.0, min(float(MAX_DISTANCE), metres))))
@@ -366,6 +384,8 @@ class ArtilleryPage(Page):
         self.piece_box.selection_clear()
 
     def _gun_changed(self) -> None:
+        if not self._built:
+            return
         if self.gun_var.get() not in artillery.GUNS:
             self.gun_var.set("fixe_us")
             return
@@ -375,8 +395,8 @@ class ArtilleryPage(Page):
     # ================================================================ calcul et affichage
     def refresh(self) -> None:
         """Relit les champs, recalcule et met à jour le résultat, l'aide-mémoire et la mini-fenêtre."""
-        if not hasattr(self, "mil_label"):
-            return  # pendant la construction
+        if not self._built:
+            return
         gun = self.gun()
         tilt = parse_number(self.tilt_var.get()) if gun.needs_tilt else 0.0
         height = parse_number(self.height_var.get()) if gun.needs_tilt else 0.0
@@ -397,10 +417,11 @@ class ArtilleryPage(Page):
         where = f"{mapmeasure.format_metres(self.distance)} avec : " if self.distance else ""
         self.for_label.configure(text=f"Pour {where}{gun.label}." if where else gun.label + ".")
         self.result_card.set_status(None if ok and not sol.message else "warn" if ok else "error")
+        self.result_card.set_title(RESULT_TITLE if ok else IMPOSSIBLE_TITLE)
 
         advice = ""
-        if ok and gun.kind == "spa" and self.distance is not None \
-                and self.distance < TEST_SHOT_BELOW_M:
+        if ok and not sol.approx and gun.kind == "spa" and self.distance is not None \
+                and self.distance < TEST_SHOT_BELOW_M:  # (approx : le message le dit déjà)
             other = artillery.second_opinion(gun.key, self.distance, tilt_mil=tilt)
             if other is not None and other != sol.mil_rounded:
                 advice = (f"À moins de 300 m, un autre calculateur donne {other}. "
@@ -417,9 +438,10 @@ class ArtilleryPage(Page):
                             (self.advice_label, advice)):
             label.pack_forget()
             if text:
-                label.configure(text=text)
+                label.configure(text=keep_units(text))
                 label.pack(fill="x", pady=(px(6), 0), before=self.note_label)
-        self.note_label.configure(text=gun.note)
+        # (la note d'une pièce fixe parle « de ce nombre » : inutile quand il n'y en a pas)
+        self.note_label.configure(text=gun.note if ok or gun.needs_tilt else "")
         self._mark_table()
         self._update_overlay()
 
@@ -485,7 +507,8 @@ class ArtilleryPage(Page):
                 try:
                     artillery.parse_grid(text)
                 except ValueError as exc:
-                    raise ValueError(f"{name} : {exc}") from exc
+                    text = str(exc)
+                    raise ValueError(f"{name} : {text[:1].lower()}{text[1:]}") from exc
             metres = artillery.grid_distance(mine, target)
             coarse = max(artillery.grid_cell_size(mine), artillery.grid_cell_size(target)) \
                 >= artillery.GRID_SQUARE_M
@@ -503,7 +526,7 @@ class ArtilleryPage(Page):
 
     # ================================================================ mesure sur la carte
     def _refresh_map_card(self) -> None:
-        if not hasattr(self, "scale_dot"):
+        if not self._built:
             return
         key = self.map_key.get()
         name = widgets.key_label(key) if key else ""
@@ -571,7 +594,8 @@ class ArtilleryPage(Page):
         self._restore_windows()
         self.app.log(f"Artillerie : photo de l'écran impossible ({type(exc).__name__}).")
         self._map_problem(mapmeasure.CAPTURE_FAILED)
-        self.app.toast(mapmeasure.CAPTURE_FAILED, "error", 7000)
+        if not self.visible:  # page cachée : le message de la carte ne se verrait pas
+            self.app.toast(mapmeasure.CAPTURE_FAILED, "error", 7000)
 
     def _open_measure(self, result: Any, force_scale: bool) -> None:
         self._capturing = False
@@ -607,6 +631,8 @@ class ArtilleryPage(Page):
     # ================================================================ mini-fenêtre
     def _apply_overlay(self) -> None:
         """Affiche ou cache la mini-fenêtre selon la case."""
+        if not self._built:
+            return
         wanted = bool(self.overlay_var.get())
         if wanted:
             if self.overlay is None:
@@ -658,9 +684,17 @@ class ArtilleryPage(Page):
 
     def on_event(self, kind: str, payload: Any) -> None:
         if kind == "hotkey" and payload == "arty_map":
-            self.measure_on_map(hide_app=False)
+            # en jeu l'appli est derrière : rien à cacher. Si c'est elle qui a le clavier, elle
+            # se cache le temps de la photo (sinon on photographierait l'appli).
+            self.measure_on_map(hide_app=self._app_has_focus())
         elif kind == "hotkey" and payload == "arty_quick":
             self.quick_entry()
+
+    def _app_has_focus(self) -> bool:
+        try:
+            return self.app.focus_displayof() is not None
+        except (tk.TclError, KeyError):
+            return False
 
     def on_close(self) -> None:
         if self._hide_job is not None:

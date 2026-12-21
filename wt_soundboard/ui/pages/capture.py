@@ -19,7 +19,7 @@ from tkinter import filedialog, ttk
 from typing import Any
 
 from wt_soundboard import clips
-from wt_soundboard.ui import widgets
+from wt_soundboard.ui import theme, widgets
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import WrapLabel, key_label
@@ -34,12 +34,18 @@ MAX_ROWS = 40  # captures affichées (les plus récentes)
 SILENT_DB = -60.0  # en dessous : rien ne sortait du PC
 TRASH = ".corbeille"
 AUDIO_EXTS = (".wav", ".mp3", ".ogg", ".flac")
+RETRY_TEXT = "Nouvel essai tout seul dans quelques secondes."
 AUTO_DEVICE = "Automatique (celui que Windows utilise)"
 FILE_TYPES = [("Sons", "*.wav *.mp3 *.ogg *.flac"), ("Tous les fichiers", "*.*")]
 
 
 def whole_seconds(value: float) -> str:
     return f"{float(value):.0f} s"
+
+
+def new_name() -> str:
+    """Nom d'une nouvelle capture (valide sous Windows : pas de « : »)."""
+    return time.strftime("Capture %d-%m-%Y %Hh%Mm%S")
 
 
 def _clamp_seconds(value: Any) -> float:
@@ -95,6 +101,36 @@ def _copy_new(src: Path, folder: Path) -> Path:
             pass
 
 
+class NameLabel(ttk.Label):
+    """Nom sur une seule ligne, fini par « … » quand il est trop long pour la place donnée."""
+
+    def __init__(self, parent: tk.Misc, text: str, style: str = "Strong.TLabel",
+                 font: str = "bold"):
+        super().__init__(parent, text=text, style=style, anchor="w")
+        self.full_text = text
+        self._font = font
+        self._width = 0
+        self.bind("<Configure>", self._on_configure, add="+")
+
+    def _measure(self, text: str) -> int:
+        try:
+            return int(self.tk.call("font", "measure", theme.font(self._font), text))
+        except tk.TclError:
+            return len(text) * px(8)
+
+    def _on_configure(self, event: tk.Event) -> None:
+        if abs(event.width - self._width) <= 2:
+            return
+        self._width = event.width
+        text, room = self.full_text, event.width - px(4)
+        if self._measure(text) > room:
+            while len(text) > 1 and self._measure(text + "…") > room:
+                text = text[:-1]
+            text = text.rstrip() + "…"
+        if str(self.cget("text")) != text:
+            self.configure(text=text)
+
+
 class CapturePage(Page):
     key = "capture"
     title = "Son du jeu"
@@ -119,6 +155,8 @@ class CapturePage(Page):
         self._play_token = 0
         self._play_end = 0.0
         self._mode: bool | None = None  # la partie haute est construite pour « capture possible »
+        self._show_new = False  # après la prochaine relecture : amener la liste à l'écran
+        self._opening = False  # une capture est en train de s'ouvrir dans l'éditeur
 
         self._seconds = app.var("capture_seconds", tk.DoubleVar, on_change=self._refresh_texts,
                                 transform=_clamp_seconds)
@@ -139,10 +177,10 @@ class CapturePage(Page):
         self.list_card = self.card("Tes captures")
         self.add_button = ttk.Button(self.list_card.actions, text="📁 Ajouter des fichiers…",
                                      style="Small.TButton", command=self.add_files)
-        self.add_button.pack(side="left")
         self.folder_button = ttk.Button(self.list_card.actions, text="📁 Ouvrir le dossier",
                                         style="Small.TButton", command=self.open_folder)
-        self.folder_button.pack(side="left", padx=(px(6), 0))
+        self.folder_button.pack(side="left")
+        self._place_add_button()
         self._empty = WrapLabel(self.list_card.body, text="", style="Muted.TLabel")
         self._empty.pack(fill="x")
         self._list = ttk.Frame(self.list_card.body)
@@ -168,6 +206,17 @@ class CapturePage(Page):
             self._build_listening()
         else:
             self._build_unavailable()
+        self._place_add_button()
+
+    def _place_add_button(self) -> None:
+        """Le petit « Ajouter des fichiers… » de la liste : inutile quand le gros est déjà au-dessus."""
+        button = getattr(self, "add_button", None)
+        if button is None:
+            return
+        if self._mode and not button.winfo_manager():
+            button.pack(side="left", padx=(0, px(6)), before=self.folder_button)
+        elif not self._mode and button.winfo_manager():
+            button.pack_forget()
 
     def _build_listening(self) -> None:
         app = self.app
@@ -175,7 +224,7 @@ class CapturePage(Page):
         steps = [
             "Dans War Thunder : Options → Son. Monte le volume des voix d'équipage et baisse "
             "le reste.",
-            "Lance l'écoute ici, puis joue.",
+            "Lance l'écoute ici, puis joue. Ça marche aussi avec GeForce Now.",
             "",  # rempli par _refresh_texts (touche et nombre de secondes)
         ]
         for i, text in enumerate(steps, 1):
@@ -291,7 +340,7 @@ class CapturePage(Page):
                     else "J'écoute ce que joue ton PC.")
         elif self._cap_want:
             problem = str(cap.error or "L'écoute ne démarre pas.").strip()
-            kind, text = "error", f"{problem} Je réessaie tout seul."
+            kind, text = "error", f"{problem} {RETRY_TEXT}"
         else:
             kind, text = "off", "Écoute arrêtée."
         self._state.set(kind, text)
@@ -343,7 +392,7 @@ class CapturePage(Page):
         if problem and problem != self._cap_said:
             self._cap_said = problem
             self.app.log(f"Écoute du son du PC : {problem}")
-            self.app.toast(f"{problem} Je réessaie tout seul.", "warn", 6000)
+            self.app.toast(f"{problem} {RETRY_TEXT}", "warn", 6000)
 
     def _reconcile(self) -> None:
         """Met l'écoute dans l'état voulu : une seule commande à la fois, dans un fil de travail."""
@@ -388,7 +437,7 @@ class CapturePage(Page):
             "L'écoute du son du PC ne s'arrête pas."
         if text != self._cap_said:
             self._cap_said = text
-            self.app.toast(f"{text} Je réessaie tout seul." if self._cap_want else text,
+            self.app.toast(f"{text} {RETRY_TEXT}" if self._cap_want else text,
                            "error", 6000)
         self._refresh_state()
         self._arm_watch()
@@ -453,7 +502,7 @@ class CapturePage(Page):
         app.toast("C'est noté. L'écoute utilisera cet appareil.", "ok")
 
     # ------------------------------------------------------------------ garder
-    def keep_now(self, from_hotkey: bool = False) -> None:
+    def keep_now(self) -> None:
         """Range les dernières secondes dans ``captures/`` (bouton ou raccourci, page cachée ou non)."""
         app = self.app
         cap = app.capture
@@ -473,7 +522,7 @@ class CapturePage(Page):
         self._keeping = True
         seconds = self._keep_seconds()
         folder = app.cfg.captures_path
-        stem = time.strftime("Capture %d-%m-%Y %Hh%Mm%S")
+        stem = new_name()
 
         def work() -> tuple[str, Path | None, float]:
             x, sr = cap.snapshot(seconds)
@@ -498,6 +547,7 @@ class CapturePage(Page):
                 app.toast("Rien n'est gardé : aucun son ne sortait de ton PC.", "warn", 6000)
             elif out is not None:
                 app.log(f"Son du jeu gardé : {out.name}")
+                self._show_new = True
                 if self.visible:
                     app.toast(f"Gardé : {widgets.seconds(length)}. Clique sur « Rogner et ranger ».",
                               "ok", 5000)
@@ -527,9 +577,28 @@ class CapturePage(Page):
         self.app.run_bg(lambda: scan_captures(folder), done, lambda exc: log.warning(
             "Lecture du dossier des captures impossible", exc_info=exc))
 
+    def _show_list(self) -> None:
+        """Amène la capture la plus récente à l'écran, en défilant le moins possible."""
+        scroller = self.scroller
+        if scroller is None or not self.visible or not self._rows:
+            return
+        first = next(iter(self._rows.values()))["edit"]
+        scroller.update_idletasks()
+        try:
+            bottom = first.winfo_rooty() - scroller.inner.winfo_rooty() + first.winfo_height()
+            view = scroller.canvas.winfo_height()
+            total = max(1, scroller.inner.winfo_reqheight())
+            if bottom > scroller.canvas.canvasy(0) + view:
+                scroller.canvas.yview_moveto(max(0.0, (bottom + px(16) - view) / total))
+        except tk.TclError:
+            pass
+
     def _fill(self, items: list[tuple[Path, float | None]], total: int) -> None:
         shown = [(str(path), length) for path, length in items]
         self.list_card.set_title(f"Tes captures ({total})" if total else "Tes captures")
+        if self._show_new and self.visible:  # (page cachée : ce sera fait quand elle s'affichera)
+            self._show_new = False
+            self.after_idle(self._show_list)
         if shown == self._shown and (items or self._empty.winfo_manager()):
             return
         self._shown = shown
@@ -563,7 +632,7 @@ class CapturePage(Page):
         if index:
             ttk.Frame(box, style="Line.TFrame", height=1).grid(
                 row=row - 1, column=0, columnspan=5, sticky="ew", pady=px(3))
-        name = ttk.Label(box, text=path.stem, style="Strong.TLabel", anchor="w")
+        name = NameLabel(box, path.stem)
         name.grid(row=row, column=0, sticky="ew", padx=(0, px(8)))
         widgets.Tooltip(name, path.name)
         readable = length is not None
@@ -643,10 +712,14 @@ class CapturePage(Page):
 
     def edit(self, path: Path) -> None:
         """« Rogner et ranger » : ouvre l'éditeur sur la capture."""
+        if self._opening:  # double clic : une seule fenêtre
+            return
+        self._opening = True
         self._stop_listen()
         app = self.app
 
         def done(result: tuple[Any, int]) -> None:
+            self._opening = False
             x, sr = result
             if len(x) == 0:
                 app.toast("Cette capture est vide.", "warn")
@@ -657,9 +730,12 @@ class CapturePage(Page):
                 log.exception("L'éditeur ne s'ouvre pas")
                 app.toast(f"L'éditeur ne s'ouvre pas. {app.error_text(exc)}", "error", 6000)
 
-        app.run_bg(lambda: clips.load_clip(path), done,
-                   lambda exc: app.toast(app.error_text(exc), "error", 6000),
-                   busy_text="J'ouvre la capture…")
+        def failed(exc: BaseException) -> None:
+            self._opening = False
+            app.toast(app.error_text(exc), "error", 6000)
+            self.reload()  # le fichier a peut-être disparu
+
+        app.run_bg(lambda: clips.load_clip(path), done, failed, busy_text="J'ouvre la capture…")
 
     @staticmethod
     def _nice_name(path: Path) -> str:
@@ -784,7 +860,7 @@ class CapturePage(Page):
 
     def on_event(self, kind: str, payload: Any) -> None:
         if kind == "hotkey" and payload == "save_capture":
-            self.keep_now(from_hotkey=True)
+            self.keep_now()
         elif kind == "config" and payload in (None, "hotkeys.save_capture", "capture_seconds"):
             self._refresh_texts()
 
