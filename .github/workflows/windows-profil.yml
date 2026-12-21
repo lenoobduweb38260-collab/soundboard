@@ -17,5 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - name: Profil du démarrage
+        run: python tools/profile_start.py
       - name: Profil page par page
         run: python tools/profile_start.py --pages
