@@ -191,6 +191,15 @@ class App(tk.Tk):
 
     def __init__(self, base: Path | str | None = None, *, network: bool = True,
                  listen: bool = True, strict_threads: bool = False):
+        boot = time.perf_counter()
+        self.boot_times: list[tuple[str, float]] = []  # (étape, secondes) : où part le démarrage
+
+        def mark(step: str) -> None:
+            nonlocal boot
+            now = time.perf_counter()
+            self.boot_times.append((step, now - boot))
+            boot = now
+
         for attempt in range(3):
             try:
                 super().__init__()
@@ -210,6 +219,7 @@ class App(tk.Tk):
             self.tk = _TkGuard(self.tk, self._main_ident, self.thread_violations,
                                self.thread_releases)
         self.withdraw()
+        mark("fenêtre")
         self.errors: list[str] = []  # erreurs attrapées dans les rappels (utile aux essais)
         self.network = network
         self._closing = False
@@ -249,7 +259,9 @@ class App(tk.Tk):
         # la taille de l'interface est celle du démarrage : la changer en route grossirait les
         # textes mais pas les widgets déjà créés (le nouveau réglage vaut au prochain lancement)
         self._ui_scale = self.cfg.get("ui_scale", 1.0)
+        mark("réglages")
         theme.apply(self, self.cfg.get("theme", "dark"), self._ui_scale)
+        mark("thème")
         self.title(APP_NAME)
         # 1060 × 720 à l'échelle de l'écran, sans jamais dépasser un petit écran de portable
         screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight() - px(80)
@@ -259,24 +271,31 @@ class App(tk.Tk):
         updater.cleanup(self.base)
         install_wheel(self)
 
+        mark("préparation")
         self.engine = Engine(self.cfg)
+        mark("moteur")
         self.inputs = InputManager()
         self.inputs_active = False
         self.capture: Any = None
         self.capture_reason = ""
         self._init_capture()
+        mark("capture du son du PC")
 
         self._build_layout()
+        mark("cadre")
         self.engine.start()
+        mark("moteur lancé")
         self.rebind_inputs()
         if listen:
             self.inputs.start()
             self.inputs_active = bool(self.inputs.available)
+        mark("raccourcis")
 
         self.pages: dict[str, Page] = {}
         self.current_page: str = ""
         for key, title, _icon in pages_pkg.NAV:
             self._create_page(key, title)
+            mark(f"page {key}")
         # une page a pu déclarer un raccourci à elle (app.var("hotkeys.arty_map", default="f4"))
         self.rebind_inputs()
         self._recount()
@@ -285,8 +304,13 @@ class App(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._poll_job = self.after(POLL_MS, self._poll)
+        mark("affichage")
         self.deiconify()
         theme_window(self)
+        mark("fenêtre montrée")
+        log.info("Démarrage en %.1f s : %s", sum(t for _s, t in self.boot_times),
+                 ", ".join(f"{step} {seconds:.1f}" for step, seconds in self.boot_times
+                           if seconds >= 0.05))
         self._startup_messages()
         self._startup_tasks()
 
