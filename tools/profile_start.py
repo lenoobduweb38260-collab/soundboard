@@ -80,11 +80,16 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         profile = cProfile.Profile()
         t1 = time.perf_counter()
-        profile.enable()
+        if "--pages" not in sys.argv:
+            profile.enable()
         application = app_mod.App(Path(tmp), network=False, listen=listen)
         t2 = time.perf_counter()
         application.update()
         t3 = time.perf_counter()
+        if "--pages" in sys.argv:
+            print(f"App() : {t2 - t1:.2f} s", flush=True)
+            application.close()
+            return
         profile.disable()
         print(f"App() : {t2 - t1:.2f} s ; premier affichage (update) : {t3 - t2:.2f} s", flush=True)
         print(f"création de l'appli : {time.perf_counter() - t1:.2f} s", flush=True)
