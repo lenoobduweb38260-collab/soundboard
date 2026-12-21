@@ -200,25 +200,12 @@ class App(tk.Tk):
             self.boot_times.append((step, now - boot))
             boot = now
 
-        for attempt in range(3):
-            try:
-                super().__init__()
-                break
-            except tk.TclError as exc:
-                # Windows : Tcl n'arrive parfois pas à lire init.tcl du premier coup
-                # (« couldn't read file … No error ») ; un nouvel essai suffit
-                if "init.tcl" not in str(exc) or attempt == 2:
-                    raise
-                time.sleep(0.3)
         self._main_ident = threading.get_ident()
         self.thread_violations: list[str] = []
         # objets Tk (images…) libérés par le ramasse-miettes dans un autre fil : pas une faute,
         # mais ce fil doit alors attendre le fil principal ; noté ici en mode essai
         self.thread_releases: list[str] = []
-        if strict_threads:
-            self.tk = _TkGuard(self.tk, self._main_ident, self.thread_violations,
-                               self.thread_releases)
-        self.withdraw()
+        self._open_window(strict_threads)
         mark("fenêtre")
         self.errors: list[str] = []  # erreurs attrapées dans les rappels (utile aux essais)
         self.network = network
@@ -260,7 +247,25 @@ class App(tk.Tk):
         # textes mais pas les widgets déjà créés (le nouveau réglage vaut au prochain lancement)
         self._ui_scale = self.cfg.get("ui_scale", 1.0)
         mark("réglages")
-        theme.apply(self, self.cfg.get("theme", "dark"), self._ui_scale)
+        for attempt in range(3):
+            try:
+                theme.apply(self, self.cfg.get("theme", "dark"), self._ui_scale)
+                break
+            except tk.TclError as exc:
+                # Windows : Tcl rate parfois la lecture d'un fichier du thème (antivirus qui le
+                # tient…). Le thème reste alors chargé à moitié et ne se relit pas dans la même
+                # fenêtre : on repart d'une fenêtre neuve (rien d'autre n'y est encore posé).
+                if attempt == 2:
+                    raise
+                log.warning("Thème illisible (%s) : nouvel essai avec une fenêtre neuve", exc)
+                try:
+                    tk.Tk.destroy(self)
+                except tk.TclError:
+                    pass
+                for leftover in ("_wt_themed", "_sv_ttk_loaded", "_wt_images"):
+                    self.__dict__.pop(leftover, None)
+                time.sleep(0.3)
+                self._open_window(strict_threads)
         mark("thème")
         self.title(APP_NAME)
         # 1060 × 720 à l'échelle de l'écran, sans jamais dépasser un petit écran de portable
@@ -321,6 +326,23 @@ class App(tk.Tk):
         self._startup_tasks()
 
     # ================================================================ démarrage
+    def _open_window(self, strict_threads: bool) -> None:
+        """Crée la fenêtre Tk, encore cachée (peut être rappelé après ``tk.Tk.destroy``)."""
+        for attempt in range(3):
+            try:
+                tk.Tk.__init__(self)
+                break
+            except tk.TclError as exc:
+                # Windows : Tcl n'arrive parfois pas à lire init.tcl du premier coup
+                # (« couldn't read file … No error ») ; un nouvel essai suffit
+                if "init.tcl" not in str(exc) or attempt == 2:
+                    raise
+                time.sleep(0.3)
+        if strict_threads:
+            self.tk = _TkGuard(self.tk, self._main_ident, self.thread_violations,
+                               self.thread_releases)
+        self.withdraw()
+
     def _install_error_hook(self) -> None:
         def notify(text: str) -> None:
             now = time.monotonic()

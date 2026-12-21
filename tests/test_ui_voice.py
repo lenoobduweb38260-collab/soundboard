@@ -371,8 +371,8 @@ def test_listen_records_in_background_then_replays(app, live):
     assert wait_for(app, lambda: len(live.capture_calls) == 1)
     assert "Parle maintenant" in page.listen_dot.text and page.listen_dot.kind == "busy"
     page.listen()  # second appel pendant l'enregistrement (le bouton grisé ne suffit pas) : ignoré
-    pump(app, 0.4)  # les 0,3 s sont passées, le micro n'a pas encore rendu la voix
-    assert page.listen_dot.text == "Je prépare la réécoute…"
+    # les 0,3 s passent, le micro n'a pas encore rendu la voix (machine lente : on attend le texte)
+    assert wait_for(app, lambda: page.listen_dot.text == "Je prépare la réécoute…", 5.0)
     live.capture_gate.set()
     assert wait_for(app, lambda: "Arrêter" in page.listen_button.cget("text"))
     assert live.capture_calls == [(0.3, True)]  # une seule écoute, hors du fil principal

@@ -810,6 +810,36 @@ def test_flag_and_status_images_are_cached(app):
         assert (image.width(), image.height()) == (18, 18)
 
 
+def test_theme_read_failure_restarts_with_a_fresh_window(tmp_path, monkeypatch):
+    """Windows rate parfois la lecture d'un fichier du thème : il reste chargé à moitié et ne se
+    relit pas dans la même fenêtre (« Theme sun-valley-light already exists »). L'appli doit
+    repartir d'une fenêtre neuve et s'ouvrir normalement."""
+    import sv_ttk
+
+    real = theme.apply
+    calls: list[int] = []
+
+    def flaky(root, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            light = Path(sv_ttk.__file__).parent / "theme" / "light.tcl"
+            root.tk.call("source", str(light))  # la moitié du thème est chargée…
+            raise tk.TclError("couldn't read file dark.tcl: No error")  # …puis la panne
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(theme, "apply", flaky)
+    application = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    try:
+        pump(application, 0.3)
+        assert len(calls) == 2
+        assert str(application.tk.call("ttk::style", "theme", "use")) == "sun-valley-dark"
+        assert application.winfo_viewable() and set(application.pages) >= {"home", "help"}
+        assert application.errors == [] and application.thread_violations == []
+    finally:
+        application.close()
+    assert application.live_threads() == []
+
+
 def press_key(app, keysym: str) -> None:
     """Une touche tapée dans la fenêtre. Sous Windows, Tk ne livre une touche simulée qu'à une
     fenêtre au premier plan (pas toujours vrai sur la machine d'essai) : on la donne alors à la
