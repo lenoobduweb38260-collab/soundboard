@@ -31,7 +31,15 @@ def main() -> None:
             a = time.perf_counter()
             real_create(self, key, title)
             b = time.perf_counter()
+            detail = cProfile.Profile() if key in ("help", "artillery") else None
+            if detail is not None:
+                detail.enable()
             self.update_idletasks()
+            if detail is not None:
+                detail.disable()
+                text = io.StringIO()
+                pstats.Stats(detail, stream=text).sort_stats("cumulative").print_stats(18)
+                print(text.getvalue(), flush=True)
             c = time.perf_counter()
             page = self.pages[key]
             count = 0
