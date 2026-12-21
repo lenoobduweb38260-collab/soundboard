@@ -14,13 +14,19 @@ except ImportError:  # pragma: no cover
     mss = None
 
 
+def _open_mss():
+    """``mss.MSS()`` (mss 10+) ; ``mss.mss()`` pour les versions plus anciennes."""
+    maker = getattr(mss, "MSS", None) or mss.mss
+    return maker()
+
+
 class ScreenGrabber:
     """Capture rapide d'un écran avec mss. À utiliser dans un seul thread."""
 
     def __init__(self, monitor_index: int = 1):
         if mss is None:
             raise RuntimeError("mss n'est pas installé")
-        self._sct = mss.mss()
+        self._sct = _open_mss()
         self.set_monitor(monitor_index)
 
     def set_monitor(self, monitor_index: int) -> None:
@@ -51,7 +57,7 @@ class ScreenGrabber:
 def monitor_count() -> int:
     if mss is None:
         return 0
-    with mss.mss() as sct:
+    with _open_mss() as sct:
         return len(sct.monitors) - 1
 
 

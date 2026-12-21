@@ -162,7 +162,12 @@ class Engine:
         if self._dead_outputs:
             self._dead_outputs = []
             self.post("audio_problem", [])
-        self.post("log", f"Audio : {self.audio.error}" if self.audio.error else "Audio redémarré.")
+        if self.audio.error:
+            self.post("log", f"Audio : {self.audio.error}")
+        elif getattr(self.audio, "cable", None) is None:
+            self.post("log", "Son relancé, mais le faux micro est toujours introuvable.")
+        else:
+            self.post("log", "Son relancé.")
 
     def check_outputs(self) -> list[str]:
         """Sorties audio arrêtées toutes seules (casque débranché…) ; prévient une fois.

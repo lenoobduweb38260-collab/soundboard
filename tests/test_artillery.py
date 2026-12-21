@@ -68,6 +68,18 @@ def test_gun_is_frozen_and_sources_are_listed():
     assert len(A.SOURCES) >= 2
     text = " ".join(A.SOURCES)
     assert "IanRos" in text and "l1tku" in text and "wagner-12" in text
+    assert "IanRos" in A.SOURCE_SHORT and "l1tku" in A.SOURCE_SHORT
+    assert "licence" not in A.SOURCE_SHORT and "patch" not in A.SOURCE_SHORT
+
+
+def test_gun_note_drops_the_tilt_request_once_given():
+    spa, avre, fixe = A.GUNS["spa_sherman105"], A.GUNS["spa_avre"], A.GUNS["fixe_us"]
+    assert A.gun_note(spa, 0.0) == spa.note and "Donne le nombre rouge" in spa.note
+    assert A.gun_note(spa, 40) == ("Calcul fait avec ton nombre rouge (40) : char qui pointe vers "
+                                   "le haut = tu tires plus loin.")
+    assert A.gun_note(spa, -12.5).startswith("Calcul fait avec ton nombre rouge (-12,5)")
+    assert A.gun_note(avre, 10).endswith("Le Canada a le même char.")
+    assert A.gun_note(fixe, 40) == fixe.note
 
 
 @pytest.mark.parametrize("key", SPA_KEYS)

@@ -219,6 +219,17 @@ def test_device_choices_keep_current_choice():
     cut = "Casque (Logitech G Pro X Gaming [MME]"
     shown, mapping = settings.device_choices([cut, HEADSET + " [Windows WASAPI]"])
     assert shown == [settings.AUTO, HEADSET] and mapping[HEADSET] == cut
+    # deux appareils qui commencent pareil : jamais fusionnés, chacun garde son nom entier
+    realtek = "Haut-parleurs (Realtek High Definition Audio)"
+    second = "Haut-parleurs (Realtek High Definition Audio 2nd output)"
+    ambiguous = "Haut-parleurs (Realtek High Def [MME]"
+    labels = [ambiguous, ambiguous, realtek + " [Windows WASAPI]", second + " [Windows WASAPI]"]
+    shown, mapping = settings.device_choices(labels)
+    assert shown == [settings.AUTO, realtek, second]
+    assert mapping[realtek] == realtek + " [Windows WASAPI]"
+    assert mapping[second] == second + " [Windows WASAPI]"
+    shown, mapping = settings.device_choices(labels, ambiguous)  # déjà choisi : gardé
+    assert mapping[shown[-1]] == ambiguous and "introuvable" not in shown[-1]
     # un micro virtuel déjà choisi reste affiché (sinon la liste mentirait)
     virtual = "CABLE Output (VB-Audio Virtual Cable) [MME]"
     shown, mapping = settings.device_choices(INPUTS, virtual, hide=audio_mod.is_virtual_cable)
@@ -342,6 +353,7 @@ def test_choosing_a_device_saves_it_and_restarts_sound(app, page, monkeypatch):
 
 def test_restart_button_really_restarts_and_reports_failure(app, page, monkeypatch):
     open_tab(app, page, "audio")
+    fake_outputs(app)  # le faux micro est là (sinon le socle dit « toujours introuvable »)
     started = threading.Event()
     release = threading.Event()
     result: dict[str, str | None] = {"error": None}
@@ -426,6 +438,36 @@ def test_test_button_says_where_the_sound_went(app, page):
     fake_outputs(app, cable=False)
     page.test_button.invoke()
     assert wait_for(app, lambda: has_toast(app, "tes coéquipiers n'entendent rien", "warn"))
+
+
+def test_headset_chosen_as_fake_mic_is_not_shown_as_fine(app, page, monkeypatch):
+    """Erreur de débutant : son casque choisi comme « faux micro ». Les coéquipiers n'entendent
+    rien : la liste, la pastille et le bouton « Tester » doivent le dire."""
+    monkeypatch.setattr(app, "restart_audio", lambda: None)
+    open_tab(app, page, "audio")
+    assert wait_for(app, lambda: page._devices is not None)
+    pump(app, 0.1)
+    box = page.device_boxes["output_device"]
+    values = list(box.cget("values"))
+    assert values[1] == "CABLE Input (VB-Audio Virtual Cable)"  # le vrai faux micro, sans note
+    assert HEADSET + settings.NOT_FAKE_MIC in values
+    select(box, HEADSET + settings.NOT_FAKE_MIC)
+    assert app.cfg["output_device"] == HEADSET + " [MME]"
+    page._restart_finished()
+    fake_outputs(app)
+    app.engine.audio.cable_name = HEADSET  # le moteur a ouvert le casque comme « faux micro »
+    page._show_audio_state(force=True)
+    dot = page.device_dots["output_device"]
+    assert dot.kind == "warn" and "n'est pas un faux micro" in dot.text
+    assert "Utilisé en ce moment" not in dot.text
+    page.test_button.invoke()
+    assert wait_for(app, lambda: has_toast(app, "n'est pas un faux micro", "warn"))
+    assert not has_toast(app, "l'entendent aussi")
+    # aucun faux micro reconnu (autre câble virtuel ?) : on ne colle pas l'étiquette partout
+    app.cfg["output_device"] = ""
+    page._devices = {"output": [HEADSET + " [MME]"], "input": []}
+    page._fill_devices()
+    assert list(box.cget("values")) == [settings.AUTO, HEADSET]
 
 
 def test_test_button_survives_an_exception(app, page, monkeypatch):
@@ -555,6 +597,34 @@ def test_ready_sound_advice(app, page):
     assert app.cfg["ready_enabled"] is False and not page.advice.winfo_manager()
 
 
+def test_ready_note_when_nation_not_found_yet(app, page):
+    """Nation pas encore reconnue (hangar) : pas de fausse alerte « rien ne sera joué »."""
+    x = np.zeros(4410, np.float32) + 0.1
+    app.engine.library.add_array(x, 44100, "usa", "ready", "Canon pret")
+    app.refresh_library()
+    app.cfg["ready_enabled"] = True
+    app.sync_vars()
+    app.engine.nation = None
+    open_tab(app, page, "trigger")
+    page._check_ready_sound()
+    assert page.ready_note.winfo_manager() and page.ready_note.kind == "info"
+    assert "pas encore reconnue" in page.ready_note.text
+    assert "rien ne sera joué" not in page.ready_note.text and not page.sounds_link.winfo_manager()
+    app.set_nation("usa")
+    pump(app, 0.3)
+    page._check_ready_sound()
+    assert not page.ready_note.winfo_manager()
+    # aucune nation n'a de son « Canon prêt » : là, l'avertissement est juste
+    app.set_nation("auto")
+    app.engine.nation = None
+    app.engine.library.remove(app.engine.library.files("usa", "ready")[0])
+    app.refresh_library()
+    pump(app, 0.2)
+    page._check_ready_sound()
+    assert page.ready_note.kind == "warn" and "rien ne sera joué" in page.ready_note.text
+    assert page.sounds_link.winfo_manager()
+
+
 # ---------------------------------------------------------------- Raccourcis
 def test_keys_tab_lists_every_shortcut(app, page):
     app.var("hotkeys.essai_page", default="f3")  # raccourci déclaré par une page
@@ -676,6 +746,8 @@ def test_check_updates_button(app, page, monkeypatch):
     assert wait_for(app, lambda: not page._checking)
     assert has_toast(app, "Impossible de vérifier", "warn")
     assert page.check_button.instate(["!disabled"]) and not page.update_button.winfo_manager()
+    # la ligne sous la version dit la même chose que le message (pas « pas encore vérifié »)
+    assert page.update_dot.kind == "warn" and "Je n'ai pas pu vérifier" in page.update_dot.text
     # 2) déjà à jour
     app.toasts.clear()
     answer["info"] = updater.UpdateInfo(available=False, url="", date="", notes="")
@@ -706,11 +778,13 @@ def test_check_updates_that_fails_or_never_answers(app, page, monkeypatch):
     monkeypatch.setattr(app, "check_updates", boom)
     page.check_button.invoke()
     assert not page._checking and has_toast(app, "Impossible de vérifier les mises à jour", "error")
+    assert "Je n'ai pas pu vérifier" in page.update_dot.text
     monkeypatch.setattr(settings, "CHECK_TIMEOUT_MS", 150)
     monkeypatch.setattr(app, "check_updates", lambda manual=True: None)  # ne répond jamais
     page.check_button.invoke()
     assert page._checking
     assert wait_for(app, lambda: not page._checking, 2.0)
+    assert page.update_dot.kind == "warn" and "Je n'ai pas pu vérifier" in page.update_dot.text
     monkeypatch.setattr(app, "start_update", boom)
     app.toasts.clear()
     page.start_update()
@@ -896,6 +970,7 @@ def test_new_template_full_path(app, page, monkeypatch):
     dialog.select(1810, 30, 1880, 70)
     dialog.save_button.invoke()
     assert dialog.closed and page._region_dialog.closed
+    dialog.save()  # double Entrée : rien de plus, pas d'erreur
     (spec,) = app.cfg["templates"]
     assert spec["kind"] == "nation" and spec["nation"] == "france" and spec["threshold"] == 0.9
     assert spec["ref_size"] == [1920, 1080] and spec["enabled"] is True
@@ -910,6 +985,35 @@ def test_new_template_full_path(app, page, monkeypatch):
     assert spec["id"] in page._template_rows
     assert "Reconnaît ta nation : France" in all_text(page.templates_box)
     assert not page.templates_empty.winfo_manager()
+
+
+@pytest.mark.parametrize("ui_scale", [1.0, 1.25, 1.5])
+def test_region_window_fits_a_small_screen(tmp_path, monkeypatch, ui_scale):
+    """Écran 1366 × 768 + interface agrandie : « Enregistrer le modèle » reste à l'écran."""
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"ui_scale": ui_scale, "config_version": 2, "auto_sync": False, "check_updates": False}),
+        encoding="utf-8")
+    monkeypatch.setattr(tk.Misc, "winfo_screenwidth", lambda self: 1366)
+    monkeypatch.setattr(tk.Misc, "winfo_screenheight", lambda self: 768)
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    try:
+        pump(a, 0.1)
+        dialog = region.open_region(a, fake_screen(), (1920, 1080))
+        pump(a, 0.2)
+        dialog.select(900, 930, 960, 990)
+        dialog.update_idletasks()
+        room = 768 - theme.px(region.SCREEN_MARGIN)  # barre des tâches et barre de titre
+        assert dialog.winfo_reqheight() <= room, (ui_scale, dialog.winfo_reqheight(), room)
+        assert dialog.winfo_reqwidth() <= 1366
+        assert int(dialog.canvas.cget("height")) >= region.MIN_PHOTO_H
+        # la zone tracée tombe toujours au bon endroit sur la photo réduite
+        assert dialog.box == (900, 930, 60, 60)
+        dialog.cancel()
+        pump(a, 0.1)
+    finally:
+        errors, violations = list(a.errors), list(a.thread_violations)
+        a.close()
+    assert errors == [] and violations == [] and a.live_threads() == []
 
 
 def test_region_save_problem_keeps_window_open(app, page, monkeypatch):

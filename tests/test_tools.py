@@ -1527,3 +1527,63 @@ def test_textes_pour_l_interface(tmp_path):
     hint = updater.install_hint(tmp_path / "WTSoundboard-nouveau.exe")
     assert "WTSoundboard-nouveau.exe" in hint and str(tmp_path) not in hint
     assert updater.download_url("a/b") == "https://github.com/a/b/releases/latest/download/WTSoundboard.exe"
+
+
+# ---------------------------------------------------------------- outils de la CI
+def _load_tool(name: str):
+    import importlib.util
+
+    path = Path(__file__).resolve().parent.parent / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"tool_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_write_build_info_gives_the_exe_its_version(tmp_path, monkeypatch):
+    tool = _load_tool("write_build_info")
+    target = tmp_path / "_build.py"
+    monkeypatch.setattr(tool, "TARGET", target)
+    assert tool.main(["pas-un-sha"]) == 2 and not target.exists()
+    sha = "0123456789ABCDEF0123456789abcdef01234567"
+    assert tool.main([sha]) == 0
+    namespace: dict = {}
+    exec(target.read_text("utf-8"), namespace)  # noqa: S102 - fichier qu'on vient d'écrire
+    assert namespace["BUILD_SHA"] == sha.lower()
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", namespace["BUILD_DATE"])
+
+
+def test_run_tests_runs_each_file_alone_and_reports(tmp_path):
+    tool = _load_tool("run_tests")
+    good, bad = tmp_path / "test_bon.py", tmp_path / "test_mauvais.py"
+    good.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    bad.write_text("def test_ko():\n    assert False\n", encoding="utf-8")
+    assert tool.main([str(good)]) == 0
+    assert tool.main([str(good), str(bad), "--", "-p", "no:cacheprovider"]) == 1
+
+
+def test_whole_suite_runs_one_file_per_program(tmp_path):
+    import shutil
+
+    suite = tmp_path / "tests"
+    suite.mkdir()
+    shutil.copy(Path(__file__).resolve().parent / "conftest.py", suite / "conftest.py")
+    (suite / "test_a.py").write_text(
+        "import os\ndef test_a():\n    assert os.environ.get('WT_TESTS_CHILD') == '1'\n",
+        encoding="utf-8")
+    (suite / "test_b.py").write_text("def test_b():\n    assert False\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WT_TESTS_")}
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
+                         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert run.returncode == 1, run.stdout
+    assert "=== test_a.py" in run.stdout and "=== test_b.py" in run.stdout
+    assert "ÉCHEC" in run.stdout and "test_b.py (code 1)" in run.stdout
+    (suite / "test_b.py").write_text("def test_b():\n    assert True\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
+                         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0 and "TOUT PASSE : 2 fichiers" in run.stdout, run.stdout
+    # l'ancien fonctionnement reste possible (pour chercher la cause du plantage de Tk)
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
+                         cwd=tmp_path, env=dict(env, WT_TESTS_ONE_PROCESS="1"),
+                         capture_output=True, text=True, timeout=120)
+    assert "=== test_a.py" not in run.stdout and run.returncode == 1  # (test_a veut être un enfant)

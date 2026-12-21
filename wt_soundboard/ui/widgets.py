@@ -10,6 +10,7 @@ Tout se passe dans le fil principal de Tk.
 
 from __future__ import annotations
 
+import gc
 import math
 import sys
 import time
@@ -1760,6 +1761,9 @@ class Dialog(tk.Toplevel):
             pass
         if self.on_closed:
             self.on_closed(result)
+        # les objets Tk de la fenêtre pris dans des cycles (images…) sont rendus maintenant, dans
+        # le fil principal, et pas plus tard par le ramasse-miettes dans un fil de travail
+        gc.collect()
 
     def cancel(self) -> None:
         self.close(None)
@@ -1842,4 +1846,8 @@ def ask_text(parent: tk.Misc, title: str, prompt: str, initial: str = "", *,
     entry.icursor("end")
     dlg.after(60, lambda: entry.focus_set() if entry.winfo_exists() else None)
     result = dlg.wait()
+    # la variable Tk est rendue ici, dans le fil principal : sinon le ramasse-miettes peut la
+    # détruire plus tard dans un fil de travail (« main thread is not in main loop »)
+    dlg.entry = dlg.var = dlg.accept = None  # type: ignore[attr-defined]
+    del var, accept
     return result if isinstance(result, str) else None

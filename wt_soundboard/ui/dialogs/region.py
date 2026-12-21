@@ -41,7 +41,13 @@ KINDS: list[tuple[str, str, str]] = [
 ]
 MIN_SIDE = 4  # plus petit côté accepté pour une zone, en points de l'écran
 SIDE_WIDTH = 300  # largeur de la colonne de réglages
-ZOOM_BOX = (SIDE_WIDTH, 110)  # place de l'aperçu agrandi de la zone
+ZOOM_BOX = (170, 100)  # place de l'aperçu agrandi de la zone
+MIN_PHOTO_H = 150  # la photo ne descend pas plus bas (points de l'écran)
+TALL_SCREEN = 730  # en dessous, pas de grand titre dans la fenêtre
+NOTES_WIDTH = 240  # largeur des phrases sous la photo
+LONGEST_INFO = ("Impossible d'enregistrer l'image du modèle (le dossier de l'appli est "
+                "peut-être protégé).")
+SCREEN_MARGIN = 90  # place gardée pour la barre des tâches et la barre de titre
 DEFAULT_THRESHOLD = 0.8
 OUTLINE = "#ff2d2d"
 
@@ -84,7 +90,9 @@ class RegionDialog(Dialog):
     def __init__(self, app: Any, image: Any, size: tuple[int, int], *,
                  on_saved: Callable[[dict], None] | None = None):
         checked = _as_image(image)  # avant de créer la fenêtre : une photo inutilisable n'en laisse pas
-        super().__init__(app, "Nouveau modèle d'image", modal=True)
+        # écran bas (ou interface agrandie) : le titre reste dans la barre de la fenêtre seulement
+        tall = app.winfo_screenheight() >= px(TALL_SCREEN)
+        super().__init__(app, "Nouveau modèle d'image", modal=True, heading=tall)
         self.app = app
         self.image = checked
         try:
@@ -109,33 +117,48 @@ class RegionDialog(Dialog):
         self._rect_back: int | None = None
         self._zoom_photo: tk.PhotoImage | None = None
 
-        # la photo tient dans l'écran, à côté de la colonne de réglages
+        # la photo tient dans l'écran, à côté de la colonne de réglages ; la hauteur est
+        # vérifiée après coup (_fit_screen) : petit écran + grande taille d'interface
         max_w = max(px(320), self.winfo_screenwidth() - px(SIDE_WIDTH) - px(130))
-        max_h = max(px(240), self.winfo_screenheight() - px(330))
+        max_h = max(MIN_PHOTO_H, self.winfo_screenheight() - px(300))
         self.scale = min(max_w / width, max_h / height, 1.0)
-        shown = self.image if self.scale >= 1 else cv2.resize(
-            self.image, (max(1, int(width * self.scale)), max(1, int(height * self.scale))),
-            interpolation=cv2.INTER_AREA)
-        self._photo = flags.to_photo(shown, self)
 
         left = ttk.Frame(self.body)
-        left.pack(side="left", anchor="n")
+        left.pack(side="left", anchor="n", fill="y")
         self.prompt = ttk.Label(left, text="Entoure l'image à reconnaître : clique, tire, relâche.",
                                 style="Strong.TLabel")
         self.prompt.pack(anchor="w", pady=(0, px(8)))
         # (le cadre est autour du dessin, pas dedans : les points de la souris sont ceux de la photo)
         frame = tk.Frame(left, background=theme.colors["border"], padx=1, pady=1)
         frame.pack(anchor="w")
-        self.canvas = tk.Canvas(frame, width=shown.shape[1], height=shown.shape[0],
-                                cursor="crosshair", highlightthickness=0, borderwidth=0)
-        self.canvas.create_image(0, 0, image=self._photo, anchor="nw")
+        self.canvas = tk.Canvas(frame, cursor="crosshair", highlightthickness=0, borderwidth=0)
+        self._image_item = self.canvas.create_image(0, 0, anchor="nw")
         self.canvas.pack()
+        self._show_photo()
         self.canvas.bind("<ButtonPress-1>", self._press, add="+")
         self.canvas.bind("<B1-Motion>", self._drag, add="+")
         self.canvas.bind("<ButtonRelease-1>", self._release, add="+")
-        WrapLabel(left, style="Small.TLabel",
-                  text="Serre au plus près : une zone petite et nette se reconnaît mieux qu'une "
-                       "grande.").pack(fill="x", pady=(px(8), 0))
+        # sous la photo : la zone agrandie et ce qu'on en sait (il y a de la place en largeur)
+        under = ttk.Frame(left)
+        under.pack(fill="x", pady=(px(10), 0))
+        zoom_side = ttk.Frame(under)
+        zoom_side.pack(side="left", anchor="n")
+        ttk.Label(zoom_side, text="Ta zone, en plus gros").pack(anchor="w", pady=(0, px(4)))
+        # place réservée : la fenêtre ne change pas de taille quand la zone est tracée
+        holder = ttk.Frame(zoom_side, width=px(ZOOM_BOX[0]), height=px(ZOOM_BOX[1]))
+        holder.pack(anchor="w")
+        holder.pack_propagate(False)
+        self.zoom = ttk.Label(holder)
+        self.zoom.pack(anchor="nw")
+        notes = ttk.Frame(under)
+        notes.pack(side="left", fill="x", expand=True, anchor="n", padx=(px(14), 0))
+        # largeur fixe : la hauteur ne dépend pas de la place (mesurée une fois, voir _fit_screen)
+        self.info = ttk.Label(notes, text="Pas encore de zone.", style="Muted.TLabel",
+                              wraplength=px(NOTES_WIDTH), justify="left")
+        self.info.pack(anchor="w", pady=(px(22), 0))
+        ttk.Label(notes, style="Small.TLabel", wraplength=px(NOTES_WIDTH), justify="left",
+                  text=widgets.fr("Serre au plus près : une zone petite et nette se reconnaît "
+                                  "mieux qu'une grande.")).pack(anchor="w", pady=(px(8), 0))
 
         side = ttk.Frame(self.body)
         side.pack(side="left", fill="y", padx=(px(20), 0), anchor="n")
@@ -146,6 +169,64 @@ class RegionDialog(Dialog):
         self.add_button("Annuler", self.cancel)
         self.bind("<Return>", lambda _e: self.save(), add="+")
         self._update_form()
+        self._fit_screen()
+
+    def _say(self, text: str, style: str = "Muted.TLabel") -> None:
+        """Phrase sous la photo (zone choisie, problème…)."""
+        self.info.configure(text=widgets.fr(text), style=style)
+
+    def _show_photo(self) -> None:
+        """(Re)dessine la photo à l'échelle ``self.scale``."""
+        height, width = self.image.shape[:2]
+        shown = self.image if self.scale >= 1 else cv2.resize(
+            self.image, (max(1, int(width * self.scale)), max(1, int(height * self.scale))),
+            interpolation=cv2.INTER_AREA)
+        self._photo = flags.to_photo(shown, self)
+        self.canvas.configure(width=shown.shape[1], height=shown.shape[0])
+        self.canvas.itemconfigure(self._image_item, image=self._photo)
+
+    def _fit_screen(self) -> None:
+        """La fenêtre entière (boutons compris) doit tenir dans la hauteur de l'écran, barre des
+        tâches de Windows comprise : sinon la photo rapetisse, puis (très grande interface) les
+        phrases d'aide de droite partent (celle du seuil reste dans l'info-bulle de « Seuil »)."""
+        shown = self.info.cget("text")
+        self._say(LONGEST_INFO)  # la place du plus long message possible
+        try:
+            self.update_idletasks()
+            room = self.winfo_screenheight() - px(SCREEN_MARGIN)
+            if self._shrink_photo(room):
+                return
+            for helper in (self.threshold_help, self.kind_hint):
+                helper.pack_forget()
+                self.update_idletasks()
+                if self._shrink_photo(room):
+                    return
+        finally:
+            self.info.configure(text=shown)  # déjà mis en forme
+
+    def _shrink_photo(self, room: int) -> bool:
+        """Rapetisse la photo tant que ça aide. Vrai si la fenêtre tient dans ``room``."""
+        for _attempt in range(3):
+            before = self.winfo_reqheight()
+            extra = before - room
+            if extra <= 0:
+                return True
+            shown_h = int(self.canvas.cget("height"))
+            wanted = max(MIN_PHOTO_H, shown_h - extra)
+            if wanted >= shown_h:
+                return False  # la photo est déjà au plus petit
+            scale = self.scale
+            self.scale = min(scale, wanted / self.image.shape[0])
+            self._show_photo()
+            self.update_idletasks()
+            if self.winfo_reqheight() >= before:
+                # c'est la colonne de droite qui fait la hauteur : rapetisser la photo n'y
+                # change rien, on la garde à sa taille
+                self.scale = scale
+                self._show_photo()
+                self.update_idletasks()
+                return False
+        return self.winfo_reqheight() <= room
 
     # ---------------------------------------------------------------- colonne de réglages
     def _build_side(self, side: ttk.Frame) -> None:
@@ -175,24 +256,17 @@ class RegionDialog(Dialog):
         for box in (self.event, self.nation):
             box.bind("<<ComboboxSelected>>", lambda _e, b=box: b.selection_clear(), add="+")
 
-        ttk.Label(side, text="Seuil").pack(anchor="w", pady=(px(14), 0))
+        threshold_label = ttk.Label(side, text="Seuil")
+        threshold_label.pack(anchor="w", pady=(px(14), 0))
         self.threshold = tk.DoubleVar(master=self, value=DEFAULT_THRESHOLD)
         widgets.Slider(side, self.threshold, from_=0.5, to=0.95, step=0.01,
                        fmt=_threshold_text, length=150).pack(fill="x")
-        WrapLabel(side, style="Small.TLabel", wraplength=px(SIDE_WIDTH),
-                  text="À quel point l'écran doit ressembler à l'image. 0,80 convient presque "
-                       "toujours ; tu pourras le changer après.").pack(fill="x", pady=(px(2), 0))
-
-        ttk.Label(side, text="Ta zone, en plus gros").pack(anchor="w", pady=(px(14), px(4)))
-        # place réservée : la fenêtre ne change pas de taille quand la zone est tracée
-        holder = ttk.Frame(side, width=px(ZOOM_BOX[0]), height=px(ZOOM_BOX[1]))
-        holder.pack(anchor="w")
-        holder.pack_propagate(False)
-        self.zoom = ttk.Label(holder)
-        self.zoom.pack(anchor="nw")
-        self.info = WrapLabel(side, text="Pas encore de zone.", style="Muted.TLabel",
-                              wraplength=px(SIDE_WIDTH))
-        self.info.pack(fill="x", pady=(px(6), 0))
+        help_text = ("À quel point l'écran doit ressembler à l'image. 0,80 convient presque "
+                     "toujours ; tu pourras le changer après.")
+        self.threshold_help = WrapLabel(side, style="Small.TLabel", wraplength=px(SIDE_WIDTH),
+                                        text=help_text)
+        self.threshold_help.pack(fill="x", pady=(px(2), 0))
+        widgets.Tooltip(threshold_label, help_text)
 
     def _update_form(self) -> None:
         """Montre la question qui va avec le choix : quel son, ou quelle nation."""
@@ -249,8 +323,7 @@ class RegionDialog(Dialog):
                 self._rect = self._rect_back = None
             self._zoom_photo = None
             self.zoom.configure(image="")
-            self.info.configure(text="Zone trop petite : recommence en tirant un vrai rectangle.",
-                                style="Warn.TLabel")
+            self._say("Zone trop petite : recommence en tirant un vrai rectangle.", "Warn.TLabel")
             return False
         self.box = (ax0, ay0, ax1 - ax0, ay1 - ay0)
         self._draw_rect(int(ax0 * self.scale), int(ay0 * self.scale),
@@ -259,16 +332,17 @@ class RegionDialog(Dialog):
         zoomed = _fit(crop, px(ZOOM_BOX[0]), px(ZOOM_BOX[1]), grow=4)
         self._zoom_photo = flags.to_photo(zoomed, self)
         self.zoom.configure(image=self._zoom_photo)
-        self.info.configure(text=f"Zone choisie : {ax1 - ax0} × {ay1 - ay0}. Pour la refaire, "
-                                 "tire un autre rectangle.", style="Muted.TLabel")
+        self._say(f"Zone choisie : {ax1 - ax0} × {ay1 - ay0}. Pour la refaire, "
+                  "tire un autre rectangle.")
         return True
 
     # ---------------------------------------------------------------- enregistrement
     def save(self) -> None:
         """Bouton « Enregistrer le modèle »."""
+        if self.closed:
+            return  # double Entrée : déjà enregistré
         if self.box is None:
-            self.info.configure(text="Entoure d'abord l'image sur la photo, à gauche.",
-                                style="Warn.TLabel")
+            self._say("Entoure d'abord l'image sur la photo, à gauche.", "Warn.TLabel")
             self.bell()
             return
         app = self.app
@@ -277,7 +351,7 @@ class RegionDialog(Dialog):
         if kind == "nation":
             nation = next((key for key, name in NATIONS.items() if name == self.nation.get()), None)
             if nation is None:
-                self.info.configure(text="Choisis une nation dans la liste.", style="Warn.TLabel")
+                self._say("Choisis une nation dans la liste.", "Warn.TLabel")
                 return
         elif kind in ("appear", "disappear"):
             event = next((key for key, name in self._events.items() if name == self.event.get()),
@@ -295,8 +369,7 @@ class RegionDialog(Dialog):
         except Exception as exc:  # noqa: BLE001 - disque plein, dossier protégé…
             log.exception("Image du modèle non enregistrée")
             detail = getattr(exc, "strerror", None) or "le dossier de l'appli est peut-être protégé"
-            self.info.configure(text=f"Impossible d'enregistrer l'image du modèle ({detail}).",
-                                style="Error.TLabel")
+            self._say(f"Impossible d'enregistrer l'image du modèle ({detail}).", "Error.TLabel")
             return
         templates = app.cfg.get("templates", None)
         if not isinstance(templates, list):

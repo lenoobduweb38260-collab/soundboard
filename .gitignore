@@ -22,3 +22,6 @@ sounds/pads/*
 !sounds/pads/.gitkeep
 captures/
 config.abime.json
+selftest/
+selftest_out/
+wt_soundboard_plantage.log

@@ -1230,17 +1230,17 @@ class AudioEngine:
         error = self._radio_error if enabled else None
         reason = ""
         if not self._radio_avail:
-            reason = ("L'effet radio n'est pas disponible sur cette installation "
-                      "(il manque un composant de calcul, « scipy »).")
+            reason = ("L'effet radio ne marche pas sur ce PC : il manque un morceau de "
+                      "l'appli. Réinstalle-la.")
         elif enabled and error:
             reason = error
         elif enabled and cable is None:
             reason = ("Le faux micro n'est pas branché : l'effet radio n'a rien à traiter. "
-                      "Vérifie le faux micro sur la page d'accueil.")
+                      "Vérifie le faux micro sur l'Accueil.")
         elif enabled and cable.mic is None:
             if self.cfg.get("mic_passthrough"):
                 reason = ("Je ne trouve pas ton micro : l'effet radio n'a rien à traiter. "
-                          "Vérifie ton micro sur la page d'accueil.")
+                          "Vérifie ton micro sur l'Accueil.")
             else:
                 reason = ("Ton micro n'est pas envoyé dans le faux micro : l'effet radio n'a "
                           "rien à traiter. Active l'envoi de ton micro dans les réglages audio.")
@@ -1284,7 +1284,7 @@ class AudioEngine:
             status = "Aucune application n'est choisie pour la musique."
         elif cable is None:
             status = error = ("Le faux micro n'est pas branché : la musique n'a nulle part où "
-                              "aller. Vérifie le faux micro sur la page d'accueil.")
+                              "aller. Vérifie le faux micro sur l'Accueil.")
         elif source is None:
             status = "La musique se prépare…"
         else:

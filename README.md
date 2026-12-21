@@ -1,9 +1,13 @@
 # 🔊 WT Soundboard Auto
 
 **Quand tu tires dans War Thunder, ton char recharge… et ton micro joue tout seul un son
-de la nation que tu joues.** Tes coéquipiers l'entendent, en plus de ta voix.
+de ta nation.** Tes coéquipiers l'entendent, en plus de ta voix.
 
-Ça marche avec **GeForce Now** et avec le jeu installé sur le PC.
+Tu peux enregistrer ta propre voix, garder des répliques que joue le jeu, ajouter des effets
+(radio, canon…), faire des boutons de soundboard, parler comme dans une radio de char avec de
+la musique derrière, et même calculer tes tirs d'artillerie dans Hell Let Loose.
+
+Ça marche avec **GeForce Now** et avec le jeu installé sur le PC (Windows 10 ou 11).
 
 ---
 
@@ -12,57 +16,117 @@ de la nation que tu joues.** Tes coéquipiers l'entendent, en plus de ta voix.
 👉 **[Télécharger WTSoundboard.exe](https://github.com/lenoobduweb38260-collab/soundboard/releases/latest/download/WTSoundboard.exe)**
 
 Mets-le dans un dossier à toi, par exemple `Documents\WTSoundboard`, puis double-clique dessus.
+L'appli range ses réglages et tes sons dans ce dossier. Le premier lancement prend quelques
+secondes : attends la fenêtre, ne double-clique pas une deuxième fois.
+
+> Tu as pris le fichier **.zip** ? Fais d'abord un clic droit dessus → **Extraire tout**, puis
+> lance l'exe depuis le dossier extrait. Lancé depuis l'intérieur du zip, tes sons seraient perdus
+> (l'appli le refuse et te le dit).
 
 > Si Windows affiche « Windows a protégé votre ordinateur », clique sur
 > **Informations complémentaires**, puis **Exécuter quand même**. Ce message
 > apparaît pour tous les programmes qui ne sont pas signés.
 
+L'appli te prévient quand une nouvelle version existe (page **Réglages**, onglet **Appli**).
+
 ---
 
-## 🚀 La première fois (5 minutes)
+## 🎤 1. Installer le faux micro (une seule fois)
 
-L'appli te guide : sur l'écran d'**Accueil**, chaque étape affiche ✅ quand elle est prête.
+L'appli envoie ta voix et les sons dans un « faux micro » : **VB-Cable** (gratuit).
 
-### 1. Installer le « faux micro » (VB-Cable)
+1. Sur la page **Accueil**, clique sur **Installer VB-Cable** et suis les étapes.
+2. **Redémarre le PC.**
+3. Dans **War Thunder** (Options → Voix) ou **Discord**, choisis **`CABLE Output`** comme micro.
+   Avec **GeForce Now** : clic droit sur le haut-parleur en bas à droite de Windows →
+   **Paramètres du son** → **Entrée** → **`CABLE Output`**.
 
-- Clique sur **Télécharger VB-Cable** dans l'appli, installe-le, puis **redémarre le PC**.
-- Dans **War Thunder** (Options → Voix) ou dans **Discord**, choisis **`CABLE Output`** comme micro.
-- Avec **GeForce Now** : clic droit sur le haut-parleur en bas à droite de Windows →
-  **Paramètres du son** → **Entrée** → choisis **`CABLE Output`**.
+En haut de la fenêtre, l'appli dit **✅ Prêt** quand tout est en place.
 
-L'appli trouve toute seule le faux micro et ton vrai micro. Ta voix continue de passer normalement.
+## 🚀 2. Premiers pas
 
-### 2. Mettre tes sons (sur GitHub)
+- **Accueil** : 4 cartes, chacune passe au vert quand elle est prête (faux micro, tes sons,
+  ta nation, en jeu). **▶ Tester un son** fait un essai tout de suite.
+- **Ta nation** : laisse **Auto** si le jeu est installé sur le PC. Avec GeForce Now, clique sur
+  ton drapeau (ou **F10** en jeu pour passer à la nation suivante).
+- Pas encore de son ? **➕ Ajouter des bruitages** fabrique des bruits de culasse et de canon pour
+  toutes les nations.
+- Lance une bataille et tire : le son part juste après le tir.
 
-1. Dans l'appli, clique sur **➕ Ajouter des sons sur GitHub**. La page GitHub s'ouvre
-   directement dans le dossier de ta nation.
-2. Glisse tes fichiers (mp3, wav, ogg) dans la page, puis clique sur le bouton vert
-   **Commit changes**.
-3. Dans l'appli, clique sur **🔄 Récupérer les sons**. Ensuite, c'est automatique à chaque
-   démarrage de l'appli.
+## 🎵 3. Tes sons
 
-Les dossiers de nation sur GitHub sont dans `sounds/` :
+Page **Mes sons** : choisis un drapeau, puis **Rechargement** (quand tu tires) ou **Canon prêt**
+(quelques secondes après ; à allumer dans **Réglages**, onglet **Déclenchement**).
 
-| Dossier | Nation | | Dossier | Nation |
-|---|---|---|---|---|
-| `usa` | États-Unis | | `china` | Chine |
-| `germany` | Allemagne | | `italy` | Italie |
-| `ussr` | URSS | | `france` | France |
-| `uk` | Royaume-Uni | | `sweden` | Suède |
-| `japan` | Japon | | `israel` | Israël |
-| `common` | toutes les nations (secours) | | | |
+- **🎙 Enregistrer ma voix** : clique sur le rond rouge, parle (15 secondes au plus), arrête.
+  L'appli coupe les blancs et ouvre l'éditeur.
+- **📁 Ajouter des fichiers…** : tes sons à toi (wav, mp3, ogg, flac).
+- **➕ Bruitages** : des sons de char fabriqués par l'appli.
+- Chaque son a sa case **Actif** et son volume. **🗑** le met à la corbeille, d'où tu peux le
+  ressortir (**🗑 Corbeille**). Rien n'est jamais effacé pour de bon.
+- **Toutes les nations** : les sons de secours, joués quand ta nation n'en a pas.
 
-Exemple : `sounds/germany/reload/nachladen.mp3`
+## 🎧 4. Garder le son du jeu
 
-### 3. Choisir ta nation
+Page **Son du jeu** : l'appli peut écouter ce que joue ton PC.
 
-- **Jeu installé sur le PC** : laisse **🤖 Auto**, le jeu donne la nation tout seul.
-- **GeForce Now** : clique sur ta nation avant la bataille. En jeu, **F10** passe à la nation suivante.
+1. Dans War Thunder : Options → Son, monte les voix d'équipage et baisse le reste.
+2. Allume **Écoute du son du PC**, puis joue.
+3. Quand une réplique te plaît, appuie sur **F6** (ou **● Garder maintenant**) : les dernières
+   secondes sont gardées dans **Tes captures**. **✏ Rogner et ranger** les met avec tes sons.
 
-### 4. Jouer !
+Ça marche aussi avec GeForce Now. Ces enregistrements sont pour ton usage perso : l'appli ne
+fournit ni ne télécharge aucun son du jeu.
 
-Lance une bataille et tire : le son part juste après le tir. Les sons ne partent qu'en
-bataille, pas au hangar.
+## ✨ 5. Effets
+
+L'**éditeur de son** s'ouvre après un enregistrement, une capture ou **✏** sur un son :
+
+- tire les poignées pour garder le début et la fin, ou **Rogner tout seul** ;
+- **Mettre au bon niveau** met tous tes sons au même volume ;
+- **Effet** : des voix (**Radio du char**, **Mégaphone**, **Chef de char**…) ou des scènes
+  (**Coup de canon**, **Film de guerre**, **En pleine bataille**, **Alerte !**), avec **Force** ;
+- **Ranger** : le nom, à quoi il sert (**Rechargement**, **Canon prêt** ou **Bouton de
+  soundboard**) et la nation, puis **Enregistrer**.
+
+Tout est calculé par l'appli : aucun son pris ailleurs.
+
+## ⌨️ 6. Boutons (soundboard)
+
+Page **Boutons** : des sons libres, lancés d'un clic ou d'une touche (un rire, un cri…). Ils
+partent dans ton micro, même quand l'appli est en pause.
+**➕ Nouveau bouton** : un fichier, ta voix ou un bruitage. Sur chaque bouton : **Touche**,
+**Volume**, **✏ Modifier**, **🗑 Enlever**. **⏹ Tout couper** arrête tous les sons.
+
+## 🎙 7. Ma voix : radio et musique
+
+Page **Ma voix** :
+
+- **Parler comme dans une radio** : ta voix grésille comme une radio de char, en direct.
+  Règle **Force de l'effet** et **Grésillement**, puis **🎧 M'écouter 5 secondes** pour
+  t'entendre (toi seul).
+- **Mettre le son d'une application derrière ma voix** : choisis l'application (Spotify,
+  navigateur…) et son volume. Tes coéquipiers entendent la musique.
+  **Il faut Windows 11** pour la musique.
+
+Pour les deux, **Envoyer ma voix dans le faux micro** doit être allumé (**Réglages**, onglet
+**Audio** ; c'est le cas au départ).
+
+## 🎯 8. Artillerie (Hell Let Loose)
+
+Page **Artillerie** : un calcul de tir pour **Hell Let Loose** (un autre jeu).
+Choisis ta faction et ta pièce (artillerie fixe ou canon automoteur), donne la distance de la
+cible : l'appli te dit quel nombre régler sur ton viseur (en millièmes).
+
+- **Mesurer sur la carte** (ou **F4** en jeu, carte ouverte) : l'appli prend une photo de ton
+  écran ; tu tires un trait le long d'un côté de case pour l'échelle (une seule fois), tu
+  cliques sur ta pièce, puis sur la cible.
+- **Garder le résultat au-dessus du jeu** : une mini-fenêtre reste par-dessus le jeu (jeu en
+  « fenêtré sans bordure »), avec une saisie rapide au clavier.
+
+**Limites** : l'appli ne lit pas le ping toute seule, c'est toi qui cliques dessus. Les chiffres
+viennent de calculateurs de la communauté et **n'ont pas été vérifiés en jeu** : contrôle tes
+premiers tirs. L'appli n'envoie aucune touche ni aucun clic au jeu.
 
 ---
 
@@ -73,56 +137,70 @@ bataille, pas au hangar.
 | **F8** | Jouer un son tout de suite |
 | **F9** | Pause / reprise |
 | **F10** | Nation suivante |
-| F7 | Capture d'écran (réglages avancés seulement) |
+| **F6** | Garder les dernières secondes du son du jeu |
+| **F4** | Mesurer sur la carte (artillerie) |
+| F7 | Photo de l'écran (réglages avancés seulement) |
+
+Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 
 ---
 
-## 😕 Ça ne marche pas ?
+## 😕 Problèmes fréquents
 
 | Problème | Solution |
 |---|---|
-| Mes potes ne m'entendent plus | Onglet **Réglages audio** : vérifie **Mon micro**, puis clique **Appliquer**. |
-| Le son ne part jamais | Sur l'Accueil, l'étape 4 indique-t-elle « En bataille : non » alors que tu joues ? Dans l'onglet **Détection**, décoche **Jouer seulement en bataille**. |
-| Trop de sons | Onglet **Réglages audio** : augmente le **délai entre deux sons**, ou baisse la **chance de jouer**. |
-| Je parle en push-to-talk | Onglet **Réglages audio** : indique ta touche, l'appli l'appuiera pendant le son. |
-| Les touches F8, F9… ne marchent pas en jeu | Lance l'appli en administrateur (clic droit → Exécuter en tant qu'administrateur). |
-| « Impossible de joindre GitHub » | Vérifie ta connexion internet. Les sons déjà récupérés marchent quand même. |
+| Mes coéquipiers n'entendent pas les sons | Dans le jeu ou Discord, le micro doit être **`CABLE Output`**. En haut de l'appli : **✅ Prêt** ? S'il dit « Le faux micro n'est pas le bon », remets **Automatique** dans **Réglages** → **Audio** → **Faux micro**. |
+| Mes coéquipiers n'entendent plus ma voix | **Réglages** → **Audio** : allume **Envoyer ma voix dans le faux micro** et vérifie **Ton micro**. |
+| Le son ne part jamais quand je tire | Sur l'Accueil, « En bataille : non » alors que tu joues ? Décoche **Jouer seulement en bataille** (**Réglages** → **Déclenchement**). Vérifie aussi **Touche de tir**. |
+| Trop de sons | **Réglages** → **Déclenchement** : augmente **Temps minimum entre deux sons**, ou baisse **Chance de jouer**. |
+| Je parle en push-to-talk | **Réglages** → **Audio** → **Touche pour parler** : l'appli l'appuie pendant le son. |
+| « Le son s'est arrêté » | Un casque ou un micro a été débranché : rebranche-le, puis **🔄 Relancer le son**. |
+| La musique de fond ne marche pas | Il faut Windows 11, et l'application doit être lancée. La page **Ma voix** dit ce qui manque. |
+| La capture du son du jeu ne marche pas | Elle ne marche que sous Windows. Sinon, enregistre avec un autre logiciel et utilise **📁 Ajouter des fichiers…**. |
+| Les touches F8, F9… ne marchent pas pendant que je joue | Ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. |
+| Rien n'y fait | Page **Aide** → **Copier le journal**, et envoie-le à la personne qui t'aide. |
 
 ---
 
 ## 🛠️ Pour aller plus loin (facultatif)
 
-L'onglet **Détection** peut aussi reconnaître des éléments à l'écran :
-
-- **l'indicateur de rechargement**, pour que le son parte au début du rechargement plutôt qu'au clic ;
-- **le drapeau de ta nation**, pour que la nation change toute seule avec GeForce Now ;
-- **la minimap**, pour savoir à coup sûr si tu es en bataille.
-
-Pour ça, appuie sur **F7** en jeu, puis clique **Nouveau modèle depuis la capture** et entoure
-l'élément avec la souris. Dans la liste, le **Score** doit dépasser le **Seuil** quand l'élément
-est visible, et rester en dessous le reste du temps.
+- **Sons partagés sur GitHub** : **Mes sons** → **Déposer des sons sur GitHub** ouvre le bon
+  dossier ; **🔄 GitHub** les récupère (c'est aussi fait à chaque démarrage). Un son que tu as
+  modifié n'est jamais écrasé : l'ancienne version va dans la corbeille.
+- **Détection à l'écran (avancé)** (**Réglages**) : l'appli peut reconnaître l'indicateur de
+  rechargement, le drapeau de ta nation ou la mini-carte. Appuie sur **F7** en jeu, puis
+  **➕ Nouveau modèle…** et entoure l'élément.
 
 L'appli ne modifie pas le jeu : elle lit l'écran (comme un logiciel d'enregistrement) et
-l'API locale que War Thunder fournit lui-même.
+les informations que War Thunder donne lui-même sur ce PC.
 
 <details>
 <summary>Développeurs</summary>
 
 ```
 pip install -r requirements.txt pytest
-python -m pytest -q
+python -m pytest -q                   # les essais (un programme par fichier, voir tests/conftest.py)
 python run.py
+python run.py --selftest dossier      # auto-test complet : dossier/selftest.json, code 0 si tout va bien
+python tools/ui_shots.py dossier      # captures de toutes les pages et fenêtres (Xvfb sous Linux)
 ```
+
+- `tools/ui_shots.py` : options `--size 940x640`, `--no-min`, `--pages home,help`, `--light`,
+  `--scale 1.25`, `--empty`, `--no-dialogs`.
+- Variables : `WT_SOUNDBOARD_DIR` (dossier de l'appli à la place de celui du programme),
+  `WT_SOUNDBOARD_OFFLINE=1` (aucun accès à Internet au démarrage).
+- L'exe : `build_exe.bat` (PyInstaller, puis auto-test de l'exe :
+  `WTSoundboard.exe --selftest dossier`).
 
 Chaque envoi sur GitHub recompile l'exe (GitHub Actions) et met à jour le lien de
 téléchargement. Ajouter des sons ne recompile rien.
 
-Code dans `wt_soundboard/` :
+Chiffres de l'artillerie : formules du projet IanRos/HLLSWA (licence MIT) pour l'artillerie
+fixe ; mesures et modèle de l1tku/hll-spa-calculator v2.2.7 (licence MIT) pour les canons
+automoteurs ; détail dans `wt_soundboard/artillery.py` (`SOURCES`).
 
-- `engine.py` : détection ;
-- `audio.py` : micro virtuel ;
-- `sync.py` : sons GitHub ;
-- `gamestate.py` : en bataille ou non ;
-- `screen.py` : reconnaissance d'images ;
-- `gui.py` : interface.
+Code dans `wt_soundboard/` : `engine.py` (déclenchement), `audio.py` (faux micro, direct),
+`library.py` (tes sons), `fx/` (effets), `clips.py` et `recorder.py` (enregistrer, rogner,
+capturer), `livefx.py` et `appaudio.py` (radio, musique), `artillery.py`, `sync.py` (GitHub),
+`ui/` (interface), `selftest.py` (auto-test).
 </details>

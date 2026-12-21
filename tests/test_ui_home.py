@@ -9,7 +9,6 @@ principal fait échouer l'essai (vérifié à la fermeture par ``app``).
 
 from __future__ import annotations
 
-import re
 import sys
 import threading
 import time
@@ -43,7 +42,7 @@ from wt_soundboard.ui import app as app_mod  # noqa: E402
 from wt_soundboard.ui import theme, widgets  # noqa: E402
 from wt_soundboard.ui.pages import home  # noqa: E402
 
-ROOT = Path(__file__).resolve().parent.parent
+
 SR = 44100
 
 
@@ -90,11 +89,14 @@ def shown(widget) -> bool:
 
 # --- fausse carte son (même principe que tests/test_integration.py)
 class FakeStream:
+    made: list["FakeStream"] = []  # tous les flux ouverts (pour voir ceux qui restent ouverts)
+
     def __init__(self, kind, device=None, samplerate=None, channels=None, dtype=None,
                  callback=None, latency=None):
         self.kind, self.device, self.samplerate, self.channels = kind, device, samplerate, channels
         self.callback = callback
         self.active = self.closed = False
+        FakeStream.made.append(self)
 
     def start(self):
         self.active = True
@@ -196,8 +198,12 @@ def test_mic_step_says_what_is_wrong():
     assert step.mode == "missing" and "CABLE Input (ancien)" in step.text
     audio.error = "carte son introuvable."
     step = home.mic_step(audio, cfg)
-    assert (step.kind, step.mode) == ("error", "error")
+    assert (step.kind, step.mode, step.todo) == ("error", "nocard", "fais marcher le son")
     assert step.text == "Le son ne marche pas : carte son introuvable."
+    # une erreur qui se corrige dans Réglages (micro mal choisi, appareil introuvable…)
+    audio.error = "Appareil audio introuvable : Casque USB (débranché ?)"
+    step = home.mic_step(audio, cfg)
+    assert (step.kind, step.mode, step.todo) == ("error", "error", "corrige le réglage du son")
     audio.error, audio.cable = None, object()
     step = home.mic_step(audio, cfg)
     assert (step.kind, step.mode) == ("warn", "novoice") and step.todo
@@ -280,9 +286,8 @@ def test_session_and_trigger_texts():
 
 
 def test_vbcable_address_is_the_one_of_the_old_interface():
-    source = (ROOT / "wt_soundboard" / "gui_v1.py").read_text(encoding="utf-8")
-    old = re.search(r'^VBCABLE_URL\s*=\s*"([^"]+)"', source, re.M)
-    assert old and home.VBCABLE_URL == old.group(1) == "https://vb-audio.com/Cable/"
+    # l'adresse de la v1 (gui_v1.py, supprimé depuis que tout est porté)
+    assert home.VBCABLE_URL == "https://vb-audio.com/Cable/"
 
 
 # ---------------------------------------------------------------- la page se construit
@@ -297,7 +302,8 @@ def test_first_launch_says_what_is_missing(app, page, monkeypatch):
         "Il reste 2 choses à faire. Commence par l'étape 1 : installe le faux micro.")
     assert "pas installé" in text_of(page.mic_text)
     assert text_of(page.mic_hint) == (
-        "Dans War Thunder ou Discord, choisis « CABLE Output » comme micro.")
+        "Choisis « CABLE Output » comme micro dans War Thunder ou Discord (avec GeForce Now : "
+        "dans le son de Windows).")
     assert "aucun son" in text_of(page.sounds_text)
     # le bouton à cliquer en premier est le seul en couleur
     assert shown(page.install_button) and shown(page.retry_button)
@@ -343,10 +349,40 @@ def test_voice_not_passing_and_no_sound_card(app, page, monkeypatch):
     assert "étape 1 : fais passer ta voix" in text_of(page.subtitle_label)
 
     soundcard(app, monkeypatch, broken=True)
-    assert page.steps["mic"].mode == "error"
+    assert page.steps["mic"].mode == "nocard"
     assert text_of(page.mic_text) == "Le son ne marche pas : carte son introuvable."
     assert shown(page.retry_button) and not page.install_button.winfo_manager()
+    assert not page.settings_button.winfo_manager()  # rien à choisir dans Réglages
     assert str(page.retry_button.cget("style")) == "Accent.TButton"
+
+
+def test_sound_error_from_a_setting_points_to_the_settings(app, page, monkeypatch):
+    """« Mon micro » réglé sur le faux micro : réessayer ne sert à rien, il faut aller dans Réglages."""
+    app.cfg["mic_device"] = CABLE_OUT[0]
+    soundcard(app, monkeypatch)
+    pump(app, 0.2)
+    step = page.steps["mic"]
+    assert (step.kind, step.mode) == ("error", "error") and "Mon micro" in step.text
+    assert "étape 1 : corrige le réglage du son" in text_of(page.subtitle_label)
+    assert shown(page.settings_button) and shown(page.retry_button)
+    assert text_of(page.settings_button) == "⚙ Réglages du son"
+    accent = [b for b in (page.install_button, page.retry_button, page.settings_button,
+                          page.record_button, page.pack_button, page.test_button)
+              if str(b.cget("style")) == "Accent.TButton"]
+    assert accent == [page.settings_button]
+    assert not page.audio_settings_button.winfo_manager()  # pas de lien en double
+    page.settings_button.invoke()
+    assert app.current_page == "settings"
+    settings = app.pages["settings"]
+    if hasattr(settings, "show_tab"):
+        assert settings._tab == "audio"
+    # réglage corrigé : le bouton disparaît, le lien revient
+    app.show_page("home")
+    app.cfg["mic_device"] = ""
+    soundcard(app, monkeypatch)
+    pump(app, 0.2)
+    assert page.steps["mic"].kind == "ok"
+    assert not page.settings_button.winfo_manager() and page.audio_settings_button.winfo_manager()
 
 
 # ---------------------------------------------------------------- étape 1 : boutons
@@ -365,7 +401,7 @@ def test_install_button_explains_and_opens_the_download_page(app, page, monkeypa
     texts = " ".join(text_of(w) for row in dlg.body.winfo_children()
                      for w in ([row] if row.winfo_class() == "TLabel" else row.winfo_children()))
     for word in ("VB-Cable", "gratuit", "Extraire tout", "administrateur", "Redémarre le PC",
-                 "CABLE Output"):
+                 "CABLE Output", "GeForce Now", "son de Windows"):
         assert word in texts, word
     page.install_button.invoke()  # un deuxième clic ne rouvre pas une deuxième fenêtre
     assert page._install_dialog is dlg
@@ -407,10 +443,11 @@ def test_browser_that_does_not_open_gives_the_address(app, page, monkeypatch, fa
 
 def test_retry_finds_the_fake_mic_after_install(app, page, monkeypatch):
     soundcard(app, monkeypatch, cable=False)
-    # toujours rien : on le dit
+    # toujours rien : on le dit, sans le « Le son est relancé. » du socle qui dirait le contraire
     page.retry_button.invoke()
     assert wait_for(app, lambda: any("toujours introuvable" in t for t in toasts(app, "warn")), 10)
     assert page.steps["mic"].mode == "missing"
+    assert home.RESTARTED_TEXT not in toasts(app)
     app.toasts.clear()
     # VB-Cable vient d'être installé
     monkeypatch.setattr(audio_mod, "sd", fake_sd())
@@ -419,6 +456,63 @@ def test_retry_finds_the_fake_mic_after_install(app, page, monkeypatch):
     assert not any("introuvable" in t for t in toasts(app))
     assert not page.mic_buttons.winfo_manager()
     assert "étape 2" in text_of(page.subtitle_label)  # il ne reste que les sons
+
+
+def test_retry_runs_only_one_restart_at_a_time(app, page, monkeypatch):
+    """Clics rapides sur « Réessayer » : une seule relance (sinon des sons restent ouverts)."""
+    soundcard(app, monkeypatch, cable=False)
+    settle(app)
+    monkeypatch.setattr(audio_mod, "sd", fake_sd())  # le faux micro vient d'être installé
+    real = app.engine.restart_audio
+    calls: list[str] = []
+
+    def slow_restart():
+        calls.append(threading.current_thread().name)
+        time.sleep(0.3)
+        real()
+
+    monkeypatch.setattr(app.engine, "restart_audio", slow_restart)
+    FakeStream.made.clear()
+    for _ in range(3):
+        page.retry_button.invoke()
+        pump(app, 0.02)
+    assert str(page.retry_button.cget("state")) == "disabled"  # grisé pendant la relance
+    page.retry_audio()  # même appelé par le code : ignoré
+    assert wait_for(app, lambda: page.steps["mic"].kind == "ok" and not page._retry_asked, 10)
+    settle(app)
+    assert len(calls) == 1
+    assert not any("introuvable" in t for t in toasts(app))  # pas de fausse alerte
+    audio = app.engine.audio
+    held = {id(getattr(o, "stream", None)) for o in (audio.cable, audio.mic, audio.monitor)
+            if o is not None}
+    lost = [s.kind for s in FakeStream.made if not s.closed and id(s) not in held]
+    assert lost == []  # aucun flux ouvert que le moteur ne tient plus
+    # la relance suivante est de nouveau possible
+    app.engine.post("audio_problem", ["cable"])
+    assert wait_for(app, lambda: page.steps["mic"].mode == "stopped", 5)
+    assert str(page.retry_button.cget("state")) == "normal"
+    page.retry_button.invoke()
+    assert wait_for(app, lambda: page.steps["mic"].kind == "ok" and not page._retry_asked, 10)
+    assert len(calls) == 2
+
+
+def test_retry_that_never_answers_gives_the_button_back(app, page, monkeypatch):
+    soundcard(app, monkeypatch, cable=False)
+    monkeypatch.setattr(home, "RETRY_TIMEOUT_MS", 300)
+    monkeypatch.setattr(app, "restart_audio", lambda: None)  # la relance ne répond jamais
+    page.retry_button.invoke()
+    pump(app, 0.05)
+    assert page._retry_asked and str(page.retry_button.cget("state")) == "disabled"
+    assert wait_for(app, lambda: not page._retry_asked, 3)
+    assert str(page.retry_button.cget("state")) == "normal"
+
+    def boom():
+        raise RuntimeError("relance impossible")
+
+    monkeypatch.setattr(app, "restart_audio", boom)
+    page.retry_button.invoke()
+    assert not page._retry_asked and str(page.retry_button.cget("state")) == "normal"
+    assert toasts(app, "error") == [app_mod.GENERIC_ERROR]
 
 
 def test_stopped_device_offers_to_restart(app, page, monkeypatch):
@@ -490,6 +584,9 @@ def test_add_default_pack_writes_sounds_and_refreshes(app, page, monkeypatch):
     assert app.cfg["default_pack_done"] is True
     message = toasts(app, "ok")[0]
     assert message.startswith("12 bruitages ajoutés pour toutes les nations")
+    # « Canon prêt » est coupé par défaut : on le dit, avec un bouton vers le bon onglet
+    assert app.cfg["ready_enabled"] is False
+    assert "« Canon prêt » est coupé" in message and "Déclenchement" in message
     assert any("12 bruitages ajoutés" in text for _, text in app.activity)
     assert text_of(page.subtitle_label).startswith("Tout est prêt.")
     assert app.status()[0] == "ok"
@@ -501,14 +598,40 @@ def test_add_default_pack_writes_sounds_and_refreshes(app, page, monkeypatch):
     assert "déjà là" in toasts(app, "info")[0]
     assert len(list((root / "reload").glob("*.wav"))) == 9
 
-    # nation choisie : rangés dans son dossier
+    # nation connue : sans voix, les bruitages restent pour toutes les nations (pas de doublon)
     app.toasts.clear()
     app.set_nation("japan")
+    assert "toutes les nations" in page._pack_tip()
     page.pack_button.invoke()
-    assert wait_for(app, lambda: not page._pack_busy and bool(toasts(app, "ok")), 60)
-    assert len(list((app.cfg.sounds_path / "japan" / "reload").glob("*.wav"))) == 9
-    assert "pour Japon" in toasts(app, "ok")[0]
-    assert text_of(page.sounds_text).startswith("9 sons pour Japon.")
+    assert wait_for(app, lambda: not page._pack_busy and bool(toasts(app, "info")), 60)
+    assert "déjà là, pour toutes les nations" in toasts(app, "info")[0]
+    assert not list((app.cfg.sounds_path / "japan").rglob("*.wav"))
+    assert text_of(page.sounds_text).startswith("Pas de son spécial pour Japon")
+    app.set_nation("germany")  # une autre nation les a aussi, tout de suite
+    pump(app, 0.2)
+    assert page.steps["sounds"].kind == "ok"
+
+
+def test_pack_message_when_canon_pret_is_on(app, page, monkeypatch):
+    settle(app)
+    monkeypatch.setattr(page, "_fx_ok", lambda: True)
+    written: list[Path] = []
+
+    def fake_pack(dest, *a, **k):
+        written.append(Path(dest))
+        return [Path(dest) / "x.wav"]
+
+    monkeypatch.setattr(fx, "write_default_pack", fake_pack)
+    app.cfg["ready_enabled"] = True
+    app.set_nation("usa")
+    page.refresh(force=True)
+    page.pack_button.invoke()
+    assert wait_for(app, lambda: not page._pack_busy and bool(toasts(app, "ok")), 10)
+    root = app.cfg.sounds_path / "common"
+    assert written == [root / "reload", root / "ready"]  # même avec une nation connue
+    message = toasts(app, "ok")[0]
+    assert message == ("2 bruitages ajoutés pour toutes les nations (1 pour le rechargement, "
+                       "1 pour « Canon prêt »).")
 
 
 def test_pack_errors_are_told_in_french(app, page, monkeypatch):
@@ -745,7 +868,7 @@ def test_activity_log_opens_fills_and_copies(app, page):
     assert shown(page.log_card) and text_of(page.log_toggle) == "Cacher le journal d'activité"
     assert text_of(page.log_last) == ""  # la dernière ligne est dans le journal ouvert
     content = page.log_view.get("1.0", "end")
-    assert "Prêt." in content and "Première ligne d'essai" in content
+    assert "L'appli est lancée." in content and "Première ligne d'essai" in content
     assert str(page.log_view.cget("state")) == "disabled"  # on lit, on n'écrit pas dedans
 
     # une ligne venue d'un autre fil arrive par call_soon
@@ -867,6 +990,35 @@ def test_whole_checklist_fits_the_default_window(app, page, monkeypatch):
     bottom = page.scroller.winfo_rooty() + page.scroller.winfo_height()
     assert page.log_toggle.winfo_rooty() + page.log_toggle.winfo_height() <= bottom
     page.scroller.scroll_to_top()
+
+
+def test_theme_changed_while_the_log_is_folded(app, page):
+    """Le journal replié n'est pas à l'écran : il doit quand même prendre le nouveau thème."""
+    assert not page.log_card.winfo_manager()
+    app.set_theme("light")
+    pump(app, 0.3)
+    page.log_toggle.invoke()
+    pump(app, 0.2)
+    assert str(page.log_view.cget("background")) == theme.LIGHT["wave_bg"]
+    assert str(page.log_view.cget("foreground")) == theme.LIGHT["fg"]
+    page.log_toggle.invoke()
+    app.set_theme("dark")
+    pump(app, 0.3)
+    page.log_toggle.invoke()
+    pump(app, 0.2)
+    assert str(page.log_view.cget("background")) == theme.DARK["wave_bg"]
+    assert str(page.log_view.cget("foreground")) == theme.DARK["fg"]
+    # page cachée pendant le changement : pareil
+    page.log_toggle.invoke()
+    app.show_page("help")
+    app.set_theme("light")
+    pump(app, 0.3)
+    app.show_page("home")
+    page.log_toggle.invoke()
+    pump(app, 0.2)
+    assert str(page.log_view.cget("background")) == theme.LIGHT["wave_bg"]
+    app.set_theme("dark")
+    pump(app, 0.2)
 
 
 def test_light_theme_repaints_the_log(app, page):

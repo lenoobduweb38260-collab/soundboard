@@ -1,7 +1,7 @@
 """Passerelle vers la nouvelle interface (``wt_soundboard.ui``).
 
-``run.py`` et ``python -m wt_soundboard`` appellent ``gui.main``. L'ancienne interface est gardée
-telle quelle dans ``gui_v1.py`` (pour porter ce qui reste : sélecteur de zone, réglages).
+``run.py`` et ``python -m wt_soundboard`` appellent ``gui.main``. L'ancienne interface (v1) a été
+entièrement portée dans ``wt_soundboard/ui/`` puis supprimée.
 """
 
 from __future__ import annotations

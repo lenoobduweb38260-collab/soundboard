@@ -1432,7 +1432,7 @@ def test_source_captures_only_the_app(world):
     source = new_source("spotify.EXE", 48000)             # la casse du nom ne compte pas
     source.start()
     assert wait_until(lambda: attached(source, ids["root"]))   # on vise le processus de départ
-    assert source.error is None and "son repris" in source.status
+    assert source.error is None and source.status == "Spotify : branché, tes coéquipiers entendent la musique."
     native = world.started()[0]
     assert native._pid == ids["root"] and native.is_process_specific()
 

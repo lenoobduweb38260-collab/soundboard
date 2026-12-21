@@ -102,10 +102,12 @@ def app(tmp_path):
     settle(application)
     errors = list(application.errors)
     violations = list(application.thread_violations)
+    releases = list(application.thread_releases)
     application.close()
     assert application.live_threads() == []
     assert errors == []
     assert violations == []
+    assert releases == []  # aucun objet Tk rendu par le ramasse-miettes dans un fil de travail
 
 
 def fake_audio_ok(app, monkeypatch) -> None:
@@ -124,7 +126,8 @@ def test_starts_in_its_own_folder_with_all_pages(app, tmp_path):
     assert app.current_page == "home"
     assert app.title() == "WT Soundboard"
     assert theme.name == "dark"
-    assert ("Prêt." in [text for _, text in app.activity])
+    assert (app_mod.STARTED_TEXT in [text for _, text in app.activity])
+    assert "Prêt." not in [text for _, text in app.activity]  # pas de « Prêt » à côté de « Faux micro introuvable »
     for key in PAGE_KEYS:
         app.show_page(key)
         pump(app, 0.05)
@@ -204,7 +207,7 @@ def test_help_page_has_real_content(app):
     walk(app.pages["help"])
     blob = " ".join(texts)
     for needle in ("CABLE", "GeForce Now", "Copier le journal", "F8", "Enregistrer ma voix",
-                   "appuie sur F6", "Hell Let Loose", "onglet Audio"):
+                   "appuie sur F6", "Hell Let Loose", "onglet « Audio »"):
         assert needle in blob.replace("\u00a0", " ")
     for word in ("WASAPI", "loopback", "buffer", "template", "latence"):
         assert word.lower() not in blob.lower()
@@ -753,6 +756,10 @@ def test_sync_sounds_reports_and_refreshes(app, monkeypatch):
     assert wait_for(app, lambda: len(results) == 2)
     assert results[1] is None
     assert any("GitHub" in t.text and t.kind == "warn" for t in app.toasts.toasts)
+    # le journal d'activité, que le joueur voit, n'affiche pas l'erreur brute
+    activity = [text for _, text in app.activity]
+    assert app_mod.SYNC_FAILED_TEXT in activity
+    assert not any("pas de réseau" in text for text in activity)
     app.toasts.clear()
 
 
@@ -1765,17 +1772,16 @@ def test_main_sets_up_the_log_and_closes_cleanly(tmp_path, monkeypatch):
     assert application._closed and application.live_threads() == []
     assert sys.excepthook is hook_before  # journal refermé, crochets remis
     text = (tmp_path / "wt_soundboard.log").read_text("utf-8", "replace")
-    assert "Interface prête" in text and "Prêt." in text and "Traceback" not in text
+    assert "Interface prête" in text and app_mod.STARTED_TEXT in text and "Traceback" not in text
     assert (tmp_path / "config.json").exists()
     assert application.errors == [] and application.thread_violations == []
 
 
-def test_gui_is_a_bridge_and_v1_is_kept():
+def test_gui_is_a_bridge_and_v1_is_gone():
     from wt_soundboard import gui
 
     assert gui.main is app_mod.main and gui.App is app_mod.App
-    v1 = (ROOT / "wt_soundboard" / "gui_v1.py").read_text("utf-8")
-    assert "class RegionSelector" in v1 and "def _build_detection" in v1
+    assert not (ROOT / "wt_soundboard" / "gui_v1.py").exists()  # tout est porté dans ui/
 
 
 def test_run_py_starts_and_stays_out_of_the_repo(tmp_path):
@@ -1803,3 +1809,217 @@ def test_run_py_starts_and_stays_out_of_the_repo(tmp_path):
     assert (tmp_path / "sounds" / "usa" / "reload").is_dir()
     text = log_file.read_text("utf-8", "replace")
     assert "n'a pas pu démarrer" not in text
+
+
+# ---------------------------------------------------------------- assemblage (intégration)
+def test_status_says_when_the_fake_mic_is_not_a_fake_mic(app, monkeypatch):
+    fake_audio_ok(app, monkeypatch)
+    monkeypatch.setattr(app.engine.audio, "cable_name", "Casque (Logitech G Pro X)", raising=False)
+    kind, text, detail = app.status()
+    assert (kind, text) == ("warn", "Le faux micro n'est pas le bon")
+    assert "Casque (Logitech G Pro X)" in detail and "onglet « Audio »" in detail
+    for name in ("CABLE Input (VB-Audio Virtual Cable)", "Voicemeeter Input", ""):
+        monkeypatch.setattr(app.engine.audio, "cable_name", name, raising=False)
+        assert app.status()[1] != "Le faux micro n'est pas le bon", name
+
+
+def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
+    import threading as _threading
+
+    gate = _threading.Event()
+    calls: list[int] = []
+
+    def slow_restart() -> None:
+        calls.append(1)
+        gate.wait(5)
+
+    seen: list[str] = []
+    monkeypatch.setattr(app.engine, "restart_audio", slow_restart)
+    monkeypatch.setattr(app, "_emit", lambda kind, payload=None: seen.append(kind))
+    for _ in range(3):  # trois clics rapides (bandeau, Accueil, Réglages…)
+        app.restart_audio()
+    pump(app, 0.2)
+    assert app.audio_restarting and len(calls) == 1
+    gate.set()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    assert calls == [1] and seen.count("audio") == 1
+    texts = [t.text for t in app.toasts.toasts]
+    # pas de carte son ici : le faux micro manque, on ne dit pas « Le son est relancé. »
+    assert app_mod.RESTARTED_TEXT not in texts
+    assert any(t == app_mod.CABLE_STILL_MISSING or "ne redémarre pas" in t for t in texts)
+    app.toasts.clear()
+
+    def broken() -> None:
+        raise RuntimeError("panne")
+
+    monkeypatch.setattr(app.engine, "restart_audio", broken)
+    app.restart_audio()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    assert seen.count("audio") == 2  # les pages sont prévenues même après une panne
+    assert any("relancer le son" in t.text for t in app.toasts.toasts)
+    app.toasts.clear()
+
+
+def test_live_error_message_is_shown_as_is():
+    from wt_soundboard.audio import LiveError
+
+    assert app_mod.App.error_text(LiveError("Je ne trouve pas ton micro.")) == (
+        "Je ne trouve pas ton micro.")
+
+
+def test_ask_text_gives_back_its_variable_in_the_main_thread(app):
+    seen: dict = {}
+
+    def answer(dlg) -> None:
+        seen["dlg"] = dlg
+        dlg.var.set("Nom")
+        dlg.accept()
+
+    widgets.Dialog.auto = answer
+    assert widgets.ask_text(app, "Renommer", "Nom :") == "Nom"
+    assert seen["dlg"].var is None and seen["dlg"].accept is None
+
+
+def test_closing_is_public(app):
+    assert app.closing is False
+
+
+def test_closed_app_is_released_from_memory(tmp_path):
+    import gc
+    import weakref
+
+    application = make_app(tmp_path)
+    settle(application)
+    application.close()
+    ref = weakref.ref(application)
+    del application
+    gc.collect()
+    assert ref() is None  # traces, minuteries et rappels ne retiennent plus l'appli
+
+
+def test_recorder_images_are_released_in_the_main_thread(app):
+    import gc
+
+    for _ in range(8):
+        dlg = app.open_recorder(event="reload")
+        pump(app, 0.03)
+        dlg.close(None)
+        pump(app, 0.01)
+    worker = threading.Thread(target=gc.collect, name="essai-ramasse-miettes")
+    worker.start()
+    worker.join(10)
+    assert app.thread_releases == []
+
+
+# ---------------------------------------------------------------- avant la fenêtre (Windows)
+def test_exe_started_inside_the_zip_is_detected(tmp_path):
+    temp = tmp_path / "Temp"
+    inside = temp / "Temp1_WTSoundboard.zip" / "WTSoundboard"
+    inside.mkdir(parents=True)
+    mine = tmp_path / "Documents" / "WTSoundboard"
+    mine.mkdir(parents=True)
+    assert app_mod.launched_from_temp(inside, frozen=True, windows=True, temp=str(temp))
+    assert app_mod.launched_from_temp(temp, frozen=True, windows=True, temp=str(temp))
+    assert not app_mod.launched_from_temp(mine, frozen=True, windows=True, temp=str(temp))
+    assert not app_mod.launched_from_temp(tmp_path / "Temperature", frozen=True, windows=True,
+                                          temp=str(temp))  # même début de nom : pas dedans
+    # depuis le code source, ou hors de Windows : rien n'est refusé
+    assert not app_mod.launched_from_temp(inside, frozen=False, windows=True, temp=str(temp))
+    assert not app_mod.launched_from_temp(inside, frozen=True, windows=False, temp=str(temp))
+
+
+def test_main_refuses_to_run_inside_the_zip(tmp_path, monkeypatch):
+    from wt_soundboard import config as config_mod
+
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: tmp_path)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda base: True)
+    told: list = []
+    monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": told.append(text))
+    monkeypatch.setattr(app_mod.App, "__init__", lambda *a, **k: pytest.fail("fenêtre créée"))
+    with pytest.raises(SystemExit) as exit_info:
+        app_mod.main()
+    assert exit_info.value.code == 0 and told == [app_mod.ZIP_TEXT]
+    assert "Extraire tout" in app_mod.ZIP_TEXT
+    assert list(tmp_path.iterdir()) == []  # rien écrit dans le dossier temporaire
+
+
+class FakeKernel32:
+    """Faux Windows pour le mutex : se souvient des noms déjà pris."""
+
+    def __init__(self):
+        self.names: set = set()
+        self.closed: list = []
+        self.last = 0
+
+    def CreateMutexW(self, _attrs, _owner, name):  # noqa: N802 (nom de Windows)
+        self.last = 183 if name in self.names else 0
+        self.names.add(name)
+        return len(self.names) + 100
+
+    def CloseHandle(self, handle):  # noqa: N802
+        self.closed.append(handle)
+
+
+def test_single_instance_per_folder(tmp_path):
+    k = FakeKernel32()
+    one, two = tmp_path / "a", tmp_path / "b"
+    first = app_mod.single_instance(one, kernel32=k, last_error=lambda: k.last)
+    assert first[0] is True and first[1]
+    again = app_mod.single_instance(one, kernel32=k, last_error=lambda: k.last)
+    assert again == (False, None) and k.closed  # double-clic de trop : refusé
+    other = app_mod.single_instance(two, kernel32=k, last_error=lambda: k.last)
+    assert other[0] is True  # autre dossier (auto-test) : pas gêné
+    assert all(name.startswith("Local\\WTSoundboard-") for name in k.names)
+    # hors de Windows : rien à vérifier, l'appli démarre
+    if not sys.platform.startswith("win"):
+        assert app_mod.single_instance(one) == (True, None)
+
+
+def test_main_second_launch_says_already_open(tmp_path, monkeypatch):
+    monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
+    monkeypatch.setattr(app_mod, "single_instance", lambda base: (False, None))
+    told: list = []
+    monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": told.append(text))
+    monkeypatch.setattr(app_mod.App, "__init__", lambda *a, **k: pytest.fail("fenêtre créée"))
+    hook_before = sys.excepthook
+    with pytest.raises(SystemExit) as exit_info:
+        app_mod.main()
+    assert exit_info.value.code == 0 and told == [app_mod.ALREADY_OPEN_TEXT]
+    assert sys.excepthook is hook_before
+
+
+def test_read_only_folder_is_said_at_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_mod, "folder_problem",
+                        lambda base: app_mod.READ_ONLY_TEXT.format(folder=base))
+    application = make_app(tmp_path)
+    try:
+        settle(application)
+        kept = [t for t in application.toasts.toasts if "Je ne peux rien enregistrer" in t.text]
+        assert kept and kept[0].kind == "error"
+        assert "Documents" in kept[0].text
+    finally:
+        application.close()
+
+
+def test_folder_problem_on_a_writable_folder(tmp_path):
+    assert app_mod.folder_problem(tmp_path) == ""
+    assert list(tmp_path.iterdir()) == []  # l'essai d'écriture ne laisse rien
+
+
+def test_crash_log_keeps_a_trace_of_a_hard_crash(tmp_path):
+    script = (
+        "import sys, ctypes\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "from pathlib import Path\n"
+        "from wt_soundboard import logsetup\n"
+        f"base = Path({str(tmp_path)!r})\n"
+        "assert logsetup.enable_crash_log(base) is not None\n"
+        "ctypes.string_at(0)\n")
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=60)
+    assert done.returncode != 0
+    from wt_soundboard import logsetup
+
+    text = logsetup.crash_tail(tmp_path)
+    assert "Fatal Python error" in text and "<string>" in text
+    assert logsetup.crash_tail(tmp_path / "nulle-part") == ""

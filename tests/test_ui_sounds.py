@@ -412,6 +412,8 @@ def test_move_to_another_nation(app, page):
     old = row.entry.path
     dlg = page.move_sound(row)
     pump(app, 0.1)
+    # le même nom que partout sur la page
+    assert str(dlg.picker.tiles["common"].text_label.cget("text")) == "Toutes les nations"
     dlg.accept()  # sans rien changer : il est déjà là
     assert "déjà rangé ici" in str(dlg.error.cget("text")) and not dlg.closed
     dlg.picker.set("germany")
@@ -482,6 +484,9 @@ def test_github_sound_is_only_disabled(app, page):
     row.trash.invoke()
     assert path.exists() and lib.is_enabled(path) is False and lib.trash() == []
     assert any("vient de GitHub" in text and "décoché" in text for _, text in toasts(app))
+    # (« mise à jour » veut dire ailleurs la nouvelle version de l'appli : pas ici)
+    assert any("récupères les sons de GitHub" in text for _, text in toasts(app))
+    assert not any("mise à jour" in text for _, text in toasts(app))
     wait(app, lambda: loaded(page) and row.enabled.get() is False)
     toast_button(app, "Annuler").invoke()
     assert lib.is_enabled(path) is True
@@ -507,7 +512,7 @@ def test_trash_window_restores(app, page, monkeypatch):
     assert len(dlg.lines) == 1 and len(lib.trash()) == 1
     assert any(kind == "ok" and "France · Rechargement" in text for kind, text in toasts(app))
     dlg.restore_all()
-    assert dlg.lines == {} and lib.trash() == []
+    wait(app, lambda: dlg.lines == {} and lib.trash() == [], what="tout remis")
     dlg.cancel()
     assert audio.stops >= 1  # fermer la corbeille coupe l'écoute
     wait(app, lambda: loaded(page) and len(shown_rows(page)) == 3)
@@ -1270,3 +1275,228 @@ def test_modules_import_without_scipy():
                          cwd=str(Path(__file__).resolve().parent.parent))
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "[]"
+
+
+# ================================================================ double-clics (relecture)
+@pytest.mark.parametrize("gap", [0.0, 0.1, 0.3])
+def test_double_click_on_trash_sends_only_one_sound(app, page, gap):
+    """Deux clics rapprochés sur 🗑 : la ligne a pris le son suivant, le 2e clic est ignoré."""
+    lib = app.engine.library
+    row = row_named(page, "Chargez")
+    row.trash.invoke()
+    # la liste suit tout de suite, sans attendre la relecture du dossier
+    assert [r.entry.name for r in shown_rows(page)] == ["Obus engagé", "On recharge"]
+    pump(app, gap)
+    row.trash.invoke()
+    wait(app, lambda: loaded(page))
+    pump(app, 0.2)
+    assert [p.name for p in lib.trash()] == ["Chargez.wav"]
+    assert not any(kind == "error" for kind, _ in toasts(app)), toasts(app)
+    assert [r.entry.name for r in shown_rows(page)] == ["Obus engagé", "On recharge"]
+    # un vrai 2e clic, plus tard, marche normalement
+    time.sleep(sounds_mod.DOUBLE_CLICK_S)
+    row.trash.invoke()
+    assert sorted(p.name for p in lib.trash()) == ["Chargez.wav", "Obus engagé.wav"]
+
+
+def test_double_click_on_last_row_trash(app, page):
+    """Le dernier son : sa ligne disparaît, le 2e clic ne fait rien (pas d'erreur rouge)."""
+    row = row_named(page, "On recharge")
+    row.trash.invoke()
+    row.trash.invoke()
+    pump(app, 0.3)
+    assert [p.name for p in app.engine.library.trash()] == ["On recharge.wav"]
+    assert not any(kind == "error" for kind, _ in toasts(app)), toasts(app)
+
+
+def test_double_click_on_edit_opens_one_editor(app, page, monkeypatch):
+    opened = []
+    monkeypatch.setattr(app, "open_editor", lambda x, sr, **kw: opened.append(kw["name"]))
+    row = row_named(page, "Chargez")
+    row.edit.invoke()
+    row.edit.invoke()
+    wait(app, lambda: opened, what="l'éditeur")
+    pump(app, 0.4)
+    assert opened == ["Chargez"] and page._opening is False  # noqa: SLF001
+    row.edit.invoke()  # une fois ouvert (puis fermé), on peut le rouvrir
+    wait(app, lambda: len(opened) == 2)
+    # pareil pour les bruitages lancés deux fois avant la fin du calcul
+    monkeypatch.setattr(fx, "available", lambda load=False: True)
+    monkeypatch.setattr(fx, "generate", lambda key, seed=0: (tone(0.3), SR))
+    page.make_effect("canon")
+    page.make_effect("canon")
+    row.edit.invoke()  # (et un son pendant qu'un bruitage s'ouvre)
+    wait(app, lambda: len(opened) == 3)
+    pump(app, 0.4)
+    assert len(opened) == 3 and opened[2] == fx.EFFECTS["canon"]["label"]
+    assert page._opening is False  # noqa: SLF001
+
+
+def test_edit_failure_lets_the_player_try_again(app, page, monkeypatch):
+    opened = []
+    monkeypatch.setattr(app, "open_editor", lambda x, sr, **kw: opened.append(kw["name"]))
+    monkeypatch.setattr(clips, "load_clip", lambda p: (_ for _ in ()).throw(
+        clips.ClipError("Ce fichier est abîmé : impossible de le lire.")))
+    row_named(page, "Chargez").edit.invoke()
+    wait(app, lambda: any("abîmé" in text for _, text in toasts(app)))
+    assert page._opening is False  # noqa: SLF001
+    monkeypatch.setattr(fx, "available", lambda load=False: True)
+    monkeypatch.setattr(fx, "generate", lambda key, seed=0: (_ for _ in ()).throw(
+        fx.FxError("Les effets ne sont pas disponibles sur ce PC.")))
+    page.make_effect("canon")
+    wait(app, lambda: any("pas disponibles" in text for _, text in toasts(app)))
+    assert page._opening is False  # noqa: SLF001
+    monkeypatch.setattr(clips, "load_clip", lambda p: (tone(), SR))
+    row_named(page, "Chargez").edit.invoke()
+    wait(app, lambda: opened == ["Chargez"])
+
+
+# ================================================================ affichage (relecture)
+def test_long_names_end_with_dots_even_when_a_broken_file_comes_first(app, page):
+    lib = app.engine.library
+    long = "Rechargement très très long nom de fichier qui ne tient pas du tout dans la colonne"
+    lib.add_array(tone(), SR, "france", "reload", long)
+    (app.cfg.sounds_path / "france" / "reload" / "Abîmé.wav").write_bytes(b"pas un son")
+    page.reload()
+    wait(app, lambda: loaded(page) and len(shown_rows(page)) == 5)
+    pump(app, 0.5)
+    broken = shown_rows(page)[0]
+    assert broken.entry.name == "Abîmé" and broken.broken
+    # les étiquettes vides de la durée et de l'origine ne cachent plus la fin du message
+    assert broken.duration.winfo_manager() == "" and broken.origin.winfo_manager() == ""
+    assert broken.name.winfo_reqwidth() <= broken.name.winfo_width() + 2
+    row = [r for r in shown_rows(page) if r.entry.name.startswith("Rechargement très")][0]
+    assert str(row.name.cget("text")).endswith("…")
+    assert row.name.winfo_reqwidth() <= row.name.winfo_width() + 2
+    # le fichier abîmé réparé : sa ligne redevient normale, les colonnes reviennent
+    lib.add_array(tone(), SR, "france", "reload", "Abîmé")  # (nom pris : « Abîmé_2 »)
+    (app.cfg.sounds_path / "france" / "reload" / "Abîmé.wav").unlink()
+    page.reload()
+    wait(app, lambda: loaded(page) and not shown_rows(page)[0].broken)
+    pump(app, 0.5)
+    first = shown_rows(page)[0]
+    assert first.duration.winfo_manager() == "grid" and first.origin.winfo_manager() == "grid"
+    row = [r for r in shown_rows(page) if r.entry.name.startswith("Rechargement très")][0]
+    assert str(row.name.cget("text")).endswith("…")
+    assert row.name.winfo_reqwidth() <= row.name.winfo_width() + 2
+
+
+def test_saved_sound_does_not_empty_the_play_cache(app, page, monkeypatch):
+    lib = app.engine.library
+    cleared = []
+    monkeypatch.setattr(lib, "clear_cache", lambda: cleared.append(1))
+    path = lib.add_array(tone(), SR, "france", "reload", "Nouveau")
+    page._saved(path)  # noqa: SLF001 - comme l'éditeur après « Enregistrer »
+    wait(app, lambda: loaded(page) and len(shown_rows(page)) == 4)
+    assert cleared == []
+
+
+def test_big_trash_window_fills_in_steps_and_restores_in_background(app, page, monkeypatch):
+    lib = app.engine.library
+    for i in range(40):
+        lib.remove(lib.add_array(tone(0.05), SR, "usa", "reload", f"Vieux {i:02d}"))
+    threads = []
+    real_restore = lib.restore
+
+    def restore(path):
+        threads.append(threading.current_thread())
+        return real_restore(path)
+
+    monkeypatch.setattr(lib, "restore", restore)
+    dlg = page.open_trash()  # (comme un clic sur « Corbeille (40) »)
+    assert dlg is not None and len(dlg.lines) == sounds_mod.TRASH_FIRST_LINES
+    wait(app, lambda: len(dlg.lines) == 40 and not dlg.pending, what="toutes les lignes")
+    dlg.all_button.invoke()
+    assert dlg.all_button.instate(["disabled"])
+    wait(app, lambda: dlg.lines == {} and lib.trash() == [], what="tout remis")
+    assert len(threads) == 40 and all(t is not MAIN for t in threads)
+    assert any(kind == "ok" and "40 sons sont revenus" in text for kind, text in toasts(app))
+    dlg.cancel()
+
+
+def test_big_trash_window_closed_while_filling(app, page):
+    lib = app.engine.library
+    for i in range(40):
+        lib.remove(lib.add_array(tone(0.05), SR, "usa", "reload", f"Vieux {i:02d}"))
+    dlg = page.open_trash()
+    dlg.cancel()  # avant la fin du remplissage : plus rien ne tourne pour cette fenêtre
+    pump(app, 0.3)
+    assert len(dlg.lines) == sounds_mod.TRASH_FIRST_LINES
+
+
+def test_huge_folder_lists_only_the_first_sounds(app, page, monkeypatch):
+    # (vrai cas : plus de 1 100 sons dans un dossier faisaient tomber Tk ; ici la limite est réduite)
+    monkeypatch.setattr(sounds_mod, "MAX_ROWS", 6)
+    opened = []
+    monkeypatch.setattr(app, "open_folder", lambda path: opened.append(Path(path)))
+    lib = app.engine.library
+    for i in range(7):
+        lib.add_array(tone(0.05), SR, "france", "reload", f"En plus {i}")
+    page.reload()
+    wait(app, lambda: loaded(page) and len(page.entries) == 10, what="les 10 sons")
+    wait(app, lambda: page._fill_job is None, what="fin du remplissage")  # noqa: SLF001
+    assert len(shown_rows(page)) == 6 and len(page.rows) == 6
+    assert page.more_box.winfo_manager() and "4 autres sons" in str(page.more_label.cget("text"))
+    page.more_button.invoke()
+    assert opened == [Path(lib.root) / "france" / "reload"]
+    for entry in list(page.entries)[:5]:
+        lib.remove(entry.path)
+    page.reload()
+    wait(app, lambda: loaded(page) and len(page.entries) == 5, what="5 sons")
+    assert len(shown_rows(page)) == 5 and not page.more_box.winfo_manager()
+
+
+def test_huge_trash_lists_only_the_first_sounds(app, page, monkeypatch):
+    monkeypatch.setattr(sounds_mod, "MAX_TRASH_LINES", 4)
+    lib = app.engine.library
+    for i in range(6):
+        lib.remove(lib.add_array(tone(0.05), SR, "usa", "reload", f"Vieux {i}"))
+    dlg = page.open_trash()
+    pump(app, 0.3)
+    assert len(dlg.lines) == 4 and len(dlg.pending) == 2
+    more = [w for w in dlg.body.winfo_children()
+            if w.winfo_class() == "TLabel" and "autres sons" in str(w.cget("text"))]
+    assert more and more[0].winfo_manager()
+    dlg.restore(next(iter(dlg.lines)))  # une place se libère : le son suivant apparaît
+    pump(app, 0.1)
+    assert len(dlg.lines) == 4 and len(dlg.pending) == 1
+    dlg.all_button.invoke()  # « Tout remettre » remet aussi ceux qui ne sont pas affichés
+    wait(app, lambda: lib.trash() == [], what="tout remis")
+    dlg.cancel()
+
+
+def test_recorder_round_button_without_mic_is_not_waiting(app):
+    button = record.RoundButton(app, lambda: None)
+    button.set("wait")
+    waiting = button._picture(False, False)  # noqa: SLF001
+    button.set("off")
+    off = button._picture(False, False)  # noqa: SLF001
+    size = off.shape[0]
+    middle = off[size // 2 - 3: size // 2 + 3, :]
+    # « pas de micro » : rond vide, sans les trois points de « un instant »
+    assert not np.array_equal(waiting, off)
+    assert np.ptp(middle[:, size // 4: 3 * size // 4].reshape(-1, 3), axis=0).max() <= 2
+    button.destroy()
+
+
+def test_fresh_recording_is_not_thrown_away_without_asking(app, page, mic):
+    """Échap, Annuler ou la croix dans l'éditeur d'une voix tout juste enregistrée : il demande."""
+    page.record_button.invoke()
+    dlg = widgets.Dialog.current
+    wait(app, lambda: dlg.state == "idle")
+    dlg.button.invoke()
+    wait(app, lambda: dlg.state == "rec")
+    dlg.button.invoke()
+    wait(app, lambda: dlg.editor is not None, what="le vrai éditeur")
+    editor = dlg.editor
+    assert editor.always_confirm is True and not editor.changed()
+    asked = []
+    widgets.Dialog.auto = lambda d: (asked.append(d.title()), d.close(False))  # « Continuer »
+    close = getattr(editor, "ask_close", editor.cancel)  # (ce que font Échap, Annuler, la croix)
+    close()
+    pump(app, 0.2)
+    assert asked == ["Fermer sans enregistrer ?"] and not editor.closed
+    widgets.Dialog.auto = lambda d: d.close(True)  # « Fermer sans enregistrer »
+    close()
+    wait(app, lambda: editor.closed)
+    assert "Ma voix" not in [e.name for e in app.engine.library.entries("france", "reload")]

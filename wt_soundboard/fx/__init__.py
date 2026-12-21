@@ -165,10 +165,10 @@ _MSG_GEN_FAILED = "Je n'ai pas réussi à fabriquer ce bruitage."
 _MSG_LEVEL_FAILED = "Je n'ai pas réussi à régler le volume de ce son."
 _MSG_PACK_FAILED = "Je n'ai pas réussi à fabriquer les bruitages de départ."
 _MSG_MEMORY = "Ce son est trop gros pour la mémoire de ton PC. Rogne-le d'abord."
-_MSG_NO_SCIPY = ("Les effets ne sont pas disponibles sur cette installation "
-                 "(il manque un composant de calcul, « scipy »).")
-_MSG_BAD_SCIPY = ("Les effets ne sont pas disponibles sur cette installation : le composant de calcul "
-                  "« scipy » ne se charge pas. Télécharge l'appli à nouveau.")
+_MSG_NO_SCIPY = ("Les effets ne marchent pas sur ce PC : il manque un morceau de l'appli. "
+                 "Réinstalle-la.")
+_MSG_BAD_SCIPY = ("Les effets ne marchent pas sur ce PC : un morceau de l'appli ne se charge pas. "
+                  "Télécharge l'appli à nouveau.")
 
 
 def available(load: bool = False) -> bool:

@@ -31,9 +31,13 @@ COL_CHECK, COL_DURATION, COL_ORIGIN, COL_VOLUME, COL_ACTIONS = 40, 58, 58, 152, 
 CAPTURE_LONG, CAPTURE_SHORT = "🎧 Depuis le son du jeu", "🎧 Son du jeu"
 FIRST_ROWS = 16  # lignes créées tout de suite (celles qu'on voit)
 ROWS_PER_PASS = 5  # puis par petits paquets, l'écran se redessine entre deux : rien ne se fige
+MAX_ROWS = 400  # lignes affichées au plus (vers 1 170, Tk ne sait plus dessiner la liste)
+MAX_TRASH_LINES = 400  # pareil pour la fenêtre « Corbeille »
 VOLUME_SAVE_MS = 350  # le volume est rangé quand le curseur s'arrête
 REFRESH_TICKS = 40  # relit le dossier toutes les 5 s environ (fichiers posés à la main)
 UNDO_MS = 8000
+DOUBLE_CLICK_S = 0.5  # un 2e clic aussi rapproché sur une ligne qui vient de changer de son est ignoré
+TRASH_FIRST_LINES = 16  # fenêtre Corbeille : lignes créées tout de suite, puis par paquets
 
 
 # ---------------------------------------------------------------- aides (remplaçables dans les essais)
@@ -96,6 +100,7 @@ class _Row:
         self._name_shown: tuple[str, int, str] | None = None
         self.broken = False
         self._style = ""
+        self._acted: tuple[Path, float] | None = None  # dernier clic sur un bouton de la ligne
         f = self.frame = ttk.Frame(parent)
         _columns(f)
         self.enabled = tk.BooleanVar(master=f, value=True)
@@ -138,6 +143,22 @@ class _Row:
         widgets.Tooltip(button, tip)
         return button
 
+    def take(self) -> SoundEntry | None:
+        """Le son visé par un clic sur un bouton de la ligne, ou None si le clic est à ignorer.
+
+        Ignoré : ligne cachée, ou 2e clic d'un double-clic alors que la ligne montre déjà un
+        autre son (le 1er clic a mis le sien à la corbeille, la ligne a pris le suivant).
+        """
+        entry = self.entry
+        if entry is None or not self.shown:
+            return None
+        now = time.monotonic()
+        last = self._acted
+        if last is not None and last[0] != entry.path and now - last[1] < DOUBLE_CLICK_S:
+            return None
+        self._acted = (entry.path, now)
+        return entry
+
     def _name_tip(self) -> str:
         entry = self.entry
         if entry is None:
@@ -164,6 +185,12 @@ class _Row:
             # un fichier illisible : son nom et la raison prennent aussi la place de la durée
             # et de l'origine (qu'il n'a pas)
             self.name.grid_configure(columnspan=3 if broken else 1)
+            # (les étiquettes vides de la durée et de l'origine cacheraient la fin du message)
+            for widget in (self.duration, self.origin):
+                if broken:
+                    widget.grid_remove()
+                else:
+                    widget.grid()
             state = ["disabled"] if broken else ["!disabled"]
             for widget in (self.check, self.play, self.edit):
                 widget.state(state)
@@ -217,7 +244,7 @@ class _Row:
 class SoundsPage(Page):
     key = "sounds"
     title = "Mes sons"
-    icon = "🎵"
+    icon = "♪"
     subtitle = "Les sons joués quand tu tires, rangés par nation."
     scroll = False
     max_width = 1100
@@ -243,6 +270,7 @@ class SoundsPage(Page):
         self._counts: dict[str, dict[str, int]] = {}
         self._trash_count = 0
         self._menu_row: _Row | None = None
+        self._opening = False  # un son est lu (ou un bruitage fabriqué) pour l'éditeur
         self._flag: Any = None
 
         # --- GitHub (à droite du titre)
@@ -325,6 +353,15 @@ class SoundsPage(Page):
         self.columns_head.pack(fill="x", padx=(0, self.list.vbar.winfo_reqwidth()))
         self.head_line = ttk.Frame(self.list_box, style="Line.TFrame", height=1)
         self.head_line.pack(fill="x", pady=(px(3), px(2)))
+        # (beaucoup de sons : seuls les MAX_ROWS premiers sont listés, le reste est dans le dossier)
+        self.more_box = ttk.Frame(self.list_box)
+        self.more_label = ttk.Label(self.more_box, text="", style="Muted.TLabel")
+        self.more_label.pack(side="left")
+        self.more_button = ttk.Button(self.more_box, text="📁 Ouvrir le dossier", style="Small.TButton",
+                                      command=self.open_event_folder)
+        self.more_button.pack(side="left", padx=(px(8), 0))
+        self.more_box.pack(side="bottom", fill="x", pady=(px(4), 0))
+        self.more_box.pack_forget()
         self.list.pack(fill="both", expand=True)
 
         # --- quand il n'y a aucun son
@@ -444,7 +481,7 @@ class SoundsPage(Page):
         if self._fill_job is not None:
             self.after_cancel(self._fill_job)
             self._fill_job = None
-        entries = self.entries
+        entries = self.entries[:MAX_ROWS]
         for row, entry in zip(self.rows, entries):
             row.bind(entry)
             row.show()
@@ -452,12 +489,27 @@ class SoundsPage(Page):
             self.save_volume(row)
             row.hide()
         self._show_empty(not entries)
+        self._show_more(len(self.entries) - len(entries))
         if len(self.rows) < len(entries):
             self._fill_more(FIRST_ROWS - len(self.rows))
 
+    def _show_more(self, hidden: int) -> None:
+        """« et N autres sons » sous la liste quand tout ne peut pas être affiché."""
+        if hidden > 0:
+            self.more_label.configure(text=f"… et {hidden} autre{'s' if hidden > 1 else ''} "
+                                           f"son{'s' if hidden > 1 else ''}, dans le dossier :")
+            self.more_box.pack(side="bottom", fill="x", pady=(px(4), 0), before=self.list)
+        else:
+            self.more_box.pack_forget()
+
+    def open_event_folder(self) -> None:
+        """Ouvre le dossier des sons affichés (nation + événement)."""
+        folder = Path(self.app.engine.library.root) / self.nation / self.event
+        self.app.open_folder(folder if folder.is_dir() else Path(self.app.engine.library.root))
+
     def _fill_more(self, count: int = ROWS_PER_PASS) -> None:
         self._fill_job = None
-        entries = self.entries
+        entries = self.entries[:MAX_ROWS]
         stop = min(len(entries), len(self.rows) + max(ROWS_PER_PASS, count))
         for index in range(len(self.rows), stop):
             row = _Row(self, self.list.inner)
@@ -593,7 +645,13 @@ class SoundsPage(Page):
         self.columns_head.columnconfigure(5, minsize=event.width)
 
     def _on_name_width(self, event: tk.Event) -> None:
-        width = max(px(40), event.width - px(2))
+        width = event.width - px(2)
+        first = self.rows[0] if self.rows else None
+        if first is not None and first.broken:
+            # la ligne qui mesure est un fichier illisible : son nom couvre aussi les colonnes
+            # « Durée » et « Origine », plus large que la colonne « Nom » des autres lignes
+            width -= px(COL_DURATION + COL_ORIGIN)
+        width = max(px(40), width)
         if width != self.name_width:
             self.name_width = width
             if self._fit_job is None:
@@ -700,7 +758,7 @@ class SoundsPage(Page):
 
     def play_sound(self, row: _Row) -> None:
         """Écoute dans le casque seulement (jamais dans le micro). Un second clic arrête."""
-        entry = row.entry
+        entry = row.take()
         if entry is None:
             return
         audio = self.app.engine.audio
@@ -749,13 +807,17 @@ class SoundsPage(Page):
 
     def edit_sound(self, row: _Row) -> None:
         """Ouvre l'éditeur sur ce son (lecture du fichier dans un fil de travail)."""
-        entry = row.entry
+        if self._opening:  # un éditeur est déjà en train de s'ouvrir (double-clic)
+            return
+        entry = row.take()
         if entry is None:
             return
         self.stop_listening()
         self.save_volume(row)
+        self._opening = True
 
         def done(result: tuple[Any, int]) -> None:
+            self._opening = False
             x, sr = result
             try:
                 self.app.open_editor(x, sr, name=entry.name, nation=entry.nation, event=entry.event,
@@ -763,12 +825,15 @@ class SoundsPage(Page):
             except Exception as exc:  # noqa: BLE001 - toujours une phrase pour le joueur
                 self._report("Impossible d'ouvrir l'éditeur.", exc)
 
-        self.app.run_bg(lambda: clips.load_clip(entry.path), done,
-                        lambda exc: self._report(f"Impossible d'ouvrir « {entry.name} ».", exc),
+        def failed(exc: BaseException) -> None:
+            self._opening = False
+            self._report(f"Impossible d'ouvrir « {entry.name} ».", exc)
+
+        self.app.run_bg(lambda: clips.load_clip(entry.path), done, failed,
                         busy_text="J'ouvre le son…")
 
     def open_row_menu(self, row: _Row, where: tuple[int, int] | None = None) -> None:
-        if row.entry is None:
+        if row.take() is None:
             return
         self._menu_row = row
         if where is None:
@@ -782,7 +847,7 @@ class SoundsPage(Page):
 
     def remove_sound(self, row: _Row) -> None:
         """Corbeille (récupérable). Un son de GitHub est seulement désactivé."""
-        entry = row.entry
+        entry = row.take()
         if entry is None:
             return
         lib = self.app.engine.library
@@ -807,11 +872,18 @@ class SoundsPage(Page):
             self.app.refresh_library()
             self.show_folder(entry.nation, entry.event, focus=back)
 
+        # la liste suit tout de suite (sans attendre la relecture du dossier) : un 2e clic
+        # arrive sur une ligne qui montre déjà le bon son, et ``take`` l'ignore
         if dest == entry.path:
-            text = (f"« {entry.name} » vient de GitHub : je l'ai seulement décoché (supprimé, il "
-                    "reviendrait à la prochaine mise à jour).")
+            self.entries = [dataclasses.replace(e, enabled=False) if e.path == entry.path else e
+                            for e in self.entries]
+            text = (f"« {entry.name} » vient de GitHub : je l'ai seulement décoché. Supprimé, il "
+                    "reviendrait la prochaine fois que tu récupères les sons de GitHub.")
         else:
+            self.entries = [e for e in self.entries if e.path != entry.path]
             text = f"« {entry.name} » est dans la corbeille."
+        self._fill()
+        self._show_info()
         self.app.toast(text, "info", UNDO_MS, action=("Annuler", undo))
         self.app.refresh_library()
 
@@ -857,6 +929,7 @@ class SoundsPage(Page):
         widgets.WrapLabel(dlg.body, text=f"Où veux-tu ranger « {entry.name} » ?").pack(fill="x")
         picker = widgets.NationPicker(dlg.body, value=entry.nation, include_auto=False,
                                       include_common=True, columns=6)
+        picker.set_label(COMMON, COMMON_LABEL)  # le même nom que partout sur la page
         picker.pack(fill="x", pady=(px(10), px(6)))
         tabs = widgets.EventTabs(dlg.body, value=entry.event)
         tabs.pack(anchor="w")
@@ -899,7 +972,11 @@ class SoundsPage(Page):
 
     # ================================================================ corbeille
     def open_trash(self) -> widgets.Dialog:
-        """Fenêtre « Corbeille » : écouter et remettre à leur place les sons supprimés."""
+        """Fenêtre « Corbeille » : écouter et remettre à leur place les sons supprimés.
+
+        La corbeille ne fait que grossir (rien n'est jamais effacé) : ses lignes sont créées par
+        petits paquets, et « Tout remettre » travaille dans un fil de fond.
+        """
         app, lib = self.app, self.app.engine.library
         dlg = widgets.Dialog(self, "Corbeille")
         widgets.WrapLabel(dlg.body, text="Les sons que tu supprimes sont gardés ici, rien n'est "
@@ -909,7 +986,10 @@ class SoundsPage(Page):
         zone.canvas.configure(width=px(520), height=px(250))
         zone.pack(fill="both", expand=True, pady=(px(10), 0))
         empty = ttk.Label(zone.inner, text="La corbeille est vide.", style="Muted.TLabel")
+        more = ttk.Label(dlg.body, text="", style="Muted.TLabel")  # « et N autres sons »
         lines: dict[Path, ttk.Frame] = {}
+        pending: list[Path] = list(reversed(lib.trash()))  # (lignes pas encore créées, à l'envers)
+        busy = [False]  # « Tout remettre » est en route
 
         def where(path: Path) -> str:
             try:
@@ -919,32 +999,91 @@ class SoundsPage(Page):
             return place_label(parts[0], parts[1] if len(parts) > 2 else "") if len(parts) > 1 else ""
 
         def refresh_empty() -> None:
-            if not lines and not empty.winfo_manager():
+            if not lines and not pending and not empty.winfo_manager():
                 empty.pack(anchor="w", pady=px(8))
-            all_button.state(["disabled"] if not lines else ["!disabled"])
+            hidden = len(pending) if len(lines) >= MAX_TRASH_LINES else 0
+            if hidden:
+                more.configure(text=f"… et {hidden} autre{'s' if hidden > 1 else ''} "
+                                    f"son{'s' if hidden > 1 else ''} (« 📁 Ouvrir le dossier » "
+                                    "les montre, « Tout remettre » les remet aussi).")
+                if not more.winfo_manager():
+                    more.pack(fill="x", pady=(px(6), 0))
+            elif more.winfo_manager():
+                more.pack_forget()
+            all_button.state(["disabled"] if busy[0] or not (lines or pending) else ["!disabled"])
+
+        def drop_line(path: Path, timers: bool = True) -> None:
+            line = lines.pop(path, None)
+            if line is not None:
+                if timers:
+                    widgets.cancel_timers(line)
+                line.destroy()
+            elif path in pending:
+                pending.remove(path)
 
         def restore(path: Path, quiet: bool = False) -> Path | None:
+            if busy[0]:
+                return None
             try:
                 back = lib.restore(path)
             except LibraryError as exc:
                 app.toast(str(exc), "error", 6000)
                 return None
-            line = lines.pop(path, None)
-            if line is not None:
-                line.destroy()
+            drop_line(path)
             if not quiet:
                 app.toast(f"« {back.stem} » est revenu dans {where(path) or 'tes sons'}.", "ok")
                 app.refresh_library()
+                if pending and len(lines) < MAX_TRASH_LINES:
+                    add_lines(1)  # une place libre : le son suivant de la corbeille apparaît
                 refresh_empty()
             return back
 
         def restore_all() -> None:
-            done = sum(1 for path in list(lines) if restore(path, quiet=True) is not None)
-            if done:
-                app.toast("1 son est revenu à sa place." if done == 1 else
-                          f"{done} sons sont revenus à leur place.", "ok")
-            app.refresh_library()
+            if busy[0]:
+                return
+            paths = [*lines, *reversed(pending)]
+            if not paths:
+                return
+            busy[0] = True
             refresh_empty()
+
+            def work() -> tuple[list[Path], list[str]]:
+                back: list[Path] = []
+                errors: list[str] = []
+                for path in paths:
+                    try:
+                        lib.restore(path)
+                    except LibraryError as exc:
+                        errors.append(str(exc))
+                    else:
+                        back.append(path)
+                return back, errors
+
+            def done(result: tuple[list[Path], list[str]]) -> None:
+                busy[0] = False
+                back, errors = result
+                if not dlg.closed:
+                    widgets.cancel_timers(zone.inner)  # (une fois pour toutes les lignes)
+                    for path in back:
+                        drop_line(path, timers=False)
+                    refresh_empty()
+                n = len(back)
+                if n:
+                    app.toast("1 son est revenu à sa place." if n == 1 else
+                              f"{n} sons sont revenus à leur place.", "ok")
+                if errors:
+                    more = f" (et {len(errors) - 1} autre(s))" if len(errors) > 1 else ""
+                    app.toast(errors[0] + more, "error", 7000)
+                app.refresh_library()
+
+            def failed(exc: BaseException) -> None:
+                busy[0] = False
+                if not dlg.closed:
+                    refresh_empty()
+                app.refresh_library()
+                self._report("Je n'ai pas pu tout remettre.", exc)
+
+            app.run_bg(work, done, failed, busy_text="Je remets tes sons…")
 
         def listen(path: Path) -> None:
             audio = app.engine.audio
@@ -957,7 +1096,7 @@ class SoundsPage(Page):
                                 getattr(audio, "preview_error", None)),
                        done, lambda exc: app.toast("Impossible d'écouter ce son.", "warn", 6000))
 
-        for path in lib.trash():
+        def add_line(path: Path) -> None:
             line = ttk.Frame(zone.inner)
             line.pack(fill="x", pady=px(1))
             line.columnconfigure(0, weight=1)
@@ -974,12 +1113,26 @@ class SoundsPage(Page):
             back.grid(row=0, column=3, padx=(px(4), px(4)))
             line.restore_button = back  # type: ignore[attr-defined]
             lines[path] = line
+
+        def add_lines(count: int = ROWS_PER_PASS) -> None:
+            if dlg.closed:
+                return
+            for _ in range(count):
+                if not pending or len(lines) >= MAX_TRASH_LINES:
+                    break
+                add_line(pending.pop())
+            if pending and len(lines) < MAX_TRASH_LINES:  # d'abord redessiner, puis le paquet suivant
+                dlg.after_idle(lambda: None if dlg.closed else dlg.after(2, add_lines))
+            refresh_empty()
+
         dlg.add_button("Fermer", dlg.cancel, style="Accent.TButton")
         all_button = dlg.add_button("Tout remettre", restore_all, side="left")
         dlg.add_button("📁 Ouvrir le dossier", lambda: app.open_folder(lib.trash_dir), side="left")
-        dlg.lines, dlg.restore, dlg.restore_all = lines, restore, restore_all  # type: ignore[attr-defined]
+        dlg.lines, dlg.pending = lines, pending  # type: ignore[attr-defined]
+        dlg.restore, dlg.restore_all = restore, restore_all  # type: ignore[attr-defined]
+        dlg.all_button = all_button  # type: ignore[attr-defined]
         dlg.on_closed = lambda _result: app.engine.audio.stop_preview()
-        refresh_empty()
+        add_lines(TRASH_FIRST_LINES)
         dlg.show()
         return dlg
 
@@ -1065,11 +1218,15 @@ class SoundsPage(Page):
             self.app.toast("Les bruitages ne marchent pas sur ce PC : il manque un morceau de "
                            "l'appli. Réinstalle-la.", "warn", 7000)
             return
+        if self._opening:  # un bruitage ou un son est déjà en train de s'ouvrir
+            return
         label = str(fx.EFFECTS.get(key, {}).get("label", key))
         nation, event = self.nation, self.event
         seed = random.randrange(10_000)
+        self._opening = True
 
         def done(result: tuple[Any, int]) -> None:
+            self._opening = False
             x, sr = result
             try:
                 self.app.open_editor(x, sr, name=label, nation=nation, event=event,
@@ -1077,8 +1234,11 @@ class SoundsPage(Page):
             except Exception as exc:  # noqa: BLE001
                 self._report("Impossible d'ouvrir l'éditeur.", exc)
 
-        self.app.run_bg(lambda: fx.generate(key, seed=seed), done,
-                        lambda exc: self._report("Le bruitage n'a pas pu être fabriqué.", exc),
+        def failed(exc: BaseException) -> None:
+            self._opening = False
+            self._report("Le bruitage n'a pas pu être fabriqué.", exc)
+
+        self.app.run_bg(lambda: fx.generate(key, seed=seed), done, failed,
                         busy_text="Je fabrique le bruitage…")
 
     def sync_github(self) -> None:
@@ -1120,8 +1280,11 @@ class SoundsPage(Page):
 
     # ================================================================ divers
     def _saved(self, path: Path) -> None:
-        """Un son vient d'être enregistré (éditeur, micro) : on le montre."""
-        self.app.engine.library.clear_cache()
+        """Un son vient d'être enregistré (éditeur, micro) : on le montre.
+
+        (Pas de ``clear_cache`` : la bibliothèque relit d'elle-même un fichier dont la date ou
+        la taille a changé, et vider son cache ferait relire tous les sons joués en partie.)
+        """
         try:
             entry = self.app.engine.library.entry(path)
         except LibraryError:

@@ -168,7 +168,8 @@ def place_text(nation: str, event: str) -> str:
 
 # ---------------------------------------------------------------- le gros bouton rond
 class RoundButton(tk.Canvas):
-    """Gros bouton rond dessiné : rond rouge (enregistrer), carré (arrêter), chiffre, attente.
+    """Gros bouton rond dessiné : rond rouge (enregistrer), carré (arrêter), chiffre, attente
+    (trois points), éteint (rond vide grisé : pas de micro).
 
     ``invoke()`` fait comme un clic. ``set(mode, digit="")`` : record | stop | count | wait | off.
     """
@@ -190,7 +191,13 @@ class RoundButton(tk.Canvas):
         self.bind("<FocusIn>", lambda _e: self._draw(), add="+")
         self.bind("<FocusOut>", lambda _e: self._draw(), add="+")
         self.bind("<<ThemeChanged>>", lambda _e: self._draw(force=True), add="+")
+        # l'image est rendue à la destruction, dans le fil principal (pas par le ramasse-miettes)
+        self.bind("<Destroy>", lambda e: self._forget_photo() if e.widget is self else None,
+                  add="+")
         self._draw()
+
+    def _forget_photo(self) -> None:
+        self._photo = None
 
     @property
     def enabled(self) -> bool:
@@ -255,7 +262,7 @@ class RoundButton(tk.Canvas):
         elif self.mode == "stop":
             half = int(big * (0.19 if hover else 0.175))
             cv2.rectangle(img, (mid - half, mid - half), (mid + half, mid + half), red, -1, cv2.LINE_AA)
-        elif self.mode in ("wait", "off"):
+        elif self.mode == "wait":  # trois points : « un instant »
             step = int(big * 0.15)
             for i in (-1, 0, 1):
                 cv2.circle(img, (mid + i * step, mid), int(big * 0.035), bgr(c["faint"]), -1, cv2.LINE_AA)
@@ -600,6 +607,10 @@ class RecorderDialog(Dialog):
         try:
             self.editor = app.open_editor(clip, rate, name=name, nation=nation, event=event,
                                           on_saved=on_saved)
+            if self.editor is not None:
+                # ce son n'existe encore nulle part : fermer l'éditeur sans enregistrer demande
+                # toujours confirmation, même si rien n'y a été changé
+                self.editor.always_confirm = True
         except Exception as exc:  # noqa: BLE001 - toujours une phrase pour le joueur
             log.exception("Ouverture de l'éditeur impossible après l'enregistrement")
             app.toast("Impossible d'ouvrir l'éditeur. " + app.error_text(exc), "error", 7000)

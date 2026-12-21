@@ -33,6 +33,7 @@ if not _has_display():
 from wt_soundboard import artillery  # noqa: E402
 from wt_soundboard.ui import app as app_mod  # noqa: E402
 from wt_soundboard.ui import overlay as overlay_mod  # noqa: E402
+from wt_soundboard.ui import flags as flags_mod  # noqa: E402
 from wt_soundboard.ui import theme, widgets  # noqa: E402
 from wt_soundboard.ui.dialogs import mapmeasure  # noqa: E402
 from wt_soundboard.ui.pages import artillery as page_mod  # noqa: E402
@@ -156,8 +157,9 @@ def test_main_texts_say_the_honest_things(app, page):
     assert "fenêtré sans bordure" in text
     assert "Hell Let Loose" in text and "rien n'a été vérifié dans le jeu" in text
     assert "elle n'appuie sur aucune touche" in text
-    for source in artillery.SOURCES:
-        assert source.replace("\u00a0", " ")[:40] in text
+    assert artillery.SOURCE_SHORT.replace("\u00a0", " ")[:40] in text
+    for word in ("licence", "patch", "Recoupement", "wagner"):  # le détail reste dans le code
+        assert word not in text, word
     for word in ("WASAPI", "loopback", "buffer", "template", "latence"):
         assert word not in text
 
@@ -257,7 +259,9 @@ def test_spa_shows_tilt_height_flight_and_second_opinion(app, page):
     assert other is not None and other != sol.mil_rounded
     assert shown(page.advice_label) and str(other) in text_of(page.advice_label)
     assert "tir d'essai" in text_of(page.advice_label)
-    assert text_of(page.note_label) == artillery.GUNS["spa_sherman105"].note
+    # le nombre rouge est donné : la note ne le redemande plus
+    assert text_of(page.note_label).startswith("Calcul fait avec ton nombre rouge (20)")
+    assert "Donne le nombre rouge" not in text_of(page.note_label)
     # hors de la plage du deuxième avis : on conseille quand même le tir d'essai
     page.distance_var.set("60")
     page.tilt_var.set("0")
@@ -891,3 +895,288 @@ def test_measure_gives_the_keyboard_back_on_windows(app, page, fake_grab, monkey
     pump(app, 0.1)
     assert ("SetForegroundWindow", 9001) in fake.calls  # le clavier retourne au jeu
     assert {c[0] for c in fake.calls} <= ALLOWED_WINDOWS_CALLS
+
+
+# ============================================================================ après relecture
+def _app_with_config(tmp_path, config: dict | str):
+    """App sur une config écrite à la main (avec un vrai petit son de bouton)."""
+    import soundfile as sf
+
+    (tmp_path / "sounds" / "pads").mkdir(parents=True, exist_ok=True)
+    sf.write(tmp_path / "sounds" / "pads" / "rire.wav", np.zeros(4410, np.float32), 44100)
+    text = config if isinstance(config, str) else json.dumps({"config_version": 2, **config})
+    (tmp_path / "config.json").write_text(text, encoding="utf-8")
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    a.show_page("artillery")
+    pump(a, 0.3)
+    return a, a.pages["artillery"]
+
+
+PAD_RIRE = {"id": "p1", "label": "Rire", "file": "pads/rire.wav", "volume": 1.0}
+
+
+@pytest.mark.parametrize("taken", [{"pads": [{**PAD_RIRE, "key": "f4"}]}, {"fire_key": "f4"}])
+def test_f4_is_not_taken_from_a_button_or_the_fire_key(tmp_path, monkeypatch, fake_grab, taken):
+    a, page = _app_with_config(tmp_path, taken)
+    try:
+        played: list[str] = []
+        monkeypatch.setattr(a.engine, "play_pad", lambda pad_id: played.append(pad_id) or True)
+        assert a.cfg["hotkeys"]["arty_map"] == "" and page.map_key.get() == ""
+        assert a.key_conflicts() == []
+        assert text_of(page.map_help) == page_mod.MAP_HELP_NO_KEY.replace("\u00a0", " ")
+        a.inputs._dispatch("f4")  # ce que fait l'écoute du clavier quand on appuie sur F4
+        pump(a, 0.5)
+        assert page.measure is None and fake_grab == []
+        if "pads" in taken:
+            assert played == ["p1"]  # le bouton du joueur joue toujours
+    finally:
+        _close(a)
+
+
+def test_f4_chosen_before_is_kept(tmp_path):
+    a, page = _app_with_config(tmp_path, {"hotkeys": {"arty_map": "f4"},
+                                          "pads": [{**PAD_RIRE, "key": "f4"}]})
+    try:  # le joueur l'avait choisie : on ne la lui retire pas (le doublon est annoncé ailleurs)
+        assert a.cfg["hotkeys"]["arty_map"] == "f4"
+    finally:
+        _close(a)
+
+
+def test_help_text_follows_the_map_key(app, page):
+    assert "appuie sur F4" in text_of(page.map_help)
+    page.map_key.set("")
+    pump(app, 0.05)
+    assert text_of(page.map_help) == page_mod.MAP_HELP_NO_KEY.replace("\u00a0", " ")
+    assert "raccourci" not in text_of(page.map_help)
+    page.map_key.set("f2")
+    pump(app, 0.05)
+    assert "appuie sur F2" in text_of(page.map_help)
+
+
+def test_measure_works_over_a_blocking_window_of_the_app(app, page, fake_grab):
+    dlg = widgets.Dialog(app, "Une fenêtre", modal=True)
+    ttk = pytest.importorskip("tkinter.ttk")
+    ttk.Label(dlg.body, text="bloquante").pack()
+    dlg.show()
+    pump(app, 0.3)
+    assert app.grab_current() is dlg
+    app.engine.post("hotkey", "arty_map")
+    assert pump_until(app, lambda: page.measure is not None)
+    measure = page.measure
+    pump(app, 0.2)
+    assert app.grab_current() is measure
+    # vrais événements de souris : ils passent par le filtre de Tk qui suit la prise de la souris
+    measure.canvas.event_generate("<ButtonPress-1>", x=100, y=300)
+    measure.canvas.event_generate("<B1-Motion>", x=150, y=300)
+    measure.canvas.event_generate("<ButtonRelease-1>", x=100 + SIDE, y=300)
+    pump(app, 0.1)
+    assert measure.mode == "gun"  # le trait d'échelle a marché
+    button = measure.close_button
+    button.event_generate("<Enter>")
+    button.event_generate("<ButtonPress-1>", x=5, y=5)
+    button.event_generate("<ButtonRelease-1>", x=5, y=5)
+    pump(app, 0.2)
+    assert measure.closed and page.measure is None
+    assert app.grab_current() is dlg and not dlg.closed  # la fenêtre d'avant reprend la main
+    dlg.cancel()
+    pump(app, 0.1)
+
+
+def _image_names(app) -> set[str]:
+    return set(app.tk.splitlist(app.tk.call("image", "names")))
+
+
+def test_measure_frees_the_photo_when_closed(app, page, fake_grab):
+    before = _image_names(app)
+    for _ in range(3):
+        measure = open_measure(app, page)
+        assert len(_image_names(app) - before) == 1
+        measure.close()
+        pump(app, 0.1)
+        assert measure._photo is None
+        assert _image_names(app) == before  # libérée tout de suite, sans ramasse-miettes
+
+
+def _measure_windows(app) -> list:
+    return [w for w in app.winfo_children() if isinstance(w, mapmeasure.MapMeasure)]
+
+
+def test_half_built_measure_leaves_nothing_behind(app, page, monkeypatch):
+    before = _image_names(app)
+
+    def broken(self, *args, **kwargs):  # échec après la création de l'image
+        self._photo = flags_mod.to_photo(fake_image(), self)
+        raise RuntimeError("panne au milieu")
+
+    monkeypatch.setattr(mapmeasure.MapMeasure, "_build_panel", broken)
+    for _ in range(2):
+        page.map_button.invoke()
+        assert pump_until(app, lambda: shown(page.map_error))
+        page._map_problem("")
+    assert page.measure is None and _measure_windows(app) == []
+    assert _image_names(app) == before and app.state() == "normal"
+
+
+def test_unusable_image_leaves_no_hidden_window(app, page, monkeypatch):
+    monkeypatch.setattr(mapmeasure, "grab_screen", lambda _i=1: ("pas une image", (0, 0, 10, 10)))
+    for _ in range(3):
+        page.map_button.invoke()
+        assert pump_until(app, lambda: shown(page.map_error))
+        page._map_problem("")
+    assert _measure_windows(app) == [] and app.errors == []
+
+
+def test_photo_is_prepared_outside_the_main_thread(app, page, monkeypatch):
+    image = fake_image()
+    image[10, 20] = (1, 2, 3)  # BGR
+    _img, box, ppm = mapmeasure.prepare((image, (0, 0, *SCREEN)))
+    assert box == (0, 0, *SCREEN) and ppm.startswith(b"P6 800 600 255\n")
+    header = len(b"P6 800 600 255\n")
+    pixel = header + (10 * SCREEN[0] + 20) * 3
+    assert ppm[pixel:pixel + 3] == bytes((3, 2, 1))  # RGB
+    bgra = np.dstack([image, np.full(image.shape[:2], 255, np.uint8)])
+    assert mapmeasure.prepare((bgra, box))[2] == ppm
+    assert mapmeasure.prepare(("pas une image", box))[2] is None
+    assert mapmeasure.prepare((np.zeros((4, 4), np.float32), box))[2] is None
+
+    threads: list[bool] = []
+    real = mapmeasure.prepare
+
+    def spy(shot):
+        threads.append(threading.current_thread() is threading.main_thread())
+        return real(shot)
+
+    monkeypatch.setattr(mapmeasure, "grab_screen", lambda _i=1: (image, (0, 0, *SCREEN)))
+    monkeypatch.setattr(mapmeasure, "prepare", spy)
+    monkeypatch.setattr(flags_mod, "to_photo", lambda *a, **k: pytest.fail("image refaite ici"))
+    measure = open_measure(app, page)
+    assert threads == [False]
+    assert measure._photo.width() == SCREEN[0] and measure._photo.height() == SCREEN[1]
+    measure.close()
+
+
+def test_quick_entry_is_refused_during_the_photo_and_the_measure(app, page, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(_index: int = 1):
+        started.set()
+        release.wait(2.0)
+        return fake_image(), (0, 0, *SCREEN)
+
+    monkeypatch.setattr(mapmeasure, "grab_screen", slow)
+    assert not page.overlay_var.get()
+    page.map_button.invoke()
+    assert pump_until(app, started.is_set)
+    app.engine.post("hotkey", "arty_quick")  # pendant la photo
+    pump(app, 0.1)
+    assert page.overlay is None and not page.overlay_var.get()  # rien sur la photo
+    release.set()
+    assert pump_until(app, lambda: page.measure is not None)
+    pump(app, 0.1)
+    page.quick_button.invoke()  # pendant la mesure
+    app.engine.post("hotkey", "arty_quick")
+    pump(app, 0.1)
+    assert page.overlay is None and not page.overlay_var.get()
+    assert app.focus_get() is not None and str(app.focus_get()).startswith(str(page.measure))
+    page.measure.close()
+    pump(app, 0.1)
+    page.quick_button.invoke()  # après : de nouveau possible
+    pump(app, 0.1)
+    assert page.overlay is not None and page.overlay.quick
+    page.overlay.end_quick()
+
+
+def test_quick_entry_mutes_buttons_and_hotkeys_while_typing(tmp_path, monkeypatch):
+    a, page = _app_with_config(tmp_path, {"pads": [{**PAD_RIRE, "key": "6"}],
+                                          "hotkeys": {"play": "1"}})
+    try:
+        played: list[str] = []
+        monkeypatch.setattr(a.engine, "play_pad", lambda pad_id: played.append(pad_id) or True)
+        monkeypatch.setattr(a.engine, "trigger", lambda *x, **k: played.append("play") or True)
+        a.rebind_inputs()
+        a.inputs._dispatch("6")
+        assert played == ["p1"]
+        played.clear()
+
+        page.quick_button.invoke()
+        pump(a, 0.1)
+        over = page.overlay
+        assert over.quick and a.inputs.fire_key == "mouse_left"  # le tir à la souris reste branché
+        for key in "612":  # le joueur tape 612
+            a.inputs._dispatch(key)
+        pump(a, 0.2)
+        assert played == []
+        over.entry_var.set("612")
+        over.submit_quick()
+        pump(a, 0.1)
+        a.inputs._dispatch("6")
+        a.inputs._dispatch("1")
+        assert played == ["p1", "play"]  # tout est rebranché après Entrée
+        assert a.cfg["arty_distance"] == 612
+
+        played.clear()  # même chose avec Échap
+        page.quick_entry()
+        a.inputs._dispatch("6")
+        over.end_quick()
+        a.inputs._dispatch("6")
+        assert played == ["p1"]
+
+        played.clear()  # saisie oubliée : abandonnée toute seule, tout est rebranché
+        monkeypatch.setattr(overlay_mod, "QUICK_TIMEOUT_MS", 50)
+        page.quick_entry()
+        assert over.quick
+        assert pump_until(a, lambda: not over.quick, 2.0)
+        a.inputs._dispatch("6")
+        assert played == ["p1"]
+    finally:
+        _close(a)
+
+
+DAMAGED = {
+    "pos_dict": {"arty_overlay": True, "arty_overlay_pos": {"x": 10, "y": 20}},
+    "pos_inf": '{"config_version": 2, "arty_overlay": true, "arty_overlay_pos": [1e999, 5]}',
+    "pos_nan": '{"config_version": 2, "arty_overlay": true, "arty_overlay_pos": [NaN, 5]}',
+    "scale_inf": '{"config_version": 2, "arty_scale": {"screen": [1e999, 600], "m_per_px": 2.0}}',
+    "mapgun_inf": '{"config_version": 2, "arty_scale": {"screen": [800, 600], "m_per_px": 2.0}, '
+                  '"arty_map_gun": {"screen": [800, 600], "pos": [1e999, 3]}}',
+    "mapgun_screen_inf": '{"config_version": 2, "arty_scale": {"screen": [800, 600], '
+                         '"m_per_px": 2.0}, "arty_map_gun": {"screen": [1e999, 3], "pos": [1, 3]}}',
+}
+
+
+@pytest.mark.parametrize("case", sorted(DAMAGED))
+def test_more_damaged_settings(tmp_path, fake_grab, case):
+    a, page = _app_with_config(tmp_path, DAMAGED[case])
+    try:
+        pump(a, 0.2)
+        assert a.errors == []
+        if case.startswith("pos"):
+            assert page.overlay is not None and page.overlay.shown
+            x, y = page.overlay.position()
+            assert 0 <= x <= a.winfo_screenwidth() and 0 <= y <= a.winfo_screenheight()
+            page.overlay_var.set(False)
+            page.overlay_var.set(True)
+            pump(a, 0.1)
+            assert page.overlay.shown and a.errors == []
+        measure = open_measure(a, page)  # la mesure s'ouvre (pas de faux « photo impossible »)
+        assert not shown(page.map_error)
+        expected = "scale" if case == "scale_inf" else "gun" if case.startswith("mapgun") else None
+        if expected:
+            assert measure.mode == expected
+        measure.close()
+        pump(a, 0.1)
+        assert a.errors == []
+    finally:
+        _close(a)
+
+
+def test_overlay_drag_cut_by_the_photo_does_not_stay_stuck(app, page, fake_grab):
+    page.overlay_var.set(True)
+    pump(app, 0.2)
+    over = page.overlay
+    over._press(type("Evenement", (), {"x_root": 130, "y_root": 160})())
+    measure = open_measure(app, page)
+    measure.close()
+    pump(app, 0.1)
+    assert over._drag is None and over._top_job is not None

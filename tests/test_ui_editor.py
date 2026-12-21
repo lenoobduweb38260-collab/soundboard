@@ -40,7 +40,7 @@ import soundfile as sf  # noqa: E402
 
 from wt_soundboard import clips, fx  # noqa: E402
 from wt_soundboard.library import LibraryError  # noqa: E402
-from wt_soundboard.ui import app as app_mod, widgets  # noqa: E402
+from wt_soundboard.ui import app as app_mod, theme, widgets  # noqa: E402
 from wt_soundboard.ui.dialogs import editor  # noqa: E402
 
 SR = 44100
@@ -162,6 +162,29 @@ def open_editor(app, x=None, sr=SR, **kw):
     return dlg
 
 
+def texts(widget) -> str:
+    """Tout le texte des étiquettes d'une fenêtre."""
+    out = []
+    for child in widget.winfo_children():
+        try:
+            out.append(str(child.cget("text")))
+        except tk.TclError:
+            pass
+        out.append(texts(child))
+    return " ".join(t for t in out if t).replace("\u00a0", " ")
+
+
+def answer(asked: list, how: str):
+    """Répond aux questions (« stay » : Continuer, « ok » : Fermer sans enregistrer) et les note."""
+    def reply(question) -> None:
+        asked.append((question.title(), texts(question)))
+        if how == "ok":
+            question.ok_button.invoke()
+        else:
+            question.cancel()
+    return reply
+
+
 def choose_effect(app, dlg, label: str) -> None:
     assert label in dlg.effect_box.cget("values")
     dlg.effect_var.set(label)
@@ -203,12 +226,18 @@ def test_opens_from_the_app_with_sensible_defaults(app, audio):
     # au repos : pas d'effet donc pas d'écoute « avec l'effet », rien à arrêter
     assert disabled(dlg.effect_button) and disabled(dlg.stop_button)
     assert not disabled(dlg.play_button) and not disabled(dlg.save_button)
-    # rien n'a changé : Annuler ferme sans poser de question
+    # un son tout neuf (pas encore dans tes sons) : Annuler demande toujours
+    assert dlg.always_confirm is True
     asked: list = []
-    widgets.Dialog.auto = asked.append
+    widgets.Dialog.auto = answer(asked, "stay")
     dlg.cancel_button.invoke()
     pump(app, 0.15)
-    assert dlg.closed and dlg.result is None and asked == []
+    assert [title for title, _ in asked] == ["Fermer sans enregistrer ?"] and not dlg.closed
+    assert "pas encore dans tes sons" in asked[0][1]
+    # fermé par le code (outil de captures…) sans changement : jamais de question
+    dlg.cancel()
+    pump(app, 0.15)
+    assert dlg.closed and dlg.result is None and len(asked) == 1
     assert audio.previews == []
 
 
@@ -227,6 +256,22 @@ def test_pads_and_ready_are_preselected(app, audio):
     dlg.close()
     dlg = open_editor(app, nation="pays inconnu", event="truc")  # valeurs bizarres : repli propre
     assert dlg.destination() == (app.current_nation(), "reload")
+    dlg.close()
+
+
+def test_small_screen_keeps_the_buttons_visible(app, audio, monkeypatch):
+    normal = open_editor(app)
+    assert normal.compact is False
+    full = normal.winfo_reqheight()
+    normal.close()
+    small = full + 40  # assez pour la fenêtre, pas pour la barre de titre et celle des tâches
+    monkeypatch.setattr(editor.EditorDialog, "winfo_screenheight", lambda self: small)
+    dlg = open_editor(app)
+    assert dlg.compact is True
+    assert dlg.winfo_reqheight() + theme.px(editor.SCREEN_MARGIN) <= small
+    assert dlg.save_button.winfo_ismapped() and dlg.cancel_button.winfo_ismapped()
+    assert dlg.wave.winfo_height() >= theme.px(editor.WAVE_MIN_HEIGHT)
+    assert dlg.wave.get_selection() == pytest.approx((0.0, dlg.duration))
     dlg.close()
 
 
@@ -509,6 +554,108 @@ def test_stop_during_computation_cancels_the_listening(app, audio, monkeypatch):
     dlg.close()
 
 
+class KeyedSlowFx:
+    """Faux effet lent dont le résultat dépend du style (pour savoir lequel on entend)."""
+
+    GAIN = {"radio": 0.5, "megaphone": 0.25}
+
+    def __init__(self, monkeypatch) -> None:
+        self.calls: list[str] = []
+        self.started = threading.Event()
+        self.release = threading.Event()
+        monkeypatch.setattr(fx, "apply_voice_style", self)
+
+    def __call__(self, x, sr, key, amount=0.5, seed=0):
+        self.calls.append(key)
+        self.started.set()
+        self.release.wait(10)
+        return np.asarray(x, np.float32) * self.GAIN.get(key, 1.0), int(sr)
+
+
+def test_effect_changed_during_computation_plays_the_new_one(app, audio, monkeypatch):
+    slow = KeyedSlowFx(monkeypatch)
+    dlg = open_editor(app, voice(1.0, 0, 0, level=0.4))
+    dlg.level_var.set(False)  # sans mise au niveau : on reconnaît chaque effet à sa force
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.effect_button.invoke()
+    assert slow.started.wait(5)
+    choose_effect(app, dlg, "Voix : Mégaphone")
+    pump(app, 0.2)
+    assert dlg.busy and dlg.status.kind == "busy" and "changé un réglage" in dlg.status.text
+    slow.release.set()
+    wait_idle(app, dlg)
+    assert slow.calls == ["radio", "megaphone"]
+    assert len(audio.previews) == 1  # l'ancien réglage n'a jamais été joué
+    x, _ = audio.previews[0]
+    assert float(np.max(np.abs(x))) == pytest.approx(0.4 * 0.25, rel=0.05)
+    assert dlg.playing and dlg.status.text.startswith("Tu écoutes ce qui sera enregistré")
+    # ce qu'on a entendu est bien ce qui s'enregistre : pas de nouveau calcul
+    dlg.stop_button.invoke()
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert slow.calls == ["radio", "megaphone"]
+    y, _ = sf.read(str(dlg.result), dtype="float32")
+    assert len(y) == len(x) and np.max(np.abs(y - x)) < 2e-4
+
+
+def test_volume_changed_during_computation_reuses_the_effect(app, audio, monkeypatch):
+    slow = KeyedSlowFx(monkeypatch)
+    dlg = open_editor(app, voice(1.0, 0, 0, level=0.4))
+    dlg.level_var.set(False)
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.play_button.invoke()
+    assert slow.started.wait(5)
+    dlg.volume_var.set(0.5)
+    pump(app, 0.2)
+    slow.release.set()
+    wait_idle(app, dlg)
+    assert slow.calls == ["radio"]  # l'effet calculé sert encore
+    assert len(audio.previews) == 1
+    assert float(np.max(np.abs(audio.previews[0][0]))) == pytest.approx(0.4 * 0.5 * 0.5, rel=0.05)
+    dlg.close()
+
+
+def test_stop_wins_over_a_pending_relaunch(app, audio, monkeypatch):
+    slow = KeyedSlowFx(monkeypatch)
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.effect_button.invoke()
+    assert slow.started.wait(5)
+    choose_effect(app, dlg, "Voix : Mégaphone")
+    pump(app, 0.2)  # la relance est prévue…
+    dlg.stop_button.invoke()  # … mais le joueur arrête
+    slow.release.set()
+    wait_idle(app, dlg)
+    assert slow.calls == ["radio"] and audio.previews == [] and not dlg.playing
+    assert dlg.status.kind == "info"
+    dlg.close()
+
+
+def test_failure_with_old_settings_retries_with_the_new_ones(app, audio, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def style(x, sr, key, amount=0.5, seed=0):
+        calls.append(key)
+        if key == "radio":
+            started.set()
+            release.wait(10)
+            raise fx.FxError("Ce réglage ne marche pas.")
+        return np.asarray(x, np.float32), int(sr)
+
+    monkeypatch.setattr(fx, "apply_voice_style", style)
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.effect_button.invoke()
+    assert started.wait(5)
+    choose_effect(app, dlg, "Voix : Mégaphone")
+    pump(app, 0.2)
+    release.set()
+    wait_idle(app, dlg)
+    assert calls == ["radio", "megaphone"] and dlg.playing and dlg.status.kind == "ok"
+    dlg.close()
+
+
 def test_cancel_during_computation_closes_cleanly(app, audio, monkeypatch):
     slow = SlowFx(monkeypatch)
     dlg = open_editor(app)
@@ -580,6 +727,52 @@ def test_app_closes_while_the_editor_plays(tmp_path, monkeypatch):
     a.close()
     assert a.live_threads() == [] and errors == [] and violations == []
     assert dlg.closed and fake.stops >= 1
+
+
+def test_sound_is_written_off_the_main_thread(app, audio, monkeypatch):
+    lib = app.engine.library
+    real_add, real_remove = lib.add_array, lib.remove
+    where: list[str] = []
+
+    def add(*a, **k):
+        where.append("add:" + threading.current_thread().name)
+        return real_add(*a, **k)
+
+    def remove(*a, **k):
+        where.append("remove:" + threading.current_thread().name)
+        return real_remove(*a, **k)
+
+    old = existing(app)
+    monkeypatch.setattr(lib, "add_array", add)
+    monkeypatch.setattr(lib, "remove", remove)
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    main = threading.main_thread().name
+    assert [w.split(":")[0] for w in where] == ["add", "remove"]
+    assert all(w.split(":", 1)[1] != main for w in where)
+    assert edited.closed and edited.result == old and len(lib.trash()) == 1
+
+
+def test_app_closes_while_saving_still_writes_the_sound(tmp_path, monkeypatch):
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    a.geometry("+0+0")
+    pump(a, 0.3)
+    slow = SlowFx(monkeypatch)
+    dlg = a.open_editor(voice(), SR, name="Pas perdu", nation="usa")
+    pump(a, 0.2)
+    choose_effect(a, dlg, "Voix : Radio du char")
+    dlg.save_button.invoke()
+    assert slow.started.wait(5)
+    end = time.monotonic() + 60
+    while len(a._bg_threads) > 1 and time.monotonic() < end:  # fils de fond du démarrage
+        pump(a, 0.05)
+    threading.Timer(0.3, slow.release.set).start()
+    errors, violations = list(a.errors), list(a.thread_violations)
+    a.close()  # l'appli attend le fil d'écriture
+    assert a.live_threads() == [] and errors == [] and violations == []
+    assert (a.cfg.sounds_path / "usa" / "reload" / "Pas perdu.wav").is_file()
 
 
 def test_closed_window_can_be_cleaned_up_from_another_thread(app, audio, monkeypatch):
@@ -892,6 +1085,27 @@ def test_replace_when_old_cannot_be_removed(app, audio, monkeypatch):
     assert any("resté à sa place" in t and "fichier utilisé" in t for t in toasts(app))
 
 
+@pytest.mark.parametrize("rename", [False, True])
+def test_replace_when_old_vanished_keeps_the_new_sound(app, audio, rename):
+    """L'ancien fichier a disparu pendant l'édition : le nouveau ne part pas à la corbeille."""
+    lib = app.engine.library
+    old = existing(app)
+    pad = app.cfg.add_pad(label="Vieux", file=app.cfg.pad_file(old))
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    old.unlink()  # effacé hors de l'appli, ou retiré par la synchro
+    if rename:
+        edited.name_var.set("Feu")
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    wanted = old.with_name("Feu.wav" if rename else "Rechargez.wav")
+    assert edited.closed and edited.result == wanted and wanted.is_file()
+    assert files_in(old.parent) == [wanted.name] and lib.trash() == []
+    assert pad["file"] == f"usa/reload/{wanted.name}"  # le bouton joue le nouveau son
+    last = toasts(app)[-1]
+    assert "n'était déjà plus là" in last and "corbeille" not in last
+
+
 def test_source_outside_the_library_is_a_new_sound(app, audio, tmp_path):
     capture = app.cfg.captures_path / "capture.wav"
     capture.parent.mkdir(parents=True, exist_ok=True)
@@ -899,7 +1113,7 @@ def test_source_outside_the_library_is_a_new_sound(app, audio, tmp_path):
     asked: list = []
     edited = open_editor(app, voice(), name="Capture", source_path=capture)
     assert edited.source is None
-    widgets.Dialog.auto = asked.append
+    widgets.Dialog.auto = answer(asked, "stay")  # jamais bloqué par une question
     edited.save_button.invoke()
     wait_idle(app, edited)
     assert edited.closed and asked == [] and capture.is_file()  # la capture n'est pas touchée
@@ -956,6 +1170,44 @@ def test_always_confirm_for_a_sound_that_exists_nowhere_else(app, audio):
     dlg.close()
 
 
+def test_fresh_recording_is_never_dropped_without_a_question(app, audio):
+    """Le même appel que « Enregistrer ma voix » (record.py) : Échap, croix et Annuler demandent."""
+    clip = voice(1.0, 0.05, 0.05)
+    dlg = app.open_editor(clip, SR, name="Ma voix 1", nation="france", event="reload", on_saved=None)
+    pump(app, 0.2)
+    assert not dlg.changed() and dlg.always_confirm
+    asked: list = []
+    widgets.Dialog.auto = answer(asked, "stay")
+    dlg.focus_force()
+    dlg.update()
+    dlg.event_generate("<Escape>")
+    pump(app, 0.15)
+    dlg.tk.call(dlg.protocol("WM_DELETE_WINDOW"))  # la croix de la fenêtre
+    pump(app, 0.15)
+    dlg.cancel_button.invoke()
+    pump(app, 0.15)
+    assert [title for title, _ in asked] == ["Fermer sans enregistrer ?"] * 3
+    assert all("pas encore dans tes sons" in text for _, text in asked)
+    assert not dlg.closed and app.engine.library.entries() == []
+    widgets.Dialog.auto = answer(asked, "ok")
+    dlg.focus_force()
+    dlg.update()
+    dlg.event_generate("<Escape>")
+    pump(app, 0.15)
+    assert len(asked) == 4 and dlg.closed and dlg.result is None
+
+
+def test_unchanged_library_sound_closes_without_question(app, audio):
+    old = existing(app)
+    dlg = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    assert dlg.always_confirm is False
+    asked: list = []
+    widgets.Dialog.auto = answer(asked, "stay")
+    dlg.cancel_button.invoke()
+    pump(app, 0.15)
+    assert dlg.closed and asked == []
+
+
 def test_cancel_waits_for_a_running_save(app, audio, monkeypatch):
     slow = SlowFx(monkeypatch)
     dlg = open_editor(app, name="Tir")
@@ -963,7 +1215,7 @@ def test_cancel_waits_for_a_running_save(app, audio, monkeypatch):
     dlg.save_button.invoke()
     assert slow.started.wait(5)
     asked: list = []
-    widgets.Dialog.auto = asked.append
+    widgets.Dialog.auto = answer(asked, "stay")  # jamais bloqué par une question
     dlg.cancel_button.invoke()  # l'enregistrement est parti : on ne le coupe pas en route
     pump(app, 0.1)
     assert not dlg.closed and asked == [] and dlg.status.kind == "busy"
@@ -988,7 +1240,7 @@ def test_empty_or_invalid_sound(app, audio, x, sr):
         button.invoke()  # sans effet, sans erreur
     assert not disabled(dlg.cancel_button)
     asked: list = []
-    widgets.Dialog.auto = asked.append
+    widgets.Dialog.auto = answer(asked, "stay")  # jamais bloqué par une question
     dlg.cancel_button.invoke()
     pump(app, 0.1)
     assert dlg.closed and asked == [] and audio.previews == []

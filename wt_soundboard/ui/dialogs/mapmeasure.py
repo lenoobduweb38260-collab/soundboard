@@ -67,6 +67,29 @@ def grab_screen(monitor_index: int = 1) -> tuple[Any, tuple[int, int, int, int]]
         grabber.close()
 
 
+Box = tuple[int, int, int, int]  # (gauche, haut, largeur, hauteur) d'un écran
+
+
+def prepare(shot: tuple[Any, Box]) -> tuple[Any, Box, bytes | None]:
+    """Met la photo en forme pour l'écran, hors du fil principal : (image, écran, octets PPM).
+
+    Le fil principal n'a plus qu'à créer l'image Tk (environ 60 ms de gagnés sur un écran 4K).
+    Image inattendue : octets à None (``MapMeasure`` se rabat alors sur ``flags.to_photo``).
+    """
+    image, box = shot
+    try:
+        import numpy as np
+
+        array = np.asarray(image)
+        if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] not in (3, 4):
+            return image, box, None
+        height, width = array.shape[:2]
+        rgb = np.ascontiguousarray(array[:, :, 2::-1])  # BGR(A) -> RGB
+        return image, box, b"P6 %d %d 255\n" % (width, height) + rgb.tobytes()
+    except Exception:  # noqa: BLE001 - on laissera flags.to_photo essayer
+        return image, box, None
+
+
 def format_metres(metres: float) -> str:
     """« 1 250 m » (espace insécable entre les milliers)."""
     return f"{int(round(metres)):,}".replace(",", "\u202f") + "\u00a0m"
@@ -78,7 +101,7 @@ def valid_scale(value: Any, size: tuple[int, int]) -> float | None:
         if [int(v) for v in value["screen"]] != [int(size[0]), int(size[1])]:
             return None
         scale = float(value["m_per_px"])
-    except (TypeError, KeyError, ValueError, IndexError):
+    except (TypeError, KeyError, ValueError, IndexError, OverflowError):
         return None
     return scale if math.isfinite(scale) and 0.0 < scale < 1000.0 else None
 
@@ -89,7 +112,7 @@ def valid_gun_pos(value: Any, size: tuple[int, int]) -> tuple[float, float] | No
         if [int(v) for v in value["screen"]] != [int(size[0]), int(size[1])]:
             return None
         x, y = float(value["pos"][0]), float(value["pos"][1])
-    except (TypeError, KeyError, ValueError, IndexError):
+    except (TypeError, KeyError, ValueError, IndexError, OverflowError):
         return None
     if not (math.isfinite(x) and math.isfinite(y) and 0 <= x <= size[0] and 0 <= y <= size[1]):
         return None
@@ -102,18 +125,39 @@ class MapMeasure(tk.Toplevel):
     current: "MapMeasure | None" = None
 
     def __init__(self, app: Any, image: Any, monitor: tuple[int, int, int, int], *,
-                 gun_key: str = "fixe_us", tilt_mil: float = 0.0, height_diff_m: float = 0.0,
-                 force_scale: bool = False, on_result: Callable[[float], None] | None = None,
+                 ppm: bytes | None = None, gun_key: str = "fixe_us", tilt_mil: float = 0.0,
+                 height_diff_m: float = 0.0, force_scale: bool = False,
+                 on_result: Callable[[float], None] | None = None,
                  on_closed: Callable[[], None] | None = None):
         super().__init__(app)
         self.withdraw()
+        self._photo: tk.PhotoImage | None = None
+        self._old_grab: tk.Misc | None = None
+        self._previous: int | None = None
+        self.closed = False
+        try:
+            self._build_window(app, image, monitor, ppm, gun_key, tilt_mil, height_diff_m,
+                               force_scale, on_result, on_closed)
+        except BaseException:
+            # (fenêtre à moitié construite : rien ne doit rester caché dans l'appli)
+            self.closed = True
+            self._forget_photo()
+            try:
+                self.destroy()
+            except tk.TclError:
+                pass
+            raise
+
+    def _build_window(self, app: Any, image: Any, monitor: tuple[int, int, int, int],
+                      ppm: bytes | None, gun_key: str, tilt_mil: float, height_diff_m: float,
+                      force_scale: bool, on_result: Callable[[float], None] | None,
+                      on_closed: Callable[[], None] | None) -> None:
         self.app = app
         self.gun_key = gun_key
         self.tilt_mil = tilt_mil
         self.height_diff_m = height_diff_m
         self.on_result = on_result
         self.on_closed = on_closed
-        self.closed = False
         left, top, width, height = monitor
         self.size = (int(width), int(height))
         self.title("Mesurer sur la carte")
@@ -125,7 +169,14 @@ class MapMeasure(tk.Toplevel):
             pass
         self.geometry(f"{width}x{height}+{left}+{top}")
 
-        self._photo = flags.to_photo(image, self)  # à garder : sinon l'image disparaît
+        self._photo = None
+        if ppm is not None:  # préparée dans le fil de travail (``prepare``)
+            try:
+                self._photo = tk.PhotoImage(master=self, data=ppm, format="ppm")
+            except tk.TclError:
+                self._photo = None
+        if self._photo is None:
+            self._photo = flags.to_photo(image, self)  # à garder : sinon l'image disparaît
         self.canvas = tk.Canvas(self, width=width, height=height, highlightthickness=0,
                                 background="#000000", cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
@@ -164,6 +215,16 @@ class MapMeasure(tk.Toplevel):
             self.focus_force()
         except tk.TclError:
             pass
+        # une fenêtre bloquante de l'appli (éditeur, question…) garderait la souris pour elle :
+        # on la prend le temps de la mesure, et on la lui rend à la fermeture
+        try:
+            self._old_grab = self.grab_current()
+            if self._old_grab is not None and self._old_grab is not self:
+                self.grab_set()
+            else:
+                self._old_grab = None
+        except tk.TclError:
+            self._old_grab = None
 
     # ------------------------------------------------------------ le panneau d'explication
     def _build_panel(self) -> None:
@@ -446,6 +507,22 @@ class MapMeasure(tk.Toplevel):
                 self._label(self.gun_pos, "Ta pièce", GUN)
 
     # ------------------------------------------------------------ fermeture
+    def _forget_photo(self) -> None:
+        """Libère tout de suite la photo plein écran (des dizaines de Mo) : sans ça elle attend
+        le ramasse-miettes, qui ne passe pas tout seul quand l'appli est au repos."""
+        photo, self._photo = self._photo, None
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None:
+            try:
+                canvas.delete("all")
+            except tk.TclError:
+                pass
+        if photo is not None:
+            try:
+                photo.tk.call("image", "delete", photo.name)
+            except tk.TclError:
+                pass
+
     def close(self) -> None:
         if self.closed:
             return
@@ -454,13 +531,25 @@ class MapMeasure(tk.Toplevel):
             MapMeasure.current = None
         widgets.cancel_timers(self)
         try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self._forget_photo()
+        try:
             self.destroy()
         except tk.TclError:
             pass
+        old, self._old_grab = self._old_grab, None
+        if old is not None:  # la fenêtre bloquante d'avant reprend la main
+            try:
+                if old.winfo_exists():
+                    old.grab_set()
+            except tk.TclError:
+                pass
         overlay.give_keyboard(self._previous)  # sans effet ailleurs que sous Windows
         if self.on_closed is not None:
             self.on_closed()
 
 
-__all__ = ["MapMeasure", "grab_screen", "valid_scale", "valid_gun_pos", "format_metres",
+__all__ = ["MapMeasure", "grab_screen", "prepare", "valid_scale", "valid_gun_pos", "format_metres",
            "CAPTURE_FAILED"]

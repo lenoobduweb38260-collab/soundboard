@@ -713,7 +713,7 @@ def test_without_scipy_fails_cleanly(monkeypatch, voice, tmp_path):
                  lambda: fx.write_default_pack(tmp_path / "p")):
         with pytest.raises(fx.FxError) as e:
             call()
-        assert "pas disponibles" in str(e.value)
+        assert "ne marchent pas" in str(e.value) and "scipy" not in str(e.value)
     assert not (tmp_path / "p").exists()
 
 
@@ -746,7 +746,7 @@ for name, call in calls.items():
     try:
         call()
     except fx.FxError as e:
-        assert "pas disponibles" in str(e) and "scipy" in str(e), (name, str(e))
+        assert "ne marchent pas" in str(e) and "scipy" not in str(e), (name, str(e))
         assert e.__cause__ is not None, name
     else:
         raise AssertionError(name + " : pas d'erreur")

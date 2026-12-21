@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 
 from wt_soundboard import clips
+from wt_soundboard.config import replace_retrying
 from wt_soundboard.nations import COMMON, NATIONS, PADS
 
 try:
@@ -381,7 +382,7 @@ class SoundLibrary:
             if self._meta_unread and path.exists():
                 # l'ancien fichier n'a pas pu être lu : on le met de côté au lieu de l'écraser
                 os.replace(path, path.with_name("library.abime.json"))
-            tmp.replace(path)
+            replace_retrying(tmp, path)
             self._meta_unread = False
         except OSError as exc:
             raise LibraryError(f"Impossible d'enregistrer le réglage ({exc.strerror or exc}).") from exc

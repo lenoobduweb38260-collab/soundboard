@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
@@ -22,10 +26,27 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller pytest
-      - name: Tests
+      - name: Tests (un programme par fichier, voir tests/conftest.py)
         run: python -m pytest -q
+      - name: Version de l'exe
+        run: python tools/write_build_info.py ${{ github.sha }}
       - name: Compilation
-        run: pyinstaller --noconfirm --onefile --windowed --name WTSoundboard run.py
+        run: >-
+          pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard
+          --collect-data sv_ttk --collect-submodules pynput --hidden-import scipy.signal
+          --hidden-import pyaudiowpatch --collect-all proctap --collect-submodules pycaw
+          --collect-submodules comtypes --hidden-import psutil
+          run.py
+      - name: Auto-test de l'exe
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/WTSoundboard.exe -ArgumentList '--selftest','selftest_out' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { if (Test-Path selftest_out/selftest.json) { Get-Content selftest_out/selftest.json }; exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest
+          path: selftest_out/
       - name: Paquet
         shell: pwsh
         run: |
@@ -33,7 +54,6 @@ jobs:
           New-Item -ItemType Directory -Force package/WTSoundboard | Out-Null
           Copy-Item dist/WTSoundboard.exe package/WTSoundboard/
           Copy-Item README.md package/WTSoundboard/LISEZ-MOI.md
-          Compress-Archive -Path package/WTSoundboard -DestinationPath WTSoundboard.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           name: WTSoundboard-windows
@@ -46,6 +66,6 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag 2>$null
           $global:LASTEXITCODE = 0
-          gh release create latest WTSoundboard.zip dist/WTSoundboard.exe `
+          gh release create latest dist/WTSoundboard.exe `
             --target "${{ github.sha }}" --title "WT Soundboard Auto" --latest `
-            --notes "Télécharge WTSoundboard.exe, mets-le dans un dossier et lance-le."
+            --notes "Télécharge WTSoundboard.exe, mets-le dans un dossier à toi et lance-le."

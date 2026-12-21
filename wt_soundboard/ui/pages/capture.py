@@ -35,6 +35,8 @@ SILENT_DB = -60.0  # en dessous : rien ne sortait du PC
 TRASH = ".corbeille"
 AUDIO_EXTS = (".wav", ".mp3", ".ogg", ".flac")
 RETRY_TEXT = "Nouvel essai tout seul dans quelques secondes."
+LISTEN_KEY = "capture_listen"  # l'écoute était allumée : on la relance au prochain lancement
+RESUME_MS = 1500  # délai avant de relancer l'écoute au démarrage de l'appli
 AUTO_DEVICE = "Automatique (celui que Windows utilise)"
 FILE_TYPES = [("Sons", "*.wav *.mp3 *.ogg *.flac"), ("Tous les fichiers", "*.*")]
 
@@ -75,6 +77,19 @@ def scan_captures(folder: Path, limit: int = MAX_ROWS) -> tuple[list[tuple[Path,
         return [], 0
     found.sort(key=lambda item: (-item[0], item[1].name.lower()))
     return [(path, _file_seconds(path)) for _, path in found[:limit]], len(found)
+
+
+def scan_trash(folder: Path) -> list[Path]:
+    """Captures jetées (``captures/.corbeille/``), les plus récentes d'abord."""
+    found: list[tuple[float, Path]] = []
+    try:
+        for path in (folder / TRASH).iterdir():
+            if path.is_file() and path.suffix.lower() in AUDIO_EXTS:
+                found.append((path.stat().st_mtime, path))
+    except OSError:
+        return []
+    found.sort(key=lambda item: (-item[0], item[1].name.lower()))
+    return [path for _, path in found]
 
 
 def _copy_new(src: Path, folder: Path) -> Path:
@@ -180,6 +195,10 @@ class CapturePage(Page):
         self.folder_button = ttk.Button(self.list_card.actions, text="📁 Ouvrir le dossier",
                                         style="Small.TButton", command=self.open_folder)
         self.folder_button.pack(side="left")
+        self.trash_button = ttk.Button(self.list_card.actions, text="🗑 Corbeille",
+                                       style="Small.TButton", command=self.open_trash)
+        widgets.Tooltip(self.trash_button, "Les captures jetées : tu peux les remettre")
+        self._trash_count = 0
         self._place_add_button()
         self._empty = WrapLabel(self.list_card.body, text="", style="Muted.TLabel")
         self._empty.pack(fill="x")
@@ -190,6 +209,8 @@ class CapturePage(Page):
         WrapLabel(self.body, text="Ces enregistrements sont pour ton usage perso.",
                   style="Small.TLabel").pack(fill="x")
         self._refresh_texts()
+        if app.capture is not None and app.cfg.get(LISTEN_KEY, False):
+            self.after(RESUME_MS, self._resume_listening)
 
     def _build_top(self) -> None:
         """Partie haute : le mode d'emploi et l'écoute, ou l'explication si elle est impossible."""
@@ -349,14 +370,21 @@ class CapturePage(Page):
     def _switch_clicked(self) -> None:
         self.set_listening(bool(self._listen_var.get()))
 
-    def set_listening(self, on: bool) -> None:
-        """Lance ou arrête l'écoute du son du PC (sans bloquer la fenêtre)."""
+    def set_listening(self, on: bool, *, remember: bool = True) -> None:
+        """Lance ou arrête l'écoute du son du PC (sans bloquer la fenêtre).
+
+        ``remember`` : le choix est gardé dans la config, et l'écoute repart toute seule au
+        prochain lancement de l'appli (sinon F6 en jeu ne garderait rien sans que tu le voies).
+        """
         if self.app.capture is None:
             self._cap_want = False
             self._listen_var.set(False)
             self.app.toast(self.app.capture_reason or "La capture du son du PC ne marche pas ici.",
                            "warn", 6000)
             return
+        if remember and bool(self.app.cfg.get(LISTEN_KEY, False)) != bool(on):
+            self.app.cfg[LISTEN_KEY] = bool(on)
+            self.app.schedule_save()
         self._cap_want = bool(on)
         self._cap_retry_at = 0.0
         if not on:
@@ -364,6 +392,14 @@ class CapturePage(Page):
         self._reconcile()
         self._refresh_state()
         self._arm_watch()
+
+    def _resume_listening(self) -> None:
+        """Au lancement de l'appli : l'écoute était allumée la dernière fois, on la relance."""
+        if self._cap_stopping or self._cap_want or self.app.capture is None:
+            return
+        if self.app.cfg.get(LISTEN_KEY, False):
+            self.app.log("Écoute du son du PC relancée (elle était allumée la dernière fois).")
+            self.set_listening(True, remember=False)
 
     def _arm_watch(self) -> None:
         if self._watch_job is None and not self._cap_stopping and (self._cap_want or self._cap_op):
@@ -511,11 +547,18 @@ class CapturePage(Page):
             app.toast(f"Rien n'est gardé. {reason}", "warn", 6000)
             return
         if not cap.running:
-            if self._cap_want:
-                app.toast("L'écoute n'est pas encore prête. Réessaie dans un instant.", "warn")
+            problem = str(cap.error or "").strip() or (self._cap_said if self._cap_want else "")
+            if self._cap_want and problem:  # panne connue : on la dit, pas « pas encore prête »
+                app.toast(f"Rien n'est gardé : {problem} {RETRY_TEXT}", "warn", 7000)
+            elif self._cap_want:
+                app.toast("L'écoute démarre. Réessaie dans un instant.", "warn")
             else:
-                app.toast("L'écoute du son du PC est arrêtée : rien n'est gardé.", "warn", 6000,
-                          action=("Lancer l'écoute", lambda: self.set_listening(True)))
+                # éteinte : rien à garder cette fois, mais on l'allume pour la prochaine
+                app.log("Rien n'est gardé : l'écoute du son du PC était arrêtée. Je la lance.")
+                app.toast("Rien n'est gardé cette fois : l'écoute du son du PC était arrêtée. "
+                          "Je viens de la lancer : la prochaine fois, ce sera gardé.", "warn", 8000,
+                          action=None if self.visible else ("Voir", lambda: app.show_page("capture")))
+                self.set_listening(True)
             return
         if self._keeping:
             return
@@ -570,12 +613,28 @@ class CapturePage(Page):
         token = self._scan_token
         folder = self.app.cfg.captures_path
 
-        def done(result: tuple[list[tuple[Path, float | None]], int]) -> None:
-            if token == self._scan_token:
-                self._fill(*result)
+        def work() -> tuple[list[tuple[Path, float | None]], int, int]:
+            items, total = scan_captures(folder)
+            return items, total, len(scan_trash(folder))
 
-        self.app.run_bg(lambda: scan_captures(folder), done, lambda exc: log.warning(
+        def done(result: tuple[list[tuple[Path, float | None]], int, int]) -> None:
+            if token == self._scan_token:
+                items, total, binned = result
+                self._show_trash_button(binned)
+                self._fill(items, total)
+
+        self.app.run_bg(work, done, lambda exc: log.warning(
             "Lecture du dossier des captures impossible", exc_info=exc))
+
+    def _show_trash_button(self, count: int) -> None:
+        """« 🗑 Corbeille (n) » : seulement quand des captures ont été jetées."""
+        self._trash_count = count
+        if count:
+            self.trash_button.configure(text=f"🗑 Corbeille ({count})")
+            if not self.trash_button.winfo_manager():
+                self.trash_button.pack(side="left", padx=(px(6), 0))
+        elif self.trash_button.winfo_manager():
+            self.trash_button.pack_forget()
 
     def _show_list(self) -> None:
         """Amène la capture la plus récente à l'écran, en défilant le moins possible."""
@@ -725,7 +784,9 @@ class CapturePage(Page):
                 app.toast("Cette capture est vide.", "warn")
                 return
             try:
-                app.open_editor(x, sr, name=self._nice_name(path), on_saved=self._stored)
+                dlg = app.open_editor(x, sr, name=self._nice_name(path), on_saved=self._stored)
+                if dlg is not None:  # la capture reste dans « Tes captures » : rien n'est perdu
+                    dlg.always_confirm = False
             except Exception as exc:  # noqa: BLE001 - une fenêtre cassée ne doit pas rester muette
                 log.exception("L'éditeur ne s'ouvre pas")
                 app.toast(f"L'éditeur ne s'ouvre pas. {app.error_text(exc)}", "error", 6000)
@@ -776,6 +837,71 @@ class CapturePage(Page):
 
         app.toast("Capture mise à la corbeille.", "info", 7000, action=("Annuler", undo))
         self.reload()
+
+    def open_trash(self) -> None:
+        """Fenêtre « Captures jetées » : les remettre dans la liste, ou ouvrir le dossier."""
+        folder = self.app.cfg.captures_path
+        self.app.run_bg(lambda: scan_trash(folder), self._trash_dialog,
+                        lambda exc: log.warning("Corbeille des captures illisible", exc_info=exc))
+
+    def _trash_dialog(self, items: list[Path]) -> None:
+        app = self.app
+        folder = app.cfg.captures_path
+        dlg = widgets.Dialog(self, "Captures jetées")
+        WrapLabel(dlg.body, wraplength=px(440),
+                  text="Elles ne sont pas effacées. « Remettre » les ramène dans « Tes captures ».").pack(
+            fill="x")
+        box = ttk.Frame(dlg.body)
+        box.pack(fill="x", pady=(px(12), 0))
+        box.columnconfigure(0, weight=1)
+        empty = WrapLabel(dlg.body, style="Muted.TLabel", wraplength=px(440),
+                          text="La corbeille des captures est vide.")
+        dlg.rows = {}  # type: ignore[attr-defined]
+
+        def put_back(path: Path) -> None:
+            try:
+                back = clips.unique_path(folder, path.stem, path.suffix)
+                path.rename(back)
+            except OSError as exc:
+                log.warning("Capture non remise : %s", exc)
+                app.toast(f"Impossible de remettre « {path.stem} ».", "error", 6000)
+            else:
+                app.toast(f"« {back.stem} » est revenue dans tes captures.", "ok")
+            for widget in dlg.rows.pop(path, ()):  # type: ignore[attr-defined]
+                widget.destroy()
+            if not dlg.rows:  # type: ignore[attr-defined]
+                empty.pack(fill="x", pady=(px(8), 0))
+            self.reload()
+
+        shown = items[:MAX_ROWS]
+        for i, path in enumerate(shown):
+            name = NameLabel(box, path.stem, style="TLabel", font="body")
+            name.grid(row=i, column=0, sticky="ew", padx=(0, px(10)), pady=px(2))
+            name.configure(width=40)
+            widgets.Tooltip(name, path.name)
+            button = ttk.Button(box, text="Remettre", style="Small.TButton",
+                                command=lambda p=path: put_back(p))
+            button.grid(row=i, column=1, pady=px(2))
+            dlg.rows[path] = (name, button)  # type: ignore[attr-defined]
+        if not shown:
+            empty.pack(fill="x", pady=(px(8), 0))
+        elif len(items) > len(shown):
+            WrapLabel(dlg.body, style="Small.TLabel", wraplength=px(440),
+                      text=f"… et {len(items) - len(shown)} autres, dans le dossier.").pack(
+                fill="x", pady=(px(8), 0))
+
+        def open_bin() -> None:
+            try:
+                (folder / TRASH).mkdir(parents=True, exist_ok=True)
+                app.open_folder(folder / TRASH)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Ouverture de la corbeille impossible", exc_info=exc)
+                app.toast(f"Impossible d'ouvrir le dossier : {folder / TRASH}", "error", 6000)
+
+        dlg.add_button("Fermer", dlg.cancel, style="Accent.TButton")
+        dlg.add_button("📁 Ouvrir le dossier", open_bin, side="left")
+        dlg.put_back = put_back  # type: ignore[attr-defined]
+        dlg.show()
 
     # ------------------------------------------------------------------ fichiers, dossier, voix
     def _ask_files(self) -> list[str]:

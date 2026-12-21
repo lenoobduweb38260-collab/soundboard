@@ -10,7 +10,10 @@
   pour s'en passer). C'est là qu'on voit ce qui est coupé.
 - L'appli tourne dans un dossier temporaire (jamais dans le dépôt), sans Internet, sans écoute
   du clavier, et avec la vérification « tkinter seulement dans le fil principal ».
-- Quelques sons de démonstration (des bips) sont rangés dans ce dossier, sauf avec ``--empty``.
+- Des données d'essai sont rangées dans ce dossier, sauf avec ``--empty`` : des voix de
+  démonstration, des bruitages fabriqués par l'appli, quatre boutons et trois captures.
+- Sans ``--pages`` (et sans ``--no-dialogs``) : toutes les fenêtres aussi (enregistreur, éditeur,
+  sélecteur de zone, mesure sur la carte avec une fausse carte, mini-fenêtre, corbeilles…).
 - Une page plus haute que la fenêtre donne plusieurs images : ``sounds.png``, ``sounds_2.png``…
 - Code de sortie 1 si une erreur a été attrapée pendant la visite (elles sont affichées).
 
@@ -354,20 +357,139 @@ def shoot_page(app: Any, out: Path, key: str, max_parts: int = 6) -> list[Path]:
     return shots
 
 
+def demo_effect(effect: str, seed: int = 0) -> tuple[np.ndarray, int]:
+    """Un bruitage fabriqué par l'appli (``fx.generate``) ; un bip si les effets manquent."""
+    try:
+        from wt_soundboard import fx
+
+        if fx.available(load=True):
+            x, sr = fx.generate(effect, seed=seed)
+            return fx.normalize(x, sr), sr
+    except Exception:  # noqa: BLE001 - outil de capture : on se contente d'un bip
+        pass
+    return demo_sound(1.0, seed=seed), SR
+
+
 def add_demo_content(app: Any) -> None:
-    """Quelques bips rangés comme des sons du joueur, deux boutons, pour des pages pas vides."""
+    """Des sons réalistes : voix de démonstration, bruitages fabriqués par l'appli (fx), quatre
+    boutons, trois captures du « son du jeu »."""
+    from wt_soundboard import clips
+
     lib = app.engine.library
     plan = [("usa", "reload", "Rechargez"), ("usa", "reload", "Obus en place"),
             ("usa", "ready", "Canon prêt"), ("france", "reload", "Chargez"),
             ("france", "reload", "On recharge"), ("france", "reload", "Obus engagé"),
-            ("germany", "reload", "Nachladen"), ("common", "reload", "Rechargement mécanique")]
+            ("germany", "reload", "Nachladen")]
     for i, (nation, event, name) in enumerate(plan):
         lib.add_array(demo_sound(1.2 + 0.1 * i, seed=i), SR, nation, event, name)
-    for i, label in enumerate(("Rire", "Hourra")):
-        path = lib.add_array(demo_sound(1.0, seed=10 + i), SR, "pads", "", label)
+    for i, (effect, name) in enumerate((("rechargement", "Rechargement mécanique"),
+                                        ("culasse", "Culasse"), ("canon", "Coup de canon"))):
+        x, sr = demo_effect(effect, seed=i)
+        lib.add_array(x, sr, "common", "reload" if i < 2 else "ready", name)
+    for i, (label, effect) in enumerate((("Rire", None), ("Hourra", None), ("Alarme", "alarme"),
+                                         ("Explosion", "explosion"))):
+        x, sr = demo_effect(effect, seed=i) if effect else (demo_sound(1.0, seed=10 + i), SR)
+        path = lib.add_array(x, sr, "pads", "", label)
         app.cfg.add_pad(label=label, file=app.cfg.pad_file(path), key=f"num{i + 1}")
+    captures = Path(app.cfg.captures_path)
+    captures.mkdir(parents=True, exist_ok=True)
+    for i in range(3):
+        clips.save_clip(captures / f"Capture {i + 1:02d}.wav", demo_sound(6.0, seed=20 + i), SR)
     app.rebind_inputs()
     app.refresh_library()
+
+
+def demo_screen(width: int = 1280, height: int = 720) -> np.ndarray:
+    """Une fausse photo d'écran (BGR) : une carte quadrillée avec des lettres et des chiffres."""
+    import cv2
+
+    img = np.zeros((height, width, 3), np.uint8)
+    img[:] = (64, 92, 78)
+    rng = np.random.default_rng(4)
+    for _ in range(40):  # des taches de terrain
+        cx, cy, r = int(rng.integers(0, width)), int(rng.integers(0, height)), int(rng.integers(20, 90))
+        cv2.circle(img, (cx, cy), r, (58 + int(rng.integers(0, 20)), 84, 70), -1)
+    cell = height // 7
+    for i in range(0, width // cell + 1):
+        cv2.line(img, (i * cell, 0), (i * cell, height), (120, 140, 128), 1)
+        cv2.putText(img, "ABCDEFGHIJ"[i % 10], (i * cell + cell // 2 - 6, 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1)
+    for j in range(0, 8):
+        cv2.line(img, (0, j * cell), (width, j * cell), (120, 140, 128), 1)
+        cv2.putText(img, str(j + 1), (4, j * cell + cell // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                    (230, 230, 230), 1)
+    cv2.circle(img, (int(width * 0.3), int(height * 0.6)), 7, (40, 40, 220), -1)  # « ping »
+    cv2.rectangle(img, (width - 260, height - 90), (width - 40, height - 40), (30, 30, 30), -1)
+    cv2.putText(img, "RELOAD", (width - 230, height - 55), cv2.FONT_HERSHEY_SIMPLEX, 0.9,
+                (60, 200, 240), 2)
+    return img
+
+
+def shoot_widget(app: Any, out: Path, name: str, opener: Callable[[], Any],
+                 closer: Callable[[Any], None]) -> list[Path]:
+    """Fenêtre sans bordure (mesure sur la carte, mini-fenêtre) : ouverte, capturée, fermée."""
+    try:
+        win = opener()
+    except Exception as exc:  # noqa: BLE001
+        app.errors.append(f"fenêtre {name}: {type(exc).__name__}: {exc}")
+        return []
+    shots: list[Path] = []
+    try:
+        pump(app, 0.8)
+        if win is not None and win.winfo_exists():
+            shots.append(grab(win, out / f"{name}.png"))
+    finally:
+        try:
+            closer(win)
+        except Exception as exc:  # noqa: BLE001
+            app.errors.append(f"fermeture {name}: {type(exc).__name__}: {exc}")
+        pump(app, 0.2)
+    return shots
+
+
+def shoot_dialogs(app: Any, out: Path) -> list[Path]:
+    """Toutes les fenêtres de l'appli, avec des données d'essai."""
+    shots: list[Path] = []
+    shots += shoot_window(app, out, "dialog_recorder", lambda: app.open_recorder())
+    shots += shoot_window(app, out, "dialog_editor",
+                          lambda: app.open_editor(demo_sound(), SR, name="Rechargez"))
+    x, sr = demo_effect("culasse", seed=2)
+    shots += shoot_window(app, out, "dialog_editor_effect",
+                          lambda: app.open_editor(x, sr, name="Culasse", nation="common"))
+
+    from wt_soundboard.ui.dialogs import mapmeasure, region
+    from wt_soundboard.ui.overlay import Overlay
+
+    screen = demo_screen()
+    size = (screen.shape[1], screen.shape[0])
+    shots += shoot_window(app, out, "dialog_region", lambda: region.open_region(app, screen, size))
+    shots += shoot_widget(app, out, "window_mapmeasure",
+                          lambda: mapmeasure.MapMeasure(app, screen, (0, 0, *size)),
+                          lambda w: w.close())
+
+    def overlay() -> Any:
+        win = Overlay(app)
+        win.set_content("Artillerie fixe — États-Unis", "400 m", "907")
+        win.show([px(40), px(40)])
+        return win
+
+    shots += shoot_widget(app, out, "window_overlay", overlay, lambda w: w.close())
+    pages = app.pages
+    for name, key, method in (("dialog_install_cable", "home", "install_vbcable"),
+                              ("dialog_sounds_trash", "sounds", "open_trash"),
+                              ("dialog_new_pad", "pads", "new_pad"),
+                              ("dialog_captures_trash", "capture", "open_trash")):
+        page = pages.get(key)
+        if page is not None and hasattr(page, method):
+            app.show_page(key)
+            pump(app, 0.3)
+            shots += shoot_window(app, out, name, getattr(page, method))
+    pads = pages.get("pads")
+    pad_list = app.cfg.get("pads", []) or []
+    if pads is not None and hasattr(pads, "edit") and pad_list:
+        shots += shoot_window(app, out, "dialog_edit_pad", lambda: pads.edit(pad_list[0]["id"]))
+    app.toasts.clear()
+    return shots
 
 
 def parse_size(text: str) -> tuple[int, int]:
@@ -425,10 +547,7 @@ def run(out: Path, *, light: bool = False, scale: float = 1.0, pages: list[str] 
                                  ("dialog_message", page.demo_message)):
                 shots += shoot_window(app, out, name, opener)
         if dialogs and not pages:
-            shots += shoot_window(app, out, "dialog_recorder", lambda: app.open_recorder())
-            shots += shoot_window(app, out, "dialog_editor",
-                                  lambda: app.open_editor(demo_sound(), SR, name="Rechargez"))
-            app.toasts.clear()
+            shots += shoot_dialogs(app, out)
         if min_shots and size != (940, 640):
             # la taille minimum de la fenêtre : là où une carte en demi-largeur coupe son contenu
             set_size(app, (940, 640))

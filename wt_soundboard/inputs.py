@@ -201,8 +201,22 @@ class PushToTalk:
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._held: object | None = None
-        self._kb = keyboard.Controller() if keyboard is not None else None
-        self._ms = mouse.Controller() if mouse is not None else None
+        # créés au premier appui seulement : sous Linux, chaque « Controller » ouvre une connexion
+        # à l'écran (X), jamais refermée ; une par démarrage du moteur épuisait l'écran des essais
+        self._kb_obj: object | None = None
+        self._ms_obj: object | None = None
+
+    @property
+    def _kb(self):
+        if self._kb_obj is None and keyboard is not None:
+            self._kb_obj = keyboard.Controller()
+        return self._kb_obj
+
+    @property
+    def _ms(self):
+        if self._ms_obj is None and mouse is not None:
+            self._ms_obj = mouse.Controller()
+        return self._ms_obj
 
     @staticmethod
     def _resolve(name: str):

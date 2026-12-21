@@ -30,8 +30,12 @@ KIND_LABELS = {"fixe": "Artillerie fixe", "spa": "Canon automoteur"}
 TILT_HELP = ("Lis le nombre rouge dans ton viseur et tape-le tel quel. Nez du char vers le "
              "haut : positif. Vers le bas : négatif (−12). À plat : 0.")
 HEIGHT_HELP = "Cible plus haute que toi : positif. Plus basse : négatif. Tu ne sais pas : 0."
-MAP_HELP = ("Ouvre ta carte dans le jeu, puis appuie sur le raccourci (ou clique sur le bouton). "
+MAP_HELP = ("Ouvre ta carte dans le jeu, puis appuie sur {key} (ou clique sur le bouton). "
             "L'appli prend une photo de ton écran : tu cliques sur ta pièce, puis sur la cible.")
+MAP_HELP_NO_KEY = ("Ouvre ta carte dans le jeu, puis clique sur « Mesurer sur la carte ». L'appli "
+                   "prend une photo de ton écran : tu cliques sur ta pièce, puis sur la cible. "
+                   "Choisis une touche ci-dessus pour le faire sans quitter le jeu.")
+MAP_DEFAULT_KEY = "f4"
 MAP_HONEST = "L'appli ne lit pas le ping toute seule : tu cliques dessus."
 GRID_COARSE = ("Sans sous-case, c'est précis à 100 m près seulement : ajoute la sous-case "
                "(par exemple E5-7) ou mesure sur la carte.")
@@ -84,7 +88,7 @@ def show_number(value: Any) -> str:
 class ArtilleryPage(Page):
     key = "artillery"
     title = "Artillerie"
-    icon = "🎯"
+    icon = "◎"
     subtitle = "Pour Hell Let Loose : donne la distance, l'appli te dit quoi régler sur ton viseur."
 
     # ================================================================ construction
@@ -96,6 +100,7 @@ class ArtilleryPage(Page):
         self.solution: artillery.Solution | None = None
         self.distance: float | None = None  # distance lue dans le champ (None : illisible)
         self._capturing = False
+        self._keys_muted = False  # raccourcis suspendus pendant la saisie rapide
         self._app_hidden = False
         self._hide_job: str | None = None
         self._table_gun = ""
@@ -114,7 +119,8 @@ class ArtilleryPage(Page):
                                   show=show_number)
         self.overlay_var = app.var("arty_overlay", tk.BooleanVar, default=False,
                                    on_change=self._apply_overlay)
-        self.map_key = app.var("hotkeys.arty_map", default="f4", on_change=self._refresh_map_card)
+        self.map_key = app.var("hotkeys.arty_map", default=self._free_default_key(),
+                               on_change=self._refresh_map_card)
         self.quick_key = app.var("hotkeys.arty_quick", default="")
         app.hotkey_labels["arty_map"] = "Mesurer sur la carte (artillerie)"
         app.hotkey_labels["arty_quick"] = "Saisie rapide de la distance (artillerie)"
@@ -139,6 +145,7 @@ class ArtilleryPage(Page):
 
         self._select_gun(self.gun_var.get())
         self.refresh()
+        self._refresh_map_card()
         self.after_idle(self._apply_overlay)
 
     def _build_gun_card(self, parent: tk.Misc) -> None:
@@ -225,7 +232,7 @@ class ArtilleryPage(Page):
         ttk.Label(keys, text="Raccourci en jeu").pack(side="left", padx=(0, px(10)))
         self.map_picker = widgets.KeyPicker(keys, self.app, self.map_key)
         self.map_picker.pack(side="left", fill="x", expand=True)
-        self.map_help = widgets.WrapLabel(body, text=MAP_HELP, style="Muted.TLabel")
+        self.map_help = widgets.WrapLabel(body, text=MAP_HELP_NO_KEY, style="Muted.TLabel")
         self.map_help.pack(fill="x", pady=(px(10), 0))
         widgets.WrapLabel(body, text=MAP_HONEST).pack(fill="x", pady=(px(2), 0))
         row = ttk.Frame(body)
@@ -302,10 +309,23 @@ class ArtilleryPage(Page):
         box.pack(fill="x", pady=(0, px(8)))
         widgets.WrapLabel(box, text=DISCLAIMER, style="Muted.TLabel").pack(fill="x")
         widgets.WrapLabel(box, text=NO_KEYS, style="Muted.TLabel").pack(fill="x", pady=(px(2), 0))
-        ttk.Label(box, text="D'où viennent les chiffres", style="Small.TLabel").pack(
-            anchor="w", pady=(px(8), 0))
-        for source in artillery.SOURCES:
-            widgets.WrapLabel(box, text="• " + source, style="Small.TLabel").pack(fill="x")
+        # (le détail : licences, versions du jeu… est dans artillery.SOURCES et le README)
+        widgets.WrapLabel(box, text=artillery.SOURCE_SHORT, style="Small.TLabel").pack(
+            fill="x", pady=(px(8), 0))
+
+    def _free_default_key(self) -> str:
+        """F4 pour « Mesurer sur la carte », sauf si F4 sert déjà (un bouton, le tir…) : aucune.
+
+        Ne compte qu'au premier lancement : ensuite la touche choisie est dans la config.
+        """
+        hotkeys = self.app.cfg.get("hotkeys")
+        if isinstance(hotkeys, dict) and "arty_map" in hotkeys:
+            return MAP_DEFAULT_KEY  # (sans effet : la valeur rangée est gardée)
+        try:
+            taken = bool(self.app.key_users(MAP_DEFAULT_KEY))
+        except Exception:  # noqa: BLE001 - dans le doute, on ne vole aucune touche
+            taken = True
+        return "" if taken else MAP_DEFAULT_KEY
 
     # ================================================================ valeurs
     @staticmethod
@@ -441,7 +461,7 @@ class ArtilleryPage(Page):
                 label.configure(text=keep_units(text))
                 label.pack(fill="x", pady=(px(6), 0), before=self.note_label)
         # (la note d'une pièce fixe parle « de ce nombre » : inutile quand il n'y en a pas)
-        self.note_label.configure(text=gun.note if ok or gun.needs_tilt else "")
+        self.note_label.configure(text=artillery.gun_note(gun, tilt) if ok or gun.needs_tilt else "")
         self._mark_table()
         self._update_overlay()
 
@@ -530,15 +550,14 @@ class ArtilleryPage(Page):
             return
         key = self.map_key.get()
         name = widgets.key_label(key) if key else ""
-        self.map_help.configure(text=MAP_HELP.replace(
-            "appuie sur le raccourci", f"appuie sur {name}") if name else MAP_HELP)
+        self.map_help.configure(text=MAP_HELP.format(key=name) if name else MAP_HELP_NO_KEY)
         scale = self.app.cfg.get("arty_scale")
         try:
             side = artillery.GRID_SQUARE_M / float(scale["m_per_px"])
             width, height = (int(v) for v in scale["screen"])
             if not (math.isfinite(side) and side > 0):
                 raise ValueError
-        except (TypeError, KeyError, ValueError, ZeroDivisionError):
+        except (TypeError, KeyError, ValueError, IndexError, ZeroDivisionError, OverflowError):
             self.scale_dot.set("off", "Échelle pas encore réglée : on te la demandera au "
                                       "premier essai (un trait le long d'un côté de case).")
             self.rescale_button.state(["disabled"])
@@ -584,7 +603,8 @@ class ArtilleryPage(Page):
             monitor = int(self.app.cfg.get("monitor_index", 1) or 1)
         except (TypeError, ValueError):
             monitor = 1
-        self.app.run_bg(lambda: mapmeasure.grab_screen(monitor),
+        # (la photo ET sa mise en forme pour l'écran se font dans le fil de travail)
+        self.app.run_bg(lambda: mapmeasure.prepare(mapmeasure.grab_screen(monitor)),
                         on_done=lambda result: self._open_measure(result, force_scale),
                         on_error=self._capture_failed)
 
@@ -602,9 +622,9 @@ class ArtilleryPage(Page):
         self.map_button.state(["!disabled"])
         gun = self.gun()
         try:
-            image, monitor = result
+            image, monitor, ppm = result
             self.measure = mapmeasure.MapMeasure(
-                self.app, image, monitor, gun_key=gun.key,
+                self.app, image, monitor, ppm=ppm, gun_key=gun.key,
                 tilt_mil=parse_number(self.tilt_var.get()) if gun.needs_tilt else 0.0,
                 height_diff_m=parse_number(self.height_var.get()) if gun.needs_tilt else 0.0,
                 force_scale=force_scale, on_result=self.set_distance,
@@ -637,7 +657,8 @@ class ArtilleryPage(Page):
         if wanted:
             if self.overlay is None:
                 self.overlay = Overlay(self.app, on_distance=self.set_distance,
-                                       on_moved=self._overlay_moved)
+                                       on_moved=self._overlay_moved,
+                                       on_quick_end=self._quick_ended)
             self._update_overlay()
             if not self.overlay.shown:
                 self.overlay.show(self.app.cfg.get("arty_overlay_pos"))
@@ -671,11 +692,40 @@ class ArtilleryPage(Page):
 
     def quick_entry(self) -> None:
         """Saisie rapide : la mini-fenêtre prend le clavier le temps de taper la distance."""
+        if self._capturing or (self.measure is not None and not self.measure.closed):
+            return  # photo ou mesure en cours : la mini-fenêtre reste cachée
         if not self.overlay_var.get():
             self.overlay_var.set(True)  # la saisie rapide a besoin de la mini-fenêtre
         self._apply_overlay()
         if self.overlay is not None:
             self.overlay.begin_quick()
+            if self.overlay.quick:
+                self._mute_keys()
+
+    def _mute_keys(self) -> None:
+        """Pendant la saisie rapide, les chiffres tapés ne doivent pas déclencher de bouton ni de
+        raccourci (l'écoute du clavier ne sait pas quelle fenêtre a le clavier). La touche de
+        tir reste branchée si c'est un bouton de souris."""
+        if self._keys_muted:
+            return
+        try:
+            fire = str(self.app.cfg.get("fire_key") or "")
+            keep_fire = fire if fire.lower().startswith("mouse") else ""
+            self.app.inputs.configure({}, keep_fire, self.app.engine.on_fire if keep_fire else None)
+            self.app.inputs.clear_dynamic()
+            self._keys_muted = True
+        except Exception as exc:  # noqa: BLE001 - la saisie marche quand même
+            self.app.log(f"Artillerie : raccourcis non suspendus ({type(exc).__name__}).")
+
+    def _quick_ended(self) -> None:
+        """Fin de la saisie rapide (Entrée, Échap, clic ailleurs, délai) : raccourcis rebranchés."""
+        if not self._keys_muted:
+            return
+        self._keys_muted = False
+        try:
+            self.app.rebind_inputs()
+        except Exception as exc:  # noqa: BLE001
+            self.app.log(f"Artillerie : raccourcis non rebranchés ({type(exc).__name__}).")
 
     # ================================================================ rendez-vous du socle
     def on_show(self) -> None:

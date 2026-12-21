@@ -1020,7 +1020,7 @@ class AppAudioSource:
         if self.error:
             return self.error
         if self.attached:
-            return f"{self.name} : son repris."
+            return f"{self.name} : branché, tes coéquipiers entendent la musique."
         if self.running:
             return f"En attente de {self.name}… Lance-le et mets de la musique."
         return "Musique arrêtée."

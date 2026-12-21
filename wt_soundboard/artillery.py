@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 __all__ = [
-    "Gun", "Solution", "GUNS", "FACTIONS", "SOURCES", "solve", "table", "second_opinion",
+    "Gun", "Solution", "GUNS", "FACTIONS", "SOURCES", "SOURCE_SHORT", "gun_note", "solve", "table",
+    "second_opinion",
     "parse_grid", "grid_distance", "grid_cell_size", "pixel_distance", "scale_from_square",
     "parse_distance", "GRID_SQUARE_M", "TILT_LIMIT_MIL", "HEIGHT_LIMIT_M", "APPROX_MESSAGE",
 ]
@@ -77,6 +78,11 @@ FACTIONS: dict[str, str] = {
     "gb": "Royaume-Uni",
 }
 
+# Ce que voit le joueur (une phrase simple) ; le détail des sources est dans ``SOURCES``.
+SOURCE_SHORT: str = ("Chiffres tirés de deux calculateurs gratuits faits par des joueurs : "
+                     "IanRos (artillerie fixe) et l1tku (canons automoteurs).")
+
+# Détail des sources (pour le code et le README, pas affiché dans l'appli).
 SOURCES: list[str] = [
     "Artillerie fixe : formules du projet IanRos/HLLSWA (licence MIT), valables de 100 à 1600 m.",
     "Canons automoteurs : mesures en jeu et modèle du projet l1tku/hll-spa-calculator v2.2.7 "
@@ -431,6 +437,16 @@ _NOTE_FIXE = ("Règle le viseur sur ce nombre. La pente et la différence de hau
               "prises en compte pour l'artillerie fixe.")
 _NOTE_SPA = ("Portée sur terrain plat. Donne le nombre rouge du viseur (la pente de ton char) pour un tir juste : "
              "char qui pointe vers le haut = tu tires plus loin.")
+
+
+def gun_note(gun: Gun, tilt_mil: float = 0.0) -> str:
+    """Note à afficher sous le résultat ; une fois le nombre rouge donné, on ne le redemande plus."""
+    if not gun.needs_tilt or not tilt_mil or not math.isfinite(tilt_mil):
+        return gun.note
+    extra = gun.note[len(_NOTE_SPA):].strip() if gun.note.startswith(_NOTE_SPA) else ""
+    shown = f"{tilt_mil:g}".replace(".", ",")
+    text = f"Calcul fait avec ton nombre rouge ({shown}) : char qui pointe vers le haut = tu tires plus loin."
+    return text + (" " + extra if extra else "")
 
 
 def _fixed_gun(key: str, faction: str) -> Gun:

@@ -127,7 +127,7 @@ def test_without_scipy_clear_french_error(monkeypatch):
     with pytest.raises(livefx.LiveFxError) as err:
         RadioVoice(48000)
     msg = str(err.value)
-    assert "effet radio" in msg and "pas disponible" in msg
+    assert "effet radio" in msg and "ne marche pas sur ce PC" in msg and "scipy" not in msg
 
 
 def test_bad_samplerate_is_a_clear_error():

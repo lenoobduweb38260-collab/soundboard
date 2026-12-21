@@ -27,6 +27,7 @@ log = logging.getLogger(__name__)
 
 TILE_MIN = 190  # largeur minimum d'un bouton (pixels logiques) : 4 colonnes dans la fenêtre normale
 MAX_COLUMNS = 8
+BATCH = 24  # cases fabriquées d'un coup : au-delà, la suite vient par paquets (fenêtre fluide)
 MAX_LABEL = 40  # lettres dans le nom d'un bouton
 VOLUME_MAX = 2.0
 VOLUME_STEP = 0.05
@@ -329,6 +330,9 @@ class PadsPage(Page):
         self._preview_token = 0
         self._audio_text = ""
         self._layout: tuple[bool, bool] | None = None
+        self._moved: dict[str, Path] = {}  # son mis à la corbeille par cette page -> où il est
+        self._build_job: str | None = None
+        self._reloads = 0
 
         self.stop_button = ttk.Button(self.header_actions, text="⏹ Tout couper",
                                       command=self.stop_all)
@@ -380,28 +384,46 @@ class PadsPage(Page):
         except OSError:
             return True
 
-    def _note(self, pad: dict[str, Any], missing: bool) -> str:
+    def _key_table(self, pads: list[dict[str, Any]]) -> dict[str, list[tuple[str, str]]]:
+        """Qui se sert de chaque touche des boutons (une seule question par touche)."""
+        table: dict[str, list[tuple[str, str]]] = {}
+        for pad in pads:
+            key = str(pad.get("key") or "")
+            if key and key not in table:
+                table[key] = list(self.app.key_users(key))
+        return table
+
+    def _note(self, pad: dict[str, Any], missing: bool,
+              users: dict[str, list[tuple[str, str]]] | None = None) -> str:
         if missing:
             return "⚠ Son introuvable" if self._path(pad) is not None else "⚠ Pas encore de son"
         key = str(pad.get("key") or "")
         if key:
-            others = [label for who, label in self.app.key_users(key)
-                      if who != f"pad:{pad['id']}"]
+            found = users.get(key) if users is not None else None
+            if found is None:
+                found = list(self.app.key_users(key))
+            others = [label for who, label in found if who != f"pad:{pad['id']}"]
             if others:
                 return f"⚠ {key_label(key)} sert aussi pour {', '.join(others)}"
         return ""
 
+    def _refresh_tile(self, tile: PadTile, pad: dict[str, Any],
+                      users: dict[str, list[tuple[str, str]]]) -> None:
+        missing = self._missing(pad)
+        tile.refresh(pad, missing=missing, note=self._note(pad, missing, users))
+
     def reload(self) -> None:
         """Remet la grille d'accord avec la config (boutons, noms, touches, sons manquants)."""
+        self._reloads += 1
         pads = self._pads()
         order = [p["id"] for p in pads]
         if order != self._order:
             self._rebuild(pads)
+        users = self._key_table(pads)
         for pad in pads:
             tile = self.tiles.get(pad["id"])
             if tile is not None:
-                missing = self._missing(pad)
-                tile.refresh(pad, missing=missing, note=self._note(pad, missing))
+                self._refresh_tile(tile, pad, users)
         self._refresh_audio()
         self._layout_sections(bool(pads))
 
@@ -413,11 +435,36 @@ class PadsPage(Page):
                 tile.destroy()
                 del self.tiles[pad_id]
                 self._playing.pop(pad_id, None)
-        for pad in pads:
-            if pad["id"] not in self.tiles:
-                self.tiles[pad["id"]] = PadTile(self.grid_box, self, pad)
         self._order = [p["id"] for p in pads]
-        self._regrid(force=True)
+        self._build_tiles(pads)
+
+    def _build_tiles(self, pads: list[dict[str, Any]] | None = None) -> None:
+        """Fabrique les cases qui manquent, par paquets de BATCH (beaucoup de boutons = la
+        fenêtre reste fluide : la suite arrive dans les instants qui suivent)."""
+        if self._build_job is not None:
+            try:
+                self.after_cancel(self._build_job)
+            except tk.TclError:
+                pass
+            self._build_job = None
+        if pads is None:
+            pads = self._pads()
+        by_id = {p["id"]: p for p in pads}
+        todo = [i for i in self._order if i not in self.tiles and i in by_id]
+        made = todo[:BATCH]
+        if made:
+            users = self._key_table([by_id[i] for i in made])
+            for pad_id in made:
+                tile = PadTile(self.grid_box, self, by_id[pad_id])
+                self.tiles[pad_id] = tile
+                self._refresh_tile(tile, by_id[pad_id], users)
+        self._regrid()
+        if len(todo) > len(made):
+            self._build_job = self.after(1, self._build_tiles)
+
+    def tiles_pending(self) -> bool:
+        """Des cases sont encore en train d'être fabriquées (beaucoup de boutons)."""
+        return self._build_job is not None
 
     def _layout_sections(self, has_pads: bool) -> None:
         state = (bool(self._audio_text), has_pads)
@@ -459,9 +506,10 @@ class PadsPage(Page):
             columns = self._columns_for(event.width)
             if columns != self._columns:
                 self._columns = columns
-                self._regrid(force=True)
+                self._regrid()
 
-    def _regrid(self, force: bool = False) -> None:
+    def _regrid(self) -> None:
+        """Place les cases ; une case déjà à sa place n'est pas touchée (peu de travail pour Tk)."""
         columns = self._columns
         if not columns:
             width = self.grid_box.winfo_width()
@@ -477,7 +525,11 @@ class PadsPage(Page):
             if tile is None:
                 continue
             col = i % columns
-            tile.grid(row=i // columns, column=col, sticky="nsew",
+            cell = (i // columns, col, columns)
+            if getattr(tile, "cell", None) == cell:
+                continue
+            tile.cell = cell  # type: ignore[attr-defined]
+            tile.grid(row=cell[0], column=col, sticky="nsew",
                       padx=(0 if col == 0 else gap, 0 if col == columns - 1 else gap),
                       pady=(0, 2 * gap))
 
@@ -486,9 +538,11 @@ class PadsPage(Page):
         """Un bouton a changé : touches rebranchées, config rangée, grille refaite."""
         self.app.rebind_inputs()
         self.app.schedule_save()
+        before = self._reloads
         if files:
             self.app.refresh_library()  # prévient aussi les autres pages (et rappelle reload)
-        self.reload()
+        if self._reloads == before:  # pas deux fois le même travail
+            self.reload()
 
     def key_changed(self, pad_id: str, name: str) -> None:
         pad = self.app.cfg.pad(pad_id)
@@ -526,24 +580,40 @@ class PadsPage(Page):
             self.reload()
             return
         engine = app.engine
+        lib = engine.library
 
-        def done(ok: Any) -> None:
+        def work() -> tuple[bool, str]:
+            if engine.play_pad(pad_id):
+                return True, ""
+            try:  # le fichier est-il en cause ? (lecture de l'en-tête, hors du fil principal)
+                return False, str(lib.check(path) or "").strip()
+            except Exception:  # noqa: BLE001 - on dit alors seulement que le son n'est pas parti
+                return False, ""
+
+        def done(result: tuple[bool, str]) -> None:
+            ok, problem = result
             if ok:
                 return
             kind, text, detail = app.status()
+            said = f"{text[:1].lower()}{text[1:]}"
             if kind == "error":
-                app.toast(f"Le son n'est pas parti : {text[:1].lower()}{text[1:]}. {detail}",
-                          "error", 7000)
+                app.toast(f"Le son n'est pas parti : {said}. {detail}", "error", 7000)
+            elif kind == "warn" and app.audio_problem:  # un appareil a été débranché
+                app.toast(f"Le son du bouton « {name} » n'est pas parti : {said}. {detail}",
+                          "warn", 7000)
+            elif problem:
+                app.toast(f"Le son du bouton « {name} » n'est pas parti : {problem.rstrip('.')}. "
+                          "Clique sur « Modifier » pour choisir un autre son.", "error", 7000)
             else:
-                app.toast(f"Le son du bouton « {name} » n'est pas parti. Le fichier est peut-être "
-                          "abîmé : essaie « Modifier ».", "error", 7000)
+                app.toast(f"Le son du bouton « {name} » n'est pas parti. Le détail est dans le "
+                          "journal d'activité, sur l'Accueil.", "error", 7000)
 
         def failed(exc: BaseException) -> None:
             log.warning("Bouton : lecture impossible", exc_info=exc)
             app.toast(f"Le son du bouton « {name} » n'est pas parti. {app.error_text(exc)}",
                       "error", 7000)
 
-        app.run_bg(lambda: engine.play_pad(pad_id), done, failed)
+        app.run_bg(work, done, failed)
 
     def stop_all(self) -> None:
         """« Tout couper » : arrête tous les sons en cours."""
@@ -876,6 +946,27 @@ class PadsPage(Page):
         if pad is None or path is None:
             return
         name = str(pad.get("label") or path.stem)
+        if not self._owned(path):
+            # son pris ailleurs (hors de « Boutons ») : on rogne une copie rangée avec les
+            # boutons, sinon l'éditeur ne pourrait pas le remplacer et ferait un 2e bouton
+            lib, cfg = app.engine.library, app.cfg
+
+            def copied(copy: Path) -> None:
+                current = cfg.pad(pad_id)
+                if current is None:  # enlevé entre-temps
+                    return
+                current["file"] = cfg.pad_file(copy)
+                self._changed(files=True)
+                self._open_trim(name, copy)
+
+            app.run_bg(lambda: lib.add_file(path, PADS, ""), copied,
+                       lambda exc: self._report("Impossible d'ouvrir ce son.", exc),
+                       busy_text="J'ouvre le son…")
+            return
+        self._open_trim(name, path)
+
+    def _open_trim(self, name: str, path: Path) -> None:
+        app = self.app
 
         def done(result: tuple[Any, int]) -> None:
             x, sr = result
@@ -907,7 +998,9 @@ class PadsPage(Page):
             note = ""
             if old is not None and self._owned(old) and not self._users_of(old):
                 try:
-                    lib.remove(old)
+                    moved = lib.remove(old)
+                    if moved != old:
+                        self._moved[self._file_key(old)] = moved
                     note = " L'ancien est dans la corbeille."
                 except LibraryError as exc:
                     log.warning("Ancien son du bouton non déplacé : %s", exc)
@@ -944,6 +1037,8 @@ class PadsPage(Page):
             try:
                 moved = lib.remove(path)
                 trashed = moved if moved != path else None
+                if trashed is not None:
+                    self._moved[self._file_key(path)] = trashed
             except LibraryError as exc:
                 log.warning("Son du bouton non déplacé à la corbeille : %s", exc)
         self._changed(files=True)
@@ -952,22 +1047,70 @@ class PadsPage(Page):
         def undo() -> None:
             if cfg.pad(pad_id) is not None:
                 return
-            if trashed is not None:
-                try:
-                    pad["file"] = cfg.pad_file(lib.restore(trashed))
-                except LibraryError as exc:
-                    log.warning("Son du bouton non récupéré : %s", exc)
-                    app.toast(f"Le bouton revient, mais pas son fichier. {exc}", "warn", 7000)
+            problem = self._bring_back(pad, path, trashed)
             key = str(pad.get("key") or "")
             if key and any(who == "ptt_key" for who, _ in app.key_users(key)):
                 pad["key"] = ""  # sa touche est devenue la touche pour parler entre-temps
             current = cfg.get("pads", [])
             current.insert(min(index, len(current)), pad)
             self._changed(files=True)
-            app.toast(f"Le bouton « {name} » est revenu.", "ok")
+            if problem:
+                app.toast(f"Le bouton « {name} » est revenu, mais pas son son. {problem}",
+                          "warn", 8000)
+            else:
+                app.toast(f"Le bouton « {name} » est revenu.", "ok")
 
         where = " Son fichier est dans la corbeille." if trashed is not None else ""
         app.toast(f"Bouton « {name} » enlevé.{where}", "info", UNDO_MS, action=("Annuler", undo))
+
+    @staticmethod
+    def _file_key(path: Path) -> str:
+        try:
+            return str(path.resolve())
+        except (OSError, RuntimeError):
+            return str(path)
+
+    def _bring_back(self, pad: dict[str, Any], path: Path | None, trashed: Path | None) -> str:
+        """« Annuler » : retrouve le son d'un bouton remis. Rend une phrase s'il reste perdu.
+
+        Le son a pu partir à la corbeille avec un AUTRE bouton qui le partageait (enlevé
+        après celui-ci) : on le reprend là où il est, ou là où il a déjà été remis.
+        """
+        if path is None:
+            return ""
+        try:
+            if path.is_file():
+                return ""
+        except OSError:
+            pass
+        lib, cfg = self.app.engine.library, self.app.cfg
+        key = self._file_key(path)
+        where = self._moved.get(key) or trashed
+        lost = "Regarde la corbeille de la page « Mes sons »."
+        if where is None:
+            return lost
+        if self._in_trash(where):
+            try:
+                if not where.is_file():
+                    return lost
+                where = lib.restore(where)
+            except (LibraryError, OSError) as exc:
+                log.warning("Son du bouton non récupéré : %s", exc)
+                return lost
+            self._moved[key] = where  # un autre bouton remis plus tard le retrouvera ici
+        try:
+            if not where.is_file():
+                return lost
+        except OSError:
+            return lost
+        pad["file"] = cfg.pad_file(where)
+        return ""
+
+    def _in_trash(self, path: Path) -> bool:
+        try:
+            return path.resolve().is_relative_to(self.app.engine.library.trash_dir.resolve())
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     # ------------------------------------------------------------------ rendez-vous du socle
     def on_show(self) -> None:
@@ -984,6 +1127,14 @@ class PadsPage(Page):
         shown = bool(self.audio_box.winfo_manager())
         if shown != bool(self._audio_text):
             self._layout_sections(bool(self._order))
+
+    def on_close(self) -> None:
+        if self._build_job is not None:
+            try:
+                self.after_cancel(self._build_job)
+            except tk.TclError:
+                pass
+            self._build_job = None
 
     def on_event(self, kind: str, payload: Any) -> None:
         if kind == "played":

@@ -154,7 +154,7 @@ class FakeSource:
 
     @property
     def status(self):
-        return self.error or f"{self.name} : son repris."
+        return self.error or f"{self.name} : branché, tes coéquipiers entendent la musique."
 
     def start(self):
         self.started = True
@@ -594,7 +594,8 @@ def test_radio_status_says_why_the_effect_does_nothing(tmp_path, monkeypatch):
     engine._radio_avail = None
     monkeypatch.setattr(livefx, "available", lambda: False)
     status = engine.radio_status()
-    assert not status["available"] and "pas disponible" in status["reason"]
+    assert not status["available"] and "ne marche pas sur ce PC" in status["reason"]
+    assert "scipy" not in status["reason"]
     engine.stop()
 
 
@@ -635,7 +636,7 @@ def test_music_status_and_source_lifecycle(tmp_path, fake_apps):
     assert engine.cable.music is first and engine.monitor.music is None  # jamais dans le casque
     assert engine.cable.music_volume == 0.4 and engine.cable.music_duck is False
     status = engine.music_status()
-    assert status["attached"] and status["level"] == 0.42 and status["status"] == "Spotify : son repris."
+    assert status["attached"] and status["level"] == 0.42 and status["status"] == "Spotify : branché, tes coéquipiers entendent la musique."
     first.error, first.attached = "En attente…", False
     assert engine.music_status()["error"] == "En attente…" and not engine.music_status()["attached"]
     # mêmes réglages : la source n'est pas recréée ; volume changé à chaud
@@ -1199,7 +1200,7 @@ def test_retick_music_while_its_source_is_closing_brings_it_back(tmp_path, monke
     wait_worker(engine)
     assert engine.cable.music is not None and not engine.cable.music.closed
     assert sum(not s.closed for s in FakeSource.created) == 1
-    assert engine.music_status()["status"] == "Spotify : son repris."
+    assert engine.music_status()["status"] == "Spotify : branché, tes coéquipiers entendent la musique."
     engine.stop()
 
 

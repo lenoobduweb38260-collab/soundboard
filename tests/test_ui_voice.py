@@ -77,8 +77,12 @@ class FakeLive:
         self.preview_result = 0.35
         self.preview_reason: str | None = None
         self.preview_calls: list[tuple[int, int, bool]] = []
+        self.preview_until = 0.0  # heure de fin de la réécoute en cours
         self.stopped = 0
         audio = app.engine.audio
+        # ``previewing`` est une propriété de la classe : remplacée là (rendue à la fin de l'essai)
+        monkeypatch.setattr(type(audio), "previewing",
+                            property(lambda _audio: time.monotonic() < self.preview_until))
         monkeypatch.setattr(audio, "apply_live_settings", self.apply_live_settings, raising=True)
         monkeypatch.setattr(audio, "levels", lambda: dict(self.levels), raising=True)
         monkeypatch.setattr(audio, "radio_status", self.radio_status, raising=True)
@@ -115,7 +119,7 @@ class FakeLive:
             out["status"] = "Aucune application n'est choisie pour la musique."
         elif not out["status"]:
             name = appaudio.pretty_name(exe)
-            out["status"] = (f"{name} : son repris." if out["attached"]
+            out["status"] = (f"{name} : branché, tes coéquipiers entendent la musique." if out["attached"]
                              else f"En attente de {name}… Lance-le et mets de la musique.")
         return out
 
@@ -130,10 +134,12 @@ class FakeLive:
     def preview(self, x, sr=None) -> float:
         self.preview_calls.append((len(x), int(sr or 0), threading.get_ident() != self.main))
         self.app.engine.audio.preview_error = self.preview_reason
+        self.preview_until = time.monotonic() + max(0.0, float(self.preview_result))
         return self.preview_result
 
     def stop_preview(self) -> None:
         self.stopped += 1
+        self.preview_until = 0.0
 
 
 def fake_apps(monkeypatch, apps, calls=None):
@@ -226,7 +232,7 @@ def test_music_view_gives_a_dot_and_a_sentence():
     assert view({"available": True, "enabled": False, "status": "Musique coupée."}) == (
         "off", "Musique coupée.")
     assert view({"available": True, "enabled": True, "app": "Spotify.exe", "attached": True,
-                 "status": "Spotify : son repris."}) == ("ok", "Spotify : son repris.")
+                 "status": "Spotify : branché, tes coéquipiers entendent la musique."}) == ("ok", "Spotify : branché, tes coéquipiers entendent la musique.")
     assert view({"available": True, "enabled": True, "app": "Spotify.exe", "attached": False,
                  "status": "En attente de Spotify…"}) == ("busy", "En attente de Spotify…")
     assert view({"available": True, "enabled": True, "app": "",
@@ -364,7 +370,7 @@ def test_listen_records_in_background_then_replays(app, live):
     assert page.listen_button.instate(["disabled"])
     assert wait_for(app, lambda: len(live.capture_calls) == 1)
     assert "Parle maintenant" in page.listen_dot.text and page.listen_dot.kind == "busy"
-    page.listen_button.invoke()  # second clic pendant l'enregistrement : sans effet
+    page.listen()  # second appel pendant l'enregistrement (le bouton grisé ne suffit pas) : ignoré
     pump(app, 0.4)  # les 0,3 s sont passées, le micro n'a pas encore rendu la voix
     assert page.listen_dot.text == "Je prépare la réécoute…"
     live.capture_gate.set()
@@ -377,6 +383,42 @@ def test_listen_records_in_background_then_replays(app, live):
     assert wait_for(app, lambda: "M'écouter" in page.listen_button.cget("text"), 3.0)
     assert page.listen_dot.text == voice_mod.LISTEN_DEFAULT and page.listen_dot.kind == "info"
     assert live.stopped == 0
+    assert len(live.capture_calls) == 1 and len(live.preview_calls) == 1
+
+
+def test_coming_back_during_recording_says_it_was_stopped(app, live):
+    page = open_page(app)
+    live.capture_gate = threading.Event()
+    page.listen_button.invoke()
+    assert wait_for(app, lambda: len(live.capture_calls) == 1)
+    app.show_page("help")  # clic sur Aide par erreur…
+    pump(app, 0.1)
+    page = open_page(app)  # … et il revient tout de suite
+    assert "Parle maintenant" not in page.listen_dot.text
+    assert page.listen_dot.text == voice_mod.LISTEN_STOPPING
+    live.capture_gate.set()
+    assert wait_for(app, lambda: page._listen_state == "idle")
+    assert live.preview_calls == []  # rien n'est rejoué
+    assert page.listen_dot.text == voice_mod.LISTEN_STOPPED
+    assert page.listen_button.instate(["!disabled"])
+    # nouvelle écoute : elle marche normalement
+    live.capture_gate = None
+    page.listen_button.invoke()
+    assert wait_for(app, lambda: page._listen_state == "playing")
+    assert len(live.preview_calls) == 1
+
+
+def test_stop_everything_during_replay_resets_the_button(app, live):
+    page = open_page(app)
+    live.preview_result = 30.0
+    page.listen_button.invoke()
+    assert wait_for(app, lambda: page._listen_state == "playing")
+    pump(app, 0.5)  # la réécoute continue tant que le casque joue
+    assert "Arrêter" in page.listen_button.cget("text")
+    app.engine.post("hotkey", "stop")  # raccourci « Tout couper »
+    assert wait_for(app, lambda: "M'écouter" in page.listen_button.cget("text"), 1.0)
+    assert page.listen_dot.text == voice_mod.LISTEN_DEFAULT
+    assert live.stopped == 1 and page._listen_state == "idle"
 
 
 def test_listen_replay_can_be_stopped(app, live):
@@ -495,7 +537,7 @@ def test_refresh_lists_the_apps_in_background(app, live, monkeypatch):
     assert page.music_dot.text == "En attente de Google Chrome… Lance-le et mets de la musique."
     live.music["attached"] = True
     assert wait_for(app, lambda: page.music_dot.kind == "ok")
-    assert page.music_dot.text == "Google Chrome : son repris."
+    assert page.music_dot.text == "Google Chrome : branché, tes coéquipiers entendent la musique."
     live.music["error"] = "Impossible de reprendre le son de Google Chrome pour l'instant. Je réessaie."
     assert wait_for(app, lambda: page.music_dot.kind == "error")
     assert page.music_dot.text == live.music["error"]
@@ -568,6 +610,10 @@ def test_live_problem_turns_the_switch_off_and_says_why(app, live):
     page.radio_switch.invoke()
     assert wait_for(app, lambda: page.radio_dot.kind == "ok")
     assert page.radio_dot.text == "Effet radio en marche."
+    page.radio_switch.invoke()  # recouper soi-même : plus de vieux message d'erreur
+    assert wait_for(app, lambda: page.radio_dot.kind == "off")
+    assert page.radio_dot.text == "Effet radio coupé."
+    page.radio_switch.invoke()
     page.music_switch.invoke()
     assert wait_for(app, lambda: page.music_dot.kind != "error")
     app.toasts.clear()
@@ -656,8 +702,25 @@ def test_missing_hardware_notice_leads_to_the_right_page(app, live, monkeypatch)
     assert wait_for(app, lambda: page.talk_dot.text == "Pas de micro")
     app.cfg["mic_passthrough"] = False
     assert wait_for(app, lambda: "pas envoyé" in page.notice.title_label.cget("text"))
+    settings = app.pages["settings"]
+    assert widgets.fr("onglet « Audio », allume « Envoyer ma voix dans le faux micro »") in (
+        page.notice_text.cget("text"))
+    # il avait laissé les réglages sur un autre onglet : c'est bien l'onglet Audio qui s'ouvre
+    app.show_page("settings")
+    pump(app, 0.2)
+    settings.show_tab("app")
+    page = open_page(app)
     page.notice_button.invoke()
     assert app.current_page == "settings"
+    assert settings._tab == "audio"
+    pump(app, 0.3)
+    switch = settings.mic_switch
+    assert switch.cget("text") == "Envoyer ma voix dans le faux micro"
+    assert switch.winfo_ismapped()
+    if settings.scroller is not None:  # l'interrupteur est dans la partie visible
+        top = settings.scroller.canvas.winfo_rooty()
+        y = switch.winfo_rooty()
+        assert top <= y <= top + settings.scroller.canvas.winfo_height()
 
     page = open_page(app)
     monkeypatch.setattr(page, "_hardware", lambda: ("carte son introuvable", False, False))

@@ -355,3 +355,66 @@ def _install_hooks() -> None:
     if threading.excepthook is not _thread_hook:
         _prev_thread_hook = threading.excepthook
         threading.excepthook = _thread_hook
+
+
+# ---------------------------------------------------------------- plantages « durs »
+CRASH_NAME = "wt_soundboard_plantage.log"
+CRASH_KEEP = 20_000  # octets gardés du fichier de plantage (le reste est ancien)
+_crash_file: Any = None
+
+
+def enable_crash_log(base: Path) -> Path | None:
+    """Écrit la pile de tous les fils dans ``wt_soundboard_plantage.log`` si le programme meurt
+    d'un coup (bibliothèque compilée qui plante : Tk, carte son…), là où le journal normal ne
+    voit rien. Sans effet si quelqu'un surveille déjà (``python -X faulthandler``, pytest).
+    Ne lève jamais d'erreur ; rend le chemin du fichier, ou None."""
+    global _crash_file
+    try:
+        import faulthandler
+
+        if faulthandler.is_enabled():
+            return None
+        path = Path(base) / CRASH_NAME
+        try:  # le fichier ne grossit pas sans fin : on ne garde que la fin
+            if path.stat().st_size > CRASH_KEEP:
+                data = path.read_bytes()[-CRASH_KEEP:]
+                path.write_bytes(data)
+        except OSError:
+            pass
+        handle = open(path, "a", encoding="utf-8")  # noqa: SIM115 - gardé ouvert exprès
+        handle.write(f"\n=== Démarrage {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        handle.flush()
+        faulthandler.enable(handle, all_threads=True)
+        _crash_file = handle
+        return path
+    except Exception:  # noqa: BLE001 - dossier protégé… : tant pis, l'appli démarre quand même
+        return None
+
+
+def disable_crash_log() -> None:
+    """Arrête la surveillance ouverte par ``enable_crash_log`` (fermeture normale)."""
+    global _crash_file
+    if _crash_file is None:
+        return
+    try:
+        import faulthandler
+
+        faulthandler.disable()
+        _crash_file.close()
+    except Exception:  # noqa: BLE001
+        pass
+    _crash_file = None
+
+
+def crash_tail(base: Path, n: int = 60) -> str:
+    """Dernier plantage noté dans ``wt_soundboard_plantage.log`` (vide s'il n'y en a pas)."""
+    try:
+        text = (Path(base) / CRASH_NAME).read_text("utf-8", "replace")
+    except OSError:
+        return ""
+    blocks = [b for b in text.split("=== Démarrage") if "Fatal Python error" in b
+              or "Current thread" in b or "Thread 0x" in b]
+    if not blocks:
+        return ""
+    lines = ("=== Démarrage" + blocks[-1]).strip().splitlines()[-max(1, int(n)):]
+    return _mask_home("\n".join(lines))

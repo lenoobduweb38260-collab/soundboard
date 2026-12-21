@@ -28,6 +28,9 @@ log = logging.getLogger(__name__)
 
 LISTEN_DEFAULT = ("Tu parles, puis tu te réentends dans ton casque. Personne d'autre ne "
                   "l'entend.")
+LISTEN_STOPPED = ("Écoute arrêtée parce que tu as quitté la page. Reclique sur « M'écouter » "
+                  "pour recommencer.")
+LISTEN_STOPPING = "Écoute arrêtée parce que tu as quitté la page. Attends un instant…"
 LISTEN_FAILED = "Impossible d'écouter ton micro. Le détail est dans le journal."
 REPLAY_FAILED = "Impossible de te faire réécouter ta voix dans ton casque."
 QUIET_PEAK = 0.004  # en dessous : on n'a presque rien entendu
@@ -129,6 +132,7 @@ class VoicePage(Page):
     subtitle = "Parle comme dans une radio de char, et mets de la musique derrière ta voix."
 
     LISTEN_SECONDS = 5.0  # durée de « M'écouter »
+    REPLAY_GRACE = 0.3  # secondes laissées au casque pour démarrer la réécoute
 
     # ------------------------------------------------------------------ construction
     def build(self) -> None:
@@ -137,6 +141,7 @@ class VoicePage(Page):
         self._listen_state = "idle"  # idle | recording | playing
         self._listen_token = 0
         self._listen_started = 0.0
+        self._replay_started = 0.0
         self._listen_cancel = threading.Event()
         self._listen_shown: tuple[str, str] = ("", "")
         self._apps: list[tuple[str, str]] = []  # (programme, libellé affiché)
@@ -170,7 +175,7 @@ class VoicePage(Page):
         self.notice = self.card("Faux micro introuvable", status="warn", pack=False)
         self.notice_text = widgets.WrapLabel(self.notice.body, text="", style="Muted.TLabel")
         self.notice_text.pack(fill="x")
-        self.notice_button = ttk.Button(self.notice.actions, text="Ouvrir l'accueil",
+        self.notice_button = ttk.Button(self.notice.actions, text="Ouvrir l'Accueil",
                                         style="Small.TButton", command=self._open_notice_target)
         self.notice_button.pack(side="left")
 
@@ -279,8 +284,8 @@ class VoicePage(Page):
 
     # ------------------------------------------------------------------ rendez-vous du socle
     def on_show(self) -> None:
-        self._listen_cancel = threading.Event()
         self._refresh_state()
+        self._refresh_listen()
         self._show_apps()
         self._show_advice()
         if self._music_ok is not False:
@@ -372,23 +377,23 @@ class VoicePage(Page):
         if key == self._notice_key:
             return
         self._notice_key = key
-        target, button = "home", "Ouvrir l'accueil"
+        target, button = "home", "Ouvrir l'Accueil"
         if error:
             title = "Le son ne marche pas"
             text = (f"Problème avec le son : {error.rstrip('. ')}. L'effet radio et la musique "
-                    "ne peuvent pas marcher pour l'instant. Regarde la page d'accueil.")
+                    "ne peuvent pas marcher pour l'instant. Regarde la page « Accueil ».")
         elif not has_cable:
             title = "Faux micro introuvable"
             text = ("Sans le faux micro, ni l'effet radio ni la musique ne peuvent arriver "
-                    "jusqu'à tes coéquipiers. La page d'accueil t'explique comment l'installer.")
+                    "jusqu'à tes coéquipiers. La page « Accueil » t'explique comment l'installer.")
         elif not has_mic and passthrough:
             title = "Micro introuvable"
             text = ("Je ne trouve pas ton micro : l'effet radio n'a rien à traiter. Branche ton "
-                    "micro, puis vérifie-le sur la page d'accueil." + music_note)
+                    "micro, puis vérifie-le sur la page « Accueil »." + music_note)
         elif not has_mic:
             title = "Ton micro n'est pas envoyé dans le faux micro"
-            text = ("L'effet radio n'a donc rien à traiter. Active l'envoi de ton micro dans "
-                    "les réglages du son." + music_note)
+            text = ("L'effet radio n'a donc rien à traiter. Dans Réglages, onglet « Audio », "
+                    "allume « Envoyer ma voix dans le faux micro »." + music_note)
             target, button = "settings", "Ouvrir les réglages"
         else:
             if self.notice.winfo_manager():
@@ -403,6 +408,29 @@ class VoicePage(Page):
 
     def _open_notice_target(self) -> None:
         self.app.show_page(self._notice_target)
+        if self._notice_target != "settings":
+            return
+        page = self.app.page("settings")
+        if page is None or not hasattr(page, "show_tab"):
+            return
+        try:
+            page.show_tab("audio")  # sinon la page Réglages rouvre le dernier onglet vu
+        except Exception:  # noqa: BLE001 - la page Réglages reste ouverte quand même
+            log.exception("Onglet Audio des réglages impossible à ouvrir")
+            return
+        self.after(60, self._see_mic_switch, page)
+
+    @staticmethod
+    def _see_mic_switch(page: Any) -> None:
+        """Fait défiler les réglages jusqu'à l'interrupteur « Envoyer ma voix dans le faux micro »."""
+        switch = getattr(page, "mic_switch", None)
+        scroller = getattr(page, "scroller", None)
+        if switch is None or scroller is None or not getattr(page, "visible", False):
+            return
+        try:
+            scroller.see(switch)
+        except Exception:  # noqa: BLE001 - simple confort
+            log.debug("Défilement vers l'interrupteur du micro impossible", exc_info=True)
 
     def _refresh_state(self) -> None:
         """Vumètres, voyant et phrases d'état (lecture seule, très court)."""
@@ -479,7 +507,8 @@ class VoicePage(Page):
     # ------------------------------------------------------------------ « M'écouter »
     def _listen_text(self) -> str:
         seconds = f"{self.LISTEN_SECONDS:g}".replace(".", ",")
-        return f"🎧 M'écouter {seconds} secondes"
+        unit = "seconde" if self.LISTEN_SECONDS < 2 else "secondes"
+        return f"🎧 M'écouter {seconds} {unit}"
 
     def _set_listen(self, kind: str, text: str) -> None:
         if (kind, text) != self._listen_shown:
@@ -527,8 +556,14 @@ class VoicePage(Page):
         self.listen_button.state(["!disabled"])
 
     def _refresh_listen(self) -> None:
-        """Compte à rebours pendant l'enregistrement."""
+        """Compte à rebours pendant l'enregistrement ; fin de la réécoute coupée d'ailleurs."""
+        if self._listen_state == "playing":
+            self._check_replay_alive()
+            return
         if self._listen_state != "recording":
+            return
+        if self._listen_cancel.is_set():  # page quittée : le micro finit, rien ne sera rejoué
+            self._set_listen("info", LISTEN_STOPPING)
             return
         left = self.LISTEN_SECONDS - (time.monotonic() - self._listen_started)
         if left > 0:
@@ -550,13 +585,14 @@ class VoicePage(Page):
                 except Exception:  # noqa: BLE001
                     log.exception("Arrêt de la réécoute impossible")
             self._listen_reset()
-            self._set_listen("info", LISTEN_DEFAULT)
+            self._set_listen("info", LISTEN_STOPPED)
             return
         if duration <= 0:
             self._listen_reset()
             self._set_listen("error", str(reason or "").strip() or REPLAY_FAILED)
             return
         self._listen_state = "playing"
+        self._replay_started = time.monotonic()
         self.listen_button.configure(text="⏹ Arrêter la réécoute")
         self.listen_button.state(["!disabled"])
         if peak < QUIET_PEAK:
@@ -581,6 +617,19 @@ class VoicePage(Page):
             return
         self._listen_reset()
         self._set_listen("info", LISTEN_DEFAULT)
+
+    def _check_replay_alive(self) -> None:
+        """« Tout couper » (ou une panne du casque) a coupé la réécoute : le bouton revient."""
+        if time.monotonic() - self._replay_started < self.REPLAY_GRACE:
+            return  # le casque vient d'être lancé : on lui laisse le temps de démarrer
+        try:
+            playing = bool(getattr(self.app.engine.audio, "previewing", True))
+        except Exception:  # noqa: BLE001 - état illisible : on attend la fin prévue
+            return
+        if not playing:
+            self._listen_token += 1  # la minuterie de fin n'a plus rien à faire
+            self._listen_reset()
+            self._set_listen("info", LISTEN_DEFAULT)
 
     def _stop_replay(self) -> None:
         try:

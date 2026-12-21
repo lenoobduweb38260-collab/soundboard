@@ -8,7 +8,8 @@ Aucune touche ni aucun clic n'est envoyé : sous Windows on demande seulement au
 activer la fenêtre, puis de redonner le clavier à la fenêtre d'avant (ctypes, toujours dans un
 ``try`` ; sans effet ailleurs).
 
-    overlay = Overlay(app, on_distance=lambda metres: ..., on_moved=lambda x, y: ...)
+    overlay = Overlay(app, on_distance=lambda metres: ..., on_moved=lambda x, y: ...,
+                      on_quick_end=lambda: ...)   # fin de saisie rapide, quelle qu'en soit la raison
     overlay.show((x, y))            # ou overlay.show(None) : en haut à droite de l'écran
     overlay.set_content("Artillerie fixe — États-Unis", "743 m", "825", "", "ok")
     overlay.begin_quick()           # saisie rapide
@@ -17,6 +18,7 @@ activer la fenêtre, puis de redonner le clavier à la fenêtre d'avant (ctypes,
 
 from __future__ import annotations
 
+import math
 import sys
 import tkinter as tk
 from typing import Any, Callable
@@ -37,6 +39,7 @@ ALPHA = 0.86
 MARGIN = 24  # écart avec le bord de l'écran quand aucune place n'est mémorisée
 KEEP_ON_TOP_MS = 2000  # certains jeux repassent devant : on se remet au premier plan
 WIDTH = 300  # largeur fixe : la fenêtre ne s'élargit pas (elle sortirait de l'écran)
+QUICK_TIMEOUT_MS = 20000  # saisie rapide oubliée : abandonnée toute seule (raccourcis rebranchés)
 
 # styles de fenêtre Windows
 GWL_EXSTYLE = -20
@@ -125,11 +128,14 @@ class Overlay(tk.Toplevel):
     """La mini-fenêtre. Créée cachée : ``show()`` l'affiche."""
 
     def __init__(self, parent: tk.Misc, *, on_distance: Callable[[float], None] | None = None,
-                 on_moved: Callable[[int, int], None] | None = None):
+                 on_moved: Callable[[int, int], None] | None = None,
+                 on_quick_end: Callable[[], None] | None = None):
         super().__init__(parent)
         self.withdraw()
         self.on_distance = on_distance
         self.on_moved = on_moved
+        self.on_quick_end = on_quick_end
+        self._quick_job: str | None = None
         self.quick = False  # saisie rapide en cours
         self.shown = False
         self._drag: tuple[int, int] | None = None
@@ -253,6 +259,7 @@ class Overlay(tk.Toplevel):
         if self.shown and not self._parked:
             if self.quick:
                 self.end_quick()
+            self._drag = None  # un glisser coupé par la photo ne doit pas rester « en cours »
             self._parked = True
             self.withdraw()
 
@@ -267,7 +274,7 @@ class Overlay(tk.Toplevel):
     def close(self) -> None:
         self.shown = False
         self.quick = False
-        self._top_job = None
+        self._top_job = self._quick_job = None
         widgets.cancel_timers(self)  # aucune minuterie ne doit sonner après la fenêtre
         try:
             self.destroy()
@@ -282,8 +289,11 @@ class Overlay(tk.Toplevel):
         height = max(self.winfo_reqheight(), 1)
         screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
         try:
-            x, y = int(pos[0]), int(pos[1])
-        except (TypeError, ValueError, IndexError):
+            fx, fy = float(pos[0]), float(pos[1])
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                raise ValueError("place illisible")
+            x, y = int(fx), int(fy)
+        except (TypeError, ValueError, IndexError, KeyError, OverflowError):
             x, y = screen_w - width - px(MARGIN), px(MARGIN) * 3
         # (un second écran à gauche a des coordonnées négatives : on garde seulement un coin visible)
         left = min(0, self.winfo_vrootx())
@@ -365,6 +375,11 @@ class Overlay(tk.Toplevel):
             self.entry.focus_force()
         except tk.TclError:
             pass
+        self._quick_job = self.after(QUICK_TIMEOUT_MS, self._quick_timeout)
+
+    def _quick_timeout(self) -> None:
+        self._quick_job = None
+        self.end_quick()
 
     def submit_quick(self) -> None:
         """Entrée : lit la distance tapée. Illisible : on le dit et on laisse retaper."""
@@ -385,6 +400,12 @@ class Overlay(tk.Toplevel):
         if not self.quick:
             return
         self.quick = False
+        if self._quick_job is not None:
+            try:
+                self.after_cancel(self._quick_job)
+            except tk.TclError:
+                pass
+            self._quick_job = None
         self.entry_row.pack_forget()
         self.hint_label.configure(text=HINT_IDLE, foreground=MUTED)
         self._show_message(*self._last_message)
@@ -394,6 +415,8 @@ class Overlay(tk.Toplevel):
                 self.master.focus_set()
             except tk.TclError:
                 pass
+        if self.on_quick_end is not None:
+            self.on_quick_end()
 
     def _focus_out(self, _event: tk.Event) -> None:
         # le joueur a cliqué ailleurs : la saisie est abandonnée, sans reprendre le clavier

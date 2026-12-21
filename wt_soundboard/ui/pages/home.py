@@ -28,12 +28,17 @@ log = logging.getLogger(__name__)
 # page officielle de VB-Cable (la même adresse que dans l'ancienne interface)
 VBCABLE_URL = "https://vb-audio.com/Cable/"
 VBCABLE_SHORT = "vb-audio.com/Cable"
-CABLE_HINT = "Dans War Thunder ou Discord, choisis « CABLE Output » comme micro."
+CABLE_HINT = ("Choisis « CABLE Output » comme micro dans War Thunder ou Discord (avec GeForce "
+              "Now : dans le son de Windows).")
 RECOUNT_EVERY = 4.0  # secondes entre deux comptages des sons (lecture de dossiers)
 LOG_LINES = 400  # lignes gardées dans le journal affiché
 PACK_BUSY_TEXT = "Je fabrique les bruitages… Ça prend quelques secondes."
 TEST_TEXT = "▶ Tester un son"
 STOP_TEXT = "⏹ Couper le son"
+SETTINGS_TEXT = "⚙ Réglages du son"
+RETRY_TIMEOUT_MS = 30_000  # « Réessayer » regrisé au plus ce temps si la relance ne répond pas
+RESTARTED_TEXT = "Le son est relancé."  # message du socle après une relance réussie
+NO_CARD = "carte son introuvable"  # erreur du moteur quand le module de son manque
 
 INSTALL_STEPS: list[str] = [
     "Clique sur « Ouvrir la page de téléchargement », en bas. Sur la page, télécharge VB-CABLE "
@@ -85,7 +90,12 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
     error = getattr(audio, "error", None)
     if error:
         reason = str(error).strip().rstrip(".").rstrip()
-        return Step("error", f"Le son ne marche pas : {reason}.", "fais marcher le son", "error")
+        if reason.lower().startswith(NO_CARD):  # rien à choisir dans Réglages : on réessaie
+            return Step("error", f"Le son ne marche pas : {reason}.", "fais marcher le son",
+                        "nocard")
+        # appareil introuvable, micro mal choisi… : le remède est dans Réglages
+        return Step("error", f"Le son ne marche pas : {reason}.", "corrige le réglage du son",
+                    "error")
     if getattr(audio, "cable", None) is None:
         chosen = str(cfg.get("output_device", "") or "").strip()
         if chosen:
@@ -298,7 +308,7 @@ class Flow(ttk.Frame):
 class HomePage(Page):
     key = "home"
     title = "Accueil"
-    icon = "🏠"
+    icon = "⌂"
     subtitle = "Ce qu'il faut pour que tes coéquipiers entendent tes sons."
 
     # ================================================================ construction
@@ -311,6 +321,7 @@ class HomePage(Page):
         self._pack_busy = False
         self._test_busy = False
         self._retry_asked = False
+        self._retry_timer: str | None = None
         self._log_open = False
         self._log_stale = True
         self._log_last_text = ""
@@ -336,7 +347,7 @@ class HomePage(Page):
         card.pack_configure(fill="both", expand=True)
         self.audio_settings_button = ttk.Button(card.actions, text="Réglages du son  →",
                                                 style="Link.TButton",
-                                                command=lambda: self._go("settings"))
+                                                command=lambda: self._go("settings", "audio"))
         self.audio_settings_button.pack(side="left")
         self.mic_text = WrapLabel(card.body, text="")
         self.mic_text.pack(fill="x")
@@ -347,6 +358,10 @@ class HomePage(Page):
                                          command=self.install_vbcable)
         self.retry_button = ttk.Button(self.mic_buttons, text="🔄 Réessayer",
                                        command=self.retry_audio)
+        self.settings_button = ttk.Button(self.mic_buttons, text=SETTINGS_TEXT,
+                                          command=lambda: self._go("settings", "audio"))
+        widgets.Tooltip(self.settings_button, "Ouvre Réglages, onglet Audio : choisis le faux "
+                                              "micro, ton casque et ton vrai micro.")
         widgets.Tooltip(self.install_button, "Le faux micro est un petit programme gratuit. "
                                              "Je t'explique comment l'installer.")
         widgets.Tooltip(self.retry_button, "Cherche à nouveau le faux micro et relance le son.")
@@ -443,6 +458,11 @@ class HomePage(Page):
     def on_event(self, kind: str, payload: Any) -> None:
         if kind == "log":
             self._on_log()
+        elif kind == "config" and payload == "theme":
+            # (le journal replié n'est pas à l'écran : il ne reçoit pas <<ThemeChanged>>)
+            self._paint_log()
+            if self.visible:
+                self.refresh()
         elif kind in ("library", "nation"):
             self._count_stale = True
             if self.visible:
@@ -451,7 +471,7 @@ class HomePage(Page):
             if self.visible:
                 self.refresh(force=True)
             if self._retry_asked:
-                self._retry_asked = False
+                self._end_retry()
                 self._after_retry()
         elif kind in ("config", "fx", "audio_problem", "played"):
             if self.visible:
@@ -520,7 +540,7 @@ class HomePage(Page):
             cfg.get("reload_mode"), cfg.get("fire_key"),
             tuple(hotkeys.get(name, "") for name in ("play", "toggle", "next_nation")),
             self._counts, self._fx_ok(), self._pack_busy, self._test_busy, self._playing(),
-            theme.name)
+            self._retry_asked, theme.name)
 
     def refresh(self, force: bool = False, recount: bool = False) -> None:
         """Remet la page d'accord avec l'appli (ne touche aux widgets que si quelque chose change)."""
@@ -551,14 +571,24 @@ class HomePage(Page):
         # --- 1. faux micro
         self.mic_card.set_status(mic.kind)
         self.mic_text.configure(text=mic.text)
+        # (grisé pendant une relance : deux relances en même temps laisseraient des sons ouverts)
         self.retry_button.configure(text="🔄 Relancer le son" if mic.mode == "stopped"
-                                    else "🔄 Réessayer")
+                                    else "🔄 Réessayer",
+                                    state="disabled" if self._retry_asked else "normal")
         if mic.mode == "missing":
             self.mic_buttons.show(self.install_button, self.retry_button)
-        elif mic.mode in ("error", "stopped", "novoice"):
+        elif mic.mode == "error":
+            self.mic_buttons.show(self.settings_button, self.retry_button)
+        elif mic.mode in ("nocard", "stopped", "novoice"):
             self.mic_buttons.show(self.retry_button)
         else:
             self.mic_buttons.show()
+        # le lien « Réglages du son » ferait doublon avec le gros bouton
+        link = self.audio_settings_button
+        if mic.mode == "error" and link.winfo_manager():
+            link.pack_forget()
+        elif mic.mode != "error" and not link.winfo_manager():
+            link.pack(side="left")
         if self.mic_buttons.empty and self.mic_buttons.winfo_manager():
             self.mic_buttons.pack_forget()  # (un cadre vidé garderait sa hauteur)
         elif not self.mic_buttons.empty and not self.mic_buttons.winfo_manager():
@@ -596,15 +626,16 @@ class HomePage(Page):
 
         # --- le bouton à cliquer en premier est en couleur
         if mic.todo:
-            first = self.install_button if mic.mode == "missing" else self.retry_button
+            first = {"missing": self.install_button, "error": self.settings_button}.get(
+                mic.mode, self.retry_button)
         elif sounds.todo:
             first = self.pack_button if fx_ok else self.record_button
         elif where.todo:
             first = None  # il faut cliquer sur un drapeau
         else:
             first = None if playing else self.test_button
-        for button in (self.install_button, self.retry_button, self.record_button,
-                       self.pack_button, self.test_button):
+        for button in (self.install_button, self.retry_button, self.settings_button,
+                       self.record_button, self.pack_button, self.test_button):
             style = "Accent.TButton" if button is first else "TButton"
             if str(button.cget("style")) != style:
                 button.configure(style=style)
@@ -615,9 +646,13 @@ class HomePage(Page):
         log.error("Accueil : %s", what, exc_info=exc)
         self.app.toast(self.app.error_text(exc), "error", 6000)
 
-    def _go(self, page: str) -> None:
+    def _go(self, page: str, tab: str = "") -> None:
+        """Ouvre une page (et, pour Réglages, l'onglet voulu)."""
         try:
             self.app.show_page(page)
+            target = self.app.page(page)
+            if tab and hasattr(target, "show_tab"):
+                target.show_tab(tab)
         except Exception as exc:  # noqa: BLE001
             self._fail(f"ouverture de la page {page}", exc)
 
@@ -691,17 +726,47 @@ class HomePage(Page):
                        "warn", 0)
 
     def retry_audio(self) -> None:
-        """Cherche à nouveau le faux micro : relance le son (en arrière-plan, par le socle)."""
+        """Cherche à nouveau le faux micro : relance le son (en arrière-plan, par le socle).
+
+        Une seule relance à la fois : les clics suivants sont ignorés jusqu'à la réponse
+        (événement « audio »), ou au plus ``RETRY_TIMEOUT_MS`` si elle ne vient jamais.
+        """
+        if self._retry_asked:
+            return
         try:
             self._retry_asked = True
+            self._retry_timer = self.after(RETRY_TIMEOUT_MS, self._retry_timeout)
+            self.refresh(force=True)
             self.app.restart_audio()
         except Exception as exc:  # noqa: BLE001
-            self._retry_asked = False
+            self._end_retry()
             self._fail("relance du son", exc)
+
+    def _end_retry(self) -> None:
+        self._retry_asked = False
+        if self._retry_timer is not None:
+            try:
+                self.after_cancel(self._retry_timer)
+            except tk.TclError:
+                pass
+            self._retry_timer = None
+        if self.visible:
+            self.refresh(force=True)
+
+    def _retry_timeout(self) -> None:
+        """La relance n'a jamais répondu (elle a planté : le socle l'a déjà dit) : on rend le bouton."""
+        self._retry_timer = None
+        if self._retry_asked:
+            self._end_retry()
 
     def _after_retry(self) -> None:
         audio = self.app.engine.audio
         if not getattr(audio, "error", None) and getattr(audio, "cable", None) is None:
+            # le socle vient de dire « Le son est relancé. » : vrai, mais trompeur ici
+            host = getattr(self.app, "toasts", None)
+            for toast in list(getattr(host, "toasts", [])):
+                if getattr(toast, "kind", "") == "ok" and getattr(toast, "text", "") == RESTARTED_TEXT:
+                    host.dismiss(toast)
             self.app.toast("Le faux micro est toujours introuvable. Si tu viens de l'installer, "
                            "redémarre le PC.", "warn", 6000)
 
@@ -718,9 +783,8 @@ class HomePage(Page):
     def _pack_tip(self) -> str:
         if not self._fx_ok():
             return "Les bruitages ne peuvent pas être fabriqués sur ce PC."
-        folder = self._target_folder()
-        whom = "toutes les nations" if folder == COMMON else nation_label(folder)
-        return f"Fabrique des bruits de char sans voix (culasse, canon…) pour {whom}."
+        return ("Fabrique des bruits de char sans voix (culasse, canon…), rangés pour toutes "
+                "les nations.")
 
     def record_voice(self) -> None:
         try:
@@ -739,9 +803,9 @@ class HomePage(Page):
             if not self._fx_ok():
                 app.toast("Les bruitages ne peuvent pas être fabriqués sur ce PC.", "warn", 6000)
                 return
-            folder = self._target_folder()
-            root = Path(app.engine.library.root) / folder
-            whom = "toutes les nations" if folder == COMMON else nation_label(folder)
+            # sans voix, ils vont à toutes les nations : toujours dans « toutes les nations »
+            root = Path(app.engine.library.root) / COMMON
+            whom = "toutes les nations"
 
             def work() -> tuple[int, int]:
                 reload_made = fx.write_default_pack(root / "reload")
@@ -768,7 +832,12 @@ class HomePage(Page):
                         f"ajouté{'s' if reload_made + ready_made > 1 else ''} pour {whom} "
                         f"({', '.join(parts)}).")
                 app.log(text)
-                app.toast(text, "ok", 6000)
+                if ready_made and not app.cfg.get("ready_enabled"):
+                    app.toast(text + " Le son « Canon prêt » est coupé : allume-le dans "
+                              "Réglages, onglet « Déclenchement ».", "ok", 9000,
+                              action=("Ouvrir", lambda: self._go("settings", "trigger")))
+                else:
+                    app.toast(text, "ok", 6000)
 
             def failed(exc: BaseException) -> None:
                 self._pack_busy = False
@@ -948,6 +1017,7 @@ class HomePage(Page):
             if self._log_open:
                 self.log_toggle.configure(text="Cacher le journal d'activité")
                 self.log_card.pack(fill="x", pady=(px(8), px(14)))
+                self._paint_log()  # (le thème a pu changer pendant qu'il était replié)
                 self._fill_log()
                 self._fit_log_last()
                 if self.scroller is not None:

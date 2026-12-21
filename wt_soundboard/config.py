@@ -21,6 +21,20 @@ log = logging.getLogger(__name__)
 CONFIG_VERSION = 2
 READ_TRIES = 3  # config.json verrouillé un instant (antivirus, OneDrive…) : on réessaie
 READ_WAIT = 0.1
+WRITE_TRIES = 3  # remplacement de config.json refusé un instant (antivirus, OneDrive…) : on réessaie
+WRITE_WAIT = 0.1
+
+
+def replace_retrying(src: Path, dest: Path, tries: int = WRITE_TRIES, wait: float = WRITE_WAIT) -> None:
+    """``src.replace(dest)``, réessayé quand Windows refuse un instant (fichier tenu par un antivirus)."""
+    for attempt in range(max(1, tries)):
+        try:
+            src.replace(dest)
+            return
+        except PermissionError:
+            if attempt >= tries - 1:
+                raise
+            time.sleep(wait)
 
 
 def app_dir() -> Path:
@@ -373,7 +387,7 @@ class Config:
                 if self._set_aside and self.path.exists():
                     # l'ancien fichier n'a pas pu être relu : on le garde au lieu de l'écraser
                     os.replace(self.path, self._backup_path())
-                tmp.replace(self.path)
+                replace_retrying(tmp, self.path)
                 self._set_aside = False
             finally:
                 try:

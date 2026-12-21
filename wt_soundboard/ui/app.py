@@ -26,6 +26,7 @@ Tout appel à tkinter se fait dans le fil principal ; les autres fils passent pa
 from __future__ import annotations
 
 import collections
+import gc
 import logging
 import os
 import queue
@@ -60,14 +61,21 @@ TICK_EVERY = 3  # un « tick » de page tous les 3 tours (~8 fois par seconde)
 SAVE_DELAY_MS = 400
 MAX_EVENTS_PER_POLL = 300
 CLOSE_WAIT = 3.0  # secondes laissées aux fils de travail à la fermeture
+SYNC_FAILED_TEXT = ("GitHub ne répond pas (pas d'internet ?). Les sons déjà là restent "
+                    "utilisables.")
+# dernière ligne du journal au démarrage (pas « Prêt » : l'état est dit en haut de la fenêtre)
+STARTED_TEXT = "L'appli est lancée."
 TICK_PAUSE = 3.0  # après 3 erreurs de suite dans on_tick : pause, puis nouvel essai
 TICK_REPORT_EVERY = 30.0  # une trace complète au plus toutes les 30 s par page
 MAX_ERRORS_KEPT = 200  # taille de app.errors
 EVENT_ERRORS_FULL = 3  # traces complètes par (page, genre d'événement) ; ensuite une ligne rare
 GENERIC_ERROR = "Une erreur est arrivée. Le détail est dans le journal."
+RESTARTED_TEXT = "Le son est relancé."
+CABLE_STILL_MISSING = ("Le faux micro est toujours introuvable. Si tu viens de l'installer, "
+                       "redémarre le PC.")
 # erreurs dont le message est déjà une phrase en français à montrer telle quelle
 FRIENDLY_ERRORS = {"LibraryError", "NameTaken", "ClipError", "FxError", "UpdateError",
-                   "RecorderError", "ArtilleryError", "AppAudioError"}
+                   "RecorderError", "ArtilleryError", "AppAudioError", "LiveError"}
 
 HOTKEY_LABELS: dict[str, str] = {
     "capture": "Capturer l'écran (réglages avancés)",
@@ -79,20 +87,37 @@ HOTKEY_LABELS: dict[str, str] = {
 }
 
 
+def _is_fake_mic(name: str) -> bool:
+    """Le nom de la sortie « faux micro » ressemble-t-il vraiment à un faux micro ?"""
+    try:
+        from wt_soundboard import audio as audio_mod
+
+        return bool(audio_mod.leads_to_mic(name) or audio_mod.is_default_alias(name))
+    except Exception:  # noqa: BLE001 - nom bizarre : on ne crie pas au loup
+        return True
+
+
 class _TkGuard:
     """Mode essai : enveloppe l'interpréteur Tcl et lève si on y touche hors du fil principal."""
 
-    def __init__(self, real: Any, ident: int, violations: list[str]):
+    def __init__(self, real: Any, ident: int, violations: list[str],
+                 releases: list[str] | None = None):
         object.__setattr__(self, "_real", real)
         object.__setattr__(self, "_ident", ident)
         object.__setattr__(self, "_violations", violations)
+        object.__setattr__(self, "_releases", releases if releases is not None else [])
 
     def __getattr__(self, name: str) -> Any:
         if threading.get_ident() != self._ident:
             frame = sys._getframe(1)  # noqa: SLF001
-            # un objet Tk libéré par le ramasse-miettes dans un autre fil n'est pas une faute
-            if frame.f_code.co_name != "__del__":
-                where = f"{frame.f_code.co_filename}:{frame.f_lineno} ({frame.f_code.co_name})"
+            where = f"{frame.f_code.co_filename}:{frame.f_lineno} ({frame.f_code.co_name})"
+            # un objet Tk libéré par le ramasse-miettes dans un autre fil n'est pas une faute :
+            # noté à part (``app.thread_releases``), sans lever
+            if frame.f_code.co_name == "__del__":
+                if len(self._releases) < 200:
+                    self._releases.append(f"{name} libéré dans le fil "
+                                          f"« {threading.current_thread().name} » : {where}")
+            else:
                 message = (f"tkinter touché hors du fil principal ({name}) depuis le fil "
                            f"« {threading.current_thread().name} » : {where}")
                 self._violations.append(message)
@@ -169,8 +194,12 @@ class App(tk.Tk):
         super().__init__()
         self._main_ident = threading.get_ident()
         self.thread_violations: list[str] = []
+        # objets Tk (images…) libérés par le ramasse-miettes dans un autre fil : pas une faute,
+        # mais ce fil doit alors attendre le fil principal ; noté ici en mode essai
+        self.thread_releases: list[str] = []
         if strict_threads:
-            self.tk = _TkGuard(self.tk, self._main_ident, self.thread_violations)
+            self.tk = _TkGuard(self.tk, self._main_ident, self.thread_violations,
+                               self.thread_releases)
         self.withdraw()
         self.errors: list[str] = []  # erreurs attrapées dans les rappels (utile aux essais)
         self.network = network
@@ -199,6 +228,7 @@ class App(tk.Tk):
         self.update_info: Any = None  # updater.UpdateInfo quand une vérification a répondu
         self.fx_ok: bool | None = None  # None : pas encore vérifié
         self.syncing = False
+        self.audio_restarting = False  # une relance du son est en cours
         self._updating = False
         self._has_sound = True
         self._sound_total = 0
@@ -297,6 +327,10 @@ class App(tk.Tk):
         problem = logsetup.problem()
         if problem:
             self.log(problem)
+        locked = folder_problem(self.cfg.base)
+        if locked:  # dossier protégé (Program Files…) : rien ne pourra être enregistré
+            self.log(locked)
+            self.toast(locked, "error", 0)
         if not self.inputs.available:
             self.log("Les raccourcis clavier ne marchent pas sur ce PC.")
         duplicates = self.key_conflicts()
@@ -304,7 +338,7 @@ class App(tk.Tk):
             keys = ", ".join(key_label(k) for k, _ in duplicates)
             self.log(f"Attention : une même touche sert à plusieurs choses ({keys}). "
                      "Regarde les raccourcis dans Réglages.")
-        self.log("Prêt.")
+        self.log(STARTED_TEXT)
 
     def _startup_tasks(self) -> None:
         from wt_soundboard import fx
@@ -866,6 +900,11 @@ class App(tk.Tk):
             return ("warn", "Le son s'est arrêté",
                     "Un appareil audio a été débranché. Rebranche-le, puis clique sur "
                     "« Relancer le son ».")
+        cable_name = getattr(audio, "cable_name", "")
+        if isinstance(cable_name, str) and cable_name.strip() and not _is_fake_mic(cable_name):
+            return ("warn", "Le faux micro n'est pas le bon",
+                    f"Les sons partent dans « {cable_name.strip()} », qui n'est pas un faux micro : "
+                    "tes coéquipiers ne les entendent pas. Va dans Réglages, onglet « Audio ».")
         if not self.cfg["enabled"]:
             return ("pause", "En pause", "Les sons automatiques sont arrêtés. Clique sur Reprendre.")
         if not self._has_sound:
@@ -923,20 +962,39 @@ class App(tk.Tk):
         self.engine.stop_sounds()
 
     def restart_audio(self) -> None:
-        """Relance le son (après un appareil débranché, ou un changement d'appareil)."""
+        """Relance le son (après un appareil débranché, ou un changement d'appareil).
+
+        Une seule relance à la fois : une demande qui arrive pendant une relance est ignorée
+        (deux relances en parallèle laisseraient des flux audio ouverts). ``on_event("audio")``
+        est toujours envoyé à la fin, même si la relance a planté.
+        """
+        if self.audio_restarting:
+            return
+        self.audio_restarting = True
         self.save_now()
 
         def done(_result: Any) -> None:
+            self.audio_restarting = False
             self.audio_problem = []
             self._refresh_band(force=True)
-            error = self.engine.audio.error
-            if error:
-                self.toast(f"Le son ne redémarre pas : {error}", "error", 6000)
+            audio = self.engine.audio
+            if audio.error:
+                self.toast(f"Le son ne redémarre pas : {audio.error}", "error", 6000)
+            elif getattr(audio, "cable", None) is None:
+                self.toast(CABLE_STILL_MISSING, "warn", 6000)
             else:
-                self.toast("Le son est relancé.", "ok")
+                self.toast(RESTARTED_TEXT, "ok")
             self._emit("audio", None)
 
-        self.run_bg(self.engine.restart_audio, done, busy_text="Je relance le son…")
+        def failed(exc: BaseException) -> None:
+            self.audio_restarting = False
+            log.error("Relance du son impossible", exc_info=exc)
+            self.toast("Je n'arrive pas à relancer le son. Ferme puis relance l'appli.",
+                       "error", 6000)
+            self._refresh_band(force=True)
+            self._emit("audio", None)
+
+        self.run_bg(self.engine.restart_audio, done, failed, busy_text="Je relance le son…")
 
     # ================================================================ raccourcis
     def rebind_inputs(self) -> list[str]:
@@ -1205,7 +1263,8 @@ class App(tk.Tk):
             self.syncing = False
             self.clear_busy(token)
             if error is not None:
-                self.log(f"GitHub : {error}")
+                log.info("Synchro GitHub impossible : %s", error)  # détail technique : fichier journal
+                self.log(SYNC_FAILED_TEXT)
                 if not quiet:
                     self.toast("Impossible de joindre GitHub (pas d'internet ?). Les sons déjà "
                                "là restent utilisables.", "warn", 6000)
@@ -1233,6 +1292,15 @@ class App(tk.Tk):
                              "peux les récupérer.")
                     self.log(moved)
                     self.toast(moved, "warn", 0)
+                failed = int(stats.get("failed", 0) or 0)
+                if failed:
+                    missed = ("1 son de GitHub n'a pas pu être téléchargé : je réessaierai la "
+                              "prochaine fois." if failed == 1 else
+                              f"{failed} sons de GitHub n'ont pas pu être téléchargés : je "
+                              "réessaierai la prochaine fois.")
+                    self.log(missed)
+                    if not quiet:
+                        self.toast(missed, "warn", 6000)
                 self._emit("sync", {"state": "done", **stats})
             if on_done:
                 on_done(stats)
@@ -1341,6 +1409,9 @@ class App(tk.Tk):
     def copy_log(self) -> None:
         """Copie le journal de l'appli dans le presse-papiers."""
         text = logsetup.tail() or "\n".join(f"[{stamp}] {line}" for stamp, line in self.activity)
+        crash = logsetup.crash_tail(self.base)
+        if crash:  # un plantage « dur » d'une fois précédente (fichier à part)
+            text = f"{text}\n\n--- Dernier plantage ---\n{crash}"
         problem = logsetup.problem()
         try:
             self.clipboard_clear()
@@ -1435,14 +1506,65 @@ class App(tk.Tk):
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
         self._closed = True
         try:  # plus aucune minuterie en attente : rien ne doit sonner sur une fenêtre détruite
-            for job in self.tk.splitlist(self.tk.call("after", "info")):
-                self.tk.call("after", "cancel", job)
+            jobs = self.tk.splitlist(self.tk.call("after", "info"))
         except tk.TclError:
-            pass
+            jobs = ()
+        for job in jobs:  # (les commandes Python qu'elles appelaient sont effacées plus bas)
+            try:
+                self.tk.call("after", "cancel", job)
+            except tk.TclError:
+                pass
+        self._remove_variable_traces()
+        # les objets Tk déjà lâchés (images, variables…) sont rendus maintenant, pendant que la
+        # fenêtre existe encore : rendus plus tard par le ramasse-miettes, sur une fenêtre détruite,
+        # ils ont fait planter Tk (essais : plusieurs centaines d'ouvertures dans un même programme)
+        gc.collect()
         try:
             self.destroy()
         except tk.TclError:
             pass
+        self._release_tcl_commands()
+        gc.collect()
+
+    def _remove_variable_traces(self) -> None:
+        """Retire les traces de toutes les variables Tk de cette appli (celles du socle et des pages).
+
+        Une trace retient sa fonction Python, donc la page, donc toute l'appli. ``trace_remove``
+        efface aussi la commande proprement (sinon la variable essaie de l'effacer plus tard).
+        """
+        tcl = getattr(self.tk, "_real", self.tk)
+        for obj in gc.get_objects():
+            if not isinstance(obj, tk.Variable):
+                continue
+            if getattr(getattr(obj, "_tk", None), "_real", getattr(obj, "_tk", None)) is not tcl:
+                continue
+            try:
+                for mode, name in obj.trace_info():
+                    obj.trace_remove(mode, name)
+            except (tk.TclError, ValueError, TypeError, AttributeError):
+                pass
+
+    def _release_tcl_commands(self) -> None:
+        """Efface les commandes Python encore connues de Tcl (traces, rappels…), fenêtre détruite.
+
+        Sinon elles retiennent l'appli et tout son interpréteur Tcl en mémoire (plusieurs Mo
+        chaque fois : sensible dans les essais, qui ouvrent des centaines d'appli).
+        """
+        try:
+            names = self.tk.splitlist(self.tk.call("info", "commands"))
+        except tk.TclError:
+            return
+        for name in names:  # (tkinter les nomme « <nombre><nom de la fonction> »)
+            if str(name)[:1].isdigit():
+                try:
+                    self.tk.deletecommand(str(name))
+                except tk.TclError:
+                    pass
+
+    @property
+    def closing(self) -> bool:
+        """Vrai dès que l'appli se ferme (lisible depuis n'importe quel fil)."""
+        return self._closing
 
     def live_threads(self) -> list[str]:
         """Fils de l'appli encore vivants (doit être vide après ``close()``)."""
@@ -1450,6 +1572,112 @@ class App(tk.Tk):
         names += [t.name for t in threading.enumerate()
                   if t.name in ("wt-engine", "wt-raccourcis") and t.is_alive()]
         return names
+
+
+# ================================================================ avant d'ouvrir la fenêtre
+ZIP_TEXT = ("Tu as lancé l'appli depuis le fichier zip : tes sons et tes réglages seraient perdus.\n\n"
+            "Fais un clic droit sur le zip, puis « Extraire tout ». Lance ensuite WTSoundboard.exe "
+            "depuis le dossier extrait.")
+ALREADY_OPEN_TEXT = "L'appli est déjà ouverte. Regarde dans la barre des tâches, en bas de l'écran."
+READ_ONLY_TEXT = ("Je ne peux rien enregistrer dans le dossier de l'appli ({folder}). Déplace "
+                  "WTSoundboard.exe dans un dossier à toi, par exemple Documents\\WTSoundboard, "
+                  "puis relance-le.")
+_ERROR_ALREADY_EXISTS = 183  # Windows : le mutex nommé existe déjà
+
+
+def launched_from_temp(base: Path, *, frozen: bool | None = None, windows: bool | None = None,
+                       temp: str | None = None) -> bool:
+    """Vrai si l'exe tourne dans le dossier temporaire de Windows (double-clic DANS le zip).
+
+    Ses sons y seraient écrits, puis effacés au prochain ménage de Windows. Seulement pour
+    l'exe compilé (``sys.frozen``) sous Windows : depuis le code source, rien n'est vérifié.
+    """
+    import tempfile
+
+    if not (getattr(sys, "frozen", False) if frozen is None else frozen):
+        return False
+    if not (sys.platform.startswith("win") if windows is None else windows):
+        return False
+    try:
+        here = [part.lower() for part in Path(base).resolve().parts]
+        tmp = [part.lower() for part in Path(temp or tempfile.gettempdir()).resolve().parts]
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return bool(tmp) and here[:len(tmp)] == tmp
+
+
+def single_instance(base: Path, *, kernel32: Any = None,
+                    last_error: Callable[[], int] | None = None) -> tuple[bool, Any]:
+    """Une seule appli à la fois par dossier (Windows : mutex nommé d'après le dossier).
+
+    Rend ``(True, poignée)`` (poignée à garder jusqu'à la fin, None si rien n'a pu être vérifié)
+    ou ``(False, None)`` si l'appli tourne déjà sur ce dossier. Le nom dépend du dossier :
+    l'auto-test, lancé dans un dossier temporaire, n'est pas gêné par une appli ouverte.
+    """
+    import hashlib
+
+    if kernel32 is None:
+        if not sys.platform.startswith("win"):
+            return True, None
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            last_error = ctypes.get_last_error  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - impossible de vérifier : on démarre quand même
+            return True, None
+    try:
+        folder = os.path.normcase(str(Path(base).resolve())).lower()
+        name = "Local\\WTSoundboard-" + hashlib.sha1(folder.encode("utf-8")).hexdigest()[:12]
+        handle = kernel32.CreateMutexW(None, False, name)
+        if not handle:
+            return True, None
+        if last_error is not None and last_error() == _ERROR_ALREADY_EXISTS:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:  # noqa: BLE001
+                pass
+            return False, None
+        return True, handle
+    except Exception:  # noqa: BLE001
+        log.debug("Vérification « une seule appli » impossible", exc_info=True)
+        return True, None
+
+
+def folder_problem(base: Path) -> str:
+    """Phrase à montrer si rien ne peut être écrit dans le dossier de l'appli (sinon vide)."""
+    import uuid
+
+    probe = Path(base) / f".wt_essai_{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        Path(base).mkdir(parents=True, exist_ok=True)
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        return ""
+    except OSError as exc:
+        log.warning("Dossier de l'appli protégé en écriture (%s) : %s", base, exc)
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return READ_ONLY_TEXT.format(folder=base)
+
+
+def _tell_before_start(text: str, kind: str = "info") -> None:
+    """Petit message Windows avant la création de la fenêtre (rien ne s'affiche si pas d'écran)."""
+    try:
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            (messagebox.showwarning if kind == "warn" else messagebox.showinfo)(
+                APP_NAME, text, parent=root)
+        finally:
+            root.destroy()
+    except Exception:  # noqa: BLE001 - pas d'écran du tout
+        log.warning("Message non affiché : %s", text)
 
 
 def main() -> None:
@@ -1462,7 +1690,18 @@ def main() -> None:
 
     env_dir = os.environ.get("WT_SOUNDBOARD_DIR", "").strip()
     base = Path(env_dir) if env_dir else app_dir()
+    if not env_dir and launched_from_temp(base):
+        # (avant le journal : rien n'est écrit dans le dossier temporaire)
+        _tell_before_start(ZIP_TEXT, "warn")
+        raise SystemExit(0)
     logsetup.setup(base)
+    alone, instance = single_instance(base)
+    if not alone:
+        log.info("Deuxième lancement sur le même dossier : refusé")
+        _tell_before_start(ALREADY_OPEN_TEXT)
+        logsetup.shutdown()
+        raise SystemExit(0)
+    logsetup.enable_crash_log(base)
     theme.enable_dpi_awareness()
     try:
         app = App(base if env_dir else None,
@@ -1476,6 +1715,7 @@ def main() -> None:
                                            f"fichier {logsetup.LOG_NAME}, à côté de l'appli.")
         except Exception:  # noqa: BLE001 - pas d'écran du tout
             pass
+        logsetup.disable_crash_log()
         logsetup.shutdown()
         raise SystemExit(1) from None
     try:
@@ -1486,7 +1726,9 @@ def main() -> None:
                 app.close()
             except Exception:  # noqa: BLE001
                 log.exception("Fermeture")
+        logsetup.disable_crash_log()
         logsetup.shutdown()
+        del instance  # (la poignée du mutex est gardée jusqu'ici ; Windows la rend à la sortie)
 
 
 if __name__ == "__main__":

@@ -88,48 +88,62 @@ def plain(text: str) -> str:
     return _API_TAG.sub("", str(text))
 
 
-def _same_device(a: str, b: str) -> bool:
-    """Deux noms du même appareil (Windows coupe certains noms à 31 lettres)."""
-    a, b = a.lower(), b.lower()
-    if a == b:
-        return True
-    short, long_ = sorted((a, b), key=len)
-    return len(short) >= 30 and long_.startswith(short)
+def _cut_from(short: str, long_: str) -> bool:
+    """``short`` est-il ``long_`` coupé par Windows (certains noms s'arrêtent à 31 lettres) ?"""
+    short, long_ = short.lower(), long_.lower()
+    return len(short) >= 30 and len(long_) > len(short) and long_.startswith(short)
+
+
+NOT_FAKE_MIC = " (pas un faux micro)"
 
 
 def device_choices(labels: list[str], current: str = "", *,
                    hide: Callable[[str], bool] | None = None,
                    first: Callable[[str], bool] | None = None,
+                   note: Callable[[str], str] | None = None,
                    loaded: bool = True) -> tuple[list[str], dict[str, str]]:
     """Liste d'appareils à montrer au joueur : ``(textes affichés, {affiché: valeur rangée})``.
 
     Le moteur audio connaît chaque appareil en plusieurs exemplaires (« Nom [technique] ») : on
     n'en montre qu'un par appareil, sous son nom seul, et on range l'exemplaire que le moteur
-    préfère. ``current`` (valeur déjà rangée) est toujours proposé, même s'il n'est plus branché.
+    préfère. Un nom coupé à 31 lettres n'est rattaché à un nom entier que s'il n'y en a qu'un
+    qui commence pareil ; sinon il est laissé de côté (on ne sait pas de quel appareil il s'agit)
+    et on range l'exemplaire qui porte le nom entier.
+    ``current`` (valeur déjà rangée) est toujours proposé, même s'il n'est plus branché.
     ``hide(nom)`` : appareils à ne pas proposer. ``first(nom)`` : appareils à mettre en tête.
-    ``loaded=False`` : la liste n'est pas encore lue, on ne dit donc pas « introuvable ».
+    ``note(nom)`` : précision ajoutée au nom affiché. ``loaded=False`` : la liste n'est pas
+    encore lue, on ne dit donc pas « introuvable ».
     """
-    groups: list[tuple[list[str], list[tuple[int, int, str]]]] = []
+    groups: dict[str, tuple[list[str], list[tuple[int, int, str]]]] = {}  # nom exact -> groupe
     for index, label in enumerate(labels):
         name, api = _split_label(str(label))
         if not name.strip() or audio_mod.is_default_alias(name):
             continue  # « Mappeur de sons » : c'est déjà le choix « Automatique »
         rank = _API_ORDER.index(api) if api in _API_ORDER else 99
-        for names, items in groups:
-            if any(_same_device(name, other) for other in names):
-                names.append(name)
-                items.append((rank, index, label))
-                break
-        else:
-            groups.append(([name], [(rank, index, label)]))
+        names, items = groups.setdefault(name.lower(), ([], []))
+        names.append(name)
+        items.append((rank, index, str(label)))
+    for key in list(groups):
+        longer = [other for other in groups if other != key and _cut_from(key, other)]
+        if not longer:
+            continue
+        names, items = groups.pop(key)
+        if len(longer) == 1:  # un seul appareil possible : c'est le même
+            groups[longer[0]][0].extend(names)
+            groups[longer[0]][1].extend(items)
+        elif current in [label for _, _, label in items]:
+            groups[key] = (names, items)  # déjà choisi : on le garde tel quel
     entries: list[tuple[bool, str, str]] = []  # (pas en tête, nom affiché, valeur rangée)
-    for names, items in groups:
+    for names, items in groups.values():
         stored_labels = [label for _, _, label in items]
         name = max(names, key=len)
         if hide is not None and hide(name) and current not in stored_labels:
             continue
         stored = current if current in stored_labels else min(items)[2]
-        entries.append((not (first is not None and first(name)), name, stored))
+        late = not (first is not None and first(name))
+        if note is not None:
+            name += note(name)
+        entries.append((late, name, stored))
     entries.sort(key=lambda entry: entry[0])  # tri stable : l'ordre de Windows est gardé
     shown: list[str] = [AUTO]
     mapping: dict[str, str] = {AUTO: ""}
@@ -144,6 +158,14 @@ def device_choices(labels: list[str], current: str = "", *,
         shown.append(text)
         mapping[text] = current
     return shown, mapping
+
+
+def is_fake_mic(name: str) -> bool:
+    """Ce nom d'appareil ressemble-t-il à un faux micro (VB-Cable, Voicemeeter…) ?"""
+    try:
+        return bool(audio_mod.leads_to_mic(_split_label(str(name))[0]))
+    except Exception:  # noqa: BLE001 - nom bizarre : on ne crie pas au loup
+        return True
 
 
 # ---------------------------------------------------------------- petits outils de mise en page
@@ -342,12 +364,15 @@ class SettingsPage(Page):
         self._restarting = False
         self._restart_again = False
         self._testing = False
-        self._ready_missing = False  # « Canon prêt » coché, mais aucun son à jouer
+        # « Canon prêt » coché, mais : "" rien à dire, "missing" aucun son à jouer,
+        # "later" ta nation n'est pas encore reconnue (son son partira quand elle le sera)
+        self._ready_missing = ""
         # raccourcis
         self._key_names: list[str] = []
         self._key_notes: dict[str, ttk.Label] = {}
         # mises à jour
         self._checking = False
+        self._check_failed = False  # la dernière vérification n'a pas eu de réponse
         self._check_guard: str | None = None
         # détection à l'écran
         self._capture_job: str | None = None
@@ -449,6 +474,7 @@ class SettingsPage(Page):
             if self.visible and self._tab == "screen" and isinstance(payload, dict):
                 self._show_scores(payload)
         elif kind == "update":
+            self._check_failed = payload is None  # vérification faite, réussie ou non
             self._check_finished()
             if self._ready("app"):
                 self._refresh_app()
@@ -609,9 +635,15 @@ class SettingsPage(Page):
             "monitor_device": (devices["output"], audio_mod.leads_to_mic, None),
             "mic_device": (devices["input"], audio_mod.is_virtual_cable, None),
         }
+        # le faux micro est reconnu dans la liste : les autres sorties sont signalées comme
+        # n'en étant pas (choisir son casque ici est l'erreur la plus courante)
+        cables_known = any(is_fake_mic(label) for label in devices["output"])
         for key, (labels, hide, first) in plans.items():
             current = str(cfg.get(key, "") or "")
-            shown, mapping = device_choices(labels, current, hide=hide, first=first,
+            note = None
+            if key == "output_device" and cables_known:
+                note = lambda name: "" if is_fake_mic(name) else NOT_FAKE_MIC  # noqa: E731
+            shown, mapping = device_choices(labels, current, hide=hide, first=first, note=note,
                                             loaded=self._devices is not None)
             self._device_maps[key] = mapping
             box = self.device_boxes[key]
@@ -661,6 +693,11 @@ class SettingsPage(Page):
                 dots["output_device"].set("off", "Pas utilisé pour l'instant.")
             elif cable and "cable" in stopped:
                 dots["output_device"].set("warn", "Arrêté (débranché ?). Clique sur « Relancer le son ».")
+            elif cable and cable_name and not is_fake_mic(cable_name):
+                dots["output_device"].set(
+                    "warn", f"Les sons partent dans « {plain(cable_name)} », qui n'est pas un faux "
+                            "micro : tes coéquipiers ne les entendent pas. Choisis « CABLE Input » "
+                            f"ou « {AUTO} » dans cette liste.")
             elif cable:
                 dots["output_device"].set("ok", f"Utilisé en ce moment : {cable_name or 'trouvé'}")
             else:
@@ -762,6 +799,11 @@ class SettingsPage(Page):
                 reason = detail if kind == "error" else (
                     "Clique sur « Relancer le son », puis réessaie.")
                 app.toast(f"Le son de test n'est pas parti. {plain(reason)}", "error", 7000)
+            elif cable and (cable_name := str(getattr(audio, "cable_name", "") or "")) \
+                    and not is_fake_mic(cable_name):
+                app.toast(f"Son de test parti dans « {plain(cable_name)} », qui n'est pas un "
+                          "faux micro : tes coéquipiers ne l'entendent pas. Dans « Faux micro », "
+                          f"choisis « CABLE Input » ou « {AUTO} ».", "warn", 8000)
             elif cable and monitor:
                 app.toast("Son de test parti : tu dois l'entendre dans ton casque, et tes "
                           "coéquipiers l'entendent aussi.", "ok", 5000)
@@ -877,10 +919,19 @@ class SettingsPage(Page):
         if not self._ready("trigger"):
             return
         app = self.app
-        missing = False
+        missing = ""
         if app.cfg.get("ready_enabled"):
             try:
-                missing = not app.engine.library.files(app.engine.nation, "ready")
+                library, nation = app.engine.library, app.engine.nation
+                if not library.files(nation, "ready"):
+                    missing = "missing"
+                    if nation not in NATIONS:
+                        # nation pas encore reconnue (hangar, menu) : seuls les sons « pour toutes
+                        # les nations » peuvent partir ; ceux d'une nation partiront plus tard
+                        counts = library.counts(enabled_only=True)
+                        if any(int(events.get("ready", 0) or 0) > 0
+                               for folder, events in counts.items() if folder in NATIONS):
+                            missing = "later"
             except Exception:  # noqa: BLE001 - dossier illisible : pas de conseil
                 log.debug("Sons « Canon prêt » illisibles", exc_info=True)
         self._ready_missing = missing
@@ -893,7 +944,13 @@ class SettingsPage(Page):
         app = self.app
         cfg = app.cfg
         enabled = bool(cfg.get("ready_enabled"))
-        if enabled and self._ready_missing:
+        if enabled and self._ready_missing == "later":
+            self.ready_note.set("info", "Ta nation n'est pas encore reconnue : ton son « Canon "
+                                        "prêt » partira dès qu'elle le sera.")
+            if not self.ready_note.winfo_manager():
+                self.ready_note.pack(fill="x", pady=(px(12), 0))
+            self.sounds_link.pack_forget()
+        elif enabled and self._ready_missing:
             nation = app.engine.nation
             where = f" pour {nation_label(nation)}" if nation in NATIONS else ""
             self.ready_note.set("warn", f"Tu n'as pas encore de son « Canon prêt »{where} : rien "
@@ -901,7 +958,9 @@ class SettingsPage(Page):
                                         "« Canon prêt ».")
             if not self.ready_note.winfo_manager():
                 self.ready_note.pack(fill="x", pady=(px(12), 0))
-                self.sounds_link.pack(anchor="w", pady=(px(4), 0), padx=(px(26), 0))
+            if not self.sounds_link.winfo_manager():
+                self.sounds_link.pack(anchor="w", pady=(px(4), 0), padx=(px(26), 0),
+                                      after=self.ready_note)
         elif self.ready_note.winfo_manager():
             self.ready_note.pack_forget()
             self.sounds_link.pack_forget()
@@ -1164,6 +1223,9 @@ class SettingsPage(Page):
             self.update_dot.set("info", f"Une nouvelle version est disponible{when}.")
         elif info is not None:
             self.update_dot.set("ok", "Tu as la dernière version.")
+        elif self._check_failed:
+            self.update_dot.set("warn", "Je n'ai pas pu vérifier (pas d'internet ?). Réessaie "
+                                        "plus tard.")
         else:
             self.update_dot.set("off", "Pas encore vérifié depuis le lancement.")
         available = bool(info is not None and getattr(info, "available", False))
@@ -1190,14 +1252,20 @@ class SettingsPage(Page):
         if self._checking:
             return
         self._checking = True
-        self._check_guard = self.after(CHECK_TIMEOUT_MS, self._check_finished)
+        self._check_guard = self.after(CHECK_TIMEOUT_MS, self._check_timed_out)
         self._refresh_app()
         try:
             self.app.check_updates(manual=True)
         except Exception:  # noqa: BLE001
             log.exception("Vérification de mise à jour impossible")
+            self._check_failed = True
             self._check_finished()
             self.app.toast("Impossible de vérifier les mises à jour pour l'instant.", "error", 6000)
+
+    def _check_timed_out(self) -> None:
+        self._check_guard = None
+        self._check_failed = True
+        self._check_finished()
 
     def _check_finished(self) -> None:
         if self._check_guard is not None:

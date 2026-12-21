@@ -1881,6 +1881,51 @@ def test_engine_says_once_when_an_output_stops(tmp_path, monkeypatch):
     assert "ton casque" in events[1][1] and "relance le son" in events[1][1]
     eng.cfg = cfg  # même dossier de sons que le faux matériel
     eng.restart_audio()
-    assert ("audio_problem", []) in _drain(eng)  # c'est reparti
+    events = _drain(eng)
+    assert ("audio_problem", []) in events  # c'est reparti
+    assert ("log", "Son relancé.") in events
     assert eng.check_outputs() == [] and _drain(eng) == []
     audio.stop()
+
+
+def test_restart_audio_does_not_say_fixed_when_the_fake_mic_is_still_missing(tmp_path, monkeypatch):
+    sd = FakeSD([HEADSET], default_out=0)
+    cfg, audio = _audio(tmp_path, monkeypatch, sd)
+    cfg2, eng, now = _engine2(tmp_path)
+    eng.audio, eng.cfg = audio, cfg
+    assert audio.error is None and audio.cable is None
+    eng.restart_audio()
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["Son relancé, mais le faux micro est toujours introuvable."]
+    audio.stop()
+
+
+def test_config_save_retries_when_the_file_is_held_a_moment(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    """Antivirus ou OneDrive qui tient config.json un instant : la sauvegarde réessaie."""
+    import wt_soundboard.config as config_mod
+
+    cfg = Config(tmp_path / "config.json")
+    cfg.save()
+    real_replace = Path.replace
+    refused = []
+
+    def replace_once_refused(self, target):
+        if not refused:
+            refused.append(self)
+            raise PermissionError(13, "Accès refusé")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace_once_refused)
+    monkeypatch.setattr(config_mod, "WRITE_WAIT", 0.0)
+    cfg["cooldown"] = 3.0
+    cfg.save()
+    assert refused and json.loads((tmp_path / "config.json").read_text("utf-8"))["cooldown"] == 3.0
+    assert not list(tmp_path.glob("*.tmp"))
+    # refusé à chaque fois : l'erreur remonte (l'appli dit alors que le dossier est protégé)
+    monkeypatch.setattr(Path, "replace", lambda self, target: (_ for _ in ()).throw(
+        PermissionError(13, "Accès refusé")))
+    with pytest.raises(PermissionError):
+        cfg.save()
+    assert not list(tmp_path.glob("*.tmp"))
