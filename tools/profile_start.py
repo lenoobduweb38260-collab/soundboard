@@ -17,6 +17,30 @@ def main() -> None:
     from wt_soundboard.ui import app as app_mod
     print(f"import de l'interface : {time.perf_counter() - t0:.2f} s", flush=True)
     listen = "--listen" in sys.argv
+    if sys.platform.startswith("win"):  # détail de l'étape « fenêtre montrée »
+        import ctypes
+
+        def timed_theme_window(window):
+            a = time.perf_counter()
+            window.update_idletasks()
+            b = time.perf_counter()
+            hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+            c = time.perf_counter()
+            value = ctypes.c_int(1)
+            result = ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(value), 4)
+            d = time.perf_counter()
+            print(f"  détail : update_idletasks {b - a:.2f} s, GetParent {c - b:.2f} s, "
+                  f"DwmSetWindowAttribute {d - c:.2f} s (code {result})", flush=True)
+
+        real_deiconify = app_mod.App.deiconify
+
+        def timed_deiconify(self):
+            a = time.perf_counter()
+            real_deiconify(self)
+            print(f"  détail : deiconify {time.perf_counter() - a:.2f} s", flush=True)
+
+        app_mod.theme_window = timed_theme_window
+        app_mod.App.deiconify = timed_deiconify
     with tempfile.TemporaryDirectory() as tmp:
         profile = cProfile.Profile()
         t1 = time.perf_counter()
