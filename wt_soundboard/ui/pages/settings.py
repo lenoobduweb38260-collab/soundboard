@@ -57,7 +57,8 @@ BATTLE_REASONS: dict[str, str] = {
 }
 
 # « Jouer seulement en bataille » décoché
-BATTLE_OFF_TEXT = "Décoché : le son part à chaque tir dès que le jeu est devant, même dans le hangar."
+BATTLE_OFF_TEXT = ("Décoché : le son part à chaque tir, même dans le hangar, mais seulement "
+                   "quand le jeu est devant (pas dans Discord ni dans ton navigateur).")
 # moteur plus ancien, qui ne regarde pas si le jeu est devant quand la case est décochée
 BATTLE_OFF_EVERYWHERE_TEXT = ("Décoché : le son part à chaque clic, même dans le hangar, dans "
                               "Discord ou dans ton navigateur.")

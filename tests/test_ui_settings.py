@@ -670,8 +670,9 @@ def test_trigger_tab_settings(app, page, monkeypatch):
     monkeypatch.setattr(engine_mod, "NOT_IN_FRONT", "le jeu n'est pas au premier plan",
                         raising=False)
     page._show_battle()
-    assert page.battle_dot.text == ("Décoché : le son part à chaque tir dès que le jeu est "
-                                    "devant, même dans le hangar.")
+    assert page.battle_dot.text == ("Décoché : le son part à chaque tir, même dans le hangar, "
+                                    "mais seulement quand le jeu est devant (pas dans Discord "
+                                    "ni dans ton navigateur).")
     monkeypatch.delattr(engine_mod, "NOT_IN_FRONT")
     page._show_battle()
     assert "Discord" in page.battle_dot.text and "navigateur" in page.battle_dot.text
