@@ -715,7 +715,9 @@ SWAP_QUESTION = ("La nouvelle version est prête. Je redémarre l'appli dessus ?
 # « & » ou un accent dans un chemin ne sont pas interprétés.
 _SWAP_SCRIPT = r"""@echo off
 rem Mise a jour de WT Soundboard : remplace l'appli par sa nouvelle version, puis s'efface.
-setlocal
+rem Sans expansion retardee : un "!" dans un chemin reste un "!" (meme si elle est activee
+rem pour tout le PC dans le registre).
+setlocal EnableExtensions DisableDelayedExpansion
 set "SYS=%SystemRoot%\System32"
 set /a n=0
 :attente

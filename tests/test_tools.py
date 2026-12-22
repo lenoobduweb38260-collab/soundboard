@@ -1447,7 +1447,7 @@ def _two_exes(folder: Path) -> tuple[Path, Path]:
 
 def test_start_swap_prepare_le_relais(tmp_path, monkeypatch):
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
-    old, new = _two_exes(tmp_path / "Clément & 100% (jeux)")
+    old, new = _two_exes(tmp_path / "Clément & 100% (jeux) ^!")
     (old.parent / "WTSoundboard-ancien.exe").write_bytes(b"MZ reste d'avant")
     monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", r"C:\Temp\_MEI123")
     monkeypatch.setenv("_MEIPASS2", r"C:\Temp\_MEI123")
@@ -1473,6 +1473,7 @@ def test_start_swap_prepare_le_relais(tmp_path, monkeypatch):
     assert call["executable"].lower().endswith("cmd.exe")
     raw = script.read_bytes()
     raw.decode("ascii")  # aucun accent dans le script : les chemins passent à part
+    assert b"DisableDelayedExpansion" in raw  # un « ! » dans un chemin reste un « ! »
     assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n")
     assert str(old.parent).encode("utf-8") not in raw
     assert not (old.parent / "WTSoundboard-ancien.exe").exists()  # reste d'avant enlevé
@@ -1545,7 +1546,7 @@ def test_start_swap_vrai_relais_sous_windows(tmp_path, monkeypatch):
     """Vrai cmd.exe : attend la fin du programme donné, échange les fichiers, relance."""
     psutil = pytest.importorskip("psutil")
     ping = Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE"
-    folder = tmp_path / "Clément & 100% (jeux)"
+    folder = tmp_path / "Clément & 100% (jeux) ^!"  # rien n'y est interprété par cmd
     folder.mkdir()
     old, new = folder / "WTSoundboard.exe", folder / "WTSoundboard-nouveau.exe"
     import shutil
