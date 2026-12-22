@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from wt_soundboard import engine as engine_mod
-from wt_soundboard import screen
+from wt_soundboard import gamestate, screen, wt_api
 from wt_soundboard.audio import AudioEngine, OutputMixer
 from wt_soundboard.config import Config, new_template
 from wt_soundboard.engine import Engine, LastPlayed, TriggerState
@@ -29,6 +29,14 @@ from _aides_core import CABLE_IN, HEADSET, FakeSD, _audio, _scene, _write_wav
     ("sw_strv_103a", "sweden"),
     ("il_merkava_mk_1", "israel"),
     ("cn_type_59", "china"),
+    # avions : pas de préfixe de nation, ou un préfixe trompeur (Il-2 soviétique, FR-1 américain)
+    ("il_2_1941", None),
+    ("il_2m_1943", None),
+    ("il_28sh", None),
+    ("fr_1_fireball", None),
+    ("bf-109f-4", None),
+    ("ah_1g", None),
+    ("il_9a33bm3", "israel"),  # un char, lui
     ("dummy_plane", None),
     (None, None),
 ])
@@ -467,7 +475,7 @@ def test_pad_with_unreadable_file_and_without_audio(tmp_path):
     _write_wav(wav, rate=48000)
     ok = cfg.add_pad("Ok", "pads/ok.wav")
     assert eng.play_pad(ok["id"]) is False  # ni micro virtuel ni casque
-    assert "le son n'est pas démarré" in _drain(eng)[-1][1]
+    assert _drain(eng)[-1][1] == "Bouton « Ok » : le son n'est pas parti (ni faux micro ni casque)."
     eng.audio.cable = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
     assert eng.play_pad(ok["id"]) is True and eng.audio.cable.busy
     bad = cfg.pads_path / "casse.wav"
@@ -553,7 +561,7 @@ def test_unreadable_reload_sound_is_skipped_and_reported_once(tmp_path, monkeypa
     (folder / "r.wav").unlink()
     now[0] = 200.0
     assert eng.trigger("reload") is False
-    assert any(kind == "log" and "Aucun son" in p for kind, p in _drain(eng))
+    assert ("log", "Tir sans son : rien dans « Royaume-Uni · Rechargement ».") in _drain(eng)
 
 
 def test_fire_key_works_even_when_screen_capture_fails(tmp_path, monkeypatch):
@@ -570,6 +578,9 @@ def test_fire_key_works_even_when_screen_capture_fails(tmp_path, monkeypatch):
         raise RuntimeError("pas d'écran")
 
     monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", no_screen)
+    # case « en bataille » décochée : le son part… si le jeu est devant. Sous Windows, la fenêtre
+    # devant pendant l'essai est un terminal : on fait comme si on ne pouvait pas le savoir.
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
     eng.start()
     try:
         deadline = time.monotonic() + 5
@@ -729,8 +740,26 @@ def test_missing_sound_message_uses_the_event_label(tmp_path):
     cfg, eng, now = _engine2(tmp_path)
     (tmp_path / "sounds" / "uk" / "reload" / "r.wav").unlink()
     assert eng.trigger("reload") is False
-    message = _drain(eng)[-1][1]
-    assert "Rechargement" in message and "sounds/uk/reload" in message
+    logs = [p for kind, p in _drain(eng) if kind == "log"]
+    assert logs == ["Tir sans son : rien dans « Royaume-Uni · Rechargement »."]
+    eng.nation = None  # nation pas encore connue et aucun son « toutes nations »
+    now[0] += 10
+    assert eng.trigger("reload") is False
+    message = [p for kind, p in _drain(eng) if kind == "log"][-1]
+    assert "pas encore ta nation" in message and "Choisis ton drapeau" in message
+    assert "sounds/" not in message and "(" not in message  # ni chemin ni parenthèses
+
+
+def test_journal_lines_speak_plainly(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)
+    eng.toggle()
+    eng.toggle()
+    eng.set_nation("germany", engine_mod.API_SOURCE)
+    assert [p for kind, p in _drain(eng) if kind == "log"] == [
+        "Sons automatiques : en pause (les boutons marchent)", "Sons automatiques : repris",
+        "Nation : Allemagne (lue dans le jeu)"]
+    assert engine_mod.NO_OUTPUT == "Le son n'est pas parti : ni le faux micro ni ton casque ne marchent."
+    assert engine_mod.OUTPUT_LABELS["cable"] == "le faux micro"
 
 
 def test_scan_error_does_not_block_the_fire_sound(tmp_path, monkeypatch):
@@ -760,6 +789,7 @@ def test_scan_error_does_not_block_the_fire_sound(tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", BrokenGrabber)
     monkeypatch.setattr(engine_mod, "SCAN_RETRY", 0.05)
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)  # voir plus haut
     eng.start()
     try:
         deadline = time.monotonic() + 5
@@ -832,3 +862,453 @@ def test_restart_audio_does_not_say_fixed_when_the_fake_mic_is_still_missing(tmp
     logs = [text for kind, text in _drain(eng) if kind == "log"]
     assert logs == ["Son relancé, mais le faux micro est toujours introuvable."]
     audio.stop()
+
+
+# ------------------------------------------------------------------ API du jeu, bataille
+class FakeApi:
+    """Faux jeu sur le port 8111 : répond ``answer`` après ``delay`` secondes."""
+
+    def __init__(self, answer=None, delay=0.0):
+        self.answer = answer or wt_api.unreachable()
+        self.delay = delay
+        self.calls: list[float] = []
+
+    def poll(self):
+        self.calls.append(time.monotonic())
+        if self.delay:
+            time.sleep(self.delay)
+        return dict(self.answer)
+
+
+def _vehicle(nation="germany", vtype="germ_tiger", army="tank", in_vehicle=True):
+    return {"reachable": True, "in_vehicle": in_vehicle, "type": vtype, "nation": nation,
+            "army": army}
+
+
+def _wait(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.005)
+    return cond()
+
+
+def _threaded_engine(tmp_path, monkeypatch, api, **settings):
+    """Vrai fil du moteur, sans écran, avec un faux jeu sur le port 8111."""
+    cfg, eng = _engine(tmp_path)
+    cfg.data.update({"reload_mode": "fire_key", "fire_delay": 0.0, "cooldown": 0.0, "scan_fps": 60,
+                     "nation_mode": "manual", "manual_nation": "uk", "battle_detect": "auto"})
+    cfg.data.update(settings)
+    eng.audio = RichAudio()
+    eng.api = api
+    _write_wav(tmp_path / "sounds" / "uk" / "reload" / "r.wav")
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber",
+                        lambda index: (_ for _ in ()).throw(RuntimeError("pas d'écran")))
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)  # comme hors Windows
+    monkeypatch.setattr(engine_mod.gamestate, "cursor_visible", lambda: None)
+    return cfg, eng
+
+
+def test_wt_api_reads_the_kind_of_vehicle(monkeypatch):
+    api = wt_api.WTApi()
+    answers = {"tank": {"valid": True, "type": "tankModels/germ_pzkpfw_VI_ausf_h1_tiger",
+                        "army": "tank"},
+               "air": {"valid": True, "type": "il_2_1941", "army": "air"},
+               "hangar": {"valid": False, "type": "germ_tiger", "army": "tank"}}
+    for name, data in answers.items():
+        monkeypatch.setattr(api, "_get", lambda path, data=data: data)
+        status = api.poll()
+        assert status["reachable"] is True, name
+        if name == "tank":
+            assert status == {"reachable": True, "in_vehicle": True, "nation": "germany",
+                              "type": "tankModels/germ_pzkpfw_VI_ausf_h1_tiger", "army": "tank"}
+        elif name == "air":  # Il-2 : pas Israël ; en avion, la nation n'est jamais déduite
+            assert status["in_vehicle"] and status["army"] == "air" and status["nation"] is None
+        else:
+            assert not status["in_vehicle"] and status["nation"] is None and status["army"] is None
+    for broken in (None, [], "texte"):
+        monkeypatch.setattr(api, "_get", lambda path, broken=broken: broken)
+        assert api.poll() == wt_api.unreachable()
+
+
+def test_a_slow_game_api_never_delays_the_fire_sound(tmp_path, monkeypatch):
+    """Sans le jeu sur ce PC, l'API met jusqu'à 0,3 s à ne pas répondre : le tir n'attend pas."""
+    api = FakeApi(delay=0.5)
+    cfg, eng = _threaded_engine(tmp_path, monkeypatch, api, nation_mode="auto",
+                                fire_delay=0.1, one_at_a_time=False)
+    eng.nation = "uk"
+    heard: list[float] = []
+    real_play = eng.audio.play_file
+
+    def play(path, **kw):
+        heard.append(time.monotonic())
+        return real_play(path, **kw)
+
+    eng.audio.play_file = play
+    eng.start()
+    delays = []
+    try:
+        assert _wait(lambda: len(api.calls) >= 1)
+        for _ in range(6):  # 6 tirs sur 1,8 s : au moins un tombe pendant une question au jeu
+            before = len(heard)
+            shot = time.monotonic()
+            eng.on_fire()
+            assert _wait(lambda: len(heard) > before, 3)
+            delays.append(heard[-1] - shot)
+            time.sleep(0.3 - (time.monotonic() - shot) % 0.3)
+        threads = {t.name for t in threading.enumerate()}
+        assert "wt-api" in threads and "wt-engine" in threads
+    finally:
+        eng.stop()
+    assert max(delays) < 0.1 + 0.15, delays
+    assert not eng._api_thread.is_alive() and not eng._thread.is_alive()
+
+
+def test_game_api_is_asked_less_often_when_it_never_answers(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "API_EVERY", 0.02)
+    monkeypatch.setattr(engine_mod, "API_SLOW_EVERY", 30.0)
+    api = FakeApi()
+    cfg, eng = _threaded_engine(tmp_path, monkeypatch, api)
+    eng.start()
+    try:
+        assert _wait(lambda: len(api.calls) >= engine_mod.API_FAILS_BEFORE_SLOW)
+        time.sleep(0.3)
+        assert len(api.calls) == engine_mod.API_FAILS_BEFORE_SLOW  # puis on attend 30 s
+        cfg["nation_mode"] = "auto"  # le joueur repasse en Auto : on redemande tout de suite
+        assert _wait(lambda: len(api.calls) == engine_mod.API_FAILS_BEFORE_SLOW + 1, 2)
+        assert not eng.api_ever_answered
+        api.answer = _vehicle()
+        assert _wait(lambda: eng.nation == "germany") and eng.api_ever_answered
+        calls = len(api.calls)
+        time.sleep(0.3)
+        assert len(api.calls) > calls + 3  # le jeu répond : on lui redemande souvent
+        started = time.monotonic()
+    finally:
+        eng.stop()
+    assert time.monotonic() - started < 1.0  # l'arrêt n'attend pas la prochaine question
+    assert not eng._api_thread.is_alive()
+
+
+def test_choosing_a_flag_keeps_following_the_game_for_the_battle(tmp_path, monkeypatch):
+    """Nation choisie à la main (drapeau, F10) : l'API dit toujours si on est en bataille."""
+    monkeypatch.setattr(engine_mod, "API_EVERY", 0.02)
+    api = FakeApi(_vehicle(in_vehicle=False, vtype=None, nation=None, army=None))
+    cfg, eng = _threaded_engine(tmp_path, monkeypatch, api)  # nation choisie : uk
+    eng.start()
+    try:
+        assert _wait(lambda: eng.battle_reason == "API du jeu" and not eng.in_battle)
+        api.answer = _vehicle()  # il entre en bataille (char allemand)
+        assert _wait(lambda: eng.in_battle)
+        assert eng.nation == "uk" and eng.nation_source == "manuel"  # la nation reste la sienne
+        eng.on_fire()
+        assert _wait(lambda: eng.audio.names() == ["r.wav"])
+        api.answer = wt_api.unreachable()  # il quitte le jeu : plus de « en bataille » figé
+        assert _wait(lambda: eng.battle_reason != "API du jeu")
+    finally:
+        eng.stop()
+
+
+def test_no_tank_sound_and_no_nation_in_a_plane(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "API_EVERY", 0.02)
+    api = FakeApi(_vehicle(nation="israel", vtype="il_2_1941", army="air"))
+    cfg, eng = _threaded_engine(tmp_path, monkeypatch, api, nation_mode="auto")
+    eng.start()
+    try:
+        assert _wait(lambda: eng.battle_reason == engine_mod.IN_PLANE)
+        eng.on_fire()
+        time.sleep(0.2)
+        assert not eng.in_battle and eng.audio.played == [] and eng.nation is None
+        api.answer = _vehicle(nation="uk", vtype="uk_a_22f_churchill_vii")  # retour en char
+        assert _wait(lambda: eng.nation == "uk" and eng.in_battle)
+    finally:
+        eng.stop()
+
+
+@pytest.mark.parametrize("detect,api,title,cursor,expected", [
+    # l'API dit « dans un véhicule », mais le joueur est dans Discord / dans l'appli
+    ("auto", _vehicle(), "Discord", True, (False, "le jeu n'est pas au premier plan")),
+    ("auto", _vehicle(), "", True, (False, "le jeu n'est pas au premier plan")),
+    ("auto", _vehicle(), "War Thunder", False, (True, "API du jeu")),
+    ("auto", _vehicle(), None, None, (True, "API du jeu")),  # hors Windows : on ne bloque rien
+    ("auto", _vehicle(in_vehicle=False), "War Thunder", False, (False, "API du jeu")),
+    ("auto", _vehicle(army="air"), "War Thunder", False, (False, "en avion ou en hélicoptère")),
+    ("auto", _vehicle(army="ship"), "War Thunder", False, (True, "API du jeu")),  # seul « air » coupe
+    # case « jouer seulement en bataille » décochée : toujours rien hors du jeu
+    ("off", wt_api.unreachable(), "Discord", True, (False, "le jeu n'est pas au premier plan")),
+    ("off", wt_api.unreachable(), "War Thunder", True, (True, "vérification désactivée")),
+    ("off", wt_api.unreachable(), None, None, (True, "vérification désactivée")),
+    # … et jamais de son de char en avion, même case décochée
+    ("off", _vehicle(army="air"), "War Thunder", False, (False, "en avion ou en hélicoptère")),
+    ("off", _vehicle(army="air", in_vehicle=False), "War Thunder", False,
+     (True, "vérification désactivée")),
+    # sans API (GeForce Now) : souris
+    ("auto", wt_api.unreachable(), "War Thunder on GeForce NOW", False,
+     (True, "souris cachée (en bataille)")),
+    ("auto", wt_api.unreachable(), "Hell Let Loose on GeForce NOW", False,
+     (False, "le jeu n'est pas au premier plan")),
+    ("auto", wt_api.unreachable(), None, None, (True, "non vérifié")),
+])
+def test_sounds_only_go_when_the_game_is_in_front(tmp_path, monkeypatch, detect, api, title,
+                                                  cursor, expected):
+    cfg, eng = _engine(tmp_path)
+    cfg["battle_detect"] = detect
+    eng.api_status = api
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: title)
+    monkeypatch.setattr(engine_mod.gamestate, "cursor_visible", lambda: cursor)
+    eng._update_battle(None)
+    assert (eng.in_battle, eng.battle_reason) == expected
+    assert eng.gfn_seen is ("GeForce NOW" in (title or ""))
+
+
+def test_foreground_title_never_asks_our_own_window(monkeypatch):
+    """Lire le titre d'une fenêtre de l'appli attendrait l'interface (bloqué 1,3 s mesuré)."""
+    import os
+
+    class FakeUser32:
+        hwnd = 42
+
+        def GetForegroundWindow(self):  # noqa: N802
+            return self.hwnd
+
+    asked: list[int] = []
+    owner = {"pid": os.getpid()}
+    monkeypatch.setattr(gamestate, "_user32", FakeUser32())
+    monkeypatch.setattr(gamestate, "_window_pid", lambda hwnd: owner["pid"])
+    monkeypatch.setattr(gamestate, "_window_text", lambda hwnd: asked.append(hwnd) or "War Thunder")
+    assert gamestate.front_title() == "" and asked == []  # l'appli : titre jamais lu
+    assert gamestate.game_in_front() is False and gamestate.foreground_title() == ""
+    owner["pid"] = os.getpid() + 1
+    assert gamestate.front_title() == "War Thunder" and asked == [42]
+    assert gamestate.game_in_front() is True
+    FakeUser32.hwnd = 0  # aucune fenêtre devant à cet instant : on ne sait pas
+    assert gamestate.front_title() is None and gamestate.game_in_front() is None
+    monkeypatch.setattr(gamestate, "_user32", None)  # hors Windows
+    assert gamestate.front_title() is None and gamestate.foreground_title() == ""
+    assert gamestate.is_game_title("War Thunder - In battle")
+    assert not gamestate.is_game_title("Hell Let Loose on GeForce NOW")
+    assert gamestate.is_gfn_title("GeForce NOW") and not gamestate.is_gfn_title("War Thunder")
+
+
+def test_a_shot_without_sound_says_why_at_most_every_20_seconds(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, cooldown=5.0)
+    eng.in_battle, eng.battle_reason = False, "souris visible (hangar / menu)"
+    now[0] = 100.0
+    eng.on_fire()
+    eng.battle_reason = "le jeu n'est pas au premier plan"  # le joueur est déjà revenu dans l'appli
+    eng.poll_timers()
+    assert eng.audio.played == []
+    why = "la souris était visible, l'appli t'a cru au hangar ou dans un menu"
+    assert _drain(eng) == [("log", f"Tir entendu, mais pas de son : {why}.")]
+    assert eng.last_refusal.why == why and eng.last_refusal.time <= time.time()
+    _shoot(eng, now, 110.0)  # encore un : noté, mais pas redit dans le journal
+    assert _drain(eng) == [] and eng.last_refusal.why == REFUSAL_WHY_NOT_IN_FRONT
+    cfg["enabled"] = False  # en pause (F9)
+    _shoot(eng, now, 120.5)
+    assert _drain(eng) == [("log", "Tir entendu, mais pas de son : tu avais mis les sons "
+                                   "automatiques en pause (appuie sur F9 pour les remettre).")]
+    # le délai entre deux sons, un essai, un raccourci : voulus, rien à dire
+    cfg["enabled"] = True
+    eng.in_battle = True
+    _shoot(eng, now, 200.0)
+    _shoot(eng, now, 201.0)
+    assert eng.trigger("reload", force=True, source="test")
+    eng.in_battle = False
+    assert not eng.trigger("reload", source="raccourci")
+    assert [e for e in _drain(eng) if e[0] == "log"] == []
+    assert eng.audio.names() == ["r.wav", "r.wav"]
+
+
+REFUSAL_WHY_NOT_IN_FRONT = "le jeu n'était pas la fenêtre active"
+
+
+def test_a_click_in_the_app_itself_is_never_a_refused_shot(tmp_path, monkeypatch):
+    """Le joueur revient dans l'appli pour lire pourquoi son tir était muet : ses clics dans
+    l'appli ne doivent ni remplacer cette raison, ni remplir le journal."""
+    cfg, eng, now = _engine2(tmp_path)
+    monkeypatch.setattr(engine_mod.gamestate, "cursor_visible", lambda: True)
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: "War Thunder")
+    eng._update_battle(None)  # dans le jeu, souris visible : pas en bataille
+    assert not eng.app_in_front and not eng.in_battle
+    _shoot(eng, now, 100.0)
+    why = "la souris était visible, l'appli t'a cru au hangar ou dans un menu"
+    assert _drain(eng) == [("log", f"Tir entendu, mais pas de son : {why}.")]
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: "")  # l'appli est devant
+    eng._update_battle(None)
+    assert eng.app_in_front and eng.battle_reason == "le jeu n'est pas au premier plan"
+    for t in (130.0, 160.0):  # clics dans l'appli, bien après les 20 s
+        _shoot(eng, now, t)
+    cfg["enabled"] = False  # même en pause
+    _shoot(eng, now, 190.0)
+    assert _drain(eng) == [] and eng.last_refusal.why == why
+    assert eng.audio.played == []
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: "Discord")  # autre programme
+    eng._update_battle(None)
+    cfg["enabled"] = True
+    _shoot(eng, now, 220.0)
+    assert not eng.app_in_front and eng.last_refusal.why == REFUSAL_WHY_NOT_IN_FRONT
+    assert len(_drain(eng)) == 1
+
+
+def test_push_to_talk_waits_for_the_end_of_the_sound_in_the_fake_mic(tmp_path):
+    """Le son met encore la latence du flux à sortir du faux micro : la touche attend."""
+    import types
+
+    cfg, eng, now = _engine2(tmp_path, ptt_key="v")
+    eng.ptt = FakePTT()
+    eng.audio.cable = types.SimpleNamespace(stream=types.SimpleNamespace(latency=0.09))
+    assert eng.output_latency() == pytest.approx(0.09)
+    assert eng.trigger("reload")
+    assert eng.ptt.calls == [("hold", "v", 0.74)]  # 0,5 s de son + 0,09 s de flux + 0,15 s
+    assert eng._playing == ("reload", pytest.approx(100.59))
+    for odd in (None, "bizarre", True, -1.0, 50.0, (0.01, 0.2)):
+        eng.audio.cable.stream.latency = odd
+        assert 0.0 <= eng.output_latency() <= 1.0
+    eng.audio.cable.stream.latency = (0.01, 0.2)
+    assert eng.output_latency() == pytest.approx(0.2)
+
+
+def test_push_to_talk_is_held_until_the_longest_sound_ends(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, ptt_key="v", one_at_a_time=False)
+    eng.ptt = FakePTT()
+    _write_wav(cfg.pads_path / "long.wav")
+    pad = cfg.add_pad("Musique", "pads/long.wav")
+    eng.audio.duration = 30.0
+    assert eng.play_pad(pad["id"])
+    now[0] = 101.0
+    eng.audio.duration = 0.5
+    assert eng.trigger("reload", force=True, source="raccourci")  # par-dessus la musique
+    assert eng.ptt.calls == [("hold", "v", 30.15), ("hold", "v", 29.15)]  # pas 0,65 s
+    assert eng._playing == ("pad", 130.0)
+    # « un son à la fois » : le bouton coupe la musique, sa fin à elle ne compte plus
+    cfg["one_at_a_time"] = True
+    now[0] = 102.0
+    assert eng.play_pad(pad["id"]) and eng._playing == ("pad", 102.5)
+    assert eng.ptt.calls[-1] == ("hold", "v", 0.65)
+
+
+def test_auto_starts_with_the_last_sure_nation(tmp_path):
+    cfg = Config(tmp_path / "config.json")
+    cfg["sounds_dir"] = str(tmp_path / "sounds")
+    assert cfg["nation_mode"] == "auto"
+    eng = Engine(cfg)
+    assert eng.nation is None and cfg.get("last_nation") is None  # jamais « usa » par défaut
+    eng.set_nation("germany", "écran")  # pas sûr : pas gardé
+    assert cfg["last_nation"] is None
+    eng.set_nation("japan", engine_mod.API_SOURCE)
+    assert cfg["last_nation"] == "japan"
+    eng.set_nation("ussr", "manuel")
+    eng.set_nation(None, "manuel")
+    assert cfg["last_nation"] == "ussr"
+    cfg.save()
+    again = Engine(Config(tmp_path / "config.json"))  # lancement suivant, toujours en Auto
+    assert (again.nation, again.nation_source) == ("ussr", engine_mod.LAST_TIME)
+    cfg["nation_mode"], cfg["manual_nation"] = "manual", "italy"
+    assert Engine(cfg).nation == "italy"
+    cfg["nation_mode"], cfg["last_nation"] = "auto", "atlantide"
+    assert Engine(cfg).nation is None
+
+
+def test_geforce_now_without_game_api_is_noticed(tmp_path, monkeypatch):
+    cfg, eng = _engine(tmp_path)
+    assert not eng.gfn_without_api  # pas encore lancé
+    eng._api_since = time.monotonic() - engine_mod.GFN_SILENT - 1
+    assert not eng.gfn_without_api  # GeForce Now jamais vu devant
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: "GeForce NOW")
+    monkeypatch.setattr(engine_mod.gamestate, "cursor_visible", lambda: True)
+    eng._update_battle(None)
+    assert eng.gfn_seen and eng.gfn_without_api
+    eng._api_since = time.monotonic()
+    assert not eng.gfn_without_api  # trop tôt pour le dire
+    eng._api_since = time.monotonic() - engine_mod.GFN_SILENT - 1
+    eng.api_ever_answered = True  # le jeu a répondu : il est sur ce PC
+    assert not eng.gfn_without_api
+
+
+def test_the_nation_sounds_are_decoded_before_the_first_shot(tmp_path, monkeypatch):
+    cfg, eng, now = _engine2(tmp_path)
+    assert eng.preload("uk") is None  # faux son des essais : aucune sortie, rien à faire
+    eng.audio = AudioEngine(cfg, eng.library)
+    eng.audio.cable = OutputMixer(None, 1.0, samplerate=22050, channels=1, open_stream=False)
+    eng.audio.monitor = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    _write_wav(tmp_path / "sounds" / "germany" / "reload" / "nachladen.wav")
+    _write_wav(tmp_path / "sounds" / "germany" / "ready" / "bereit.wav")
+    _write_wav(tmp_path / "sounds" / "common" / "ready" / "pret.wav")
+    _write_wav(tmp_path / "sounds" / "germany" / "reload" / "longue.wav", seconds=30.0, rate=48000)
+    monkeypatch.setattr(engine_mod, "PRELOAD_MAX_BYTES", 1_000_000)  # « longue » fait 2,8 Mo
+    loaded: list[tuple[str, int, int]] = []
+    threads: list[str] = []
+    real_load = eng.library.load
+
+    def spy(path, rate, channels):
+        loaded.append((path.name, rate, channels))
+        threads.append(threading.current_thread().name)
+        return real_load(path, rate, channels)
+
+    eng.library.load = spy
+    eng.set_nation("germany", "manuel")
+    assert _wait(lambda: eng._preload_thread is None and len(loaded) == 4)
+    assert sorted(loaded) == [("bereit.wav", 22050, 1), ("bereit.wav", 48000, 2),
+                              ("nachladen.wav", 22050, 1), ("nachladen.wav", 48000, 2)]
+    assert set(threads) == {"wt-prechargement"}  # pas dans le fil du moteur
+    loaded.clear()
+    eng.set_nation("germany", "manuel")  # même nation : rien à refaire
+    time.sleep(0.05)
+    assert eng._preload_thread is None and loaded == []
+    eng.set_nation(None, "")  # nation inconnue : les sons de secours
+    assert _wait(lambda: eng._preload_thread is None and len(loaded) == 2)
+    assert sorted(loaded) == [("pret.wav", 22050, 1), ("pret.wav", 48000, 2)]
+    # le premier tir trouve son son déjà prêt : rien à décoder
+    loaded.clear()
+    eng.set_nation("germany", "manuel")
+    assert _wait(lambda: eng._preload_thread is None and len(loaded) == 4)
+    key = (str(tmp_path / "sounds" / "germany" / "reload" / "nachladen.wav"), 22050, 1)
+    assert key in eng.library._cache
+
+
+def test_pause_and_next_nation_keys_tell_the_interface(tmp_path):
+    """En plein jeu la fenêtre est cachée : l'interface doit pouvoir le faire entendre."""
+    cfg, eng, now = _engine2(tmp_path)
+    actions = eng.hotkey_actions()
+    actions["f9"]()
+    assert cfg["enabled"] is False and _drain(eng)[-1] == ("hotkey", "toggle")
+    actions["f10"]()
+    events = _drain(eng)
+    assert eng.nation == "japan" and events[-1] == ("hotkey", "next_nation")
+    assert ("nation", ("japan", "manuel")) in events
+    eng.toggle()  # bouton de la fenêtre : le joueur la voit, rien de plus
+    eng.cycle_nation()
+    assert not [e for e in _drain(eng) if e[0] == "hotkey"]
+    assert eng.audio.played == []  # jamais rien dans le faux micro pour ça
+
+
+def test_a_shot_with_no_sound_at_all_is_told_to_the_interface(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)
+    (tmp_path / "sounds" / "uk" / "reload" / "r.wav").unlink()
+    assert eng.trigger("reload") is False
+    assert ("no_sound", {"event": "reload", "nation": "uk"}) in _drain(eng)
+    assert eng.trigger("reload", force=True) is True  # « Tester » : bip, pas d'événement
+    assert not [e for e in _drain(eng) if e[0] == "no_sound"]
+
+
+def test_ready_works_for_a_tank_that_reloads_faster_than_the_cooldown(tmp_path):
+    """Rechargement 3,5 s, délai entre deux sons 5 s : chaque vrai tir compte quand même."""
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True, ready_delay=3.5, cooldown=5.0)
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    assert eng.cooldown() == pytest.approx(3.0)
+    t = 100.0
+    for _ in range(8):  # il tire dès que c'est rechargé
+        _shoot(eng, now, t)
+        now[0] = t + 3.5
+        eng.poll_timers()
+        t += 3.7
+    assert eng.stats["reload"] == 8 and eng.stats["ready"] == 8
+    # les clics pendant le rechargement restent ignorés
+    _shoot(eng, now, t)
+    _shoot(eng, now, t + 1.0)
+    assert eng.stats["reload"] == 9
+    # sans « canon prêt », ou avec un délai déjà court : le réglage du joueur, tel quel
+    cfg["ready_enabled"] = False
+    assert eng.cooldown() == 5.0
+    cfg.data.update({"ready_enabled": True, "cooldown": 2.0})
+    assert eng.cooldown() == 2.0
+    cfg.data.update({"ready_delay": 0.5, "cooldown": 5.0})
+    assert eng.cooldown() == engine_mod.READY_MIN_COOLDOWN

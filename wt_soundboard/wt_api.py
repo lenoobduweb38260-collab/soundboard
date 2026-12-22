@@ -28,14 +28,31 @@ class WTApi:
             return None
 
     def poll(self) -> dict:
-        """Renvoie {'reachable': bool, 'in_vehicle': bool, 'type': str|None, 'nation': str|None}."""
+        """Renvoie {'reachable', 'in_vehicle', 'type', 'nation', 'army'}.
+
+        ``army`` : ce que le jeu dit du véhicule (« tank », « air »…), ou None. En avion ou en
+        hélicoptère (``army == "air"``), ``nation`` vaut None : les noms internes des avions
+        n'ont souvent pas de préfixe de nation, ou un préfixe trompeur (Il-2 -> « il_ »).
+        """
         data = self._get("/indicators")
-        if data is None:
-            return {"reachable": False, "in_vehicle": False, "type": None, "nation": None}
-        vtype = data.get("type") if data.get("valid") else None
+        if not isinstance(data, dict):
+            return unreachable()
+        valid = bool(data.get("valid"))
+        vtype = data.get("type") if valid and isinstance(data.get("type"), str) else None
+        army = data.get("army") if valid and isinstance(data.get("army"), str) else None
+        army = army.strip().lower() if army else None
         return {
             "reachable": True,
-            "in_vehicle": bool(data.get("valid")),
+            "in_vehicle": valid,
             "type": vtype,
-            "nation": nation_from_vehicle_type(vtype),
+            "nation": None if army == AIR else nation_from_vehicle_type(vtype),
+            "army": army,
         }
+
+
+AIR = "air"  # valeur de « army » en avion ou en hélicoptère
+
+
+def unreachable() -> dict:
+    """Réponse quand le jeu ne répond pas (pas lancé sur ce PC, GeForce Now…)."""
+    return {"reachable": False, "in_vehicle": False, "type": None, "nation": None, "army": None}
