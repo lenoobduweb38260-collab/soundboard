@@ -420,7 +420,12 @@ class PushToTalk:
 
     @classmethod
     def can_hold(cls, name: str) -> bool:
-        """L'appli sait-elle appuyer sur cette touche pour le joueur ? (pour refuser dès le choix)"""
+        """L'appli sait-elle appuyer sur cette touche pour le joueur ? (pour refuser dès le choix)
+
+        Vrai pour « pas de touche » (le joueur peut toujours l'enlever) et quand pynput manque
+        (alors aucune touche ne marche : ce n'est pas la faute de celle-ci)."""
+        if not normalize(name) or keyboard is None:
+            return True
         return cls._resolve(name) is not None
 
     @property

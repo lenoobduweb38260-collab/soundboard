@@ -217,6 +217,7 @@ def test_push_to_talk_on_the_number_pad(monkeypatch, caplog):
     _fake_pynput(monkeypatch, pressed)
     ptt = inputs_mod.PushToTalk()
     assert ptt.can_hold("num5") and ptt.can_hold("Num0") and not ptt.can_hold("num12")
+    assert ptt.can_hold("")  # « pas de touche » doit rester possible dans les réglages
     ptt.hold("num5", 30)
     assert ptt.held and pressed == [("down", "vk101")]
     ptt.release()
@@ -226,6 +227,12 @@ def test_push_to_talk_on_the_number_pad(monkeypatch, caplog):
         ptt.hold("touche_inconnue", 1)
     assert not ptt.held and len(caplog.records) == 1
     assert "choisis-en une autre" in caplog.records[0].getMessage()
+
+
+def test_any_key_can_be_chosen_without_pynput(monkeypatch):
+    """Sans pynput, aucune touche ne marche : les réglages ne doivent pas toutes les refuser."""
+    monkeypatch.setattr(inputs_mod, "keyboard", None)
+    assert inputs_mod.PushToTalk.can_hold("v") and inputs_mod.PushToTalk.can_hold("")
 
 
 def _wait(cond, timeout=5.0):
