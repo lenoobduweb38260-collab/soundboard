@@ -280,6 +280,28 @@ def test_push_to_talk_leaves_alone_a_key_the_player_holds(monkeypatch):
     assert not inputs_mod.player_holds("mouse_x1")
 
 
+def test_push_to_talk_takes_over_when_the_player_stops_talking(monkeypatch):
+    """Le joueur tenait V au 1er son puis l'a lâchée : un 2e son qui part pendant le 1er doit
+    appuyer la touche (sinon les autres ne l'entendent pas), et la relâcher à la fin."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    ptt = inputs_mod.PushToTalk()
+    holds = [True]
+    ptt.player_holds = lambda name: holds[0]
+    ptt.key_is_down = lambda key: None
+    ptt.hold("v", 30)
+    assert ptt.held and pressed == []
+    ptt.hold("v", 1)  # il parle encore : rien ne change
+    assert pressed == []
+    holds[0] = False  # il a fini de parler
+    ptt.hold("v", 1)  # son plus court que le 1er : la touche est quand même appuyée
+    assert pressed == [("down", "v")]
+    ptt.hold("v", 1)
+    assert pressed == [("down", "v")]  # une seule fois
+    ptt.release()
+    assert not ptt.held and pressed == [("down", "v"), ("up", "v")]
+
+
 def test_push_to_talk_trusts_windows_before_pressing(monkeypatch):
     """Sous Windows, l'état réel de la touche décide juste avant d'appuyer : une touche vue tenue
     dont le relâchement a été manqué ne bloque pas la touche pour parler pour toujours."""

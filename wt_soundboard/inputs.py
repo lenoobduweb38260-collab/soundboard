@@ -442,7 +442,13 @@ class PushToTalk:
                     self._press(key)
                     self._write_marker(key)
                 self._held = key
-            elif end <= self._end:
+            elif not self._ours and not self._player_has(self._held_name, self._held):
+                # le joueur tenait la touche au 1er son, il l'a lâchée depuis : un nouveau son
+                # part, l'appli l'appuie maintenant pour qu'on l'entende
+                self._ours = True
+                self._press(self._held)
+                self._write_marker(self._held)
+            if self._end and end <= self._end:
                 return  # un son plus long tient déjà la touche : on la garde jusqu'à sa fin
             self._end = end
             self._start_timer(end - now)
