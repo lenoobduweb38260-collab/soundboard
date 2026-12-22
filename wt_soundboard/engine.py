@@ -84,6 +84,8 @@ class Refusal(NamedTuple):
 
 
 READY_PATIENCE = 2.0  # « canon prêt » attend au plus ce temps qu'un autre son se termine
+READY_MARGIN = 0.5  # avec « canon prêt », le délai entre deux sons reste sous le rechargement…
+READY_MIN_COOLDOWN = 1.5  # … sans descendre sous ce temps (rafales de clics)
 PTT_EARLY = 0.3  # son coupé plus tôt que ça avant sa fin : on relâche la touche push-to-talk
 SCAN_RETRY = 2.0  # après une erreur de détection à l'écran, on attend avant de réessayer
 NO_OUTPUT = "Le son n'est pas parti : ni le faux micro ni ton casque ne marchent."
@@ -480,7 +482,7 @@ class Engine:
                     if source in REAL_SHOTS:
                         self._refused(shot_state)
                     return False
-                if now - self._last_play < float(cfg["cooldown"]):
+                if now - self._last_play < self.cooldown():
                     return False
                 if event == "reload":  # un vrai tir : le compte « canon prêt » repart de zéro
                     self._schedule_ready(shot_time if shot_time is not None else now)
@@ -516,6 +518,25 @@ class Engine:
             return ("Tir sans son : l'appli ne connaît pas encore ta nation, et tu n'as pas de "
                     f"son « {what} » pour toutes les nations. Choisis ton drapeau.")
         return f"Tir sans son : rien dans « {nation_label(self.nation)} · {what} »."
+
+    def cooldown(self) -> float:
+        """Délai minimum entre deux sons de tir (réglage « cooldown »).
+
+        Avec « canon prêt », jamais plus long que le rechargement réglé (moins
+        ``READY_MARGIN``, au moins ``READY_MIN_COOLDOWN``) : sinon, pour un char qui recharge
+        plus vite que ce délai, un vrai tir sur deux serait muet et sans « canon prêt ».
+        """
+        try:
+            cooldown = max(0.0, float(self.cfg["cooldown"]))
+        except (TypeError, ValueError):
+            cooldown = 0.0
+        if self.cfg.get("ready_enabled"):
+            try:
+                reload_time = float(self.cfg.get("ready_delay", 6.0))
+            except (TypeError, ValueError):
+                reload_time = 6.0
+            cooldown = min(cooldown, max(READY_MIN_COOLDOWN, reload_time - READY_MARGIN))
+        return cooldown
 
     def _refused(self, shot_state: tuple[bool, str] | None) -> None:
         """Un vrai tir n'a pas fait de son : on le note, et on le dit au plus toutes les 20 s."""

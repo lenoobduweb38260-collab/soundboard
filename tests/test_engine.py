@@ -1251,3 +1251,28 @@ def test_a_shot_with_no_sound_at_all_is_told_to_the_interface(tmp_path):
     assert ("no_sound", {"event": "reload", "nation": "uk"}) in _drain(eng)
     assert eng.trigger("reload", force=True) is True  # « Tester » : bip, pas d'événement
     assert not [e for e in _drain(eng) if e[0] == "no_sound"]
+
+
+def test_ready_works_for_a_tank_that_reloads_faster_than_the_cooldown(tmp_path):
+    """Rechargement 3,5 s, délai entre deux sons 5 s : chaque vrai tir compte quand même."""
+    cfg, eng, now = _engine2(tmp_path, ready_enabled=True, ready_delay=3.5, cooldown=5.0)
+    _write_wav(tmp_path / "sounds" / "uk" / "ready" / "ok.wav")
+    assert eng.cooldown() == pytest.approx(3.0)
+    t = 100.0
+    for _ in range(8):  # il tire dès que c'est rechargé
+        _shoot(eng, now, t)
+        now[0] = t + 3.5
+        eng.poll_timers()
+        t += 3.7
+    assert eng.stats["reload"] == 8 and eng.stats["ready"] == 8
+    # les clics pendant le rechargement restent ignorés
+    _shoot(eng, now, t)
+    _shoot(eng, now, t + 1.0)
+    assert eng.stats["reload"] == 9
+    # sans « canon prêt », ou avec un délai déjà court : le réglage du joueur, tel quel
+    cfg["ready_enabled"] = False
+    assert eng.cooldown() == 5.0
+    cfg.data.update({"ready_enabled": True, "cooldown": 2.0})
+    assert eng.cooldown() == 2.0
+    cfg.data.update({"ready_delay": 0.5, "cooldown": 5.0})
+    assert eng.cooldown() == engine_mod.READY_MIN_COOLDOWN
