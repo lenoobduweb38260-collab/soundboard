@@ -50,6 +50,9 @@ HONEST = ("L'appli ne lit pas le ping toute seule : tu cliques dessus. Si tu zoo
           "déplaces ta carte dans le jeu, refais l'échelle et replace ta pièce.")
 CAPTURE_FAILED = ("Impossible de prendre une photo de ton écran. Réessaie ; si ça continue, "
                   "donne la distance à la main ou avec les cases.")
+BLANK_PHOTO = ("La photo de ton écran est vide : ta carte ne s'y voit pas. Mets le jeu en "
+               "« fenêtré sans bordure », puis réessaie.")
+BLANK_SPREAD = 8  # moins d'écart que ça entre le point le plus clair et le plus sombre : photo vide
 
 
 def grab_screen(monitor_index: int = 1) -> tuple[Any, tuple[int, int, int, int]]:
@@ -68,6 +71,35 @@ def grab_screen(monitor_index: int = 1) -> tuple[Any, tuple[int, int, int, int]]
 
 
 Box = tuple[int, int, int, int]  # (gauche, haut, largeur, hauteur) d'un écran
+
+
+class BlankPhoto(Exception):
+    """La photo est d'une seule couleur (toute noire, en général)."""
+
+
+def is_blank(image: Any) -> bool:
+    """Photo d'une seule couleur : un jeu en plein écran peut donner une photo toute noire.
+
+    Image inattendue : False (``prepare`` et ``MapMeasure`` s'en occupent). Un point sur 4 suffit.
+    """
+    try:
+        import numpy as np
+
+        array = np.asarray(image)
+        if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] not in (3, 4) \
+                or array.size == 0:
+            return False
+        sample = array[::4, ::4, :3]  # (sans la transparence)
+        return int(sample.max()) - int(sample.min()) < BLANK_SPREAD
+    except Exception:  # noqa: BLE001 - dans le doute, on montre la photo
+        return False
+
+
+def checked(shot: tuple[Any, Box]) -> tuple[Any, Box]:
+    """La photo telle quelle, ou ``BlankPhoto`` si elle est vide (on n'ouvre pas la mesure)."""
+    if is_blank(shot[0]):
+        raise BlankPhoto("photo de l'écran d'une seule couleur")
+    return shot
 
 
 def prepare(shot: tuple[Any, Box]) -> tuple[Any, Box, bytes | None]:
@@ -551,5 +583,5 @@ class MapMeasure(tk.Toplevel):
             self.on_closed()
 
 
-__all__ = ["MapMeasure", "grab_screen", "prepare", "valid_scale", "valid_gun_pos", "format_metres",
-           "CAPTURE_FAILED"]
+__all__ = ["MapMeasure", "grab_screen", "prepare", "checked", "is_blank", "BlankPhoto",
+           "valid_scale", "valid_gun_pos", "format_metres", "CAPTURE_FAILED", "BLANK_PHOTO"]
