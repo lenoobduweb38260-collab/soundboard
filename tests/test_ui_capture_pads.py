@@ -1425,6 +1425,7 @@ def _real_editor(app):
 def test_capture_goes_through_the_real_editor(app, cap, toasts, monkeypatch):
     pytest.importorskip("wt_soundboard.ui.dialogs.editor")
     FakeAudio(app, monkeypatch)
+    app.set_nation("germany")  # nation sûre (drapeau cliqué) : l'éditeur la reprend
     page = capture_page(app)
     folder = app.cfg.captures_path
     folder.mkdir(parents=True, exist_ok=True)
@@ -1437,8 +1438,7 @@ def test_capture_goes_through_the_real_editor(app, cap, toasts, monkeypatch):
     dlg.save_button.invoke()
     assert wait_for(app, lambda: dlg.closed, 30.0)
     idle(app)
-    nation = app.current_nation()
-    stored = sorted(p.name for p in (app.cfg.sounds_path / nation / "reload").glob("*.wav"))
+    stored = sorted(p.name for p in (app.cfg.sounds_path / "germany" / "reload").glob("*.wav"))
     assert stored == ["Réplique.wav"]  # rangé avec les sons de la nation en cours
     assert one.is_file()  # la capture d'origine reste dans la liste
     assert app.cfg["pads"] == []

@@ -1044,7 +1044,7 @@ def test_github_address_and_sync_button(app, page, monkeypatch):
     monkeypatch.setattr(sync, "sync_sounds", fake_sync)
     app.toasts.clear()
     page.sync_button.invoke()
-    assert wait_for(app, lambda: has_toast(app, "2 nouveaux sons", "ok"))
+    assert wait_for(app, lambda: has_toast(app, "2 nouvelles voix", "ok"))
     assert calls == [("quelquun/mes-sons", False)]  # dans un fil de fond
     # synchro qui échoue (pas d'internet)
     def offline(*a, **k):

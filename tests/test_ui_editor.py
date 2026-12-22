@@ -133,6 +133,10 @@ def app(tmp_path):
     a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
     a.geometry("+0+0")
     pump(a, 0.15)
+    # une nation sûre, comme un joueur qui a cliqué son drapeau : sans elle, l'éditeur fait
+    # choisir la nation avant d'enregistrer (voir test_unknown_nation_must_be_chosen…)
+    a.set_nation("usa")
+    pump(a, 0.05)
     yield a
     widgets.Dialog.auto = None
     end = time.monotonic() + 60  # fin des fils de fond du démarrage
@@ -285,6 +289,7 @@ def test_pads_and_ready_are_preselected(app, audio):
 def test_unknown_nation_must_be_chosen_before_saving(app, audio, monkeypatch):
     """Nation pas encore connue (Auto, GeForce Now) : rien n'est rangé dans une nation au hasard."""
     monkeypatch.setattr(app, "current_nation", lambda: None)
+    monkeypatch.setattr(app, "known_nation", lambda: None)
     dlg = open_editor(app, name="Feuer")
     assert dlg.nation_var.get() == "" and dlg.destination() == ("", "reload")
     assert "Choisis la nation de ce son" in str(dlg.store_hint.cget("text"))
