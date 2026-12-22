@@ -141,8 +141,6 @@ GITHUB_PORTAL_TEXT = ("Ta connexion demande peut-être de te connecter (Wi-Fi d'
 GITHUB_DISK_TEXT = "Windows m'empêche d'enregistrer les sons. Redémarre le PC, puis réessaie."
 SOUNDS_KEPT = " Les sons déjà là restent utilisables."
 UPDATE_UNKNOWN_TEXT = "Impossible de vérifier (pas d'internet ?). Réessaie plus tard."
-UPDATE_READY_TEXT = ("La nouvelle version est prête. Je ferme l'appli et je la relance sur la "
-                     "nouvelle version ? Tes sons et tes réglages sont gardés.")
 
 
 def update_repo() -> str:
@@ -181,6 +179,17 @@ def github_error_text(exc: BaseException | None, repo: str = "", *, sounds: bool
     if sounds:
         return "Impossible de joindre GitHub (pas d'internet ?)."
     return UPDATE_UNKNOWN_TEXT
+
+
+def update_error_text() -> str:
+    """Pourquoi la dernière recherche de mise à jour n'a pas répondu (``updater.last_error`` :
+    une phrase déjà simple), sinon une phrase passe-partout. À lire juste après un ``check()``
+    qui a rendu None (deux recherches en même temps partagent cette variable)."""
+    reason = getattr(updater, "last_error", "")
+    if isinstance(reason, BaseException):  # (ancienne forme : l'erreur elle-même)
+        return github_error_text(reason, sounds=False)
+    return str(reason).strip() if isinstance(reason, str) and reason.strip() \
+        else UPDATE_UNKNOWN_TEXT
 
 
 def _already_downloaded(path: Path, size: Any, sha256: Any) -> bool:
@@ -1764,8 +1773,9 @@ class App(tk.Tk):
         return f"Version {__version__}" + ("" if sha == "dev" else f" · {sha[:7]}")
 
     def check_updates(self, manual: bool = True) -> None:
-        """Cherche une nouvelle version en arrière-plan. ``manual`` : dire aussi « rien de neuf »."""
-        repo = update_repo()
+        """Cherche une nouvelle version en arrière-plan. ``manual`` : dire aussi « rien de neuf ».
+
+        Toujours dans le projet officiel (``updater.check()`` ne prend plus d'adresse)."""
 
         def done(info: Any) -> None:
             self.update_info = info
@@ -1781,13 +1791,12 @@ class App(tk.Tk):
                     self._update_button.pack_forget()
                 if manual:
                     if info is None:
-                        self.toast(github_error_text(getattr(updater, "last_error", None),
-                                                     sounds=False), "warn")
+                        self.toast(update_error_text(), "warn")
                     else:
                         self.toast("Tu as déjà la dernière version.", "ok")
             self._emit("update", info)
 
-        self.run_bg(lambda: updater.check(repo), done, lambda _exc: done(None),
+        self.run_bg(updater.check, done, lambda _exc: done(None),
                     busy_text="Je cherche une nouvelle version…" if manual else None)
 
     def start_update(self) -> None:
@@ -1807,7 +1816,6 @@ class App(tk.Tk):
             return
         self._updating = True
         token = self.set_busy("Téléchargement de la nouvelle version…")
-        repo = update_repo()
         program_dir = exe_dir()  # le nouvel exe arrive à côté de l'ancien (pas dans les données)
         last = [0.0]
 
@@ -1819,7 +1827,7 @@ class App(tk.Tk):
                                "Téléchargement : " + updater.progress_text(done_bytes, total))
 
         def work() -> Path | None:
-            fresh = updater.check(repo)  # la version a pu changer depuis la dernière vérification
+            fresh = updater.check()  # la version a pu changer depuis la dernière vérification
             current = fresh if fresh is not None else info
             if not current.available:
                 return None
@@ -1840,18 +1848,22 @@ class App(tk.Tk):
                 self._update_button.pack_forget()
                 return
             self.log(f"Nouvelle version téléchargée : {path.name}")
-            swap = getattr(updater, "restart_into", None)  # remplace l'exe puis le relance
-            if callable(swap) and confirm(self, "Mise à jour", UPDATE_READY_TEXT,
-                                          ok_text="Relancer maintenant", cancel_text="Plus tard"):
+            # l'exe sait se remplacer tout seul : un petit script attend que l'appli soit
+            # fermée, met la nouvelle à la place de l'ancienne et la relance
+            if updater.can_swap() and confirm(self, "Mise à jour", updater.SWAP_QUESTION,
+                                              ok_text="Redémarrer", cancel_text="Plus tard"):
                 try:
-                    swap(path)
-                except Exception as exc:  # noqa: BLE001 - l'ancien exe reste : on dit quoi faire
+                    updater.start_swap(path)
+                except updater.UpdateError as exc:  # rien n'a changé : on dit quoi faire
+                    self.log(f"Mise à jour : {exc}")
+                    show_message(self, "Mise à jour", str(exc), kind="warn")
+                    return
+                except Exception:  # noqa: BLE001 - imprévu : l'ancien exe reste, on dit quoi faire
                     log.warning("Remplacement de l'exe impossible", exc_info=True)
-                    self.log(f"Mise à jour : {self.error_text(exc)}")
                     show_message(self, "Mise à jour", updater.install_hint(path), kind="ok")
                     return
                 self.log("Je me ferme pour lancer la nouvelle version.")
-                self.close()
+                self.close()  # tout de suite : le script attend la fin de l'appli (30 s au plus)
                 return
             show_message(self, "Mise à jour", updater.install_hint(path), kind="ok")
 
@@ -2431,6 +2443,11 @@ def _offer_old_install(old: Path, base: Path) -> None:
         _tell_before_start(OLD_INSTALL_FAILED_TEXT.format(folder=old), "warn")
 
 
+def after_update(argv: list[str] | tuple[str, ...]) -> bool:
+    """Lancée par le script de mise à jour (``updater.AFTER_UPDATE_ARG``) ?"""
+    return str(getattr(updater, "AFTER_UPDATE_ARG", "--apres-mise-a-jour")) in list(argv)
+
+
 def _wait_for_lock(base: Path, per_folder: bool, others: tuple[Path, ...]) -> tuple[bool, Any]:
     """L'appli déjà ouverte se ferme peut-être (fenêtre déjà cachée) : on attend son verrou."""
     end = time.monotonic() + LOCK_WAIT
@@ -2473,6 +2490,11 @@ def main() -> None:
         kept = config_mod.remembered_old_install(base)
         others = (kept,) if kept is not None else ()
     alone, instance = single_instance(base, per_folder=per_folder, others=others)
+    if not alone and after_update(sys.argv[1:]):
+        # relancée par le script de mise à jour : l'ancienne version finit de se fermer (sa
+        # fenêtre peut encore être là) : on attend qu'elle rende son verrou
+        log.info("Après une mise à jour : j'attends que l'ancienne version soit fermée")
+        alone, instance = _wait_for_lock(base, per_folder, others)
     if not alone:
         newer = is_new_download()
         shown = show_existing_window()

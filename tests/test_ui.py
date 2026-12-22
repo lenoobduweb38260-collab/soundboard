@@ -958,12 +958,11 @@ def test_editor_and_recorder_are_called_when_present(app, monkeypatch):
 
 
 def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
-    info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
+    info = updater.UpdateInfo(True, updater.download_url(),
                               "01/12/2026", "Nouvelles voix. Télécharge WTSoundboard.exe et lance-le.",
                               10, "")
-    checks: list[str] = []
-    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: checks.append(repo) or info)
-    monkeypatch.delattr(updater, "restart_into", raising=False)  # (essai à part, plus bas)
+    checks: list[tuple] = []
+    monkeypatch.setattr(updater, "check", lambda *a, **k: checks.append(a) or info)
     app.check_updates(manual=False)
     assert wait_for(app, lambda: app.update_info is info)
     assert app._update_button.winfo_manager()
@@ -1022,12 +1021,13 @@ def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
     assert "Le téléchargement a été coupé." in seen[1]
 
     # rien de neuf, demandé à la main
-    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: updater.UpdateInfo(False, "", "", ""))
+    monkeypatch.setattr(updater, "check", lambda *a, **k: updater.UpdateInfo(False, "", "", ""))
     app.check_updates(manual=True)
     assert wait_for(app, lambda: any("dernière version" in t.text for t in app.toasts.toasts))
     assert not app._update_button.winfo_manager()
     app.toasts.clear()
-    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: None)
+    monkeypatch.setattr(updater, "check", lambda *a, **k: None)
+    monkeypatch.setattr(updater, "last_error", "", raising=False)
     app.check_updates(manual=True)
     assert wait_for(app, lambda: any("Impossible de vérifier" in t.text for t in app.toasts.toasts))
     app.toasts.clear()
@@ -1035,25 +1035,34 @@ def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
 
 def test_update_comes_from_the_official_project_whatever_the_sounds_address(app, monkeypatch,
                                                                               tmp_path):
-    """« Adresse du projet GitHub » sert aux sons d'un copain : jamais au programme qu'on lance."""
-    official = getattr(updater, "UPDATE_REPO", "lenoobduweb38260-collab/soundboard")
+    """« Adresse du projet GitHub » sert aux sons d'un copain : jamais au programme qu'on lance.
+    Vraie recherche (``updater.check``), seule la réponse de GitHub est simulée."""
+    official = updater.UPDATE_REPO
     assert app_mod.update_repo() == official == "lenoobduweb38260-collab/soundboard"
     app.cfg["github_repo"] = "copain/sons"
-    info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
-                              "", "", 2, "")
-    checks: list[str] = []
-    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: checks.append(repo) or info)
+    asked: list[str] = []
+
+    def fake_get(url, timeout=8):
+        asked.append(url)
+        return json.dumps({"target_commitish": "abcdef1234", "published_at": "2026-12-01T10:00:00Z",
+                           "body": "", "assets": [{"name": updater.EXE_NAME, "size": 2,
+                                                   "state": "uploaded"}]}).encode()
+
+    monkeypatch.setattr(updater, "_get", fake_get)
+    monkeypatch.setattr(updater, "current_build", lambda: {"sha": "1234567", "date": ""})
     app.check_updates(manual=False)
-    assert wait_for(app, lambda: app.update_info is info)
+    assert wait_for(app, lambda: app.update_info is not None)
+    assert app.update_info.available and app.update_info.url == updater.download_url()
     program = tmp_path / "Bureau"
     program.mkdir()
     monkeypatch.setattr(app_mod, "exe_dir", lambda: program)
-    monkeypatch.setattr(updater, "download", lambda url, dest, **k: Path(dest))
-    monkeypatch.delattr(updater, "restart_into", raising=False)
+    downloads: list = []
+    monkeypatch.setattr(updater, "download", lambda url, dest, **k: downloads.append(url) or Path(dest))
     auto_answer(lambda dialog: dialog.close(True))
     app.start_update()
-    assert wait_for(app, lambda: len(checks) == 2 and not app._updating)
-    assert checks == [official, official]
+    assert wait_for(app, lambda: len(asked) == 2 and downloads and not app._updating)
+    assert all(f"/repos/{official}/" in url and "copain" not in url for url in asked)
+    assert downloads == [updater.download_url()]
     app.toasts.clear()
 
 
@@ -1064,12 +1073,11 @@ def test_update_already_downloaded_is_not_downloaded_again(app, monkeypatch, tmp
     program.mkdir()
     body = b"MZ" + b"x" * 1000
     (program / "WTSoundboard-nouveau.exe").write_bytes(body)
-    info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
+    info = updater.UpdateInfo(True, updater.download_url(),
                               "", "", len(body), hashlib.sha256(body).hexdigest())
-    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: info)
+    monkeypatch.setattr(updater, "check", lambda *a, **k: info)
     monkeypatch.setattr(app_mod, "exe_dir", lambda: program)
     monkeypatch.setattr(updater, "download", lambda *a, **k: pytest.fail("retéléchargé"))
-    monkeypatch.delattr(updater, "restart_into", raising=False)
     app.update_info = info
     seen: list = []
     auto_answer(lambda dialog: seen.append(dialog.title()) or dialog.close(True))
@@ -1083,28 +1091,72 @@ def test_update_already_downloaded_is_not_downloaded_again(app, monkeypatch, tmp
     assert app_mod._already_downloaded(program / "absent.exe", 1, "ab") is False
 
 
+def _update_ready(application, monkeypatch, tmp_path, answers):
+    """Nouvelle version téléchargée, l'exe sait se remplacer (``can_swap``) ; ``answers`` : les
+    réponses aux questions, dans l'ordre. Rend (questions vues, remplacements demandés)."""
+    new_exe = tmp_path / "WTSoundboard-nouveau.exe"
+    info = updater.UpdateInfo(True, updater.download_url(), "", "", 2, "")
+    monkeypatch.setattr(updater, "check", lambda *a, **k: info)
+    monkeypatch.setattr(app_mod, "exe_dir", lambda: tmp_path)
+    monkeypatch.setattr(updater, "download", lambda url, dest, **k: new_exe)
+    monkeypatch.setattr(updater, "can_swap", lambda: True)
+    swapped: list = []
+    seen: list = []
+    replies = list(answers)
+
+    def answer(dialog) -> None:
+        texts: list[str] = []
+
+        def walk(widget) -> None:
+            for child in widget.winfo_children():
+                if isinstance(child, tk.ttk.Label):
+                    texts.append(str(child.cget("text")))
+                walk(child)
+
+        walk(dialog.body)
+        seen.append(" ".join(texts).replace("\u00a0", " "))
+        dialog.close(replies.pop(0) if replies else True)
+
+    application.update_info = info
+    auto_answer(answer)
+    return seen, swapped, new_exe
+
+
 def test_update_can_restart_on_the_new_version(tmp_path, monkeypatch):
-    """Quand la mise à jour sait remplacer l'exe (updater.restart_into) : on propose de relancer."""
+    """L'exe sait se remplacer (updater.can_swap / start_swap) : on propose de redémarrer
+    dessus ; « Redémarrer » lance le remplacement puis ferme l'appli tout de suite."""
     application = make_app(tmp_path)
     try:
         settle(application)
-        new_exe = tmp_path / "WTSoundboard-nouveau.exe"
-        info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
-                                  "", "", 2, "")
-        monkeypatch.setattr(updater, "check", lambda repo, *a, **k: info)
-        monkeypatch.setattr(app_mod, "exe_dir", lambda: tmp_path)
-        monkeypatch.setattr(updater, "download", lambda url, dest, **k: new_exe)
-        swapped: list = []
-        monkeypatch.setattr(updater, "restart_into", lambda path: swapped.append(path),
-                            raising=False)
-        application.update_info = info
-        auto_answer(lambda dialog: dialog.close(True))
+        seen, swapped, new_exe = _update_ready(application, monkeypatch, tmp_path, [True, True])
+        monkeypatch.setattr(updater, "start_swap", lambda path: swapped.append(path) or path)
         application.start_update()
         assert wait_for(application, lambda: application.closing, 10)
         assert swapped == [new_exe] and application._closed
+        assert updater.SWAP_QUESTION in seen[1]
     finally:
         widgets.Dialog.auto = None
         application.close()
+
+
+def test_update_restart_later_or_refused_says_what_to_do(app, monkeypatch, tmp_path):
+    """« Plus tard » : on dit où est le nouveau fichier. Remplacement refusé par Windows : la
+    phrase de l'updater (« Ferme-la, puis lance … ») est montrée, l'appli reste ouverte."""
+    seen, swapped, new_exe = _update_ready(app, monkeypatch, tmp_path, [True, False, True])
+    monkeypatch.setattr(updater, "start_swap", lambda path: pytest.fail("pas demandé"))
+    app.start_update()
+    assert wait_for(app, lambda: len(seen) >= 3 and not app._updating)
+    assert updater.install_hint(new_exe) in seen[2] and not app.closing
+    seen.clear()
+
+    def refused(path):
+        raise updater.UpdateError(updater._swap_refused(path))
+
+    monkeypatch.setattr(updater, "start_swap", refused)
+    app.start_update()
+    assert wait_for(app, lambda: len(seen) >= 3 and not app._updating)
+    assert "Ferme-la, puis lance « WTSoundboard-nouveau.exe »" in seen[2] and not app.closing
+    widgets.Dialog.auto = None
 
 
 def test_github_failures_say_the_real_reason(app, monkeypatch):
@@ -1140,12 +1192,14 @@ def test_github_failures_say_the_real_reason(app, monkeypatch):
                "restent utilisables" in t for t in told)
     assert not any("pas d'internet" in t for t in told)
     app.toasts.clear()
-    # recherche de mise à jour : la cause donnée par updater (s'il la garde) est dite
-    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: None)
-    monkeypatch.setattr(updater, "last_error", http(403, "0"), raising=False)
+    # recherche de mise à jour : la phrase de updater.last_error (vraie recherche) est dite
+    def busy(url, timeout=8):
+        raise http(403, "0")
+
+    monkeypatch.setattr(updater, "_get", busy)
     app.check_updates(manual=True)
-    assert wait_for(app, lambda: any(t.text == app_mod.GITHUB_BUSY_TEXT
-                                     for t in app.toasts.toasts))
+    assert wait_for(app, lambda: any(t.text == updater.TOO_MANY for t in app.toasts.toasts))
+    assert updater.last_error == updater.TOO_MANY
     app.toasts.clear()
 
 
@@ -2905,6 +2959,18 @@ def test_main_waits_for_an_app_that_is_closing(tmp_path, monkeypatch):
     """L'ancienne appli se ferme (fenêtre déjà cachée) : la nouvelle attend son verrou et démarre."""
     code, told, made, _tries = _second_launch(tmp_path, monkeypatch, frees_after=3)
     assert code is None and told == [] and len(made) == 1
+
+
+def test_main_after_an_update_waits_for_the_old_version_to_close(tmp_path, monkeypatch):
+    """Relancée par le script de mise à jour : l'ancienne version a encore sa fenêtre (elle se
+    ferme) ; la nouvelle attend son verrou au lieu de s'arrêter en la remettant devant."""
+    monkeypatch.setattr(sys, "argv", ["WTSoundboard.exe", updater.AFTER_UPDATE_ARG])
+    code, told, made, tries = _second_launch(tmp_path, monkeypatch, shown=True, frees_after=3)
+    assert code is None and told == [] and len(made) == 1 and tries == 4
+    # sans l'argument : la fenêtre déjà ouverte revient devant, comme avant
+    monkeypatch.setattr(sys, "argv", ["WTSoundboard.exe"])
+    code, told, made, tries = _second_launch(tmp_path, monkeypatch, shown=True, frees_after=3)
+    assert code == 0 and made == [] and tries == 1
 
 
 def test_main_new_download_says_to_close_the_old_version(tmp_path, monkeypatch):
