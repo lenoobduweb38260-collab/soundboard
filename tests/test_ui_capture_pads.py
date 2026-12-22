@@ -515,7 +515,7 @@ def test_keep_during_a_lasting_failure_tells_the_reason(app, cap, toasts):
     texts = toasts.texts("warn")
     assert texts and all(t.startswith("Rien n'est gardé : Impossible de capturer le son du PC.")
                          for t in texts)
-    assert not toasts.has("pas encore prête") and captures(app) == []
+    assert not toasts.has("L'écoute démarre") and captures(app) == []
     page.set_listening(False)
     idle(app)
 
@@ -834,10 +834,16 @@ def test_pads_page_empty_then_filled(app):
     assert not page.empty_card.winfo_manager() and page.grid_box.winfo_manager()
     assert [page.tiles[i].button.full_text for i in page._order] == [
         "Rire", "Hourra", "Rechargement mécanique", "Cri", "Musique"]
-    # 4 colonnes dans la fenêtre normale : le 5e bouton passe à la ligne
-    assert page._columns == 4
+    # autant de colonnes que la largeur en laisse (l'écran d'essai change d'une machine à l'autre),
+    # et 4 dès que la place le permet (la fenêtre normale) : le 5e bouton passe alors à la ligne
+    width = page.grid_box.winfo_width()
+    tile = px(pads_mod.TILE_MIN)
+    expected = max(2, min(pads_mod.MAX_COLUMNS, width // tile))
+    if 4 * tile <= width < 5 * tile:
+        assert page._columns == 4
+    assert page._columns == expected
     rows = [int(page.tiles[i].grid_info()["row"]) for i in page._order]
-    assert rows == [0, 0, 0, 0, 1]
+    assert rows == [i // expected for i in range(5)]
     # (tailles en pixels « logiques » : l'écran d'essai n'est pas toujours à 100 %)
     assert page._columns_for(px(690)) == 3 and page._columns_for(px(810)) == 4
     assert page._columns_for(px(5000)) == pads_mod.MAX_COLUMNS and page._columns_for(10) == 2

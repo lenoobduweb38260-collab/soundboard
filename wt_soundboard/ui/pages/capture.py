@@ -548,7 +548,7 @@ class CapturePage(Page):
             return
         if not cap.running:
             problem = str(cap.error or "").strip() or (self._cap_said if self._cap_want else "")
-            if self._cap_want and problem:  # panne connue : on la dit, pas « pas encore prête »
+            if self._cap_want and problem:  # panne connue : on la dit, pas « L'écoute démarre »
                 app.toast(f"Rien n'est gardé : {problem} {RETRY_TEXT}", "warn", 7000)
             elif self._cap_want:
                 app.toast("L'écoute démarre. Réessaie dans un instant.", "warn")
