@@ -130,11 +130,26 @@ def test_add_file_copies_and_never_overwrites(tmp_path):
     assert dest == root / "germany" / "reload" / "a_2.wav"
     assert (root / "germany" / "reload" / "a.wav").read_bytes() == original  # pas écrasé
     assert dest.read_bytes() == src.read_bytes() and src.exists()  # copie, pas déplacement
-    again = lib.add_file(src, "germany", "reload")
+    other = _wav(tmp_path / "ailleurs2" / "a.wav", value=0.3)  # même nom, autre son
+    again = lib.add_file(other, "germany", "reload")
     assert again.name == "a_3.wav"
     named = lib.add_file(src, "ussr", "ready", name='Canon: "prêt" ?')
     assert named == root / "ussr" / "ready" / "Canon prêt.wav"
     assert not [p for p in root.rglob("*.part")]
+
+
+def test_add_file_twice_the_same_sound_is_refused(tmp_path):
+    """Le même fichier ajouté deux fois dans un dossier y serait joué deux fois plus souvent."""
+    root, lib = _tree(tmp_path)
+    src = _wav(tmp_path / "ailleurs" / "gap.wav", value=0.25)
+    first = lib.add_file(src, "germany", "reload")
+    copy = _wav(tmp_path / "téléchargements" / "gap (1).wav", value=0.25)  # même son, autre nom
+    for again in (src, copy):
+        with pytest.raises(LibraryError, match="« gap » est déjà là : je ne l'ajoute pas"):
+            lib.add_file(again, "germany", "reload")
+    assert [e.name for e in lib.entries("germany", "reload")] == ["a", "b", "gap"]
+    assert lib.add_file(src, "usa", "reload").name == "gap.wav"  # ailleurs : permis
+    assert first.exists() and not [p for p in root.rglob("*.part")]
 
 
 def test_add_file_keeps_format_and_lowercases_extension(tmp_path):
@@ -816,7 +831,7 @@ def test_names_differing_only_by_case_never_collide(tmp_path):
     root, lib = _tree(tmp_path)
     x = np.zeros(1000, np.float32)
     assert lib.add_array(x, 22050, "germany", "reload", "A").name == "A_2.wav"  # a.wav existe
-    src = _wav(tmp_path / "B.WAV")
+    src = _wav(tmp_path / "B.WAV", value=0.3)  # (un autre son que ceux du dossier)
     assert lib.add_file(src, "germany", "reload").name == "B_2.wav"
     assert unique_path(root / "germany" / "reload", "A_2").name == "A_3.wav"
 
@@ -829,7 +844,7 @@ def test_a_name_typed_with_its_extension_is_not_doubled(tmp_path):
     x = np.zeros(1000, np.float32)
     assert lib.add_array(x, 22050, "germany", "reload", "tir.wav").name == "tir.wav"
     assert lib.add_array(x, 22050, "germany", "reload", "cri.mp3").name == "cri.wav"
-    assert lib.add_file(_wav(tmp_path / "src.wav"), "germany", "reload", "obus.flac").name == "obus.wav"
+    assert lib.add_file(_wav(tmp_path / "src.wav", value=0.3), "germany", "reload", "obus.flac").name == "obus.wav"
     assert lib.add_array(x, 22050, "germany", "reload", "v1.2").name == "v1.2.wav"  # pas une extension de son
     assert lib.add_array(x, 22050, "germany", "reload", ".wav").name == "wav.wav"  # jamais de nom vide
     with pytest.raises(LibraryError):

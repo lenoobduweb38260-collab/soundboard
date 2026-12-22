@@ -14,6 +14,7 @@ le dépôt les renomme. ``rename`` / ``move`` déplacent le fichier et refusent 
 from __future__ import annotations
 
 import collections
+import filecmp
 import json
 import logging
 import math
@@ -833,7 +834,11 @@ class SoundLibrary:
 
     # ------------------------------------------------------------ ajouter
     def add_file(self, src: Path, nation: str, event: str, name: str | None = None) -> Path:
-        """Copie un fichier son dans la bibliothèque (jamais d'écrasement : nom, nom_2…)."""
+        """Copie un fichier son dans la bibliothèque (jamais d'écrasement : nom, nom_2…).
+
+        Le même fichier déjà présent dans ce dossier n'est pas ajouté une deuxième fois (il
+        serait tiré au sort deux fois plus souvent) : ``LibraryError``.
+        """
         src = Path(src)
         if not src.is_file():
             raise LibraryError(f"Fichier introuvable : {src.name}")
@@ -849,6 +854,9 @@ class SoundLibrary:
             raise LibraryError(f"{src.name} : {error}")
         folder = self._folder(nation, event)
         stem = safe_stem(strip_audio_ext(name) if name else src.stem)
+        twin = self._same_file_in(folder, src)
+        if twin is not None:
+            raise LibraryError(f"« {twin.stem} » est déjà là : je ne l'ajoute pas une deuxième fois.")
         with self._lock:
             try:
                 folder.mkdir(parents=True, exist_ok=True)
@@ -863,6 +871,20 @@ class SoundLibrary:
                 raise LibraryError(f"Impossible de copier {src.name} ({exc.strerror or exc}).") from exc
             self._fresh_meta(dest.relative_to(self._root).as_posix())
         return dest
+
+    def _same_file_in(self, folder: Path, src: Path) -> Path | None:
+        """Un son du dossier au contenu identique à ``src`` (même taille, mêmes octets)."""
+        try:
+            size = src.stat().st_size
+        except OSError:
+            return None
+        for path in self._audio_files(folder):
+            try:
+                if path.stat().st_size == size and filecmp.cmp(src, path, shallow=False):
+                    return path
+            except OSError:
+                continue
+        return None
 
     def add_array(self, x: np.ndarray, sr: int, nation: str, event: str, name: str) -> Path:
         """Enregistre un son (tableau numpy) en wav dans la bibliothèque."""

@@ -597,11 +597,13 @@ def test_add_files_reports_each_refused_file(app, page, monkeypatch, tmp_path):
     src = tmp_path / "ailleurs"
     src.mkdir()
     good, twin = src / "Nouveau son.wav", src / "Chargez.wav"
-    sf.write(str(good), tone(), SR)
-    sf.write(str(twin), tone(), SR)
+    sf.write(str(good), tone(level=0.3), SR)
+    sf.write(str(twin), tone(level=0.2), SR)  # même nom qu'un son de la page, autre son
+    same = src / "Chargez (copie).wav"  # le même son qu'un de la page : pas deux fois
+    same.write_bytes((app.cfg.sounds_path / "france" / "reload" / "Chargez.wav").read_bytes())
     (src / "notes.txt").write_text("x", encoding="utf-8")
     (src / "cassé.wav").write_bytes(b"\x00" * 20)
-    chosen = [str(good), str(twin), str(src / "notes.txt"), str(src / "cassé.wav"),
+    chosen = [str(good), str(twin), str(same), str(src / "notes.txt"), str(src / "cassé.wav"),
               str(src / "absent.wav")]
     asked = []
     monkeypatch.setattr(sounds_mod, "ask_files", lambda parent: (asked.append(parent), chosen)[1])
@@ -613,8 +615,9 @@ def test_add_files_reports_each_refused_file(app, page, monkeypatch, tmp_path):
     page.files_button.invoke()
     wait(app, lambda: widgets.Dialog.current is not None, what="la fenêtre des fichiers refusés")
     dlg = widgets.Dialog.current
-    assert asked == [app] and MAIN not in threads and len(threads) == 5
-    assert len(dlg.errors) == 3
+    assert asked == [app] and MAIN not in threads and len(threads) == 6
+    assert len(dlg.errors) == 4
+    assert "« Chargez » est déjà là : je ne l'ajoute pas une deuxième fois." in dlg.errors
     assert any(e.startswith("notes.txt") and "pas un son reconnu" in e for e in dlg.errors)
     assert any(e.startswith("cassé.wav") for e in dlg.errors)
     assert any("absent.wav" in e for e in dlg.errors)
