@@ -2313,36 +2313,84 @@ def test_close_lets_go_of_the_push_to_talk_key_for_good(tmp_path, monkeypatch):
 
 
 def test_push_to_talk_left_down_by_a_crash_is_released_at_start(tmp_path, monkeypatch):
+    """L'appli d'avant s'est arrêtée net pendant un son : son fichier témoin est encore là. La
+    touche notée est relâchée au démarrage (vrai PushToTalk.release_leftover), et c'est dit."""
     from wt_soundboard import inputs as inputs_mod
 
-    asked: list = []
-    monkeypatch.setattr(inputs_mod, "release_leftover", lambda base: asked.append(base) or True,
-                        raising=False)
+    released: list = []
+    monkeypatch.setattr(inputs_mod.PushToTalk, "_release",
+                        lambda self, key: released.append(key), raising=False)
+    monkeypatch.setattr(inputs_mod.PushToTalk, "_key_from_note",
+                        lambda self, note: "touche " + str(note.get("name")), raising=False)
+    marker = tmp_path / inputs_mod.MARKER_NAME
+    marker.write_text(json.dumps({"name": "v", "mouse": None, "vk": 86, "scan": 47}), "utf-8")
     application = make_app(tmp_path)
     try:
-        assert asked == [application.base]
-        assert app_mod.PTT_LEFT_DOWN_TEXT in [text for _, text in application.activity]
+        assert released == ["touche v"] and not marker.exists()
+        said = app_mod.PTT_LEFT_DOWN_TEXT.format(key=widgets.key_label("v"))
+        assert said in [text for _, text in application.activity]
+        # la touche pour parler sait maintenant où noter qu'elle est tenue
+        assert getattr(application.engine.ptt, "_marker", None) == marker
+        settle(application)
+    finally:
+        application.close()
+    # lancement suivant, rien de resté appuyé : rien à dire
+    released.clear()
+    application = make_app(tmp_path)
+    try:
+        assert released == []
+        assert not [t for _, t in application.activity if "restée appuyée" in t]
         settle(application)
     finally:
         application.close()
 
 
+class _Listener:
+    """Faux écouteur pynput : vivant ou mort à la demande."""
+
+    def __init__(self, alive=True):
+        self.alive = alive
+
+    def is_alive(self):
+        return self.alive
+
+    def stop(self):
+        self.alive = False
+
+
 def test_dead_keyboard_and_mouse_listening_is_restarted(app, monkeypatch):
-    calls: list = []
+    """L'écoute meurt toute seule : relancée par le vrai InputManager.revive, et c'est dit."""
+    started: list = []
+
+    def start():
+        started.append("start")
+        app.inputs._kb, app.inputs._ms = _Listener(), _Listener()
+
+    monkeypatch.setattr(app.inputs, "start", start)
+    app.inputs._kb, app.inputs._ms = _Listener(alive=False), _Listener()
     app.inputs_active = True
-    monkeypatch.setattr(app.inputs, "alive", lambda: False, raising=False)
-    monkeypatch.setattr(app.inputs, "stop", lambda: calls.append("stop"))
-    monkeypatch.setattr(app.inputs, "start", lambda: calls.append("start"))
-    app._inputs_checked_at = 0.0
-    pump(app, 0.3)
-    assert calls[:2] == ["stop", "start"]
-    assert app_mod.LISTEN_AGAIN_TEXT in [text for _, text in app.activity]
-    monkeypatch.setattr(app.inputs, "alive", lambda: True, raising=False)
-    calls.clear()
-    app._inputs_checked_at = 0.0
-    pump(app, 0.3)
-    assert calls == []
-    app.inputs_active = False
+    try:
+        app._inputs_checked_at = 0.0
+        pump(app, 0.3)
+        assert started == ["start"] and app.inputs.alive()
+        assert app_mod.LISTEN_AGAIN_TEXT in [text for _, text in app.activity]
+        app._inputs_checked_at = 0.0
+        pump(app, 0.3)
+        assert started == ["start"]  # elle tourne : rien à faire
+    finally:
+        app.inputs_active = False
+        app.inputs._kb = app.inputs._ms = None
+
+
+def test_live_threads_include_the_game_api_thread(tmp_path):
+    """Le fil qui interroge le jeu (« wt-api ») compte parmi les fils à arrêter à la fermeture."""
+    application = make_app(tmp_path)
+    try:
+        settle(application)
+        assert "wt-api" in application.live_threads()
+    finally:
+        application.close()
+    assert application.live_threads() == []
 
 
 def test_no_keyboard_and_mouse_is_said_plainly(tmp_path, monkeypatch):

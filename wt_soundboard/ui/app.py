@@ -106,8 +106,8 @@ NO_INPUTS_TEXT = ("L'appli ne voit pas ta souris ni ton clavier : aucun son ne p
 CLOSE_TITLE = "Fermer l'appli ?"
 CLOSE_TEXT = ("Si tu fermes l'appli, tes coéquipiers n'entendent plus ta voix ni les sons.\n\n"
               "Tu peux la réduire à la place : elle continue, en bas dans la barre des tâches.")
-PTT_LEFT_DOWN_TEXT = ("Ta touche pour parler était restée appuyée (l'appli s'était mal fermée) : "
-                      "je l'ai relâchée.")
+PTT_LEFT_DOWN_TEXT = ("Ta touche pour parler ({key}) était restée appuyée (l'appli s'était mal "
+                      "fermée) : je l'ai relâchée.")
 LISTEN_AGAIN_TEXT = "L'écoute du clavier et de la souris s'était arrêtée : je l'ai relancée."
 INPUTS_CHECK_EVERY = 5.0  # secondes entre deux contrôles de l'écoute du clavier et de la souris
 # nations sûres, gardées dans last_nation (« API du jeu » : nom d'avant de engine.API_SOURCE)
@@ -1516,13 +1516,13 @@ class App(tk.Tk):
 
     def _release_leftover_ptt(self) -> None:
         """Touche pour parler restée appuyée par une appli tuée ou plantée pendant un son
-        (fichier témoin, voir ``inputs.release_leftover``) : relâchée au démarrage."""
+        (fichier témoin, voir ``PushToTalk.release_leftover``) : relâchée au démarrage, avant
+        tout son. C'est aussi cet appel qui dit à PushToTalk où ranger son fichier témoin."""
         try:
-            from wt_soundboard import inputs as inputs_mod
-
-            leftover = getattr(inputs_mod, "release_leftover", None)
-            if callable(leftover) and leftover(self.base):
-                self.log(PTT_LEFT_DOWN_TEXT)
+            leftover = getattr(getattr(self.engine, "ptt", None), "release_leftover", None)
+            name = leftover(self.base) if callable(leftover) else ""
+            if name:
+                self.log(PTT_LEFT_DOWN_TEXT.format(key=key_label(str(name))))
         except Exception:  # noqa: BLE001 - jamais bloquant au démarrage
             log.warning("Contrôle de la touche pour parler impossible", exc_info=True)
 
@@ -1530,17 +1530,13 @@ class App(tk.Tk):
         """L'écoute du clavier et de la souris (sans elle, rien ne part au tir) : relancée si
         elle s'est arrêtée toute seule."""
         self._inputs_checked_at = time.monotonic()
-        alive = getattr(self.inputs, "alive", None)
-        if not self.inputs_active or not callable(alive):
+        revive = getattr(self.inputs, "revive", None)  # (ne fait rien si elle tourne)
+        if not self.inputs_active or not callable(revive):
             return
         try:
-            if alive():
-                return
-            log.warning("Écoute du clavier et de la souris arrêtée : relance")
-            self.inputs.stop()
-            self.inputs.start()
-            self.rebind_inputs()
-            self.log(LISTEN_AGAIN_TEXT)
+            if revive():  # relancée (5 fois au plus par lancement, voir InputManager.revive)
+                self.rebind_inputs()
+                self.log(LISTEN_AGAIN_TEXT)
         except Exception:  # noqa: BLE001
             log.exception("Relance de l'écoute du clavier et de la souris")
 
@@ -2100,7 +2096,7 @@ class App(tk.Tk):
         """Fils de l'appli encore vivants (doit être vide après ``close()``)."""
         names = [t.name for t in self._bg_threads if t.is_alive()]
         names += [t.name for t in threading.enumerate()
-                  if t.name in ("wt-engine", "wt-raccourcis") and t.is_alive()]
+                  if t.name in ("wt-engine", "wt-api", "wt-raccourcis") and t.is_alive()]
         return names
 
 
