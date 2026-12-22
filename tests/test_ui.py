@@ -2493,6 +2493,8 @@ def test_status_says_when_the_fake_mic_is_not_a_fake_mic(app, monkeypatch):
 def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
     import threading as _threading
 
+    from wt_soundboard import audio as audio_mod
+
     gate = _threading.Event()
     calls: list[int] = []
 
@@ -2538,13 +2540,17 @@ def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
     assert any(t.startswith("Le son est relancé, mais") and "casque" in t for t in texts)
     app.toasts.clear()
     monkeypatch.setattr(app.engine.audio, "part_problems", [], raising=False)
-    # relancé, mais toujours aucun micro : la voix ne passe pas, on le dit aussi
+    # relancé, le casque manque toujours ET aucun micro : les deux sont dits
+    monkeypatch.setattr(app.engine.audio, "part_problems", [audio_mod.MONITOR_MISSING_TEXT],
+                        raising=False)
     monkeypatch.setattr(app.engine.audio, "mic", None, raising=False)
     app.restart_audio()
     assert wait_for(app, lambda: not app.audio_restarting)
     texts = [t.text for t in app.toasts.toasts]
-    assert texts == ["Le son est relancé, mais : " + app_mod.NO_MIC_TEXT]
+    assert texts == ["Le son est relancé, mais : " + app_mod.NO_MIC_TEXT + " "
+                     + audio_mod.MONITOR_MISSING_TEXT]
     app.toasts.clear()
+    monkeypatch.setattr(app.engine.audio, "part_problems", [], raising=False)
 
 
 def test_live_error_message_is_shown_as_is():

@@ -1205,16 +1205,15 @@ class App(tk.Tk):
                     "Ajoutes-en dans « Mes sons ».")
         return ("ok", "Prêt", "Tout est en place : un son partira quand tu tireras.")
 
-    def _missing_parts(self, audio: Any, *, mic_alone: bool = False) -> list[str]:
+    def _missing_parts(self, audio: Any) -> list[str]:
         """Ce qui manque alors que le faux micro marche : micro ou casque qui ne s'ouvre pas
         (``audio.part_problems``), plus le micro introuvable si le casque manque aussi (sinon
-        seul le casque serait dit, pas la voix qui ne passe pas). ``mic_alone`` : dire aussi le
-        micro introuvable quand rien d'autre ne manque."""
+        seul le casque serait dit, pas la voix qui ne passe pas)."""
         problems = getattr(audio, "part_problems", None)
         texts = [str(p) for p in problems] if isinstance(problems, list) else []
         monitor_text = _audio_text("MONITOR_MISSING_TEXT")
         no_mic = getattr(audio, "mic", None) is None and self.cfg.get("mic_passthrough", True)
-        if no_mic and all(t == monitor_text for t in texts) and (texts or mic_alone):
+        if no_mic and texts and all(t == monitor_text for t in texts):
             texts.insert(0, NO_MIC_TEXT)
         return texts
 
@@ -1296,10 +1295,10 @@ class App(tk.Tk):
                 self.toast(f"Le son ne redémarre pas : {audio.error}", "error", 6000)
             elif getattr(audio, "cable", None) is None:
                 self.toast(CABLE_STILL_MISSING, "warn", 6000)
-            elif self._missing_parts(audio, mic_alone=True):
+            elif self._missing_parts(audio):
                 # le faux micro repart, mais le micro ou le casque manque encore : le dire
-                self.toast("Le son est relancé, mais : "
-                           + " ".join(self._missing_parts(audio, mic_alone=True)), "warn", 8000)
+                self.toast("Le son est relancé, mais : " + " ".join(self._missing_parts(audio)),
+                           "warn", 8000)
             else:
                 self.toast(RESTARTED_TEXT, "ok")
             self._emit("audio", None)
