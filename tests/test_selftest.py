@@ -162,3 +162,22 @@ def test_stuck_selftest_stops_and_writes_its_report(tmp_path):
     report = json.loads((tmp_path / "selftest.json").read_text("utf-8"))
     assert report["timed_out"] is True and report["ok"] is False
     assert report["steps"][-1]["name"] == "délai dépassé"
+
+
+def test_requirements_never_take_a_new_major_version():
+    """L'exe publié est construit avec ``pip install -r requirements.txt`` : chaque bibliothèque a
+    une borne haute (prochaine version majeure), pour qu'une version qui casse tout n'arrive pas
+    chez le joueur sans avoir été essayée. pycaw est numérotée par dates : pas de version majeure."""
+    import re
+
+    lines = [line.split("#", 1)[0].strip()
+             for line in (ROOT / "requirements.txt").read_text("utf-8").splitlines()]
+    lines = [line for line in lines if line]
+    assert len(lines) >= 10
+    for line in lines:
+        spec = line.split(";", 1)[0].replace(" ", "")
+        name = re.match(r"[A-Za-z0-9_.-]+", spec).group(0)
+        if name == "pycaw":
+            continue
+        assert "==" in spec or re.search(r"<\d", spec), f"{name} sans borne haute : {line}"
+        assert re.search(r">=\d|==\d", spec), f"{name} sans version minimum : {line}"
