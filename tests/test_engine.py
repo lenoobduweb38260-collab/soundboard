@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from wt_soundboard import engine as engine_mod
-from wt_soundboard import screen
+from wt_soundboard import gamestate, screen, wt_api
 from wt_soundboard.audio import AudioEngine, OutputMixer
 from wt_soundboard.config import Config, new_template
 from wt_soundboard.engine import Engine, LastPlayed, TriggerState
@@ -29,6 +29,14 @@ from _aides_core import CABLE_IN, HEADSET, FakeSD, _audio, _scene, _write_wav
     ("sw_strv_103a", "sweden"),
     ("il_merkava_mk_1", "israel"),
     ("cn_type_59", "china"),
+    # avions : pas de préfixe de nation, ou un préfixe trompeur (Il-2 soviétique, FR-1 américain)
+    ("il_2_1941", None),
+    ("il_2m_1943", None),
+    ("il_28sh", None),
+    ("fr_1_fireball", None),
+    ("bf-109f-4", None),
+    ("ah_1g", None),
+    ("il_9a33bm3", "israel"),  # un char, lui
     ("dummy_plane", None),
     (None, None),
 ])
@@ -832,3 +840,222 @@ def test_restart_audio_does_not_say_fixed_when_the_fake_mic_is_still_missing(tmp
     logs = [text for kind, text in _drain(eng) if kind == "log"]
     assert logs == ["Son relancé, mais le faux micro est toujours introuvable."]
     audio.stop()
+
+
+# ------------------------------------------------------------------ API du jeu, bataille
+class FakeApi:
+    """Faux jeu sur le port 8111 : répond ``answer`` après ``delay`` secondes."""
+
+    def __init__(self, answer=None, delay=0.0):
+        self.answer = answer or wt_api.unreachable()
+        self.delay = delay
+        self.calls: list[float] = []
+
+    def poll(self):
+        self.calls.append(time.monotonic())
+        if self.delay:
+            time.sleep(self.delay)
+        return dict(self.answer)
+
+
+def _vehicle(nation="germany", vtype="germ_tiger", army="tank", in_vehicle=True):
+    return {"reachable": True, "in_vehicle": in_vehicle, "type": vtype, "nation": nation,
+            "army": army}
+
+
+def _wait(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.005)
+    return cond()
+
+
+def _threaded_engine(tmp_path, monkeypatch, api, **settings):
+    """Vrai fil du moteur, sans écran, avec un faux jeu sur le port 8111."""
+    cfg, eng = _engine(tmp_path)
+    cfg.data.update({"reload_mode": "fire_key", "fire_delay": 0.0, "cooldown": 0.0, "scan_fps": 60,
+                     "nation_mode": "manual", "manual_nation": "uk", "battle_detect": "auto"})
+    cfg.data.update(settings)
+    eng.audio = RichAudio()
+    eng.api = api
+    _write_wav(tmp_path / "sounds" / "uk" / "reload" / "r.wav")
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber",
+                        lambda index: (_ for _ in ()).throw(RuntimeError("pas d'écran")))
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)  # comme hors Windows
+    monkeypatch.setattr(engine_mod.gamestate, "cursor_visible", lambda: None)
+    return cfg, eng
+
+
+def test_wt_api_reads_the_kind_of_vehicle(monkeypatch):
+    api = wt_api.WTApi()
+    answers = {"tank": {"valid": True, "type": "tankModels/germ_pzkpfw_VI_ausf_h1_tiger",
+                        "army": "tank"},
+               "air": {"valid": True, "type": "il_2_1941", "army": "air"},
+               "hangar": {"valid": False, "type": "germ_tiger", "army": "tank"}}
+    for name, data in answers.items():
+        monkeypatch.setattr(api, "_get", lambda path, data=data: data)
+        status = api.poll()
+        assert status["reachable"] is True, name
+        if name == "tank":
+            assert status == {"reachable": True, "in_vehicle": True, "nation": "germany",
+                              "type": "tankModels/germ_pzkpfw_VI_ausf_h1_tiger", "army": "tank"}
+        elif name == "air":  # Il-2 : pas Israël ; en avion, la nation n'est jamais déduite
+            assert status["in_vehicle"] and status["army"] == "air" and status["nation"] is None
+        else:
+            assert not status["in_vehicle"] and status["nation"] is None and status["army"] is None
+    for broken in (None, [], "texte"):
+        monkeypatch.setattr(api, "_get", lambda path, broken=broken: broken)
+        assert api.poll() == wt_api.unreachable()
+
+
+def test_a_slow_game_api_never_delays_the_fire_sound(tmp_path, monkeypatch):
+    """Sans le jeu sur ce PC, l'API met jusqu'à 0,3 s à ne pas répondre : le tir n'attend pas."""
+    api = FakeApi(delay=0.5)
+    cfg, eng = _threaded_engine(tmp_path, monkeypatch, api, nation_mode="auto",
+                                fire_delay=0.1, one_at_a_time=False)
+    eng.nation = "uk"
+    heard: list[float] = []
+    real_play = eng.audio.play_file
+
+    def play(path, **kw):
+        heard.append(time.monotonic())
+        return real_play(path, **kw)
+
+    eng.audio.play_file = play
+    eng.start()
+    delays = []
+    try:
+        assert _wait(lambda: len(api.calls) >= 1)
+        for _ in range(6):  # 6 tirs sur 1,8 s : au moins un tombe pendant une question au jeu
+            before = len(heard)
+            shot = time.monotonic()
+            eng.on_fire()
+            assert _wait(lambda: len(heard) > before, 3)
+            delays.append(heard[-1] - shot)
+            time.sleep(0.3 - (time.monotonic() - shot) % 0.3)
+        threads = {t.name for t in threading.enumerate()}
+        assert "wt-api" in threads and "wt-engine" in threads
+    finally:
+        eng.stop()
+    assert max(delays) < 0.1 + 0.15, delays
+    assert not eng._api_thread.is_alive() and not eng._thread.is_alive()
+
+
+def test_game_api_is_asked_less_often_when_it_never_answers(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "API_EVERY", 0.02)
+    monkeypatch.setattr(engine_mod, "API_SLOW_EVERY", 30.0)
+    api = FakeApi()
+    cfg, eng = _threaded_engine(tmp_path, monkeypatch, api)
+    eng.start()
+    try:
+        assert _wait(lambda: len(api.calls) >= engine_mod.API_FAILS_BEFORE_SLOW)
+        time.sleep(0.3)
+        assert len(api.calls) == engine_mod.API_FAILS_BEFORE_SLOW  # puis on attend 30 s
+        cfg["nation_mode"] = "auto"  # le joueur repasse en Auto : on redemande tout de suite
+        assert _wait(lambda: len(api.calls) == engine_mod.API_FAILS_BEFORE_SLOW + 1, 2)
+        api.answer = _vehicle()
+        assert _wait(lambda: eng.nation == "germany")
+        calls = len(api.calls)
+        time.sleep(0.3)
+        assert len(api.calls) > calls + 3  # le jeu répond : on lui redemande souvent
+        started = time.monotonic()
+    finally:
+        eng.stop()
+    assert time.monotonic() - started < 1.0  # l'arrêt n'attend pas la prochaine question
+    assert not eng._api_thread.is_alive()
+
+
+def test_choosing_a_flag_keeps_following_the_game_for_the_battle(tmp_path, monkeypatch):
+    """Nation choisie à la main (drapeau, F10) : l'API dit toujours si on est en bataille."""
+    monkeypatch.setattr(engine_mod, "API_EVERY", 0.02)
+    api = FakeApi(_vehicle(in_vehicle=False, vtype=None, nation=None, army=None))
+    cfg, eng = _threaded_engine(tmp_path, monkeypatch, api)  # nation choisie : uk
+    eng.start()
+    try:
+        assert _wait(lambda: eng.battle_reason == "API du jeu" and not eng.in_battle)
+        api.answer = _vehicle()  # il entre en bataille (char allemand)
+        assert _wait(lambda: eng.in_battle)
+        assert eng.nation == "uk" and eng.nation_source == "manuel"  # la nation reste la sienne
+        eng.on_fire()
+        assert _wait(lambda: eng.audio.names() == ["r.wav"])
+        api.answer = wt_api.unreachable()  # il quitte le jeu : plus de « en bataille » figé
+        assert _wait(lambda: eng.battle_reason != "API du jeu")
+    finally:
+        eng.stop()
+
+
+def test_no_tank_sound_and_no_nation_in_a_plane(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "API_EVERY", 0.02)
+    api = FakeApi(_vehicle(nation="israel", vtype="il_2_1941", army="air"))
+    cfg, eng = _threaded_engine(tmp_path, monkeypatch, api, nation_mode="auto")
+    eng.start()
+    try:
+        assert _wait(lambda: eng.battle_reason == engine_mod.IN_PLANE)
+        eng.on_fire()
+        time.sleep(0.2)
+        assert not eng.in_battle and eng.audio.played == [] and eng.nation is None
+        api.answer = _vehicle(nation="uk", vtype="uk_a_22f_churchill_vii")  # retour en char
+        assert _wait(lambda: eng.nation == "uk" and eng.in_battle)
+    finally:
+        eng.stop()
+
+
+@pytest.mark.parametrize("detect,api,title,cursor,expected", [
+    # l'API dit « dans un véhicule », mais le joueur est dans Discord / dans l'appli
+    ("auto", _vehicle(), "Discord", True, (False, "le jeu n'est pas au premier plan")),
+    ("auto", _vehicle(), "", True, (False, "le jeu n'est pas au premier plan")),
+    ("auto", _vehicle(), "War Thunder", False, (True, "API du jeu")),
+    ("auto", _vehicle(), None, None, (True, "API du jeu")),  # hors Windows : on ne bloque rien
+    ("auto", _vehicle(in_vehicle=False), "War Thunder", False, (False, "API du jeu")),
+    ("auto", _vehicle(army="air"), "War Thunder", False, (False, "en avion ou en hélicoptère")),
+    ("auto", _vehicle(army="ship"), "War Thunder", False, (True, "API du jeu")),  # seul « air » coupe
+    # case « jouer seulement en bataille » décochée : toujours rien hors du jeu
+    ("off", wt_api.unreachable(), "Discord", True, (False, "le jeu n'est pas au premier plan")),
+    ("off", wt_api.unreachable(), "War Thunder", True, (True, "vérification désactivée")),
+    ("off", wt_api.unreachable(), None, None, (True, "vérification désactivée")),
+    # sans API (GeForce Now) : souris
+    ("auto", wt_api.unreachable(), "War Thunder on GeForce NOW", False,
+     (True, "souris cachée (en bataille)")),
+    ("auto", wt_api.unreachable(), "Hell Let Loose on GeForce NOW", False,
+     (False, "le jeu n'est pas au premier plan")),
+    ("auto", wt_api.unreachable(), None, None, (True, "non vérifié")),
+])
+def test_sounds_only_go_when_the_game_is_in_front(tmp_path, monkeypatch, detect, api, title,
+                                                  cursor, expected):
+    cfg, eng = _engine(tmp_path)
+    cfg["battle_detect"] = detect
+    eng.api_status = api
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: title)
+    monkeypatch.setattr(engine_mod.gamestate, "cursor_visible", lambda: cursor)
+    eng._update_battle(None)
+    assert (eng.in_battle, eng.battle_reason) == expected
+    assert eng.gfn_seen is ("GeForce NOW" in (title or ""))
+
+
+def test_foreground_title_never_asks_our_own_window(monkeypatch):
+    """Lire le titre d'une fenêtre de l'appli attendrait l'interface (bloqué 1,3 s mesuré)."""
+    import os
+
+    class FakeUser32:
+        hwnd = 42
+
+        def GetForegroundWindow(self):  # noqa: N802
+            return self.hwnd
+
+    asked: list[int] = []
+    owner = {"pid": os.getpid()}
+    monkeypatch.setattr(gamestate, "_user32", FakeUser32())
+    monkeypatch.setattr(gamestate, "_window_pid", lambda hwnd: owner["pid"])
+    monkeypatch.setattr(gamestate, "_window_text", lambda hwnd: asked.append(hwnd) or "War Thunder")
+    assert gamestate.front_title() == "" and asked == []  # l'appli : titre jamais lu
+    assert gamestate.game_in_front() is False and gamestate.foreground_title() == ""
+    owner["pid"] = os.getpid() + 1
+    assert gamestate.front_title() == "War Thunder" and asked == [42]
+    assert gamestate.game_in_front() is True
+    FakeUser32.hwnd = 0  # aucune fenêtre devant à cet instant : on ne sait pas
+    assert gamestate.front_title() is None and gamestate.game_in_front() is None
+    monkeypatch.setattr(gamestate, "_user32", None)  # hors Windows
+    assert gamestate.front_title() is None and gamestate.foreground_title() == ""
+    assert gamestate.is_game_title("War Thunder - In battle")
+    assert not gamestate.is_game_title("Hell Let Loose on GeForce NOW")
+    assert gamestate.is_gfn_title("GeForce NOW") and not gamestate.is_gfn_title("War Thunder")

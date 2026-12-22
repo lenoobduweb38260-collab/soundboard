@@ -20,7 +20,7 @@ from wt_soundboard.inputs import InputManager, PushToTalk
 from wt_soundboard.inputs import normalize as normalize_key
 from wt_soundboard.library import LibraryError
 from wt_soundboard.nations import NATIONS, event_label, nation_label
-from wt_soundboard.wt_api import WTApi
+from wt_soundboard.wt_api import AIR, WTApi, unreachable
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +82,12 @@ NO_OUTPUT = "Le son n'est pas parti : pas de micro virtuel ni de casque qui marc
 OUTPUT_CHECK = 2.0  # secondes entre deux vérifications des sorties audio
 OUTPUT_LABELS = {"cable": "le micro virtuel", "monitor": "ton casque", "preview": "ton casque (écoute)"}
 HOTKEY_NAMES = ("capture", "play", "toggle", "next_nation", "save_capture", "stop")
+NOT_IN_FRONT = "le jeu n'est pas au premier plan"  # mêmes mots que gamestate.mouse_battle_state
+IN_PLANE = "en avion ou en hélicoptère"
+# API du jeu (port 8111), interrogée dans son propre fil pour ne jamais retarder le son du tir
+API_EVERY = 1.5  # secondes entre deux questions
+API_SLOW_EVERY = 10.0  # … quand le jeu n'a pas répondu API_FAILS_BEFORE_SLOW fois de suite
+API_FAILS_BEFORE_SLOW = 3
 
 
 class Engine:
@@ -105,7 +111,11 @@ class Engine:
         self.ptt = PushToTalk()
         self.nation: str | None = cfg["manual_nation"] if cfg["nation_mode"] == "manual" else None
         self.nation_source = "manuel" if self.nation else ""
-        self.api_status = {"reachable": False, "in_vehicle": False, "type": None, "nation": None}
+        # dernière réponse de l'API du jeu, posée par le fil « wt-api » (le moteur ne fait que lire)
+        self.api_status = unreachable()
+        self._api_thread: threading.Thread | None = None
+        self._api_wake = threading.Event()  # réveille le fil de l'API (arrêt, passage en Auto)
+        self.gfn_seen = False  # une fenêtre GeForce Now a été vue au premier plan
         self.in_battle = True
         self.battle_reason = ""
         self._templates: list[LoadedTemplate] = []
@@ -142,13 +152,19 @@ class Engine:
         if self.audio.error:
             self.post("log", f"Audio : {self.audio.error}")
         self._stop.clear()
+        self._api_wake.clear()
+        self._api_thread = threading.Thread(target=self._api_loop, name="wt-api", daemon=True)
+        self._api_thread.start()
         self._thread = threading.Thread(target=self._run, name="wt-engine", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._api_wake.set()
         if self._thread:
             self._thread.join(timeout=2)
+        if self._api_thread:
+            self._api_thread.join(timeout=2)
         with self._timer_lock:
             self._pending_fire = self._ready_at = None
         self.ptt.release()
@@ -542,13 +558,13 @@ class Engine:
     def _run(self) -> None:
         grabber = None
         monitor_idx = None
-        next_api = 0.0
         next_grab = 0.0
         next_scan = 0.0
         next_outputs = 0.0
         grab_error = ""
         scan_error = ""
         frame = 0
+        last_mode = None
         while not self._stop.is_set():
             t0 = time.monotonic()
             try:
@@ -578,13 +594,17 @@ class Engine:
                         self.post("log", "Capture d'écran impossible pour l'instant.")
 
                 mode = self.cfg["nation_mode"]
+                if mode != last_mode:
+                    if mode in ("auto", "api") and last_mode is not None:
+                        self._api_wake.set()  # repassé en Auto : on redemande au jeu tout de suite
+                    last_mode = mode
                 if mode == "manual":
                     self.set_nation(self.cfg["manual_nation"], "manuel")
-                if mode in ("auto", "api") and t0 >= next_api:
-                    next_api = t0 + 1.5
-                    self.api_status = self.api.poll()
-                    if self.api_status["nation"]:
-                        self.set_nation(self.api_status["nation"], "API du jeu")
+                # L'API est interrogée quel que soit le mode (fil « wt-api ») : elle sert aussi
+                # à savoir si on est en bataille. Elle ne choisit la nation qu'en Auto.
+                status = self.api_status
+                if mode in ("auto", "api") and status.get("nation") and status.get("army") != AIR:
+                    self.set_nation(status["nation"], "API du jeu")
 
                 gate = None
                 if grabber is not None and t0 >= next_scan:
@@ -623,17 +643,58 @@ class Engine:
             except Exception:  # pragma: no cover
                 pass
 
+    def _api_loop(self) -> None:
+        """Fil « wt-api » : demande au jeu (port 8111) s'il est dans un véhicule, et lequel.
+
+        Sans le jeu sur ce PC (GeForce Now), chaque question attend jusqu'à 0,3 s : c'est pour
+        ça qu'elle est posée ici et pas dans la boucle du moteur, qui déclenche le son du tir.
+        Après ``API_FAILS_BEFORE_SLOW`` échecs de suite, on ne redemande que toutes les
+        ``API_SLOW_EVERY`` s. ``_api_wake`` (passage en Auto, arrêt) fait redemander tout de suite.
+        """
+        fails = 0
+        while not self._stop.is_set():
+            if self._api_wake.is_set():
+                self._api_wake.clear()
+                fails = 0
+            try:
+                status = self.api.poll()  # lu à chaque fois : un essai peut le remplacer
+            except Exception:  # l'API ne doit jamais arrêter ce fil
+                log.exception("API du jeu")
+                status = None
+            if not isinstance(status, dict):
+                status = unreachable()
+            if self._stop.is_set():
+                break
+            self.api_status = status
+            fails = 0 if status.get("reachable") else fails + 1
+            self._api_wake.wait(API_SLOW_EVERY if fails >= API_FAILS_BEFORE_SLOW else API_EVERY)
+
     def _update_battle(self, gate: bool | None) -> None:
-        """Décide si on est en bataille (les sons ne partent qu'en bataille)."""
+        """Décide si on est en bataille (les sons ne partent qu'en bataille).
+
+        Avec l'API du jeu, ou la vérification décochée : si Windows dit que le jeu n'est PAS
+        la fenêtre active, aucun son automatique ne part (un clic dans Discord, le navigateur
+        ou l'appli n'est pas un tir). Hors Windows (impossible à savoir), on ne bloque rien.
+        """
+        title = gamestate.front_title()
+        in_front = gamestate.game_in_front(title)
+        if gamestate.is_gfn_title(title):
+            self.gfn_seen = True
+        api = self.api_status
         if self.cfg["battle_detect"] == "off":
             state, reason = True, "vérification désactivée"
-        elif self.api_status["reachable"]:
-            state = self.api_status["in_vehicle"]
-            reason = "API du jeu"
+            if in_front is False:
+                state, reason = False, NOT_IN_FRONT
+        elif api.get("reachable"):
+            state, reason = bool(api.get("in_vehicle")), "API du jeu"
+            if state and api.get("army") == AIR:  # mitrailleuses au clic gauche : pas un tir de char
+                state, reason = False, IN_PLANE
+            elif state and in_front is False:
+                state, reason = False, NOT_IN_FRONT
         elif gate is not None:
             state, reason = gate, "modèle « en bataille »"
         else:
-            state, reason = gamestate.mouse_battle_state()
+            state, reason = gamestate.mouse_battle_state(title)
             if state is None:
                 state, reason = True, "non vérifié"
         self.in_battle = state
