@@ -419,3 +419,34 @@ def test_a_dead_listener_is_noticed_and_restarted(monkeypatch, caplog):
     finally:
         im.stop()
     assert not im.alive()
+
+
+# ------------------------------------------------------------------ vie privée
+def test_typed_keys_leave_no_trace(tmp_path, caplog):
+    """L'écoute voit TOUT ce que le joueur tape (mots de passe compris) : rien ne doit en rester,
+    ni au journal (que le joueur peut copier et envoyer), ni dans un fichier, ni en mémoire."""
+    import logging
+    import re
+
+    from wt_soundboard import logsetup
+    logsetup.setup(tmp_path)
+    try:
+        caplog.set_level(logging.DEBUG)
+        caplog.set_level(logging.DEBUG, logger="wt_soundboard")
+        im = InputManager()
+        im.configure({"f8": lambda: None}, "mouse_left", lambda: None)
+        secret = "zorglubmotdepasse2026"
+        caplog.clear()
+        for char in secret:
+            im._on_key(_Key(char), False)
+            im._on_release(_Key(char), False)
+        for pressed in (True, False):
+            im._on_click(0, 0, types.SimpleNamespace(name="right"), pressed, False)
+        im.stop()
+        assert caplog.records == []  # pas une ligne pour une touche qui n'est pas un raccourci
+        assert im._down == {} and im.capture_next is None and inputs_mod._physical == set()
+    finally:
+        logsetup.shutdown()
+    written = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
+    squeezed = re.sub(r"[^a-z0-9]", "", written.decode("utf-8", "replace").lower())
+    assert secret not in squeezed
