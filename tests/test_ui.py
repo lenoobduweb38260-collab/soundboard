@@ -215,7 +215,9 @@ def test_status_band_never_says_ready_when_something_is_missing(app, monkeypatch
                         raising=False)
     assert app.status()[:2] == ("warn", "Casque introuvable")
     monkeypatch.setattr(app.engine.audio, "mic", None, raising=False)  # pas de micro du tout
-    assert app.status()[:2] == ("warn", "Casque introuvable")  # le message parle du casque
+    kind, text, detail = app.status()  # les deux manquent : les deux sont dits, la voix d'abord
+    assert (kind, text) == ("warn", "Ta voix ne passe pas")
+    assert detail == app_mod.NO_MIC_TEXT + " " + audio_mod.MONITOR_MISSING_TEXT
     monkeypatch.setattr(app.engine.audio, "part_problems",
                         [audio_mod.MIC_BLOCKED_TEXT, audio_mod.MONITOR_MISSING_TEXT], raising=False)
     assert app.status()[:2] == ("warn", "Ta voix ne passe pas")
@@ -2525,6 +2527,13 @@ def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
     assert any(t.startswith("Le son est relancé, mais") and "casque" in t for t in texts)
     app.toasts.clear()
     monkeypatch.setattr(app.engine.audio, "part_problems", [], raising=False)
+    # relancé, mais toujours aucun micro : la voix ne passe pas, on le dit aussi
+    monkeypatch.setattr(app.engine.audio, "mic", None, raising=False)
+    app.restart_audio()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    texts = [t.text for t in app.toasts.toasts]
+    assert texts == ["Le son est relancé, mais : " + app_mod.NO_MIC_TEXT]
+    app.toasts.clear()
 
 
 def test_live_error_message_is_shown_as_is():

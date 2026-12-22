@@ -1170,13 +1170,13 @@ class App(tk.Tk):
                     "Regarde la page Accueil.")
         if self.audio_problem:
             return ("warn", "Le son s'est arrêté", AUDIO_STOPPED_TEXT)
-        problems = getattr(audio, "part_problems", None)
-        if isinstance(problems, list) and problems:
+        problems = self._missing_parts(audio)
+        if problems:
             # le titre suit le message : seul le casque manque -> « Casque introuvable »
             monitor_text = _audio_text("MONITOR_MISSING_TEXT")
-            voice = any(str(p) != monitor_text for p in problems)
+            voice = any(p != monitor_text for p in problems)
             title = "Ta voix ne passe pas" if voice else "Casque introuvable"
-            return ("warn", title, " ".join(str(p) for p in problems))
+            return ("warn", title, " ".join(problems))
         cable_name = getattr(audio, "cable_name", "")
         if isinstance(cable_name, str) and cable_name.strip() and not _is_fake_mic(cable_name):
             return ("warn", "Le faux micro n'est pas le bon",
@@ -1203,6 +1203,19 @@ class App(tk.Tk):
                     f"Rien pour la nation « {nation_label(self.engine.nation)} ». "
                     "Ajoutes-en dans « Mes sons ».")
         return ("ok", "Prêt", "Tout est en place : un son partira quand tu tireras.")
+
+    def _missing_parts(self, audio: Any, *, mic_alone: bool = False) -> list[str]:
+        """Ce qui manque alors que le faux micro marche : micro ou casque qui ne s'ouvre pas
+        (``audio.part_problems``), plus le micro introuvable si le casque manque aussi (sinon
+        seul le casque serait dit, pas la voix qui ne passe pas). ``mic_alone`` : dire aussi le
+        micro introuvable quand rien d'autre ne manque."""
+        problems = getattr(audio, "part_problems", None)
+        texts = [str(p) for p in problems] if isinstance(problems, list) else []
+        monitor_text = _audio_text("MONITOR_MISSING_TEXT")
+        no_mic = getattr(audio, "mic", None) is None and self.cfg.get("mic_passthrough", True)
+        if no_mic and all(t == monitor_text for t in texts) and (texts or mic_alone):
+            texts.insert(0, NO_MIC_TEXT)
+        return texts
 
     def _recount(self) -> None:
         """Y a-t-il un son jouable pour la nation en cours ? (lecture de dossier : pas à chaque tour)"""
@@ -1282,11 +1295,10 @@ class App(tk.Tk):
                 self.toast(f"Le son ne redémarre pas : {audio.error}", "error", 6000)
             elif getattr(audio, "cable", None) is None:
                 self.toast(CABLE_STILL_MISSING, "warn", 6000)
-            elif isinstance(getattr(audio, "part_problems", None), list) and audio.part_problems:
+            elif self._missing_parts(audio, mic_alone=True):
                 # le faux micro repart, mais le micro ou le casque manque encore : le dire
-                self.toast("Le son est relancé, mais : " + " ".join(str(p) for p in
-                                                                     audio.part_problems),
-                           "warn", 8000)
+                self.toast("Le son est relancé, mais : "
+                           + " ".join(self._missing_parts(audio, mic_alone=True)), "warn", 8000)
             else:
                 self.toast(RESTARTED_TEXT, "ok")
             self._emit("audio", None)
