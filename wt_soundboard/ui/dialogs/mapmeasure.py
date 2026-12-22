@@ -56,18 +56,71 @@ BLANK_SPREAD = 8  # moins d'écart que ça entre le point le plus clair et le pl
 
 
 def grab_screen(monitor_index: int = 1) -> tuple[Any, tuple[int, int, int, int]]:
-    """Photo d'un écran : (image BGR, (gauche, haut, largeur, hauteur)). À lancer hors du fil principal."""
+    """Photo d'un écran : (image BGR, (gauche, haut, largeur, hauteur) de l'écran tel que les
+    fenêtres de l'appli le voient). À lancer hors du fil principal.
+
+    La photo est en vraie taille (``full_resolution``). Sur un écran à une autre échelle que la
+    session Windows (2e écran, échelle changée sans se déconnecter), elle est alors plus grande
+    (ou plus petite) que l'écran vu par l'appli : ``MapMeasure`` l'affiche à la taille de
+    l'écran et remet les clics à l'échelle de la photo. Partout ailleurs, les deux sont égales.
+    """
     from wt_soundboard import screen  # import paresseux (mss)
 
-    grabber = screen.ScreenGrabber(monitor_index)
+    grabber = screen.ScreenGrabber(monitor_index, full_resolution=True)
     try:
         image = grabber.grab()
         monitor = grabber.monitor
-        box = (int(monitor.get("left", 0)), int(monitor.get("top", 0)),
-               int(image.shape[1]), int(image.shape[0]))
-        return image, box
+        used = int(getattr(grabber, "used_index", monitor_index))
+        full = bool(getattr(grabber, "full_resolution", False))
     finally:
         grabber.close()
+    box = (int(monitor.get("left", 0)), int(monitor.get("top", 0)),
+           int(image.shape[1]), int(image.shape[0]))
+    if full:  # (Windows a donné les vraies tailles : où est cet écran pour les fenêtres ?)
+        box = _view_box(screen, used) or box
+    return image, box
+
+
+def _view_box(screen: Any, monitor_index: int) -> tuple[int, int, int, int] | None:
+    """(gauche, haut, largeur, hauteur) de l'écran comme Tk le voit, ou None en cas de panne."""
+    try:
+        view = screen.ScreenGrabber(monitor_index)
+    except Exception:  # noqa: BLE001 - on garde alors la boîte de la photo
+        return None
+    try:
+        monitor = view.monitor
+        box = (int(monitor.get("left", 0)), int(monitor.get("top", 0)),
+               int(monitor["width"]), int(monitor["height"]))
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            view.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return box if box[2] > 0 and box[3] > 0 else None
+
+
+def photo_size(image: Any) -> tuple[int, int] | None:
+    """(largeur, hauteur) d'une photo d'écran utilisable, sinon None."""
+    try:
+        import numpy as np
+
+        array = np.asarray(image)
+    except Exception:  # noqa: BLE001
+        return None
+    if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] not in (3, 4) or array.size == 0:
+        return None
+    return int(array.shape[1]), int(array.shape[0])
+
+
+def _resized(array: Any, width: int, height: int) -> Any:
+    """Photo (BGR ou BGRA) mise à ``width`` × ``height`` pour l'affichage (Pillow, rapide)."""
+    import numpy as np
+    from PIL import Image  # chargé seulement dans ce cas (écran à une autre échelle)
+
+    rgb = np.ascontiguousarray(array[:, :, :3])
+    return np.asarray(Image.fromarray(rgb).resize((width, height), Image.Resampling.BILINEAR))
 
 
 Box = tuple[int, int, int, int]  # (gauche, haut, largeur, hauteur) d'un écran
@@ -116,6 +169,11 @@ def prepare(shot: tuple[Any, Box]) -> tuple[Any, Box, bytes | None]:
         if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] not in (3, 4):
             return image, box, None
         height, width = array.shape[:2]
+        view_w, view_h = int(box[2]), int(box[3])
+        if (view_w, view_h) != (width, height) and view_w > 0 and view_h > 0:
+            # écran à une autre échelle : la photo s'affiche à la taille de l'écran vu par l'appli
+            array = _resized(array, view_w, view_h)
+            width, height = view_w, view_h
         rgb = np.ascontiguousarray(array[:, :, 2::-1])  # BGR(A) -> RGB
         return image, box, b"P6 %d %d 255\n" % (width, height) + rgb.tobytes()
     except Exception:  # noqa: BLE001 - on laissera flags.to_photo essayer
@@ -191,7 +249,14 @@ class MapMeasure(tk.Toplevel):
         self.on_result = on_result
         self.on_closed = on_closed
         left, top, width, height = monitor
-        self.size = (int(width), int(height))
+        # ``view`` : l'écran tel que la fenêtre le voit ; ``size`` : la photo (vraie taille). Ils
+        # diffèrent sur un écran à une autre échelle que la session (``grab_screen``) : la photo
+        # s'affiche à la taille de l'écran et les clics sont remis à l'échelle de la photo, où
+        # se font tous les calculs (l'échelle gardée reste juste si l'échelle de Windows change).
+        self.view = (int(width), int(height))
+        self.size = photo_size(image) or self.view
+        self.ratio = (self.size[0] / self.view[0], self.size[1] / self.view[1]) \
+            if self.view[0] > 0 and self.view[1] > 0 else (1.0, 1.0)
         self.title("Mesurer sur la carte")
         self.configure(background="#000000")
         try:
@@ -208,7 +273,12 @@ class MapMeasure(tk.Toplevel):
             except tk.TclError:
                 self._photo = None
         if self._photo is None:
-            self._photo = flags.to_photo(image, self)  # à garder : sinon l'image disparaît
+            shown = image
+            if self.size != self.view and photo_size(image) is not None:
+                import numpy as np
+
+                shown = _resized(np.asarray(image), *self.view)
+            self._photo = flags.to_photo(shown, self)  # à garder : sinon l'image disparaît
         self.canvas = tk.Canvas(self, width=width, height=height, highlightthickness=0,
                                 background="#000000", cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
@@ -228,10 +298,11 @@ class MapMeasure(tk.Toplevel):
         self._corner = 0
 
         self._build_panel()
-        self.canvas.bind("<ButtonPress-1>", lambda e: self.press(e.x, e.y))
-        self.canvas.bind("<B1-Motion>", lambda e: self.drag(e.x, e.y))
-        self.canvas.bind("<ButtonRelease-1>", lambda e: self.release(e.x, e.y))
-        self.canvas.bind("<Motion>", lambda e: self.hover(e.x, e.y))
+        # (les clics arrivent en points de la fenêtre : ``to_photo`` les met en points de la photo)
+        self.canvas.bind("<ButtonPress-1>", lambda e: self.press(*self.to_photo(e.x, e.y)))
+        self.canvas.bind("<B1-Motion>", lambda e: self.drag(*self.to_photo(e.x, e.y)))
+        self.canvas.bind("<ButtonRelease-1>", lambda e: self.release(*self.to_photo(e.x, e.y)))
+        self.canvas.bind("<Motion>", lambda e: self.hover(*self.to_photo(e.x, e.y)))
         self.bind("<Escape>", lambda _e: self.close())
         self.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -344,6 +415,14 @@ class MapMeasure(tk.Toplevel):
             self.error_label.pack_forget()
 
     # ------------------------------------------------------------ souris
+    def to_photo(self, x: float, y: float) -> tuple[float, float]:
+        """Point de la fenêtre -> point de la photo (les mêmes, sauf écran à une autre échelle)."""
+        return float(x) * self.ratio[0], float(y) * self.ratio[1]
+
+    def to_view(self, pos: tuple[float, float]) -> tuple[float, float]:
+        """Point de la photo -> point de la fenêtre (pour dessiner)."""
+        return pos[0] / self.ratio[0], pos[1] / self.ratio[1]
+
     def _inside(self, x: float, y: float) -> tuple[float, float]:
         return (min(max(float(x), 0.0), float(self.size[0])),
                 min(max(float(y), 0.0), float(self.size[1])))
@@ -362,7 +441,8 @@ class MapMeasure(tk.Toplevel):
             self._start, self._end = (x, y), (x, y)
             self._set_error("")
         elif self.mode == "target" and self.gun_pos is not None and math.hypot(
-                x - self.gun_pos[0], y - self.gun_pos[1]) <= px(GRAB_RADIUS):
+                (x - self.gun_pos[0]) / self.ratio[0],
+                (y - self.gun_pos[1]) / self.ratio[1]) <= px(GRAB_RADIUS):
             self._dragging_gun = True
         self._draw()
 
@@ -467,11 +547,12 @@ class MapMeasure(tk.Toplevel):
     # ------------------------------------------------------------ dessin
     def _line(self, a: tuple[float, float], b: tuple[float, float], color: str,
               dash: tuple[int, ...] | None = None) -> None:
+        a, b = self.to_view(a), self.to_view(b)
         self.canvas.create_line(*a, *b, fill=SHADOW, width=5, tags="draw")
         self.canvas.create_line(*a, *b, fill=color, width=2, tags="draw", dash=dash)
 
     def _dot(self, pos: tuple[float, float], color: str, radius: int = 7) -> None:
-        x, y = pos
+        x, y = self.to_view(pos)
         self.canvas.create_oval(x - radius - 2, y - radius - 2, x + radius + 2, y + radius + 2,
                                 outline=SHADOW, width=3, tags="draw")
         self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
@@ -482,6 +563,9 @@ class MapMeasure(tk.Toplevel):
     def _label(self, pos: tuple[float, float], text: str, color: str = LABEL_FG,
                away: tuple[float, float] | None = None) -> None:
         """Étiquette à côté d'un point, toujours dans l'écran, du côté opposé à ``away``."""
+        pos = self.to_view(pos)
+        away = self.to_view(away) if away is not None else None
+        width, height = self.view
         font = theme.font("big")
         item = self.canvas.create_text(0, 0, text=text, fill=color, font=font, anchor="nw",
                                        tags="draw")
@@ -493,16 +577,16 @@ class MapMeasure(tk.Toplevel):
         above = away is not None and away[1] > pos[1]
         if left and pos[0] - gap - w - pad < 0:
             left = False
-        elif not left and pos[0] + gap + w + 2 * pad > self.size[0]:
+        elif not left and pos[0] + gap + w + 2 * pad > width:
             left = True
         if above and pos[1] - gap - h - pad < 0:
             above = False
-        elif not above and pos[1] + gap + h + 2 * pad > self.size[1]:
+        elif not above and pos[1] + gap + h + 2 * pad > height:
             above = True
         x = pos[0] - gap - w if left else pos[0] + gap
         y = pos[1] - gap - h if above else pos[1] + gap
-        x = min(max(pad, x), max(pad, self.size[0] - w - pad))
-        y = min(max(pad, y), max(pad, self.size[1] - h - pad))
+        x = min(max(pad, x), max(pad, width - w - pad))
+        y = min(max(pad, y), max(pad, height - h - pad))
         box = self.canvas.create_rectangle(x - pad, y - pad, x + w + pad, y + h + pad,
                                            fill=LABEL_BG, outline=color, tags="draw")
         self.canvas.coords(item, x, y)
@@ -583,5 +667,5 @@ class MapMeasure(tk.Toplevel):
             self.on_closed()
 
 
-__all__ = ["MapMeasure", "grab_screen", "prepare", "checked", "is_blank", "BlankPhoto",
+__all__ = ["MapMeasure", "grab_screen", "prepare", "checked", "is_blank", "BlankPhoto", "photo_size",
            "valid_scale", "valid_gun_pos", "format_metres", "CAPTURE_FAILED", "BLANK_PHOTO"]

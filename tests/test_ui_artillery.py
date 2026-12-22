@@ -598,9 +598,11 @@ def test_grab_screen_uses_screengrabber_and_closes_it(monkeypatch):
     events: list[str] = []
 
     class FakeGrabber:
-        def __init__(self, monitor_index: int = 1):
+        def __init__(self, monitor_index: int = 1, *, full_resolution: bool = False):
             events.append(f"open {monitor_index}")
             self.monitor = {"left": -1920, "top": 40, "width": 640, "height": 360}
+            self.used_index = monitor_index
+            self.full_resolution = False  # (hors de Windows, rien n'est changé)
 
         def grab(self):
             events.append("grab")
@@ -623,6 +625,74 @@ def test_grab_screen_uses_screengrabber_and_closes_it(monkeypatch):
     with pytest.raises(OSError):
         mapmeasure.grab_screen(1)
     assert events == ["open 1", "close"]  # rendu même en cas d'erreur
+
+
+def test_grab_screen_takes_the_true_size_photo_and_the_box_seen_by_the_app(monkeypatch):
+    """Écran à une autre échelle que la session Windows (mesuré : 150 %, 1920×1080 vu
+    1280×720 par l'appli) : la photo est prise en vraie taille, et la boîte de la fenêtre reste
+    celle que l'appli voit (sinon la fenêtre de mesure déborderait de l'écran)."""
+    from wt_soundboard import screen
+
+    opened: list[tuple[int, bool]] = []
+
+    class FakeGrabber:
+        def __init__(self, monitor_index: int = 1, *, full_resolution: bool = False):
+            opened.append((monitor_index, full_resolution))
+            self.used_index = 1  # l'écran n° 2 est débranché : le principal est pris
+            self.full_resolution = full_resolution
+            w, h = (1920, 1080) if full_resolution else (1280, 720)
+            self.monitor = {"left": 0, "top": 0, "width": w, "height": h}
+
+        def grab(self):
+            return fake_image((self.monitor["width"], self.monitor["height"]))
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(screen, "ScreenGrabber", FakeGrabber)
+    image, box = mapmeasure.grab_screen(2)
+    assert image.shape == (1080, 1920, 3) and box == (0, 0, 1280, 720)
+    assert opened == [(2, True), (1, False)]  # (la boîte : celle de l'écran vraiment pris)
+
+
+def test_measure_on_a_screen_at_another_scale_counts_in_true_pixels(app, page, monkeypatch):
+    """Photo en vraie taille (1,5 × l'écran vu par l'appli) : affichée à la taille de l'écran,
+    clics remis à l'échelle de la photo. L'échelle gardée est en vrais pixels : elle reste juste
+    quand le joueur revient à une seule échelle (même photo, même taille)."""
+    true, view = (1200, 900), SCREEN  # photo de 1200 × 900 pour un écran vu en 800 × 600
+    image = fake_image(true)
+    image[::50, :] = (200, 200, 200)  # (des lignes : la photo n'est pas d'une seule couleur)
+    monkeypatch.setattr(mapmeasure, "grab_screen", lambda _i=1: (image, (0, 0, *view)))
+    measure = open_measure(app, page)
+    assert measure.size == true and measure.view == view and measure.ratio == (1.5, 1.5)
+    assert measure._photo.width() == view[0] and measure._photo.height() == view[1]  # noqa: SLF001
+    assert measure.winfo_width() == view[0]
+    # un trait de 100 points dans la fenêtre = 150 vrais pixels de l'écran
+    x, y = measure.to_photo(60, 200)
+    measure.press(x, y)
+    measure.release(*measure.to_photo(160, 200))
+    assert measure.mode == "gun"
+    assert app.cfg["arty_scale"]["screen"] == list(true)
+    assert app.cfg["arty_scale"]["m_per_px"] == pytest.approx(artillery.scale_from_square(150.0))
+    # la pièce se pose là où on clique (en vrais pixels), et se dessine sous le curseur
+    measure.release(*measure.to_photo(200, 300))
+    assert measure.gun_pos == pytest.approx((300.0, 450.0))
+    assert app.cfg["arty_map_gun"]["screen"] == list(true)
+    dots = [measure.canvas.coords(i) for i in measure.canvas.find_withtag("draw")
+            if measure.canvas.type(i) == "oval"]
+    assert any(abs((c[0] + c[2]) / 2 - 200) < 1 and abs((c[1] + c[3]) / 2 - 300) < 1 for c in dots)
+    # attraper le rond bleu : à moins de GRAB_RADIUS points de la fenêtre, pas de la photo
+    assert measure.mode == "target"
+    measure.press(*measure.to_photo(200 + theme.px(mapmeasure.GRAB_RADIUS) - 2, 300))
+    assert measure._dragging_gun  # noqa: SLF001
+    measure.release(*measure.to_photo(200, 300))
+    measure.close()
+    # même photo, même taille d'écran (une seule échelle) : l'échelle et la pièce sont reprises
+    monkeypatch.setattr(mapmeasure, "grab_screen", lambda _i=1: (image, (0, 0, *true)))
+    measure = open_measure(app, page)
+    assert measure.ratio == (1.0, 1.0)
+    assert measure.mode == "target" and measure.gun_pos == pytest.approx((300.0, 450.0))
+    measure.close()
 
 
 def test_measure_helpers():
