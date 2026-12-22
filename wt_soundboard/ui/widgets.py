@@ -1934,7 +1934,7 @@ def _windows_work_area(widget: tk.Misc) -> tuple[int, int, int, int] | None:
             if not lib.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
                 return None
         area = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
-    except (OSError, AttributeError, ValueError, tk.TclError):
+    except Exception:  # noqa: BLE001 - y compris ctypes.ArgumentError : la fenêtre doit s'ouvrir
         return None
     return area if area[2] > area[0] and area[3] > area[1] else None
 
@@ -1966,7 +1966,7 @@ def frame_extra(widget: tk.Misc) -> tuple[int, int]:
             height = metric(4) + 2 * (metric(33) + padded)  # SM_CYCAPTION, SM_CYFRAME
             if height > 0:
                 return max(0, width), height
-        except (OSError, AttributeError):
+        except Exception:  # noqa: BLE001 - par prudence : une valeur par défaut suffit
             pass
     return 0, px(32)
 

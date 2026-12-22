@@ -121,6 +121,23 @@ def test_work_area_and_frame_have_sane_values(app):
     assert extra_w >= 0 and 0 < extra_h < 200
 
 
+def test_screen_helpers_never_break_when_windows_answers_badly(app, monkeypatch):
+    """Si Windows répond mal (ctypes qui refuse un argument…), on garde des valeurs par défaut :
+    une fenêtre doit toujours pouvoir s'ouvrir."""
+    import ctypes
+
+    def broken():
+        raise ctypes.ArgumentError("argument 1: mauvais type")
+
+    monkeypatch.setattr(widgets, "_user32", broken)
+    monkeypatch.setattr(widgets.sys, "platform", "win32")
+    area = widgets.work_area(app)
+    extra = widgets.frame_extra(app)
+    monkeypatch.undo()
+    assert area == (0, 0, app.winfo_screenwidth(), app.winfo_screenheight() - widgets.px(48))
+    assert extra == (0, widgets.px(32))
+
+
 # ---------------------------------------------------------------- choix de touche
 def _fake_app(root):
     toasts: list[tuple[str, str]] = []
