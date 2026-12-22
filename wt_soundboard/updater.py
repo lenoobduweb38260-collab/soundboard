@@ -4,6 +4,11 @@ La CI publie l'exe dans la « release » GitHub ``latest`` et écrit ``_build.py
 (``BUILD_SHA``, ``BUILD_DATE``) dans le paquet. On compare les deux. Le nouvel exe est
 rangé À CÔTÉ de l'exe en cours (``WTSoundboard-nouveau.exe``) : on ne remplace jamais
 le programme qui tourne.
+
+La mise à jour vient TOUJOURS du dépôt officiel ``UPDATE_REPO``, quel que soit le dépôt
+passé par l'appelant : le réglage « Adresse du projet GitHub » ne sert qu'aux sons. Sinon,
+mettre le dépôt d'un copain ferait télécharger et lancer SON programme (ou couperait les
+mises à jour en silence, s'il n'a pas de publication).
 """
 
 from __future__ import annotations
@@ -16,7 +21,9 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -29,17 +36,28 @@ from typing import Any, Callable, Iterable, Iterator
 
 log = logging.getLogger(__name__)
 
+UPDATE_REPO = "lenoobduweb38260-collab/soundboard"  # le seul dépôt d'où vient l'appli
 API = "https://api.github.com"
 SITE = "https://github.com"
 USER_AGENT = "wt-soundboard-auto"  # le même que sync.py
 TAG = "latest"
 EXE_NAME = "WTSoundboard.exe"
 NEW_EXE_NAME = "WTSoundboard-nouveau.exe"
+OLD_EXE_NAME = "WTSoundboard-ancien.exe"  # l'ancienne version, gardée le temps du relais
+AFTER_UPDATE_ARG = "--apres-mise-a-jour"  # donné à la nouvelle version qu'on relance
+SWAP_WAIT_S = 30  # attente (en secondes) de la fermeture de l'appli avant l'échange
+SWAP_RENAME_TRIES = 15  # essais de renommage (1 par seconde) si un fichier est tenu
 MAX_API_BYTES = 2_000_000  # une réponse de l'API plus grosse que ça n'est pas normale
 MAX_NOTES = 2000
 CHUNK = 64 * 1024
-REPLACE_TRIES = 3  # un antivirus peut tenir le fichier tout juste écrit un court instant
-REPLACE_WAIT = 0.5  # secondes entre deux essais
+# un antivirus peut tenir le fichier tout juste écrit plusieurs secondes : on réessaie
+# pendant ~15 s en tout (attentes de 0,25 s, 0,5 s, 1 s, puis 2 s)
+REPLACE_TRIES = 10
+REPLACE_WAIT = 0.25  # première attente (doublée à chaque essai)
+REPLACE_MAX_WAIT = 2.0
+# nouvel exe complet et vérifié, mais pas encore renommé (antivirus) : gardé sous ce nom,
+# que cleanup() ne touche pas, et réutilisé au clic suivant sans retélécharger
+KEPT_SUFFIX = ".verifie"
 
 _BAD_DEST = ("Impossible de ranger la nouvelle version dans ce dossier. Mets l'appli dans un "
              "dossier simple (par exemple sur le Bureau), puis réessaie.")
@@ -47,11 +65,22 @@ _CHANGED = ("La version en ligne n'est plus celle qui était annoncée (une plus
             "peut-être de sortir). Relance la recherche de mise à jour, puis réessaie.")
 _CUT = ("Le téléchargement s'est arrêté avant la fin. Vérifie ta connexion Internet et "
         "réessaie.")
+_HELD = "Ton antivirus (ou un autre programme) vérifie encore la nouvelle version."
+_HELD_KEPT = (_HELD + " Attends une minute, puis clique de nouveau sur « Télécharger » : "
+              "elle ne sera pas retéléchargée.")
+_HELD_LOST = _HELD + " Attends une minute, puis réessaie."
 
 _REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
 _SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _busy = threading.Lock()  # un seul téléchargement à la fois
+
+# Pourquoi la dernière vérification n'a pas répondu (phrase pour le joueur ; vide si elle a
+# répondu). ``check`` garde sa promesse « None = je ne sais pas » ; l'interface montre ceci.
+last_error: str = ""
+
+NO_INTERNET = "Impossible de joindre GitHub (pas d'internet ?). Réessaie plus tard."
+TOO_MANY = "GitHub reçoit trop de demandes pour l'instant. Réessaie dans une heure."
 
 
 class UpdateError(Exception):
@@ -60,6 +89,10 @@ class UpdateError(Exception):
 
 class _DiskError(Exception):
     """Erreur d'écriture sur le disque (à ne pas confondre avec une coupure réseau)."""
+
+
+class _HeldError(Exception):
+    """Le fichier complet et vérifié n'a pas pu prendre son nom : il est tenu (antivirus)."""
 
 
 @contextlib.contextmanager
@@ -125,24 +158,78 @@ def _get(url: str, timeout: float = 8) -> bytes:
 
 # ------------------------------------------------------------------ vérification
 
-def check(repo: str, fetch: Callable[[str], bytes] | None = None,
+def check(repo: Any = None, fetch: Callable[[str], bytes] | None = None,
           timeout: float = 8) -> UpdateInfo | None:
     """Regarde s'il existe une version plus récente de l'appli sur GitHub.
 
-    Renvoie ``None`` si on ne peut pas savoir (pas d'Internet, GitHub trop sollicité,
-    réponse inattendue…) ; ne lève jamais d'erreur. ``fetch(url) -> bytes`` est
-    remplaçable pour les tests, comme dans ``sync.py``.
+    ``repo`` est ignoré (gardé pour les anciens appels) : on demande toujours au dépôt
+    officiel ``UPDATE_REPO``. Renvoie ``None`` si on ne peut pas savoir (pas d'Internet,
+    GitHub trop sollicité, réponse inattendue…) ; ne lève jamais d'erreur.
+    ``fetch(url) -> bytes`` est remplaçable pour les tests, comme dans ``sync.py``.
     """
+    if isinstance(repo, str) and repo.strip().lower() != UPDATE_REPO.lower():
+        log.info("Mise à jour : le dépôt « %s » est ignoré, elle vient toujours de %s",
+                 repo.strip()[:100], UPDATE_REPO)
+    global last_error
     try:
-        return _check(repo, fetch, timeout)
+        info = _check(UPDATE_REPO, fetch, timeout)
     except Exception as exc:
         log.info("Vérification de mise à jour impossible : %s: %s",
                  exc.__class__.__name__, exc)
+        last_error = _check_problem(exc)
         return None
+    last_error = ""
+    return info
+
+
+def network_problem(exc: BaseException) -> str:
+    """Phrase simple pour une demande à GitHub qui n'a pas abouti (le détail va au journal).
+
+    Ne parle d'Internet que quand c'est vraiment la connexion : la limite de GitHub, un
+    Wi-Fi d'hôtel qui demande de se connecter ou un serveur en panne ont leur phrase.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 429 or (exc.code == 403 and _rate_limited(exc)):
+            return TOO_MANY
+        if exc.code == 403:
+            return "GitHub refuse de répondre pour l'instant. Réessaie plus tard."
+        if exc.code == 404:
+            return "Cette page n'existe pas (ou plus) sur GitHub."
+        if exc.code >= 500:
+            return "GitHub a un souci en ce moment. Réessaie plus tard."
+        return f"GitHub a répondu par une erreur ({exc.code}). Réessaie plus tard."
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        # une page web à la place de la réponse : souvent un Wi-Fi public pas encore connecté
+        return ("La réponse reçue ne vient pas de GitHub. Si tu es sur un Wi-Fi public "
+                "(hôtel, gare…), connecte-toi d'abord dans ton navigateur.")
+    if isinstance(exc, ValueError):
+        return "GitHub a envoyé une réponse inattendue. Réessaie plus tard."
+    if isinstance(exc, (OSError, http.client.HTTPException)):  # coupure, délai, nom introuvable…
+        return NO_INTERNET
+    return "Ça n'a pas marché pour l'instant. Réessaie plus tard."
+
+
+def _rate_limited(exc: urllib.error.HTTPError) -> bool:
+    """Un 403 de GitHub n'est la limite de demandes que si le compteur restant est à 0."""
+    try:
+        remaining = exc.headers.get("X-RateLimit-Remaining") if exc.headers else None
+    except Exception:
+        remaining = None
+    if remaining is not None:
+        return str(remaining).strip() == "0"
+    return "rate limit" in str(getattr(exc, "msg", "") or exc).lower()
+
+
+def _check_problem(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+        # le dépôt est fixe : sans page « latest », une publication est en cours
+        return ("La dernière version n'est pas en ligne pour l'instant. "
+                "Réessaie dans quelques minutes.")
+    return network_problem(exc)
 
 
 def _check(repo: str, fetch: Callable[[str], bytes] | None, timeout: float) -> UpdateInfo:
-    repo = repo.strip() if isinstance(repo, str) else ""
+    repo = repo.strip()
     if not _REPO_RE.fullmatch(repo) or repo.split("/")[1] in (".", ".."):
         raise ValueError(f"nom de dépôt invalide : {repo!r}")
     get = fetch if fetch is not None else (lambda url: _get(url, timeout))
@@ -190,9 +277,26 @@ def _check(repo: str, fetch: Callable[[str], bytes] | None, timeout: float) -> U
                       notes=notes, size=size, sha256=sha256)
 
 
-def download_url(repo: str) -> str:
+def download_url(repo: str = UPDATE_REPO) -> str:
     """Lien direct vers le dernier exe publié."""
     return f"{SITE}/{repo}/releases/latest/download/{EXE_NAME}"
+
+
+def _official(url: Any) -> bool:
+    """Vrai si ``url`` mène à une publication du dépôt officiel (https, github.com).
+    Ne lève jamais d'erreur (une adresse mal formée est refusée)."""
+    try:
+        parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+        if parts.scheme != "https" or (parts.hostname or "").lower() != "github.com":
+            return False
+        if parts.username or parts.password or parts.port not in (None, 443):
+            return False  # .port lève ValueError pour « :abc » ou « :99999 »
+        path = urllib.parse.unquote(parts.path)
+    except ValueError:
+        return False
+    if "\\" in path or any(segment in (".", "..") for segment in path.split("/")):
+        return False
+    return path.lower().startswith(f"/{UPDATE_REPO.lower()}/releases/")
 
 
 def _parse_date(text: str) -> datetime | None:
@@ -233,15 +337,24 @@ def cleanup(base: Path) -> int:
     """Supprime les restes d'un téléchargement interrompu (appli fermée en plein milieu).
 
     Ne touche qu'aux fichiers ``WTSoundboard-nouveau*.exe.part`` posés directement dans
-    ``base``. Renvoie le nombre de fichiers supprimés ; ne lève jamais d'erreur et ne fait
-    rien pendant un téléchargement. À appeler une fois au démarrage.
+    ``base``, et à l'ancienne version ``WTSoundboard-ancien*.exe`` laissée par un
+    remplacement réussi (jamais au programme en train de tourner). Renvoie le nombre de
+    fichiers supprimés ; ne lève jamais d'erreur et ne fait rien pendant un
+    téléchargement. À appeler une fois au démarrage.
     """
     if not _busy.acquire(blocking=False):
         return 0
     removed = 0
     try:
         stem, suffix = Path(NEW_EXE_NAME).stem, Path(NEW_EXE_NAME).suffix
-        for leftover in Path(base).glob(f"{stem}*{suffix}.part"):
+        old_stem = Path(OLD_EXE_NAME).stem
+        running = _running_exe()
+        leftovers = list(Path(base).glob(f"{stem}*{suffix}.part"))
+        leftovers += [old for old in Path(base).glob(f"{old_stem}*{suffix}")
+                      if re.fullmatch(rf"{re.escape(old_stem)}(-\d+)?{re.escape(suffix)}",
+                                      old.name, re.IGNORECASE)
+                      and not _same_file(old, running)]
+        for leftover in leftovers:
             try:
                 if leftover.is_file():
                     leftover.unlink()
@@ -273,11 +386,16 @@ def download(url: str, dest: Path,
     - ``expected_size`` / ``expected_sha256`` (voir ``UpdateInfo``) : vérifiés si donnés ;
       si le serveur annonce déjà une autre taille, on s'arrête avant de télécharger ;
     - en cas de problème : ``UpdateError`` (et rien d'autre) avec une phrase en français,
-      rien n'est laissé sur le disque et un ancien fichier ``dest`` n'est pas touché.
+      rien n'est laissé sur le disque et un ancien fichier ``dest`` n'est pas touché ;
+      seule exception : un fichier complet et vérifié (empreinte connue) que l'antivirus
+      tient encore est gardé (``<dest>.verifie`` ou ``.part``) pour le clic suivant ;
+    - si ``dest`` (ou ce fichier gardé) est déjà exactement l'exe annoncé (taille et
+      empreinte), il n'est pas retéléchargé ;
+    - ``url`` doit mener au dépôt officiel ``UPDATE_REPO`` : toute autre adresse est
+      refusée, même sur GitHub.
     """
-    parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
-    if parts.scheme != "https" or (parts.hostname or "").lower() != "github.com":
-        raise UpdateError("Adresse de téléchargement refusée (ce n'est pas GitHub).")
+    if not _official(url):
+        raise UpdateError("Adresse de téléchargement refusée (ce n'est pas celle de l'appli).")
     try:
         dest = _safe_dest(Path(dest))
         part = dest.with_name(dest.name + ".part")
@@ -289,9 +407,18 @@ def download(url: str, dest: Path,
     if not _busy.acquire(blocking=False):
         raise UpdateError("Un téléchargement est déjà en cours.")
     progress = _safe_progress(progress)
+    keep_part = False
+    sha_known = bool(_SHA256_RE.fullmatch(str(expected_sha256 or "").strip().lower()))
     try:
         with _disk():
             dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            ready = _already_there(dest, part, expected_size, expected_sha256)
+        except _HeldError:
+            keep_part = True  # le fichier vérifié reste là pour le prochain clic
+            raise
+        if ready is not None:
+            return ready
         if fetch is not None:
             data = fetch(url)
             if not isinstance(data, (bytes, bytearray)):
@@ -306,13 +433,25 @@ def download(url: str, dest: Path,
                     total = 0
                 chunks = iter(lambda: resp.read(CHUNK), b"")
                 _save(chunks, total, part, progress, expected_size, expected_sha256)
-        with _disk():
+        try:
             _replace(part, dest)
+        except PermissionError as exc:
+            # fichier complet et vérifié, mais tenu : on le garde pour ne pas tout
+            # retélécharger (seulement si son empreinte permet de le revérifier)
+            keep_part = sha_known and _keep(part, dest)
+            raise _HeldError(str(exc)) from exc
+        except OSError as exc:
+            raise _DiskError(str(exc)) from exc
         log.info("Nouvelle version téléchargée : %s", dest.name)
         return dest
     except UpdateError as exc:
         log.warning("Téléchargement de la mise à jour raté : %s", exc)
         raise
+    except _HeldError as exc:
+        log.warning("Téléchargement de la mise à jour : fichier fini mais tenu par un autre "
+                    "programme (%s)%s", exc.__cause__ or exc,
+                    " ; gardé pour le prochain essai" if keep_part else "")
+        raise UpdateError(_HELD_KEPT if keep_part else _HELD_LOST) from exc.__cause__
     except Exception as exc:
         # l'erreur d'origine, sans l'emballage qui dit seulement « ça vient du disque »
         cause = exc.__cause__ if isinstance(exc, _DiskError) and exc.__cause__ else exc
@@ -320,11 +459,78 @@ def download(url: str, dest: Path,
                     cause.__class__.__name__, cause)
         raise UpdateError(_explain(exc, dest)) from cause
     finally:
-        try:
-            part.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if not keep_part:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
         _busy.release()
+
+
+def _kept_path(dest: Path) -> Path:
+    return dest.with_name(dest.name + KEPT_SUFFIX)
+
+
+def _keep(part: Path, dest: Path) -> bool:
+    """Met de côté le fichier vérifié (nom que cleanup() ne touche pas). Vrai s'il reste."""
+    try:
+        part.replace(_kept_path(dest))
+        return True
+    except OSError:
+        # tenu aussi pour ce renommage : il reste sous son nom « .part », réutilisable
+        # tant que l'appli est ouverte (cleanup() l'efface au démarrage suivant)
+        return part.exists()
+
+
+def _matches(file: Path, expected_size: int, expected_sha256: str) -> bool:
+    """Vrai si ``file`` est exactement l'exe annoncé (taille et empreinte)."""
+    try:
+        size = file.stat().st_size
+        if not file.is_file() or (expected_size and size != expected_size):
+            return False
+        digest = hashlib.sha256()
+        with open(file, "rb") as src:
+            if src.read(2) != b"MZ":
+                return False
+            src.seek(0)
+            for block in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest() == expected_sha256
+    except OSError:
+        return False
+
+
+def _already_there(dest: Path, part: Path, expected_size: Any,
+                   expected_sha256: Any) -> Path | None:
+    """Le nouvel exe est-il déjà sur le disque (téléchargé avant) ? Alors pas besoin de
+    retélécharger. Sans empreinte connue, on ne peut pas le savoir : ``None``."""
+    sha = str(expected_sha256 or "").strip().lower()
+    if not _SHA256_RE.fullmatch(sha):
+        return None
+    try:
+        size = max(0, int(expected_size or 0))
+    except (TypeError, ValueError):
+        size = 0
+    if _matches(dest, size, sha):
+        log.info("Nouvelle version déjà téléchargée : %s", dest.name)
+        return dest
+    for kept in (_kept_path(dest), part):
+        if not kept.exists():
+            continue
+        if not _matches(kept, size, sha):
+            with contextlib.suppress(OSError):
+                kept.unlink()  # reste d'une autre version : inutile
+            continue
+        try:
+            _replace(kept, dest)
+        except PermissionError as exc:
+            raise _HeldError(str(exc)) from exc
+        except OSError as exc:
+            raise _DiskError(str(exc)) from exc
+        log.info("Nouvelle version déjà téléchargée, reprise sans retélécharger : %s",
+                 dest.name)
+        return dest
+    return None
 
 
 def _save(chunks: Iterable[bytes], total: int, part: Path,
@@ -374,7 +580,9 @@ def _save(chunks: Iterable[bytes], total: int, part: Path,
 
 
 def _replace(part: Path, dest: Path) -> None:
-    """Renomme le fichier fini ; réessaie un peu s'il est tenu par un autre programme."""
+    """Renomme le fichier fini ; réessaie ~15 s s'il est tenu par un autre programme
+    (antivirus qui l'examine : WinError 32 ou 5, qui donnent tous deux PermissionError)."""
+    wait = REPLACE_WAIT
     for attempt in range(1, REPLACE_TRIES + 1):
         try:
             part.replace(dest)
@@ -382,7 +590,8 @@ def _replace(part: Path, dest: Path) -> None:
         except PermissionError:
             if attempt >= REPLACE_TRIES:
                 raise
-            time.sleep(REPLACE_WAIT)
+            time.sleep(max(0.0, min(wait, REPLACE_MAX_WAIT)))
+            wait *= 2
 
 
 def _safe_progress(progress: Callable[[int, int], Any] | None) -> Callable[[int, int], Any]:
@@ -447,12 +656,14 @@ def _explain(exc: BaseException, dest: Path) -> str:
         if isinstance(cause, OSError) and cause.errno == errno.ENOSPC:
             return "Il n'y a plus assez de place sur le disque pour la nouvelle version."
         if isinstance(cause, PermissionError):
-            return (f"Impossible d'écrire dans le dossier « {dest.parent} ». Si une autre "
-                    "fenêtre de l'appli est ouverte, ferme-la, puis réessaie.")
+            # refusé dès l'écriture : le dossier est protégé (le cas « fichier tenu par
+            # l'antivirus », au renommage final, a sa propre phrase : _HELD)
+            return (f"Impossible d'écrire dans le dossier « {dest.parent} ». Mets "
+                    f"{EXE_NAME} sur ton Bureau ou dans Documents, puis réessaie.")
         return f"Impossible d'enregistrer la nouvelle version dans « {dest.parent} »."
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code in (403, 429):
-            return "GitHub reçoit trop de demandes pour l'instant. Réessaie dans une heure."
+            return TOO_MANY
         if exc.code == 404:
             return ("La nouvelle version n'est pas encore en ligne. "
                     "Réessaie dans quelques minutes.")
@@ -478,7 +689,192 @@ def progress_text(done: int, total: int = 0) -> str:
 
 
 def install_hint(path: Path) -> str:
-    """Explique au joueur quoi faire du fichier téléchargé."""
+    """Explique au joueur quoi faire du fichier téléchargé (quand l'appli ne peut pas se
+    remplacer toute seule, voir ``start_swap``)."""
     return (f"La nouvelle version est prête : « {Path(path).name} », rangée dans le même "
             "dossier que l'appli. Ferme l'appli, puis lance ce nouveau fichier. Tes sons et "
-            "tes réglages sont gardés. Quand tout marche, tu peux supprimer l'ancien fichier.")
+            "tes réglages sont gardés. Ferme toujours l'appli avant de renommer ou de "
+            "déplacer le fichier. Quand tout marche, tu peux supprimer l'ancien fichier.")
+
+
+SWAP_QUESTION = ("La nouvelle version est prête. Je redémarre l'appli dessus ? Ça prend "
+                 "quelques secondes. Tes sons et tes réglages sont gardés.")
+
+
+# ------------------------------------------------------------------ remplacement de l'exe
+#
+# Un exe PyInstaller « un seul fichier » relit son propre fichier tant qu'il tourne : on ne
+# peut ni le remplacer, ni le renommer sans risque pendant qu'il tourne (il s'arrête net au
+# premier module chargé ensuite). Donc l'appli écrit ce petit script juste avant de se
+# fermer : il attend qu'elle soit fermée (ses DEUX programmes : le lanceur et Python),
+# renomme l'ancienne en WTSoundboard-ancien.exe, met la nouvelle à sa place (même nom,
+# même dossier : le raccourci du joueur et config.json d'une 2.0.0 restent bons), et la
+# relance. Si un renommage échoue, l'ancienne est remise et relancée.
+# Les chemins passent par des variables d'environnement (WTSB_*) : le fichier reste en
+# ASCII (cmd lit un .cmd dans la page de code de la console, pas en UTF-8), et un « % », un
+# « & » ou un accent dans un chemin ne sont pas interprétés.
+_SWAP_SCRIPT = r"""@echo off
+rem Mise a jour de WT Soundboard : remplace l'appli par sa nouvelle version, puis s'efface.
+rem Sans expansion retardee : un "!" dans un chemin reste un "!" (meme si elle est activee
+rem pour tout le PC dans le registre).
+setlocal EnableExtensions DisableDelayedExpansion
+set "SYS=%SystemRoot%\System32"
+set /a n=0
+:attente
+set "encore="
+for %%p in (%WTSB_PIDS%) do call :vivant %%p
+if not defined encore goto ancien
+set /a n+=1
+if %n% geq %WTSB_WAIT% goto ancien
+"%SYS%\PING.EXE" -n 2 127.0.0.1 >nul 2>&1
+goto attente
+:vivant
+"%SYS%\tasklist.exe" /fi "PID eq %1" /nh 2>nul | "%SYS%\find.exe" "%1" >nul 2>&1 && set "encore=1"
+exit /b 0
+:ancien
+set /a n=0
+:essai_ancien
+move /y "%WTSB_OLD%" "%WTSB_BACKUP%" >nul 2>&1 && goto nouveau
+set /a n+=1
+if %n% geq %WTSB_TRIES% goto relancer
+"%SYS%\PING.EXE" -n 2 127.0.0.1 >nul 2>&1
+goto essai_ancien
+:nouveau
+set /a n=0
+:essai_nouveau
+move /y "%WTSB_NEW%" "%WTSB_OLD%" >nul 2>&1 && goto lancer
+set /a n+=1
+if %n% geq %WTSB_TRIES% goto retour
+"%SYS%\PING.EXE" -n 2 127.0.0.1 >nul 2>&1
+goto essai_nouveau
+:retour
+move /y "%WTSB_BACKUP%" "%WTSB_OLD%" >nul 2>&1
+:relancer
+if exist "%WTSB_OLD%" goto relancer_ancien
+start "" "%WTSB_BACKUP%"
+goto fin
+:relancer_ancien
+start "" "%WTSB_OLD%"
+goto fin
+:lancer
+start "" "%WTSB_OLD%" %WTSB_ARGS%
+:fin
+(goto) 2>nul & del "%~f0"
+"""
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def can_swap() -> bool:
+    """Vrai si l'appli peut se remplacer toute seule par sa nouvelle version (exe Windows).
+    Sinon (code source, autre système) : ``install_hint``."""
+    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+
+
+def start_swap(new_exe: Path, *, running: Path | None = None,
+               wait_pids: Iterable[int] | None = None,
+               args: Iterable[str] = (AFTER_UPDATE_ARG,),
+               popen: Callable[..., Any] | None = None) -> Path:
+    """Lance le remplacement de l'appli par ``new_exe`` ; l'appelant DOIT se fermer juste
+    après (le script attend sa fermeture, ``SWAP_WAIT_S`` secondes au plus).
+
+    ``running`` : l'exe à remplacer (celui qui tourne) ; ``wait_pids`` : les programmes à
+    attendre (par défaut ce programme et son lanceur PyInstaller) ; ``args`` : donnés à la
+    nouvelle version ; ``popen`` : remplaçable pour les tests. Renvoie le chemin du script.
+    Seule erreur possible : ``UpdateError`` (rien n'a été changé ; ``install_hint`` reste
+    valable).
+    """
+    manual = UpdateError(_swap_refused(new_exe))
+    try:
+        new = Path(new_exe)
+        old = Path(running) if running is not None else _running_exe()
+        if old is None or not old.is_file() or not new.is_file() or _same_file(new, old):
+            raise ValueError("fichiers introuvables")
+        if not os.path.samefile(new.parent, old.parent):
+            raise ValueError("pas dans le même dossier")  # config.json d'une 2.0.0 est là
+        with open(new, "rb") as src:
+            if src.read(2) != b"MZ":
+                raise ValueError("ce n'est pas un programme Windows")
+        backup = old.with_name(OLD_EXE_NAME)
+        if _same_file(backup, old) or _same_file(backup, new):
+            backup = old.with_name(f"{Path(OLD_EXE_NAME).stem}-2{Path(OLD_EXE_NAME).suffix}")
+        with contextlib.suppress(OSError):
+            backup.unlink()  # reste d'une fois précédente
+        pids = [int(p) for p in (wait_pids if wait_pids is not None else _own_pids(old))]
+        script = Path(tempfile.gettempdir()) / f"WTSoundboard-maj-{os.getpid()}.cmd"
+        script.write_bytes(_SWAP_SCRIPT.replace("\r\n", "\n").replace("\n", "\r\n")
+                           .encode("ascii"))
+    except Exception as exc:
+        log.warning("Remplacement automatique impossible : %s: %s", exc.__class__.__name__, exc)
+        raise manual from exc
+    env = _child_env()
+    env.update(WTSB_OLD=str(old), WTSB_NEW=str(new), WTSB_BACKUP=str(backup),
+               WTSB_PIDS=" ".join(str(p) for p in pids if p > 0),
+               WTSB_WAIT=str(int(SWAP_WAIT_S)), WTSB_TRIES=str(int(SWAP_RENAME_TRIES)),
+               WTSB_ARGS=subprocess.list2cmdline(list(args)))
+    comspec = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "cmd.exe"
+    # /s et les guillemets doublés : cmd garde le chemin du script entier, espaces compris
+    command = f'"{comspec}" /d /s /c ""{script}""'
+    start = popen if popen is not None else subprocess.Popen
+    flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
+    last: BaseException | None = None
+    # d'abord hors du « job » du lanceur (sinon il pourrait emporter le script en se fermant)
+    for extra in (_CREATE_BREAKAWAY_FROM_JOB, 0):
+        try:
+            start(command, executable=str(comspec), cwd=str(old.parent), env=env,
+                  creationflags=flags | extra, stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+            log.info("Remplacement lancé : %s -> %s (ancienne gardée sous %s)",
+                     new.name, old.name, backup.name)
+            return script
+        except OSError as exc:
+            last = exc
+    with contextlib.suppress(OSError):
+        script.unlink()
+    log.warning("Remplacement automatique impossible : %s: %s",
+                last.__class__.__name__ if last else "?", last)
+    raise manual from last
+
+
+def _swap_refused(new_exe: Any) -> str:
+    try:
+        name = Path(new_exe).name
+    except TypeError:
+        name = NEW_EXE_NAME
+    return (f"Je n'ai pas pu redémarrer l'appli toute seule. Ferme-la, puis lance "
+            f"« {name} ». Tes sons et tes réglages sont gardés.")
+
+
+def _own_pids(exe: Path) -> list[int]:
+    """Ce programme, et son lanceur quand c'est le même exe (PyInstaller « un seul
+    fichier » : un programme qui déballe, un autre qui fait tourner l'appli)."""
+    pids = [os.getpid()]
+    try:
+        import psutil  # dans requirements.txt ; sans lui, on attend seulement ce programme
+
+        parent = psutil.Process(os.getppid())
+        if _same_file(Path(parent.exe()), exe):
+            pids.append(parent.pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _child_env() -> dict[str, str]:
+    """Environnement pour la nouvelle version : sans ce que PyInstaller a posé pour CE
+    programme (sinon la nouvelle croirait être le second programme de l'ancienne)."""
+    env = dict(os.environ)
+    meipass = str(getattr(sys, "_MEIPASS", "") or "")
+    for key in list(env):
+        value = env[key]
+        if key.upper().startswith(("_PYI_", "_MEIPASS")):
+            del env[key]
+        elif meipass and key.upper() != "PATH" and value.lower().startswith(meipass.lower()):
+            del env[key]  # TCL_LIBRARY, TK_LIBRARY… : dans le dossier déballé de l'ancienne
+    if meipass and "PATH" in {k.upper() for k in env}:
+        for key in [k for k in env if k.upper() == "PATH"]:
+            env[key] = os.pathsep.join(part for part in env[key].split(os.pathsep)
+                                       if not part.lower().startswith(meipass.lower()))
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # PyInstaller ≥ 6.9 : « programme neuf »
+    return env

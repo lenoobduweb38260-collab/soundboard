@@ -24,7 +24,7 @@ from wt_soundboard import logsetup, updater
 
 PY = sys.executable
 ROOT = Path(__file__).resolve().parent.parent
-REPO = "quelquun/soundboard"
+REPO = updater.UPDATE_REPO  # la mise à jour ne vient que du dépôt officiel
 OLD = "a" * 40
 NEW = "b" * 40
 EXE = b"MZ" + bytes(range(256)) * 40  # faux exe : commence par « MZ »
@@ -500,7 +500,14 @@ def test_tail_cache_le_dossier_personnel(tmp_path, quiet, monkeypatch):
     (r"'C:\\Users\\JEANDU~1\\x.py'", r"'~\\x.py'"),
     # un autre compte que le dossier personnel connu : caché aussi
     (r"D:\Users\Marie Curie\Music\a.wav", r"~\Music\a.wav"),
-    (r"dossier C:\Users\Paul introuvable", "dossier ~ introuvable"),
+    # sans séparateur après le nom : on cache jusqu'à la fin de la ligne (un peu trop,
+    # plutôt que de laisser voir la fin d'un nom à espaces)
+    (r"dossier C:\Users\Paul introuvable", "dossier ~"),
+    (r"dossier « C:\Users\Marie Curie » introuvable", "dossier « ~ » introuvable"),
+    (r"(C:\Users\Marie Curie)", "(~)"),
+    ("'C:\\Users\\Marie Curie' absent", "'~' absent"),
+    ("C:\\Users\\Marie Curie\nligne suivante", "~\nligne suivante"),
+    (r"x_C:\Users\Marie\a.wav", r"x_~\a.wav"),  # collé derrière « _ »
     # un nom qui commence pareil n'est pas coupé en deux
     (r"C:\Users\Jean Dupontel\a.wav", r"~\a.wav"),
     # rien à cacher : inchangé
@@ -511,6 +518,23 @@ def test_masque_du_dossier_personnel_sous_windows(monkeypatch, texte, attendu):
     home = PureWindowsPath(r"C:\Users\Jean Dupont")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert logsetup._mask_home(texte) == attendu
+
+
+@pytest.mark.parametrize("texte, attendu", [
+    ("connecté : runneradmin sur RUNNERVM8Z2IT", "connecté : <toi> sur <PC>"),
+    ("Casque de RunnerAdmin (Bluetooth)", "Casque de <toi> (Bluetooth)"),
+    ("runneradmin2 et xrunneradmin et runneradmin-bis", "runneradmin2 et xrunneradmin et runneradmin-bis"),
+    ("rien à cacher", "rien à cacher"),
+])
+def test_masque_le_nom_d_utilisateur_et_du_pc(monkeypatch, texte, attendu):
+    home = PureWindowsPath(r"C:\Users\runneradmin")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("USERNAME", "runneradmin")
+    monkeypatch.setenv("COMPUTERNAME", "runnervm8z2it")
+    assert logsetup._mask_home(texte) == attendu
+    assert logsetup.mask(texte) == attendu  # pour les textes copiés ailleurs que tail()
+    monkeypatch.setenv("USERNAME", "Al")  # trop court : on ne cache pas des bouts de mots
+    assert logsetup._mask_home("Al a lancé l'appli") == "Al a lancé l'appli"
 
 
 def test_masque_du_dossier_personnel_cas_limites(monkeypatch):
@@ -663,7 +687,9 @@ def test_install_tk(tmp_path, quiet):
         root.report_callback_exception(*sys.exc_info())
     text = path.read_text(encoding="utf-8")
     assert "KeyError: 'clic cassé'" in text and "interface" in text
-    assert len(seen) == 1 and "journal" in seen[0]
+    # dit où trouver le journal et quoi en faire, pas seulement « le détail est dans le journal »
+    assert seen == [logsetup.GENERIC_ERROR]
+    assert "Aide" in seen[0] and "Copier le journal" in seen[0] and "envoie" in seen[0]
 
     def notify_casse(_msg):
         raise RuntimeError("fenêtre fermée")
@@ -783,6 +809,48 @@ def test_check_limite_d_api_ou_erreur_http(build, code):
     assert updater.check(REPO, fetch=Fetch(http_error(code, "rate limit exceeded"))) is None
 
 
+def _http_error_with(code: int, msg: str, headers: dict) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://api.github.com/x", code, msg, headers, None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("error, attendu", [
+    (urllib.error.URLError("pas de réseau"), "pas d'internet"),
+    (TimeoutError("trop long"), "pas d'internet"),
+    (ConnectionResetError("coupé"), "pas d'internet"),
+    (http.client.RemoteDisconnected("fermé"), "pas d'internet"),
+    (_http_error_with(403, "Forbidden", {"X-RateLimit-Remaining": "0"}), "trop de demandes"),
+    (http_error(403, "rate limit exceeded"), "trop de demandes"),
+    (http_error(429), "trop de demandes"),
+    (_http_error_with(403, "Forbidden", {"X-RateLimit-Remaining": "41"}), "refuse"),
+    (http_error(404), "pas en ligne pour l'instant"),
+    (http_error(500), "souci"),
+    (http_error(418), "418"),
+    (RuntimeError("n'importe quoi"), "Réessaie plus tard"),
+])
+def test_check_dit_pourquoi_il_n_a_pas_pu_verifier(build, error, attendu):
+    """La cause est dite au joueur (updater.last_error) : pas toujours « pas d'internet ? »."""
+    build(OLD)
+    assert updater.check(REPO, fetch=Fetch(error)) is None
+    assert attendu in updater.last_error
+    if attendu != "pas d'internet":
+        assert "internet" not in updater.last_error.lower()
+    assert updater.check(REPO, fetch=Fetch(release(NEW))) is not None
+    assert updater.last_error == ""  # elle a répondu : plus rien à dire
+
+
+@pytest.mark.parametrize("body, attendu", [
+    (b"<html>Connecte-toi au wifi de l'hotel</html>", "Wi-Fi public"),
+    (b"", "Wi-Fi public"),
+    (b"\xff\xfe\x00", "Wi-Fi public"),
+    (b"[]", "réponse inattendue"),
+    (b'{"message": "API rate limit exceeded"}', "réponse inattendue"),
+])
+def test_check_reponse_qui_n_est_pas_celle_de_github(build, body, attendu):
+    build(OLD)
+    assert updater.check(REPO, fetch=Fetch(body)) is None
+    assert attendu in updater.last_error and "internet" not in updater.last_error.lower()
+
+
 def test_check_corps_de_la_limite_d_api(build):
     build(OLD)
     body = json.dumps({"message": "API rate limit exceeded for 1.2.3.4.",
@@ -815,14 +883,20 @@ def test_check_champs_bizarres_mais_version_lisible(build):
     assert info is not None and info.size == 0 and info.sha256 == ""
 
 
-@pytest.mark.parametrize("repo", ["", "  ", "pas un dépôt", "a/b/c", "../../etc", "a/b?x=1",
-                                  "a/b#c", "https://github.com/a/b", "/b", "a/", "a/..", "a/.",
-                                  None, 12])
-def test_check_depot_invalide(build, repo):
+@pytest.mark.parametrize("repo", ["copain-sympa/sons-de-ouf", "quelquun/soundboard", "", "  ",
+                                  "pas un dépôt", "a/b/c", "../../etc", "a/b?x=1", "a/b#c",
+                                  "https://github.com/a/b", "/b", "a/", "a/..", "a/.", None, 12])
+def test_check_demande_toujours_au_depot_officiel(build, repo):
+    """Le dépôt des sons (réglable) ne décide jamais d'où vient le nouvel exe."""
     build(OLD)
     fetch = Fetch(release(NEW))
-    assert updater.check(repo, fetch=fetch) is None
-    assert fetch.urls == []  # rien n'est demandé à Internet
+    info = updater.check(repo, fetch=fetch)
+    assert fetch.urls == [
+        "https://api.github.com/repos/lenoobduweb38260-collab/soundboard/releases/tags/latest"]
+    assert info is not None and info.available
+    assert info.url == ("https://github.com/lenoobduweb38260-collab/soundboard/releases/latest/"
+                        "download/WTSoundboard.exe")
+    assert updater.check(fetch=Fetch(release(NEW))) == info  # sans dépôt du tout : pareil
 
 
 def test_check_version_identique(build):
@@ -1331,12 +1405,238 @@ def test_cleanup_supprime_les_restes_d_un_telechargement_tue(tmp_path, monkeypat
     assert updater.download(URL, tmp_path / "n.exe", fetch=Fetch(EXE)).exists()  # verrou rendu
 
 
+def test_cleanup_efface_l_ancienne_version_apres_un_remplacement(tmp_path, monkeypatch):
+    for name in ("WTSoundboard-ancien.exe", "WTSoundboard-ancien-2.exe", "WTSoundboard.exe",
+                 "WTSoundboard-ancien.txt", "WTSoundboard-ancienne-copie.exe",
+                 "WTSoundboard-nouveau.exe.verifie"):
+        (tmp_path / name).write_bytes(b"MZ")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "WTSoundboard.exe"))
+    assert updater.cleanup(tmp_path) == 2
+    assert names(tmp_path) == ["WTSoundboard-ancien.txt", "WTSoundboard-ancienne-copie.exe",
+                               "WTSoundboard-nouveau.exe.verifie", "WTSoundboard.exe"]
+    # le joueur a relancé l'ancienne version lui-même : on n'efface pas ce qui tourne
+    (tmp_path / "WTSoundboard-ancien.exe").write_bytes(b"MZ")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "WTSoundboard-ancien.exe"))
+    assert updater.cleanup(tmp_path) == 0
+    assert (tmp_path / "WTSoundboard-ancien.exe").exists()
+
+
+# ================================================================== updater.start_swap
+
+class FakePopen:
+    """Faux ``subprocess.Popen`` : note la commande, peut refuser les premiers essais."""
+
+    def __init__(self, refuse: int = 0):
+        self.calls: list[dict] = []
+        self.refuse = refuse
+
+    def __call__(self, command, **kwargs):
+        self.calls.append({"command": command, **kwargs})
+        if len(self.calls) <= self.refuse:
+            raise PermissionError(5, "Accès refusé")
+        return types.SimpleNamespace(pid=1234)
+
+
+def _two_exes(folder: Path) -> tuple[Path, Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    old, new = folder / "WTSoundboard.exe", folder / "WTSoundboard-nouveau.exe"
+    old.write_bytes(b"MZ ancienne")
+    new.write_bytes(b"MZ nouvelle")
+    return old, new
+
+
+def test_start_swap_prepare_le_relais(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, new = _two_exes(tmp_path / "Clément & 100% (jeux) ^!")
+    (old.parent / "WTSoundboard-ancien.exe").write_bytes(b"MZ reste d'avant")
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", r"C:\Temp\_MEI123")
+    monkeypatch.setenv("_MEIPASS2", r"C:\Temp\_MEI123")
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "_MEI123"), raising=False)
+    monkeypatch.setenv("TCL_LIBRARY", str(tmp_path / "_MEI123" / "tcl"))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "_MEI123"), "/usr/bin"]))
+    popen = FakePopen()
+    script = updater.start_swap(new, running=old, wait_pids=[111, 222], popen=popen)
+    assert len(popen.calls) == 1
+    call = popen.calls[0]
+    env = call["env"]
+    assert env["WTSB_OLD"] == str(old) and env["WTSB_NEW"] == str(new)
+    assert env["WTSB_BACKUP"] == str(old.parent / "WTSoundboard-ancien.exe")
+    assert env["WTSB_PIDS"] == "111 222" and env["WTSB_ARGS"] == "--apres-mise-a-jour"
+    assert env["WTSB_WAIT"] == "30" and env["WTSB_TRIES"] == "15"
+    # la nouvelle version ne doit pas se croire le second programme de l'ancienne
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert "_PYI_APPLICATION_HOME_DIR" not in env and "_MEIPASS2" not in env
+    assert "TCL_LIBRARY" not in env and env["PATH"] == "/usr/bin"
+    assert call["cwd"] == str(old.parent)
+    assert call["creationflags"] & 0x08000000  # pas de fenêtre noire
+    assert call["command"].endswith(f'/d /s /c ""{script}""')
+    assert call["executable"].lower().endswith("cmd.exe")
+    raw = script.read_bytes()
+    raw.decode("ascii")  # aucun accent dans le script : les chemins passent à part
+    assert b"DisableDelayedExpansion" in raw  # un « ! » dans un chemin reste un « ! »
+    assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n")
+    assert str(old.parent).encode("utf-8") not in raw
+    assert not (old.parent / "WTSoundboard-ancien.exe").exists()  # reste d'avant enlevé
+    assert old.read_bytes() == b"MZ ancienne" and new.read_bytes() == b"MZ nouvelle"
+
+
+def test_start_swap_attend_ce_programme_et_son_lanceur(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, new = _two_exes(tmp_path / "jeu")
+
+    class Parent:
+        pid = 4321
+
+        def exe(self):
+            return str(old)
+
+    fake = types.ModuleType("psutil")
+    fake.Process = lambda pid: Parent()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psutil", fake)
+    popen = FakePopen()
+    updater.start_swap(new, running=old, popen=popen)
+    assert popen.calls[0]["env"]["WTSB_PIDS"] == f"{os.getpid()} 4321"
+    Parent.exe = lambda self: r"C:\Windows\explorer.exe"  # lancé depuis l'Explorateur
+    updater.start_swap(new, running=old, popen=popen)
+    assert popen.calls[1]["env"]["WTSB_PIDS"] == str(os.getpid())
+
+
+def test_start_swap_hors_du_job_si_possible(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, new = _two_exes(tmp_path / "jeu")
+    popen = FakePopen(refuse=1)  # sortir du « job » est refusé : on lance sans
+    updater.start_swap(new, running=old, wait_pids=[], popen=popen)
+    assert popen.calls[0]["creationflags"] & 0x01000000
+    assert not popen.calls[1]["creationflags"] & 0x01000000
+
+
+def test_start_swap_refuse_proprement(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path / "temp"))
+    (tmp_path / "temp").mkdir()
+    old, new = _two_exes(tmp_path / "jeu")
+    other = tmp_path / "ailleurs" / "WTSoundboard-nouveau.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    not_exe = old.parent / "pas-un-exe.exe"
+    not_exe.write_bytes(b"<html>")
+    cases = [(other, old), (new, None), (old, old), (not_exe, old), (tmp_path / "absent.exe", old),
+             (new, tmp_path / "absent.exe"), (None, old)]
+    monkeypatch.setattr(sys, "executable", "")
+    for candidate, running in cases:
+        popen = FakePopen()
+        with pytest.raises(updater.UpdateError) as caught:
+            updater.start_swap(candidate, running=running, popen=popen)  # type: ignore[arg-type]
+        assert "Ferme-la, puis lance" in str(caught.value) and popen.calls == []
+    popen = FakePopen(refuse=2)  # Windows refuse de lancer le script
+    with pytest.raises(updater.UpdateError, match="« WTSoundboard-nouveau.exe »"):
+        updater.start_swap(new, running=old, wait_pids=[], popen=popen)
+    assert names(tmp_path / "temp") == []  # script effacé
+    assert names(old.parent) == ["WTSoundboard-nouveau.exe", "WTSoundboard.exe", "pas-un-exe.exe"]
+
+
+def test_can_swap_seulement_pour_l_exe_windows(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    assert updater.can_swap() is False
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert updater.can_swap() is (sys.platform == "win32")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="script cmd de Windows")
+def test_start_swap_vrai_relais_sous_windows(tmp_path, monkeypatch):
+    """Vrai cmd.exe : attend la fin du programme donné, échange les fichiers, relance."""
+    psutil = pytest.importorskip("psutil")
+    ping = Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE"
+    folder = tmp_path / "Clément & 100% (jeux) ^!"  # rien n'y est interprété par cmd
+    folder.mkdir()
+    old, new = folder / "WTSoundboard.exe", folder / "WTSoundboard-nouveau.exe"
+    import shutil
+    shutil.copyfile(ping, old)
+    shutil.copyfile(ping, new)
+    old_id, new_id = os.stat(old).st_ino, os.stat(new).st_ino
+    sleeper = subprocess.Popen([PY, "-c", "import time; time.sleep(4)"])
+    started = time.monotonic()
+    script = updater.start_swap(new, running=old, wait_pids=[sleeper.pid],
+                                args=["-n", "8", "127.0.0.1"])
+    backup = folder / "WTSoundboard-ancien.exe"
+    try:
+        while not backup.exists() and time.monotonic() - started < 40:
+            time.sleep(0.05)
+        swapped_at = time.monotonic() - started
+        assert sleeper.poll() is not None, "renommé avant la fin du programme attendu"
+        assert 3.5 <= swapped_at < 40
+        deadline = time.monotonic() + 20
+        relaunched = []
+        while not relaunched and time.monotonic() < deadline:
+            relaunched = [p for p in psutil.process_iter(["exe", "cmdline"])
+                          if (p.info["exe"] or "").lower() == str(old).lower()]
+            time.sleep(0.1)
+        assert relaunched and relaunched[0].info["cmdline"][1:] == ["-n", "8", "127.0.0.1"]
+        assert os.stat(old).st_ino == new_id and os.stat(backup).st_ino == old_id
+        assert not new.exists()
+        deadline = time.monotonic() + 10
+        while script.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not script.exists()  # le script s'efface tout seul
+    finally:
+        sleeper.wait(10)
+        for proc in psutil.process_iter(["exe"]):
+            if (proc.info["exe"] or "").lower().startswith(str(folder).lower()):
+                proc.kill()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="script cmd de Windows")
+def test_start_swap_remet_l_ancienne_si_la_nouvelle_ne_peut_pas_prendre_sa_place(tmp_path,
+                                                                                monkeypatch):
+    psutil = pytest.importorskip("psutil")
+    ping = Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE"
+    old, new = tmp_path / "WTSoundboard.exe", tmp_path / "WTSoundboard-nouveau.exe"
+    import shutil
+    shutil.copyfile(ping, old)
+    shutil.copyfile(ping, new)
+    old_id = os.stat(old).st_ino
+    monkeypatch.setattr(updater, "SWAP_RENAME_TRIES", 3)
+    held = open(new, "rb")  # Python n'autorise pas le renommage d'un fichier ouvert
+    try:
+        script = updater.start_swap(new, running=old, wait_pids=[],
+                                    args=["-n", "8", "127.0.0.1"])
+        deadline = time.monotonic() + 30
+        while script.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not script.exists()  # le script est allé au bout
+        # l'ancienne est remise à sa place et relancée sans les arguments de la nouvelle
+        # (PING sans arguments s'arrête aussitôt : on ne peut pas le voir tourner ici)
+        assert os.stat(old).st_ino == old_id and new.exists()
+        assert not (tmp_path / "WTSoundboard-ancien.exe").exists()
+        assert not [p for p in psutil.process_iter(["exe", "cmdline"])
+                    if "-n" in (p.info["cmdline"] or [])
+                    and (p.info["exe"] or "").lower() == str(old).lower()]
+    finally:
+        held.close()
+        for proc in psutil.process_iter(["exe"]):
+            if (proc.info["exe"] or "").lower().startswith(str(tmp_path).lower()):
+                proc.kill()
+
+
 @pytest.mark.parametrize("url", [
     "http://github.com/a/b/releases/latest/download/WTSoundboard.exe",
     "https://exemple.invalid/WTSoundboard.exe",
     "https://github.com.exemple.invalid/a/b/WTSoundboard.exe",
     "https://exemple.invalid/@github.com/x.exe",
     "ftp://github.com/x.exe", "file:///C:/x.exe", "", "github.com/a/b", None,
+    # GitHub, mais pas le dépôt de l'appli : le dépôt d'un copain ne fournit jamais l'exe
+    "https://github.com/copain-sympa/sons-de-ouf/releases/latest/download/WTSoundboard.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard-pirate/releases/latest/download/x.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard/../../pirate/x/releases/a.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard/%2e%2e/%2e%2e/pirate/releases/a.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard/archive/main.zip",
+    "https://a:b@github.com/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    "https://github.com:8443/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    # adresse mal formée : refusée avec la phrase, pas une erreur technique
+    "https://github.com:99999/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    "https://github.com:abc/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    "https://[github.com/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard/releases/..",
+    "https://github.com/lenoobduweb38260-collab/soundboard/releases/%2e%2e",
 ])
 def test_download_adresse_refusee(tmp_path, url):
     fetch = Fetch(EXE)
@@ -1425,10 +1725,103 @@ def test_download_ecriture_impossible(tmp_path, monkeypatch):
 
     monkeypatch.setattr(updater, "REPLACE_WAIT", 0.0, raising=False)
     monkeypatch.setattr(Path, "replace", refuse)
-    with pytest.raises(updater.UpdateError, match="Impossible d'écrire dans le dossier"):
+    with pytest.raises(updater.UpdateError) as caught:
         updater.download(URL, dest, fetch=Fetch(EXE))
+    # le fichier est fini mais tenu (antivirus) : ce n'est ni le dossier, ni une autre fenêtre
+    assert "antivirus" in str(caught.value) and "réessaie" in str(caught.value)
+    assert "dossier" not in str(caught.value) and "fenêtre" not in str(caught.value)
     monkeypatch.undo()
+    # sans empreinte connue on ne pourrait pas le revérifier : il n'est pas gardé
     assert dest.read_bytes() == b"MZ ancien" and names(tmp_path) == ["WTSoundboard-nouveau.exe"]
+
+
+def test_download_renommage_reessaye_une_quinzaine_de_secondes(tmp_path, monkeypatch):
+    """Un antivirus peut tenir un exe neuf plusieurs secondes : ~15 s d'essais, pas 1 s."""
+    waits: list[float] = []
+    monkeypatch.setattr(updater.time, "sleep", waits.append)
+    monkeypatch.setattr(Path, "replace", _refuse)
+    with pytest.raises(updater.UpdateError, match="antivirus"):
+        updater.download(URL, tmp_path / "WTSoundboard-nouveau.exe", fetch=Fetch(EXE))
+    assert len(waits) == updater.REPLACE_TRIES - 1
+    assert waits[:4] == [0.25, 0.5, 1.0, 2.0] and max(waits) == 2.0
+    assert 12 <= sum(waits) <= 16
+
+
+def test_download_fichier_tenu_garde_et_reutilise_sans_retelecharger(tmp_path, monkeypatch):
+    dest = tmp_path / "WTSoundboard-nouveau.exe"
+    good = hashlib.sha256(EXE).hexdigest()
+    monkeypatch.setattr(updater, "REPLACE_WAIT", 0.0)
+    real_replace = Path.replace
+
+    def held(self, target):  # le nouvel exe est tenu ; le mettre de côté marche encore
+        if Path(target) == dest:
+            raise PermissionError(32, "utilisé par un autre processus")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", held)
+    with pytest.raises(updater.UpdateError) as caught:
+        updater.download(URL, dest, fetch=Fetch(EXE), expected_size=len(EXE),
+                         expected_sha256=good)
+    assert "antivirus" in str(caught.value) and "ne sera pas retéléchargée" in str(caught.value)
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe.verifie"]
+    # un redémarrage de l'appli ne l'efface pas (cleanup ne touche qu'aux .part)
+    assert updater.cleanup(tmp_path) == 0
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe.verifie"]
+    # toujours tenu au clic suivant : même phrase, il reste là
+    with pytest.raises(updater.UpdateError, match="ne sera pas retéléchargée"):
+        updater.download(URL, dest, fetch=Fetch(EXE), expected_size=len(EXE),
+                         expected_sha256=good)
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe.verifie"]
+    monkeypatch.setattr(Path, "replace", real_replace)  # l'antivirus a fini
+    offline = Fetch(urllib.error.URLError("hors ligne"))
+    out = updater.download(URL, dest, fetch=offline, expected_size=len(EXE),
+                           expected_sha256=good)
+    assert out == dest and dest.read_bytes() == EXE and offline.urls == []  # rien retéléchargé
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe"]
+    # et s'il est déjà là, entier et vérifié : pas retéléchargé non plus
+    assert updater.download(URL, dest, fetch=offline, expected_sha256=good) == dest
+    assert offline.urls == []
+
+
+def test_download_fichier_tenu_meme_pour_le_mettre_de_cote(tmp_path, monkeypatch):
+    """Tenu au point de ne pas pouvoir être renommé du tout : il reste en .part, réutilisé."""
+    dest = tmp_path / "WTSoundboard-nouveau.exe"
+    good = hashlib.sha256(EXE).hexdigest()
+    monkeypatch.setattr(updater, "REPLACE_WAIT", 0.0)
+    monkeypatch.setattr(Path, "replace", _refuse)
+    with pytest.raises(updater.UpdateError, match="ne sera pas retéléchargée"):
+        updater.download(URL, dest, fetch=Fetch(EXE), expected_sha256=good)
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe.part"]
+    monkeypatch.undo()
+    offline = Fetch(urllib.error.URLError("hors ligne"))
+    assert updater.download(URL, dest, fetch=offline, expected_sha256=good).read_bytes() == EXE
+    assert offline.urls == [] and names(tmp_path) == ["WTSoundboard-nouveau.exe"]
+
+
+def test_download_fichier_garde_d_une_autre_version_jete(tmp_path):
+    dest = tmp_path / "WTSoundboard-nouveau.exe"
+    (tmp_path / "WTSoundboard-nouveau.exe.verifie").write_bytes(b"MZ autre version")
+    dest.write_bytes(b"MZ ancienne mise a jour")
+    fetch = Fetch(EXE)
+    out = updater.download(URL, dest, fetch=fetch, expected_sha256=hashlib.sha256(EXE).hexdigest())
+    assert out.read_bytes() == EXE and fetch.urls == [URL]  # téléchargé pour de vrai
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe"]
+
+
+def test_download_dossier_protege_dit_ou_mettre_l_appli(tmp_path, monkeypatch):
+    import builtins
+    real_open = builtins.open
+
+    def fake_open(file, mode="r", *a, **k):
+        if str(file).endswith(".part"):
+            raise PermissionError(13, "Accès refusé")
+        return real_open(file, mode, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    with pytest.raises(updater.UpdateError) as caught:
+        updater.download(URL, tmp_path / "n.exe", fetch=Fetch(EXE))
+    assert "Impossible d'écrire dans le dossier" in str(caught.value)
+    assert "Bureau" in str(caught.value) and "antivirus" not in str(caught.value)
 
 
 def test_download_disque_plein(tmp_path, monkeypatch):
@@ -1528,6 +1921,10 @@ def test_textes_pour_l_interface(tmp_path):
     assert updater.progress_text(50, 40) == "0,0 Mo sur 0,0 Mo (100 %)"
     hint = updater.install_hint(tmp_path / "WTSoundboard-nouveau.exe")
     assert "WTSoundboard-nouveau.exe" in hint and str(tmp_path) not in hint
+    # un exe « un seul fichier » renommé pendant qu'il tourne s'arrête net : on le dit
+    assert "Ferme toujours l'appli avant de renommer ou de déplacer le fichier" in hint
+    assert "Ferme l'appli, puis lance ce nouveau fichier" in hint
+    assert "redémarre" in updater.SWAP_QUESTION and "gardés" in updater.SWAP_QUESTION
     assert updater.download_url("a/b") == "https://github.com/a/b/releases/latest/download/WTSoundboard.exe"
 
 

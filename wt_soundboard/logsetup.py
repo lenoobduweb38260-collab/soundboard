@@ -31,6 +31,10 @@ HARD_CAP = 5  # … et le journal ne dépasse jamais 5 fois sa taille normale
 _FORMAT = "%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s"
 _DATEFMT = "%Y-%m-%d %H:%M:%S"
 _MARK = "_wt_soundboard_handler"
+# Erreur imprévue : ce qu'on montre au joueur (aussi pour une panne qui ne suit pas un de
+# ses gestes : pas de « réessaie » ici), et où trouver de l'aide.
+GENERIC_ERROR = ("Ça n'a pas marché. Si ça revient : Aide, « Copier le journal », et "
+                 "envoie-le à qui t'aide.")
 
 _lock = threading.RLock()
 _guard = threading.local()  # évite qu'un crochet se rappelle lui-même en boucle
@@ -40,10 +44,15 @@ _problem: str = ""
 _prev_sys_hook: Callable[..., Any] | None = None
 _prev_thread_hook: Callable[..., Any] | None = None
 
-# « C:\Users\<nom> » sous toutes ses formes : casse libre, « / », antislash doublé, nom court
+# « C:\Users\<nom> » sous toutes ses formes : casse libre, « / », antislash doublé, nom court.
+# Le nom va jusqu'au séparateur suivant ; sans séparateur après lui, jusqu'au premier
+# « » ) ' " » ou à la fin de la ligne (« Jean Dupont » ne laisse pas voir « Dupont ») ;
+# sinon (ligne trop longue) jusqu'à la première espace.
 _WIN_USER_RE = re.compile(
-    r"\b[a-z]:(?:\\\\|\\|/)users(?:\\\\|\\|/)"
-    r"(?:[^\\/:*?\"'<>|\r\n]{1,64}(?=[\\/])|[^\s\\/:*?\"'<>|]{1,64})", re.IGNORECASE)
+    r"(?<![a-z])[a-z]:(?:\\\\|\\|/)users(?:\\\\|\\|/)"
+    r"(?:[^\\/:*?\"'<>|\r\n]{1,64}(?=[\\/])"
+    r"|[^\\/:*?\"'<>|\r\n«»()]{1,64}?(?=[ \t]*(?:[»)'\"]|[\r\n]|\Z))"
+    r"|[^\s\\/:*?\"'<>|]{1,64})", re.IGNORECASE)
 
 
 class _SafeRotatingHandler(RotatingFileHandler):
@@ -242,7 +251,7 @@ def install_tk(root: Any, notify: Callable[[str], None] | None = None) -> None:
         _write("Erreur non prévue dans l'interface", exc_type, exc, tb)
         if notify is not None:
             try:
-                notify("Une erreur est arrivée. Le détail est dans le journal.")
+                notify(GENERIC_ERROR)
             except Exception:
                 pass
 
@@ -280,8 +289,28 @@ def _read_lines(file: Path) -> list[str]:
         return []
 
 
+def mask(text: str) -> str:
+    """Cache dans ``text`` le dossier personnel, le nom d'utilisateur et le nom du PC
+    (pour tout texte copié par le joueur, pas seulement ``tail``). Ne lève jamais d'erreur."""
+    return _mask_home(text)
+
+
 def _mask_home(text: str) -> str:
-    """Remplace le dossier personnel (donc le nom d'utilisateur) par ``~``."""
+    """Remplace le dossier personnel par ``~``, le nom d'utilisateur Windows par ``<toi>``
+    et le nom du PC par ``<PC>``."""
+    text = _mask_paths(text)
+    for key, label in (("USERNAME", "<toi>"), ("COMPUTERNAME", "<PC>")):
+        try:
+            name = (os.environ.get(key) or "").strip()
+            if len(name) >= 3:  # un nom très court cacherait des bouts de mots
+                text = re.sub(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])",
+                              lambda _m, label=label: label, text, flags=re.IGNORECASE)
+        except Exception:
+            pass
+    return text
+
+
+def _mask_paths(text: str) -> str:
     try:
         home: Any = Path.home()
         plain = str(home)
