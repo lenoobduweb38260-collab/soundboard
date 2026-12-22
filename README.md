@@ -24,12 +24,21 @@ L'appli range ses réglages et tes sons dans ton profil Windows
 par une nouvelle version sans rien perdre. Pour l'ouvrir : page **Réglages**, onglet
 **Appli**, bouton **📁 Ouvrir le dossier de l'appli**.
 
+**Tu avais déjà l'appli ?** Ferme-la. Puis mets le nouveau fichier **à la place de l'ancien**,
+dans le même dossier. Comme ça, tu gardes tes sons et tes réglages.
+
 Le premier lancement prend quelques secondes : une image « Démarrage en cours… » s'affiche,
 ne double-clique pas une deuxième fois.
 
 > Si Windows affiche « Windows a protégé votre ordinateur », clique sur
 > **Informations complémentaires**, puis **Exécuter quand même**. Ce message
 > apparaît pour tous les programmes qui ne sont pas signés.
+>
+> Ton antivirus dit que c'est un virus et le fichier a disparu ? C'est une fausse alerte
+> fréquente pour les petits programmes non signés. Si tu l'as bien téléchargé avec le lien
+> ci-dessus : ouvre **Sécurité Windows** → **Protection contre les virus et menaces** →
+> **Historique de protection**. Choisis le fichier, puis **Actions** → **Restaurer**.
+> Relance-le ensuite.
 
 L'appli te prévient quand une nouvelle version existe (page **Réglages**, onglet **Appli**).
 
@@ -124,13 +133,13 @@ cible : l'appli te dit quel nombre régler sur ton viseur (en millièmes).
 
 - **Mesurer sur la carte** (ou **F4** en jeu, carte ouverte) : l'appli prend une photo de ton
   écran ; tu tires un trait le long d'un côté de case pour l'échelle (une seule fois), tu
-  cliques sur ta pièce, puis sur la cible.
+  cliques sur ta pièce, puis sur la cible. Le jeu doit être en « fenêtré sans bordure ».
 - **Garder le résultat au-dessus du jeu** : une mini-fenêtre reste par-dessus le jeu (jeu en
   « fenêtré sans bordure »), avec une saisie rapide au clavier.
 
 **Limites** : l'appli ne lit pas le ping toute seule, c'est toi qui cliques dessus. Les chiffres
 viennent de calculateurs de la communauté et **n'ont pas été vérifiés en jeu** : contrôle tes
-premiers tirs. L'appli n'envoie aucune touche ni aucun clic au jeu.
+premiers tirs. Le calcul d'artillerie n'envoie aucune touche ni aucun clic au jeu.
 
 ---
 
@@ -161,7 +170,7 @@ Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 | « Le son s'est arrêté » | Un casque ou un micro a été débranché : rebranche-le, puis **🔄 Relancer le son**. |
 | La musique de fond ne marche pas | Il faut Windows 11, et l'application doit être lancée. La page **Ma voix** dit ce qui manque. |
 | La capture du son du jeu ne marche pas | Elle ne marche que sous Windows. Sinon, enregistre avec un autre logiciel et utilise **📁 Ajouter des fichiers…**. |
-| Les touches F8, F9… ne marchent pas pendant que je joue | Ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. |
+| Les touches F8, F9… ne marchent pas pendant que je joue | Seulement si le jeu est lui-même lancé en administrateur : ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. Si Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli s'ouvrirait sans tes sons ni tes réglages. |
 | Rien n'y fait | Page **Aide** → **Copier le journal**, et envoie-le à la personne qui t'aide. |
 
 ---
@@ -177,6 +186,22 @@ Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 
 L'appli ne modifie pas le jeu : elle lit l'écran (comme un logiciel d'enregistrement) et
 les informations que War Thunder donne lui-même sur ce PC.
+
+## 🔒 Ce que l'appli fait sur ton PC
+
+- **Clavier et souris** : elle les écoute pour reconnaître tes raccourcis (F8, F9…) et ta
+  touche de tir. Elle ne garde aucune touche et n'écrit nulle part ce que tu tapes.
+- **Touche pour parler** : si tu l'as réglée, l'appli l'appuie elle-même pendant un son.
+  C'est la seule chose qu'elle appuie.
+- **Internet** : elle ne parle qu'à GitHub (les sons partagés et les mises à jour) et au jeu,
+  sur ce PC. Tu peux couper les sons partagés et les mises à jour dans **Réglages**, onglet
+  **Appli**. Elle n'envoie rien de toi.
+- **Écran** : elle ne le regarde que si tu lui as appris une image (**Détection à l'écran**),
+  ou quand tu le lui demandes (**Mesurer sur la carte**, **F4**, **F7**). Les photos restent
+  sur ton PC.
+- **Tes données** : tout est dans le dossier de l'appli (**Réglages**, onglet **Appli**,
+  **📁 Ouvrir le dossier de l'appli**). Pour tout effacer : ferme l'appli et supprime ce
+  dossier.
 
 <details>
 <summary>Développeurs</summary>
@@ -195,6 +220,7 @@ python tools/ui_shots.py dossier      # captures de toutes les pages et fenêtre
   `WT_SOUNDBOARD_OFFLINE=1` (aucun accès à Internet au démarrage).
 - L'exe : `build_exe.bat` (PyInstaller, puis auto-test de l'exe :
   `WTSoundboard.exe --selftest dossier`).
+- L'icône de l'exe : `assets/icon.ico`, refaite par `python tools/make_icon.py`.
 
 Chaque envoi sur GitHub recompile l'exe (GitHub Actions) et met à jour le lien de
 téléchargement. Ajouter des sons ne recompile rien.
