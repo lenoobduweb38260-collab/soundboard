@@ -56,6 +56,9 @@ MUSIC_FADE = 0.05  # secondes pour que le volume de la musique passe de 0 à 1 (
 LIVE_SETTLE = 0.15  # attente maximale d'un fondu fait par le rappel audio
 CALLBACK_STALL = 2.0  # flux « actif » mais sans rappel depuis ce temps : il ne tourne plus
 CALLBACK_FAILS = 50  # rappels de suite en erreur (silence) : la sortie est comptée en panne
+STOP_FADE = 0.005  # secondes de fondu quand un son est coupé (sinon un clic dans le micro)
+MIC_MAX_LATENCY = 0.07  # retard maximal de ta voix dans l'appli : au-delà, le plus vieux est jeté
+MIC_FADE = 64  # échantillons de fondu quand un bout de voix est jeté ou manque (pas de clic)
 CAPTURE_MIN, CAPTURE_MAX = 0.2, 30.0  # secondes pour « M'écouter »
 
 RADIO_PROBLEM = ("L'effet radio a eu un problème : il est coupé, ta voix passe normalement. "
@@ -326,8 +329,12 @@ class MicSource:
     # passer par __init__.
     last_callback = 0.0  # heure (time.monotonic) du dernier bloc reçu ; 0 = aucun encore
     callback_errors = 0
+    dropped = 0  # morceaux de voix jetés (tampon trop plein : le micro va plus vite)
+    underruns = 0  # lectures incomplètes (tampon vide : le micro va moins vite)
+    _xfade: np.ndarray | None = None  # début du morceau jeté : fondu vers la suite
+    _fade_in = False  # le tampon s'est vidé : la voix suivante revient en fondu
 
-    def __init__(self, device: int | None, target_rate: int, max_latency: float = 0.15,
+    def __init__(self, device: int | None, target_rate: int, max_latency: float = MIC_MAX_LATENCY,
                  latency: str = "low"):
         self.target_rate = target_rate
         self.max_frames = int(target_rate * max_latency)
@@ -397,7 +404,11 @@ class MicSource:
             self._chunks.append(mono.astype(np.float32, copy=False))
             self._count += len(mono)
             while self._count > self.max_frames and len(self._chunks) > 1:
-                self._count -= len(self._chunks.popleft())
+                old = self._chunks.popleft()
+                self._count -= len(old)
+                self.dropped += 1
+                if self._xfade is None:  # la suite naturelle de ce qui a déjà été lu
+                    self._xfade = old[:MIC_FADE].copy()
 
     def read(self, frames: int) -> np.ndarray:
         out = np.zeros(frames, dtype=np.float32)
@@ -413,6 +424,22 @@ class MicSource:
                 else:
                     self._chunks[0] = chunk[take:]
                 self._count -= take
+            if pos and (self._fade_in or self._xfade is not None):
+                n = min(pos, MIC_FADE)
+                ramp = np.arange(1, n + 1, dtype=np.float32) / np.float32(n)
+                if self._fade_in:  # après un trou : la voix revient en douceur
+                    out[:n] *= ramp
+                else:  # après un bout jeté : fondu enchaîné, pas de saut
+                    old = self._xfade
+                    m = min(n, len(old))
+                    out[:m] = old[:m] * (1.0 - ramp[:m]) + out[:m] * ramp[:m]
+                self._fade_in, self._xfade = False, None
+            if pos < frames:  # plus rien dans le tampon : la voix s'éteint en douceur
+                if pos:
+                    n = min(pos, MIC_FADE)
+                    out[pos - n:pos] *= np.arange(n, 0, -1, dtype=np.float32) / np.float32(n + 1)
+                    self.underruns += 1
+                self._fade_in, self._xfade = True, None
         return out
 
 
@@ -501,7 +528,8 @@ class OutputMixer:
 
     @property
     def busy(self) -> bool:
-        """Un son est en cours. Un son que le flux ne joue plus ne compte pas : il est jeté."""
+        """Un son est en cours. Un son que le flux ne joue plus ne compte pas : il est jeté.
+        Un son coupé (en train de finir en fondu) ne compte pas non plus."""
         alive = self.alive
         with self._lock:
             if not alive:
@@ -509,7 +537,7 @@ class OutputMixer:
             elif self._voices:
                 now = self.clock()
                 self._voices = [v for v in self._voices if now < v[3]]
-            return bool(self._voices)
+            return any(len(v) < 5 or v[4] is None for v in self._voices)
 
     def play(self, data: np.ndarray, volume: float = 1.0) -> float:
         """Ajoute un son au mixage. Renvoie sa durée (0 si le flux ne tourne plus)."""
@@ -527,8 +555,15 @@ class OutputMixer:
         return self.out_meter.value()
 
     def stop_all(self) -> None:
+        """Coupe tous les sons. Si le flux tourne, ils finissent par un fondu de quelques
+        millisecondes (``STOP_FADE``) : couper net fait un clic dans le micro des coéquipiers."""
         with self._lock:
-            self._voices.clear()
+            if not self._callback_runs():
+                self._voices.clear()
+                return
+            n = max(1, int(self.samplerate * STOP_FADE))
+            self._voices = [v if len(v) > 4 and v[4] is not None else v[:4] + [[n, n]]
+                            for v in self._voices]
 
     def mix(self, frames: int) -> np.ndarray:
         out = np.zeros((frames, self.channels), dtype=np.float32)
@@ -540,14 +575,23 @@ class OutputMixer:
                 data, pos, vol = voice[:3]
                 if now >= voice[3]:  # flux resté bloqué : on ne rejoue pas un vieux son en retard
                     continue
+                fade = voice[4] if len(voice) > 4 else None  # [reste, durée] : son coupé
                 try:
                     chunk = data[pos:pos + frames]
-                    out[:len(chunk)] += chunk * vol
+                    if fade is None:
+                        out[:len(chunk)] += chunk * vol
+                    else:
+                        left, total = fade
+                        chunk = chunk[:left]
+                        gain = (left - np.arange(len(chunk), dtype=np.float32)) / np.float32(total + 1)
+                        out[:len(chunk)] += chunk * (vol * gain)[:, None]
+                        fade[0] = left - len(chunk)
                 except Exception:  # une voix fautive ne doit pas arrêter le flux (ni le micro)
                     continue
-                playing = True
+                if fade is None:
+                    playing = True
                 voice[1] = pos + len(chunk)
-                if voice[1] < len(data):
+                if voice[1] < len(data) and (fade is None or fade[0] > 0):
                     alive.append(voice)
             self._voices = alive
         out *= self.volume

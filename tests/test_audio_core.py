@@ -72,6 +72,48 @@ def test_mic_resampling_keeps_rate():
     assert mic._count == 48000
 
 
+def _bare_mic(rate=48000, max_latency=None):
+    mic = MicSource.__new__(MicSource)  # sans flux : on pousse la voix à la main
+    import collections
+    mic.target_rate = mic.rate = rate
+    mic.max_frames = int(rate * (audio_mod.MIC_MAX_LATENCY if max_latency is None else max_latency))
+    mic._chunks = collections.deque()
+    mic._count = 0
+    mic._lock = threading.Lock()
+    mic._phase = 0.0
+    mic.stream = None
+    return mic
+
+
+def test_mic_delay_stays_small_and_cuts_have_no_click():
+    """Le micro qui va plus vite que le faux micro : ta voix ne prend jamais plus de 0,07 s de
+    retard, et le bout jeté (ou le trou quand il va moins vite) se fait en fondu, sans clic."""
+    rate = 48000
+    assert audio_mod.MIC_MAX_LATENCY <= 0.07
+    mic = _bare_mic(rate)
+    t = np.arange(rate) / rate
+    wave = (0.5 * np.sin(2 * np.pi * 733 * t)).astype(np.float32)
+    step = float(np.abs(np.diff(wave)).max())  # plus grand pas du son lui-même (~0,048)
+    pos, out = 0, []
+    for i in range(60):  # 2 blocs reçus pour 1 lu, de temps en temps : le tampon déborde
+        for _ in range(2 if i % 3 == 0 else 1):
+            mic.push(wave[pos:pos + 480])
+            pos += 480
+        out.append(mic.read(480))
+        assert mic._count <= mic.max_frames + 480
+    out = np.concatenate(out)
+    assert mic.dropped > 0
+    assert np.abs(np.diff(out)).max() < step * 2.5  # avant : sauts jusqu'à 1,0
+    # le micro va moins vite : le tampon se vide, la voix s'éteint puis revient en douceur
+    mic = _bare_mic(rate)
+    mic.push(np.full(1000, 0.5, np.float32))
+    gap = mic.read(1500)
+    assert mic.underruns == 1 and gap[999] < 0.02 and np.abs(np.diff(gap)).max() < 0.02
+    mic.push(np.full(480, 0.5, np.float32))
+    back = mic.read(480)
+    assert back[0] < 0.02 and back[-1] == pytest.approx(0.5) and np.abs(np.diff(back)).max() < 0.02
+
+
 def test_virtual_cable_names():
     from wt_soundboard.audio import is_virtual_cable
     assert is_virtual_cable("CABLE Output (VB-Audio Virtual Cable)")
@@ -121,6 +163,16 @@ def _out_devices(sd):
 
 def _tone(seconds=0.5, rate=44100, value=0.5):
     return np.full(int(rate * seconds), value, np.float32)
+
+
+def _playing(mixer):
+    """Sons en cours, sans ceux qui finissent en fondu après une coupure."""
+    return sum(1 for v in mixer._voices if len(v) < 5 or v[4] is None)
+
+
+def _skip_stop_fade(mixer):
+    """Laisse passer le fondu d'un son coupé (quelques millisecondes)."""
+    mixer.mix(int(mixer.samplerate * audio_mod.STOP_FADE) + 1)
 
 
 def _bare_audio(tmp_path, cable=True, monitor=True):
@@ -178,6 +230,30 @@ def test_play_array_options(tmp_path):
     assert silent.play_array(_tone(0.1), 44100) == 0.0 and silent.play_file(None) == 0.0
 
 
+def test_a_cut_sound_fades_out_instead_of_clicking(tmp_path, monkeypatch):
+    """Couper un son (Stop, un bouton qui remplace l'autre, le tir qui coupe « canon prêt ») :
+    il descend à zéro en quelques millisecondes au lieu de s'arrêter net (clic dans le micro)."""
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False, sound_volume=1.0)
+    cable = engine.cable
+    rate = cable.samplerate
+    t = np.arange(rate) / rate
+    engine.play_array((0.8 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), rate)
+    first = cable.mix(int(rate * 0.0011))  # le son est en plein milieu de son onde (0,7 environ)
+    assert abs(first[-1, 0]) > 0.5
+    engine.stop_sounds()
+    assert not cable.busy and not engine.busy  # coupé tout de suite pour le moteur
+    fade = cable.mix(int(rate * audio_mod.STOP_FADE) + 50)[:, 0]
+    steps = np.abs(np.diff(np.concatenate([first[-1:, 0], fade])))
+    assert steps.max() < 0.05  # pas de saut : le plus grand pas d'un sinus à 220 Hz est ~0,023
+    assert not fade[-50:].any() and not cable._voices  # puis le silence, et le son est rangé
+    # sans flux qui tourne (rien pour jouer le fondu) : coupé tout de suite
+    mixer = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    mixer.play(np.full((480, 2), 0.5, np.float32))
+    mixer.stop_all()
+    assert not mixer._voices and not mixer.mix(10).any()
+
+
 def test_play_file_volume_and_targets(tmp_path):
     cfg, engine = _bare_audio(tmp_path)
     wav = tmp_path / "sounds" / "pads" / "x.wav"
@@ -206,7 +282,9 @@ def test_preview_never_goes_to_the_virtual_mic(tmp_path, monkeypatch):
     assert np.allclose(engine._preview.mix(100), 0.5 * cfg["preview_volume"], atol=1e-4)
     # une nouvelle écoute remplace la précédente ; le flux est réutilisé
     engine.preview(_tone(0.2, value=0.1), 44100)
-    assert len(engine._preview._voices) == 1 and _out_devices(sd) == [0, 1]
+    assert _playing(engine._preview) == 1 and _out_devices(sd) == [0, 1]
+    _skip_stop_fade(engine._preview)
+    assert len(engine._preview._voices) == 1  # la précédente a fini son fondu
     engine.stop_sounds()  # « Stop » coupe tout, aperçu compris
     assert not engine.previewing
     engine.preview(_tone(0.2), 44100)
@@ -228,6 +306,7 @@ def test_preview_without_cable_and_with_monitor_off(tmp_path, monkeypatch):
     _write_wav(wav, seconds=0.1, rate=48000, value=0.5)
     engine.library.set_volume(wav, 0.5)
     assert engine.preview(wav) == pytest.approx(0.1)
+    _skip_stop_fade(engine._preview)  # l'écoute d'avant finit en fondu
     assert np.allclose(engine._preview.mix(100), 0.25 * cfg["preview_volume"], atol=1e-3)
     assert engine.preview(str(wav)) == pytest.approx(0.1)
 
