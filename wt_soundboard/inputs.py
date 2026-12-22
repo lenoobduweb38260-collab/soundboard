@@ -268,6 +268,7 @@ class PushToTalk:
         # à l'écran (X), jamais refermée ; une par démarrage du moteur épuisait l'écran des essais
         self._kb_obj: object | None = None
         self._ms_obj: object | None = None
+        self._warned: set[str] = set()  # touches impossibles à appuyer, déjà signalées
 
     @property
     def _kb(self):
@@ -294,7 +295,14 @@ class PushToTalk:
             return keyboard.KeyCode.from_char(name)
         if name.startswith("vk") and name[2:].isdigit():
             return keyboard.KeyCode.from_vk(int(name[2:]))
+        if name.startswith("num") and name[3:].isdigit() and len(name) == 4:
+            return keyboard.KeyCode.from_vk(0x60 + int(name[3:]))  # pavé numérique 0 à 9
         return None
+
+    @classmethod
+    def can_hold(cls, name: str) -> bool:
+        """L'appli sait-elle appuyer sur cette touche pour le joueur ? (pour refuser dès le choix)"""
+        return cls._resolve(name) is not None
 
     @property
     def held(self) -> bool:
@@ -304,6 +312,11 @@ class PushToTalk:
     def hold(self, name: str, duration: float) -> None:
         key = self._resolve(name)
         if key is None:
+            name = normalize(name)
+            if name and keyboard is not None and name not in self._warned:
+                self._warned.add(name)
+                log.warning("Je n'arrive pas à appuyer sur ta touche pour parler « %s » : "
+                            "choisis-en une autre dans les réglages.", name)
             return
         with self._lock:
             if self._timer:

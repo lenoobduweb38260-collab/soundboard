@@ -178,3 +178,33 @@ def test_a_shifted_hotkey_is_reported_once(monkeypatch, caplog):
         im.set_dynamic({"1": lambda: None})
     lines = [r.getMessage() for r in caplog.records]
     assert len(lines) == 1 and "« 1 »" in lines[0] and "Maj" in lines[0]
+
+
+# ------------------------------------------------------------------ touche pour parler
+def _fake_pynput(monkeypatch, pressed):
+    """Faux clavier et fausse souris de pynput : les appuis simulés vont dans ``pressed``."""
+    fake_kb = types.SimpleNamespace(
+        Key=types.SimpleNamespace(),
+        KeyCode=types.SimpleNamespace(from_char=lambda c: c, from_vk=lambda vk, **kw: f"vk{vk}"),
+        Controller=lambda: types.SimpleNamespace(press=lambda k: pressed.append(("down", k)),
+                                                 release=lambda k: pressed.append(("up", k))))
+    fake_ms = types.SimpleNamespace(Button=type("Button", (), {}), Controller=lambda: None)
+    monkeypatch.setattr(inputs_mod, "keyboard", fake_kb)
+    monkeypatch.setattr(inputs_mod, "mouse", fake_ms)
+
+
+def test_push_to_talk_on_the_number_pad(monkeypatch, caplog):
+    """« Pavé 5 » n'était jamais appuyée, sans rien dire ; une touche impossible est signalée."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    ptt = inputs_mod.PushToTalk()
+    assert ptt.can_hold("num5") and ptt.can_hold("Num0") and not ptt.can_hold("num12")
+    ptt.hold("num5", 30)
+    assert ptt.held and pressed == [("down", "vk101")]
+    ptt.release()
+    assert pressed == [("down", "vk101"), ("up", "vk101")]
+    with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
+        ptt.hold("touche_inconnue", 1)
+        ptt.hold("touche_inconnue", 1)
+    assert not ptt.held and len(caplog.records) == 1
+    assert "choisis-en une autre" in caplog.records[0].getMessage()
