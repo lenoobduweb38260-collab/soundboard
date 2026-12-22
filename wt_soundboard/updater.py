@@ -44,8 +44,14 @@ NEW_EXE_NAME = "WTSoundboard-nouveau.exe"
 MAX_API_BYTES = 2_000_000  # une réponse de l'API plus grosse que ça n'est pas normale
 MAX_NOTES = 2000
 CHUNK = 64 * 1024
-REPLACE_TRIES = 3  # un antivirus peut tenir le fichier tout juste écrit un court instant
-REPLACE_WAIT = 0.5  # secondes entre deux essais
+# un antivirus peut tenir le fichier tout juste écrit plusieurs secondes : on réessaie
+# pendant ~15 s en tout (attentes de 0,25 s, 0,5 s, 1 s, puis 2 s)
+REPLACE_TRIES = 10
+REPLACE_WAIT = 0.25  # première attente (doublée à chaque essai)
+REPLACE_MAX_WAIT = 2.0
+# nouvel exe complet et vérifié, mais pas encore renommé (antivirus) : gardé sous ce nom,
+# que cleanup() ne touche pas, et réutilisé au clic suivant sans retélécharger
+KEPT_SUFFIX = ".verifie"
 
 _BAD_DEST = ("Impossible de ranger la nouvelle version dans ce dossier. Mets l'appli dans un "
              "dossier simple (par exemple sur le Bureau), puis réessaie.")
@@ -53,6 +59,10 @@ _CHANGED = ("La version en ligne n'est plus celle qui était annoncée (une plus
             "peut-être de sortir). Relance la recherche de mise à jour, puis réessaie.")
 _CUT = ("Le téléchargement s'est arrêté avant la fin. Vérifie ta connexion Internet et "
         "réessaie.")
+_HELD = "Ton antivirus (ou un autre programme) vérifie encore la nouvelle version."
+_HELD_KEPT = (_HELD + " Attends une minute, puis clique de nouveau sur « Télécharger » : "
+              "elle ne sera pas retéléchargée.")
+_HELD_LOST = _HELD + " Attends une minute, puis réessaie."
 
 _REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
 _SHA_RE = re.compile(r"[0-9a-f]{7,40}")
@@ -73,6 +83,10 @@ class UpdateError(Exception):
 
 class _DiskError(Exception):
     """Erreur d'écriture sur le disque (à ne pas confondre avec une coupure réseau)."""
+
+
+class _HeldError(Exception):
+    """Le fichier complet et vérifié n'a pas pu prendre son nom : il est tenu (antivirus)."""
 
 
 @contextlib.contextmanager
@@ -370,9 +384,18 @@ def download(url: str, dest: Path,
     if not _busy.acquire(blocking=False):
         raise UpdateError("Un téléchargement est déjà en cours.")
     progress = _safe_progress(progress)
+    keep_part = False
+    sha_known = bool(_SHA256_RE.fullmatch(str(expected_sha256 or "").strip().lower()))
     try:
         with _disk():
             dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            ready = _already_there(dest, part, expected_size, expected_sha256)
+        except _HeldError:
+            keep_part = True  # le fichier vérifié reste là pour le prochain clic
+            raise
+        if ready is not None:
+            return ready
         if fetch is not None:
             data = fetch(url)
             if not isinstance(data, (bytes, bytearray)):
@@ -387,13 +410,25 @@ def download(url: str, dest: Path,
                     total = 0
                 chunks = iter(lambda: resp.read(CHUNK), b"")
                 _save(chunks, total, part, progress, expected_size, expected_sha256)
-        with _disk():
+        try:
             _replace(part, dest)
+        except PermissionError as exc:
+            # fichier complet et vérifié, mais tenu : on le garde pour ne pas tout
+            # retélécharger (seulement si son empreinte permet de le revérifier)
+            keep_part = sha_known and _keep(part, dest)
+            raise _HeldError(str(exc)) from exc
+        except OSError as exc:
+            raise _DiskError(str(exc)) from exc
         log.info("Nouvelle version téléchargée : %s", dest.name)
         return dest
     except UpdateError as exc:
         log.warning("Téléchargement de la mise à jour raté : %s", exc)
         raise
+    except _HeldError as exc:
+        log.warning("Téléchargement de la mise à jour : fichier fini mais tenu par un autre "
+                    "programme (%s)%s", exc.__cause__ or exc,
+                    " ; gardé pour le prochain essai" if keep_part else "")
+        raise UpdateError(_HELD_KEPT if keep_part else _HELD_LOST) from exc.__cause__
     except Exception as exc:
         # l'erreur d'origine, sans l'emballage qui dit seulement « ça vient du disque »
         cause = exc.__cause__ if isinstance(exc, _DiskError) and exc.__cause__ else exc
@@ -401,11 +436,78 @@ def download(url: str, dest: Path,
                     cause.__class__.__name__, cause)
         raise UpdateError(_explain(exc, dest)) from cause
     finally:
-        try:
-            part.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if not keep_part:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
         _busy.release()
+
+
+def _kept_path(dest: Path) -> Path:
+    return dest.with_name(dest.name + KEPT_SUFFIX)
+
+
+def _keep(part: Path, dest: Path) -> bool:
+    """Met de côté le fichier vérifié (nom que cleanup() ne touche pas). Vrai s'il reste."""
+    try:
+        part.replace(_kept_path(dest))
+        return True
+    except OSError:
+        # tenu aussi pour ce renommage : il reste sous son nom « .part », réutilisable
+        # tant que l'appli est ouverte (cleanup() l'efface au démarrage suivant)
+        return part.exists()
+
+
+def _matches(file: Path, expected_size: int, expected_sha256: str) -> bool:
+    """Vrai si ``file`` est exactement l'exe annoncé (taille et empreinte)."""
+    try:
+        size = file.stat().st_size
+        if not file.is_file() or (expected_size and size != expected_size):
+            return False
+        digest = hashlib.sha256()
+        with open(file, "rb") as src:
+            if src.read(2) != b"MZ":
+                return False
+            src.seek(0)
+            for block in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest() == expected_sha256
+    except OSError:
+        return False
+
+
+def _already_there(dest: Path, part: Path, expected_size: Any,
+                   expected_sha256: Any) -> Path | None:
+    """Le nouvel exe est-il déjà sur le disque (téléchargé avant) ? Alors pas besoin de
+    retélécharger. Sans empreinte connue, on ne peut pas le savoir : ``None``."""
+    sha = str(expected_sha256 or "").strip().lower()
+    if not _SHA256_RE.fullmatch(sha):
+        return None
+    try:
+        size = max(0, int(expected_size or 0))
+    except (TypeError, ValueError):
+        size = 0
+    if _matches(dest, size, sha):
+        log.info("Nouvelle version déjà téléchargée : %s", dest.name)
+        return dest
+    for kept in (_kept_path(dest), part):
+        if not kept.exists():
+            continue
+        if not _matches(kept, size, sha):
+            with contextlib.suppress(OSError):
+                kept.unlink()  # reste d'une autre version : inutile
+            continue
+        try:
+            _replace(kept, dest)
+        except PermissionError as exc:
+            raise _HeldError(str(exc)) from exc
+        except OSError as exc:
+            raise _DiskError(str(exc)) from exc
+        log.info("Nouvelle version déjà téléchargée, reprise sans retélécharger : %s",
+                 dest.name)
+        return dest
+    return None
 
 
 def _save(chunks: Iterable[bytes], total: int, part: Path,
@@ -455,7 +557,9 @@ def _save(chunks: Iterable[bytes], total: int, part: Path,
 
 
 def _replace(part: Path, dest: Path) -> None:
-    """Renomme le fichier fini ; réessaie un peu s'il est tenu par un autre programme."""
+    """Renomme le fichier fini ; réessaie ~15 s s'il est tenu par un autre programme
+    (antivirus qui l'examine : WinError 32 ou 5, qui donnent tous deux PermissionError)."""
+    wait = REPLACE_WAIT
     for attempt in range(1, REPLACE_TRIES + 1):
         try:
             part.replace(dest)
@@ -463,7 +567,8 @@ def _replace(part: Path, dest: Path) -> None:
         except PermissionError:
             if attempt >= REPLACE_TRIES:
                 raise
-            time.sleep(REPLACE_WAIT)
+            time.sleep(max(0.0, min(wait, REPLACE_MAX_WAIT)))
+            wait *= 2
 
 
 def _safe_progress(progress: Callable[[int, int], Any] | None) -> Callable[[int, int], Any]:
@@ -528,8 +633,10 @@ def _explain(exc: BaseException, dest: Path) -> str:
         if isinstance(cause, OSError) and cause.errno == errno.ENOSPC:
             return "Il n'y a plus assez de place sur le disque pour la nouvelle version."
         if isinstance(cause, PermissionError):
-            return (f"Impossible d'écrire dans le dossier « {dest.parent} ». Si une autre "
-                    "fenêtre de l'appli est ouverte, ferme-la, puis réessaie.")
+            # refusé dès l'écriture : le dossier est protégé (le cas « fichier tenu par
+            # l'antivirus », au renommage final, a sa propre phrase : _HELD)
+            return (f"Impossible d'écrire dans le dossier « {dest.parent} ». Mets "
+                    f"{EXE_NAME} sur ton Bureau ou dans Documents, puis réessaie.")
         return f"Impossible d'enregistrer la nouvelle version dans « {dest.parent} »."
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code in (403, 429):

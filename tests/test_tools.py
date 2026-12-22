@@ -1481,10 +1481,103 @@ def test_download_ecriture_impossible(tmp_path, monkeypatch):
 
     monkeypatch.setattr(updater, "REPLACE_WAIT", 0.0, raising=False)
     monkeypatch.setattr(Path, "replace", refuse)
-    with pytest.raises(updater.UpdateError, match="Impossible d'écrire dans le dossier"):
+    with pytest.raises(updater.UpdateError) as caught:
         updater.download(URL, dest, fetch=Fetch(EXE))
+    # le fichier est fini mais tenu (antivirus) : ce n'est ni le dossier, ni une autre fenêtre
+    assert "antivirus" in str(caught.value) and "réessaie" in str(caught.value)
+    assert "dossier" not in str(caught.value) and "fenêtre" not in str(caught.value)
     monkeypatch.undo()
+    # sans empreinte connue on ne pourrait pas le revérifier : il n'est pas gardé
     assert dest.read_bytes() == b"MZ ancien" and names(tmp_path) == ["WTSoundboard-nouveau.exe"]
+
+
+def test_download_renommage_reessaye_une_quinzaine_de_secondes(tmp_path, monkeypatch):
+    """Un antivirus peut tenir un exe neuf plusieurs secondes : ~15 s d'essais, pas 1 s."""
+    waits: list[float] = []
+    monkeypatch.setattr(updater.time, "sleep", waits.append)
+    monkeypatch.setattr(Path, "replace", _refuse)
+    with pytest.raises(updater.UpdateError, match="antivirus"):
+        updater.download(URL, tmp_path / "WTSoundboard-nouveau.exe", fetch=Fetch(EXE))
+    assert len(waits) == updater.REPLACE_TRIES - 1
+    assert waits[:4] == [0.25, 0.5, 1.0, 2.0] and max(waits) == 2.0
+    assert 12 <= sum(waits) <= 16
+
+
+def test_download_fichier_tenu_garde_et_reutilise_sans_retelecharger(tmp_path, monkeypatch):
+    dest = tmp_path / "WTSoundboard-nouveau.exe"
+    good = hashlib.sha256(EXE).hexdigest()
+    monkeypatch.setattr(updater, "REPLACE_WAIT", 0.0)
+    real_replace = Path.replace
+
+    def held(self, target):  # le nouvel exe est tenu ; le mettre de côté marche encore
+        if Path(target) == dest:
+            raise PermissionError(32, "utilisé par un autre processus")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", held)
+    with pytest.raises(updater.UpdateError) as caught:
+        updater.download(URL, dest, fetch=Fetch(EXE), expected_size=len(EXE),
+                         expected_sha256=good)
+    assert "antivirus" in str(caught.value) and "ne sera pas retéléchargée" in str(caught.value)
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe.verifie"]
+    # un redémarrage de l'appli ne l'efface pas (cleanup ne touche qu'aux .part)
+    assert updater.cleanup(tmp_path) == 0
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe.verifie"]
+    # toujours tenu au clic suivant : même phrase, il reste là
+    with pytest.raises(updater.UpdateError, match="ne sera pas retéléchargée"):
+        updater.download(URL, dest, fetch=Fetch(EXE), expected_size=len(EXE),
+                         expected_sha256=good)
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe.verifie"]
+    monkeypatch.setattr(Path, "replace", real_replace)  # l'antivirus a fini
+    offline = Fetch(urllib.error.URLError("hors ligne"))
+    out = updater.download(URL, dest, fetch=offline, expected_size=len(EXE),
+                           expected_sha256=good)
+    assert out == dest and dest.read_bytes() == EXE and offline.urls == []  # rien retéléchargé
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe"]
+    # et s'il est déjà là, entier et vérifié : pas retéléchargé non plus
+    assert updater.download(URL, dest, fetch=offline, expected_sha256=good) == dest
+    assert offline.urls == []
+
+
+def test_download_fichier_tenu_meme_pour_le_mettre_de_cote(tmp_path, monkeypatch):
+    """Tenu au point de ne pas pouvoir être renommé du tout : il reste en .part, réutilisé."""
+    dest = tmp_path / "WTSoundboard-nouveau.exe"
+    good = hashlib.sha256(EXE).hexdigest()
+    monkeypatch.setattr(updater, "REPLACE_WAIT", 0.0)
+    monkeypatch.setattr(Path, "replace", _refuse)
+    with pytest.raises(updater.UpdateError, match="ne sera pas retéléchargée"):
+        updater.download(URL, dest, fetch=Fetch(EXE), expected_sha256=good)
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe.part"]
+    monkeypatch.undo()
+    offline = Fetch(urllib.error.URLError("hors ligne"))
+    assert updater.download(URL, dest, fetch=offline, expected_sha256=good).read_bytes() == EXE
+    assert offline.urls == [] and names(tmp_path) == ["WTSoundboard-nouveau.exe"]
+
+
+def test_download_fichier_garde_d_une_autre_version_jete(tmp_path):
+    dest = tmp_path / "WTSoundboard-nouveau.exe"
+    (tmp_path / "WTSoundboard-nouveau.exe.verifie").write_bytes(b"MZ autre version")
+    dest.write_bytes(b"MZ ancienne mise a jour")
+    fetch = Fetch(EXE)
+    out = updater.download(URL, dest, fetch=fetch, expected_sha256=hashlib.sha256(EXE).hexdigest())
+    assert out.read_bytes() == EXE and fetch.urls == [URL]  # téléchargé pour de vrai
+    assert names(tmp_path) == ["WTSoundboard-nouveau.exe"]
+
+
+def test_download_dossier_protege_dit_ou_mettre_l_appli(tmp_path, monkeypatch):
+    import builtins
+    real_open = builtins.open
+
+    def fake_open(file, mode="r", *a, **k):
+        if str(file).endswith(".part"):
+            raise PermissionError(13, "Accès refusé")
+        return real_open(file, mode, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    with pytest.raises(updater.UpdateError) as caught:
+        updater.download(URL, tmp_path / "n.exe", fetch=Fetch(EXE))
+    assert "Impossible d'écrire dans le dossier" in str(caught.value)
+    assert "Bureau" in str(caught.value) and "antivirus" not in str(caught.value)
 
 
 def test_download_disque_plein(tmp_path, monkeypatch):
