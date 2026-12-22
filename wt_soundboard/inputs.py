@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import queue
+import sys
 import threading
 import time
 from typing import Callable
@@ -17,6 +19,37 @@ except Exception:  # pragma: no cover - pas d'affichage / pynput absent
 
 MOUSE_NAMES = ["mouse_left", "mouse_right", "mouse_middle", "mouse_x1", "mouse_x2"]
 REPEAT_WINDOW = 1.5  # une touche gardée enfoncée se répète : on ignore ces répétitions
+WINDOWS = sys.platform == "win32"
+
+_user32 = None
+
+
+def _win_user32():
+    """user32 à nous (pas ctypes.windll.user32, dont pynput règle aussi les types)."""
+    global _user32
+    if _user32 is None:
+        _user32 = ctypes.WinDLL("user32")
+        _user32.VkKeyScanW.argtypes = (ctypes.c_wchar,)
+        _user32.VkKeyScanW.restype = ctypes.c_short
+        _user32.MapVirtualKeyW.argtypes = (ctypes.c_uint, ctypes.c_uint)
+        _user32.MapVirtualKeyW.restype = ctypes.c_uint
+        _user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+        _user32.GetAsyncKeyState.restype = ctypes.c_short
+        _user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
+        _user32.GetSystemMetrics.restype = ctypes.c_int
+    return _user32
+
+
+def char_key(char: str) -> tuple[int, bool] | None:
+    """Sous Windows : (code virtuel, faut-il Maj/Ctrl/AltGr ?) de la touche qui fait ce caractère
+    avec la disposition de clavier du fil appelant ; None si aucune touche ne le fait (ou hors
+    Windows)."""
+    if not WINDOWS or len(char) != 1:
+        return None
+    res = _win_user32().VkKeyScanW(char)
+    if res == -1:
+        return None
+    return res & 0xFF, bool((res >> 8) & 0xFF)
 
 
 def key_name(key) -> str:
@@ -64,6 +97,7 @@ class InputManager:
         self._down: dict[str, float] = {}  # touches enfoncées -> heure du dernier signal
         self._queue: queue.SimpleQueue[str | None] = queue.SimpleQueue()
         self._worker: threading.Thread | None = None
+        self._warned_shifted: set[str] = set()
         self.available = keyboard is not None
 
     def configure(self, hotkeys: dict[str, Callable[[], None]], fire_key: str,
@@ -74,6 +108,7 @@ class InputManager:
             self.hotkeys = fixed
             self.fire_key = normalize(fire_key)
             self.on_fire = on_fire
+        self._warn_shifted([*fixed, self.fire_key])
 
     def set_dynamic(self, bindings: dict[str, Callable[[], None]]) -> list[str]:
         """Remplace les raccourcis dynamiques (pads). Renvoie les touches ignorées car
@@ -81,7 +116,22 @@ class InputManager:
         dynamic = {normalize(k): v for k, v in bindings.items() if normalize(k) and callable(v)}
         with self._lock:
             self.dynamic = dynamic
-            return sorted(k for k in dynamic if k in self.hotkeys)
+            hidden = sorted(k for k in dynamic if k in self.hotkeys)
+        self._warn_shifted(dynamic)
+        return hidden
+
+    def _warn_shifted(self, names) -> None:
+        """Une touche réglée sur un caractère qui demande Maj (« 1 » sur AZERTY) ne part plus :
+        l'écoute nomme la touche sans Maj (« & »). On le dit une fois dans le journal."""
+        for name in names:
+            if name in self._warned_shifted:
+                continue
+            found = char_key(name)
+            if found is not None and found[1]:
+                self._warned_shifted.add(name)
+                log.warning("La touche « %s » ne peut pas marcher : sur ton clavier, il faut "
+                            "Maj ou AltGr pour la faire. Choisis-la à nouveau dans les réglages.",
+                            name)
 
     def clear_dynamic(self) -> None:
         self.set_dynamic({})
@@ -170,9 +220,22 @@ class InputManager:
         # si le relâchement a été manqué, la touche redevient utilisable après un court délai
         return last is not None and now - last < REPEAT_WINDOW
 
+    def _canonical(self, key):
+        """Même nom que Maj, Ctrl ou AltGr soient tenues ou non (sur AZERTY, Maj+& donnait « 1 »
+        et Ctrl+A un caractère invisible). pynput retrouve le caractère d'après la place de la
+        touche (son code de position) ; les touches spéciales (F8, Espace…) ne sont pas touchées."""
+        kb = self._kb
+        if (kb is None or getattr(key, "_scan", None) is None
+                or (keyboard is not None and isinstance(key, keyboard.Key))):
+            return key
+        try:
+            return kb.canonical(key)
+        except Exception:  # noqa: BLE001 - disposition inconnue : on garde la touche telle quelle
+            return key
+
     def _on_key(self, key) -> None:
         try:
-            name = key_name(key)
+            name = key_name(self._canonical(key))
             if not self._is_repeat(name):
                 self._submit(name)
         except Exception:  # pragma: no cover
@@ -181,7 +244,7 @@ class InputManager:
     def _on_release(self, key) -> None:
         try:
             with self._lock:
-                self._down.pop(key_name(key), None)
+                self._down.pop(key_name(self._canonical(key)), None)
         except Exception:  # pragma: no cover
             log.exception("Erreur raccourci")
 

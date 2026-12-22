@@ -124,3 +124,57 @@ def test_real_push_to_talk_reports_whether_it_holds_a_key(monkeypatch):
     ptt.release()
     assert ptt.held is False and pressed == [("down", "v"), ("up", "v")]
     ptt._timer.cancel()
+
+
+# ------------------------------------------------------------------ noms des touches (AZERTY)
+class _Key:
+    """Fausse touche pynput « caractère » : char tel que traduit avec Maj/Ctrl, _scan = place."""
+
+    def __init__(self, char, scan=None, vk=None):
+        self.char, self._scan, self.vk = char, scan, vk
+
+
+def test_key_name_does_not_change_with_shift_or_ctrl():
+    """AZERTY : Maj+& donnait « 1 », Ctrl+A un caractère invisible ; le raccourci ne partait pas
+    pendant un sprint (Maj tenue). Le nom vient maintenant de la place de la touche."""
+    im = InputManager()
+    calls = []
+    im.set_dynamic({"&": lambda: calls.append("&"), "a": lambda: calls.append("a")})
+    by_scan = {0x02: "&", 0x10: "a"}
+    im._kb = types.SimpleNamespace(canonical=lambda key: _Key(by_scan[key._scan]))
+    im._on_key(_Key("1", 0x02))  # Maj + &
+    im._on_release(_Key("&", 0x02))  # Maj lâchée avant la touche : même nom quand même
+    im._on_key(_Key("1", 0x02))  # 2e appui tout de suite : pas pris pour une répétition
+    im._on_release(_Key("1", 0x02))
+    im._on_key(_Key("\x01", 0x10))  # Ctrl + A
+    im._on_release(_Key("\x01", 0x10))
+    assert calls == ["&", "&", "a"] and im._down == {}
+    # sans code de position (ou sans écoute), la touche garde son nom
+    im._on_key(_Key("&"))
+    im._kb = None
+    im._on_key(_Key("a", 0x10))
+    assert calls == ["&", "&", "a", "&", "a"]
+
+
+def test_a_failing_layout_lookup_keeps_the_key(monkeypatch):
+    im = InputManager()
+    calls = []
+    im.set_dynamic({"&": lambda: calls.append("&")})
+
+    def boom(key):
+        raise IndexError("code de position inconnu")
+    im._kb = types.SimpleNamespace(canonical=boom)
+    im._on_key(_Key("&", 0x99))
+    assert calls == ["&"]
+
+
+def test_a_shifted_hotkey_is_reported_once(monkeypatch, caplog):
+    """Une touche réglée sur « 1 » (Maj+& sur AZERTY) ne peut plus partir : on le dit au journal."""
+    layout = {"1": (0x31, True), "&": (0x31, False)}
+    monkeypatch.setattr(inputs_mod, "char_key", lambda c: layout.get(c))
+    im = InputManager()
+    with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
+        im.configure({"1": lambda: None, "&": lambda: None, "f8": lambda: None}, "1", None)
+        im.set_dynamic({"1": lambda: None})
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 1 and "« 1 »" in lines[0] and "Maj" in lines[0]
