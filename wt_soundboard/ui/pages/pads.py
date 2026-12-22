@@ -595,12 +595,12 @@ class PadsPage(Page):
             if ok:
                 return
             kind, text, detail = app.status()
-            said = f"{text[:1].lower()}{text[1:]}"
+            # seulement l'explication : le titre du bandeau la répéterait (« le son… le son… »)
+            detail = str(detail).strip() or f"{str(text).strip().rstrip('.')}."
             if kind == "error":
-                app.toast(f"Le son n'est pas parti : {said}. {detail}", "error", 7000)
+                app.toast(f"Le son n'est pas parti. {detail}", "error", 7000)
             elif kind == "warn" and app.audio_problem:  # un appareil a été débranché
-                app.toast(f"Le son du bouton « {name} » n'est pas parti : {said}. {detail}",
-                          "warn", 7000)
+                app.toast(f"Le son du bouton « {name} » n'est pas parti. {detail}", "warn", 7000)
             elif problem:
                 app.toast(f"Le son du bouton « {name} » n'est pas parti : {problem.rstrip('.')}. "
                           "Clique sur « Modifier » pour choisir un autre son.", "error", 7000)
@@ -698,7 +698,7 @@ class PadsPage(Page):
             combo.state(["disabled"])
             ttk.Label(rows, style="Small.TLabel", wraplength=px(440), justify="left",
                       text=widgets.fr("Les bruitages ne marchent pas sur ce PC : il manque un "
-                                      "morceau de l'appli. Réinstalle-la.")).grid(
+                                      "morceau de l'appli. Retélécharge-la.")).grid(
                 row=3, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
         dlg.add_button("Annuler", dlg.cancel)
         result = dlg.wait()
@@ -759,7 +759,7 @@ class PadsPage(Page):
         app = self.app
         if not fx.available() or app.fx_ok is False:
             app.toast("Les bruitages ne marchent pas sur ce PC : il manque un morceau de l'appli. "
-                      "Réinstalle-la.", "warn", 7000)
+                      "Retélécharge-la.", "warn", 7000)
             return
         label = str(fx.EFFECTS.get(key, {}).get("label", key))
         seed = random.randrange(10_000)

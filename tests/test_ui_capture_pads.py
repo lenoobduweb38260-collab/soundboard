@@ -888,7 +888,9 @@ def test_play_failure_and_missing_file_are_explained(app, toasts, monkeypatch):
     app.show_page("pads")
     page.tiles[pad["id"]].button.invoke()
     idle(app)
-    assert toasts.has("Le son n'est pas parti : faux micro introuvable", "error")
+    # l'explication seule, sans redire le titre du bandeau (« faux micro introuvable. Le faux micro… »)
+    assert toasts.texts("error") == ["Le son n'est pas parti. Le faux micro (VB-Cable) n'est pas "
+                                     "installé ou pas trouvé. Regarde la page Accueil."]
     # avec un faux micro et un fichier bon : pas d'accusation, le détail est au journal
     monkeypatch.setattr(app, "status", lambda: ("ok", "Prêt", ""))
     page.tiles[pad["id"]].button.invoke()
@@ -905,9 +907,8 @@ def test_play_failure_and_missing_file_are_explained(app, toasts, monkeypatch):
     toasts.clear()
     page.tiles[pad["id"]].button.invoke()
     idle(app)
-    assert toasts.texts() == ["Le son du bouton « Rire » n'est pas parti : le son s'est arrêté. "
-                              "Un appareil audio a été débranché. Rebranche-le, puis clique sur "
-                              "« Relancer le son »."]
+    assert toasts.texts() == ["Le son du bouton « Rire » n'est pas parti. Un appareil audio a "
+                              "été débranché. Rebranche-le, puis clique sur « Relancer le son »."]
     monkeypatch.setattr(app, "audio_problem", [])
     monkeypatch.setattr(app, "status", lambda: ("ok", "Prêt", ""))
     # le fichier est vraiment abîmé : on le dit, avec quoi faire
@@ -1103,13 +1104,17 @@ def test_new_pad_from_voice_and_effect(app, toasts, monkeypatch):
 
     def look(dlg):
         state["disabled"] = dlg.fx_button.instate(["disabled"])
+        state["text"] = " ".join(str(w.cget("text")) for w in _labels(dlg))
         dlg.cancel()
 
     auto_answer(look)
     page.new_button.invoke()
     assert state["disabled"] is True
+    # l'appli est un seul fichier, sans installation : on dit de la retélécharger
+    assert "Retélécharge-la." in state["text"] and "nstalle" not in state["text"]
     page.make_effect("canon")
     assert toasts.has("Les bruitages ne marchent pas sur ce PC", "warn")
+    assert toasts.has("Retélécharge-la.", "warn") and not toasts.has("nstalle")
     app.fx_ok = True
 
     def broken(effect, seed=0):
