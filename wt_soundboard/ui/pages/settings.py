@@ -564,8 +564,8 @@ class SettingsPage(Page):
         self.restart_button = ttk.Button(row, text="🔄 Relancer le son", command=self.restart_audio)
         self.restart_button.pack(side="left", padx=(px(8), 0))
         WrapLabel(card.body, style="Small.TLabel",
-                  text="« Tester » joue un son comme en bataille : tu dois l'entendre dans ton "
-                       "casque. Si un appareil que tu viens de brancher n'est pas dans la liste, "
+                  text="« Tester » joue un son tout de suite, même hors bataille et en pause : "
+                       "tu dois l'entendre dans ton casque. Si un appareil que tu viens de brancher n'est pas dans la liste, "
                        "ferme puis relance l'appli.").pack(fill="x", pady=(px(8), 0))
 
         card = self.card("Les sons", parent=tab)
@@ -804,7 +804,8 @@ class SettingsPage(Page):
 
     # --- tester
     def test_sound(self) -> None:
-        """Bouton « Tester » : joue un son comme en bataille, et dit s'il est parti."""
+        """Bouton « Tester » : joue un son tout de suite (sans attendre la bataille, même en
+        pause), et dit s'il est parti."""
         if self._testing:
             return
         app = self.app

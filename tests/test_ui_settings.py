@@ -315,6 +315,9 @@ def test_audio_lists_devices_and_shows_what_is_missing(app, page):
     shown = all_text(frame)
     # pas de carte son ici : le manque est dit en clair, avec quoi faire
     assert "Introuvable. Installe le faux micro (VB-Cable)" in shown
+    # « Tester » ne fait pas comme en bataille : il joue même hors bataille et en pause
+    assert "« Tester » joue un son tout de suite, même hors bataille et en pause" in shown
+    assert "comme en bataille" not in shown
     for label in ("▶ Tester", "🔄 Relancer le son", "M'entendre dans le casque",
                   "Envoyer ma voix dans le faux micro", "Touche pour parler", "Volume des sons"):
         assert label in shown, label
