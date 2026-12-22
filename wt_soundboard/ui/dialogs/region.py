@@ -16,7 +16,6 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
 
-import cv2
 import numpy as np
 
 from wt_soundboard import screen
@@ -60,10 +59,17 @@ def _as_image(image: Any) -> np.ndarray:
     """Vérifie que c'est une image en couleurs utilisable (sinon ValueError)."""
     array = np.asarray(image)
     if array.ndim == 2:
-        array = cv2.cvtColor(array.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        array = np.dstack([array.astype(np.uint8)] * 3)
     if array.ndim != 3 or array.shape[2] < 3 or array.shape[0] < 2 or array.shape[1] < 2:
         raise ValueError("photo d'écran inutilisable")
     return np.ascontiguousarray(array[:, :, :3]).astype(np.uint8, copy=False)
+
+
+def _shrink(image: np.ndarray, w: int, h: int) -> np.ndarray:
+    """Photo réduite à ``w`` × ``h`` pour l'affichage (Pillow : rapide, même sur un écran 4K)."""
+    from PIL import Image  # chargé seulement quand une de ces fenêtres s'ouvre
+
+    return np.asarray(Image.fromarray(image).resize((w, h), Image.Resampling.BILINEAR))
 
 
 def _fit(image: np.ndarray, max_w: int, max_h: int, *, grow: int = 1) -> np.ndarray:
@@ -74,9 +80,8 @@ def _fit(image: np.ndarray, max_w: int, max_h: int, *, grow: int = 1) -> np.ndar
         zoom = max(1, min(grow, int(factor)))
         if zoom == 1:
             return image
-        return cv2.resize(image, (w * zoom, h * zoom), interpolation=cv2.INTER_NEAREST)
-    return cv2.resize(image, (max(1, int(w * factor)), max(1, int(h * factor))),
-                      interpolation=cv2.INTER_AREA)
+        return np.repeat(np.repeat(image, zoom, axis=0), zoom, axis=1)  # chaque pixel recopié
+    return _shrink(image, max(1, int(w * factor)), max(1, int(h * factor)))
 
 
 class RegionDialog(Dialog):
@@ -178,9 +183,8 @@ class RegionDialog(Dialog):
     def _show_photo(self) -> None:
         """(Re)dessine la photo à l'échelle ``self.scale``."""
         height, width = self.image.shape[:2]
-        shown = self.image if self.scale >= 1 else cv2.resize(
-            self.image, (max(1, int(width * self.scale)), max(1, int(height * self.scale))),
-            interpolation=cv2.INTER_AREA)
+        shown = self.image if self.scale >= 1 else _shrink(
+            self.image, max(1, int(width * self.scale)), max(1, int(height * self.scale)))
         self._photo = flags.to_photo(shown, self)
         self.canvas.configure(width=shown.shape[1], height=shown.shape[0])
         self.canvas.itemconfigure(self._image_item, image=self._photo)

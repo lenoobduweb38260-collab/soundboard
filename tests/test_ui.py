@@ -646,7 +646,11 @@ def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
     assert any("nouvelle version" in t.text for t in app.toasts.toasts)
     app.toasts.clear()
 
-    new_exe = app.base / "WTSoundboard-nouveau.exe"
+    # le nouvel exe arrive à côté de l'ancien, pas dans le dossier des données
+    program = tmp_path / "Bureau"
+    program.mkdir()
+    monkeypatch.setattr(app_mod, "exe_dir", lambda: program)
+    new_exe = program / "WTSoundboard-nouveau.exe"
     downloads: list[tuple] = []
 
     def fake_download(url, dest, progress=None, **kw):

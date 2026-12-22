@@ -11,12 +11,15 @@ un attribut (``self._photo = to_photo(...)``), sinon elle disparaît de l'écran
 from __future__ import annotations
 
 import base64
+import functools
 import math
 import tkinter as tk
 from typing import Callable
 
-import cv2
 import numpy as np
+
+from wt_soundboard import screen
+from wt_soundboard.ui import draw
 
 SS = 4  # dessin 4 fois plus grand puis réduit : bords lisses
 STATUS_KINDS = ("ok", "error", "warn", "pause", "info", "off", "busy")
@@ -44,7 +47,7 @@ def _star(cx: float, cy: float, r: float, rot: float = -90.0, points: int = 5,
 
 
 def _fill(img: np.ndarray, pts: np.ndarray, color: str) -> None:
-    cv2.fillPoly(img, [np.round(pts * 16).astype(np.int32)], _bgr(color), cv2.LINE_AA, 4)
+    draw.polygon(img, pts, _bgr(color))
 
 
 def _hbands(w: int, h: int, bands: list[str]) -> np.ndarray:
@@ -84,15 +87,14 @@ def _ussr(w: int, h: int) -> np.ndarray:
     _fill(img, _star(cx, h * 0.15, h * 0.085), gold)
     t = max(1, round(h * 0.055))
     # faucille : un arc ouvert à gauche, avec son manche
-    cv2.ellipse(img, (round(cx), round(cy)), (round(r), round(r)), 0, -80, 130, _bgr(gold), t,
-                cv2.LINE_AA)
-    cv2.line(img, (round(cx - r * 0.62), round(cy + r * 0.78)),
-             (round(cx - r * 1.0), round(cy + r * 1.15)), _bgr(gold), t, cv2.LINE_AA)
+    draw.arc(img, (round(cx), round(cy)), round(r), -80, 130, _bgr(gold), t)
+    draw.line(img, (round(cx - r * 0.62), round(cy + r * 0.78)),
+              (round(cx - r * 1.0), round(cy + r * 1.15)), _bgr(gold), t)
     # marteau : un manche en travers et une tête
-    cv2.line(img, (round(cx + r * 0.95), round(cy + r * 1.15)),
-             (round(cx - r * 0.55), round(cy - r * 0.45)), _bgr(gold), t, cv2.LINE_AA)
-    cv2.line(img, (round(cx - r * 0.95), round(cy - r * 0.35)),
-             (round(cx - r * 0.2), round(cy - r * 1.0)), _bgr(gold), round(t * 1.9), cv2.LINE_AA)
+    draw.line(img, (round(cx + r * 0.95), round(cy + r * 1.15)),
+              (round(cx - r * 0.55), round(cy - r * 0.45)), _bgr(gold), t)
+    draw.line(img, (round(cx - r * 0.95), round(cy - r * 0.35)),
+              (round(cx - r * 0.2), round(cy - r * 1.0)), _bgr(gold), round(t * 1.9))
     return img
 
 
@@ -100,9 +102,9 @@ def _uk(w: int, h: int) -> np.ndarray:
     img = _canvas(w, h, "#012169")
     white, red = _bgr("#ffffff"), _bgr("#c8102e")
     for a, b in (((0, 0), (w, h)), ((0, h), (w, 0))):
-        cv2.line(img, a, b, white, round(h * 0.2), cv2.LINE_AA)
+        draw.line(img, a, b, white, round(h * 0.2))
     for a, b in (((0, 0), (w, h)), ((0, h), (w, 0))):
-        cv2.line(img, a, b, red, round(h * 0.07), cv2.LINE_AA)
+        draw.line(img, a, b, red, round(h * 0.07))
     cx, cy = w // 2, h // 2
     tw, tr = round(h / 6), round(h / 10)
     img[cy - tw:cy + tw] = white
@@ -114,7 +116,7 @@ def _uk(w: int, h: int) -> np.ndarray:
 
 def _japan(w: int, h: int) -> np.ndarray:
     img = _canvas(w, h, "#ffffff")
-    cv2.circle(img, (w // 2, h // 2), round(h * 0.3), _bgr("#bc002d"), -1, cv2.LINE_AA)
+    draw.disc(img, (w // 2, h // 2), round(h * 0.3), _bgr("#bc002d"))
     return img
 
 
@@ -157,8 +159,7 @@ def _israel(w: int, h: int) -> np.ndarray:
     for rot in (-90.0, 90.0):
         tri = np.array([(cx + r * math.cos(math.radians(rot + k * 120)),
                          cy + r * math.sin(math.radians(rot + k * 120))) for k in range(3)])
-        cv2.polylines(img, [np.round(tri * 16).astype(np.int32)], True, _bgr(blue), t,
-                      cv2.LINE_AA, 4)
+        draw.polyline(img, tri, _bgr(blue), t, closed=True)
     return img
 
 
@@ -169,8 +170,7 @@ def _auto(w: int, h: int) -> np.ndarray:
     cx, cy, r = w / 2, h / 2, h * 0.34
     t = max(1, round(h * 0.06))
     for start in (-150, 30):
-        cv2.ellipse(img, (round(cx), round(cy)), (round(r), round(r)), 0, start, start + 125,
-                    light, t, cv2.LINE_AA)
+        draw.arc(img, (round(cx), round(cy)), round(r), start, start + 125, light, t)
         a = math.radians(start + 125)
         tip = (cx + r * math.cos(a), cy + r * math.sin(a))
         d = (-math.sin(a), math.cos(a))  # sens de la flèche
@@ -179,16 +179,16 @@ def _auto(w: int, h: int) -> np.ndarray:
         head = np.array([(tip[0] + d[0] * s * 1.1, tip[1] + d[1] * s * 1.1),
                          (tip[0] + n[0] * s * 0.8, tip[1] + n[1] * s * 0.8),
                          (tip[0] - n[0] * s * 0.8, tip[1] - n[1] * s * 0.8)])
-        cv2.fillPoly(img, [np.round(head * 16).astype(np.int32)], light, cv2.LINE_AA, 4)
+        draw.polygon(img, head, light)
     a_h = h * 0.26
     tk_ = max(1, round(h * 0.055))
     top = (round(cx), round(cy - a_h / 2))
     left = (round(cx - a_h * 0.42), round(cy + a_h / 2))
     right = (round(cx + a_h * 0.42), round(cy + a_h / 2))
-    cv2.line(img, left, top, light, tk_, cv2.LINE_AA)
-    cv2.line(img, top, right, light, tk_, cv2.LINE_AA)
-    cv2.line(img, (round(cx - a_h * 0.24), round(cy + a_h * 0.14)),
-             (round(cx + a_h * 0.24), round(cy + a_h * 0.14)), light, tk_, cv2.LINE_AA)
+    draw.line(img, left, top, light, tk_)
+    draw.line(img, top, right, light, tk_)
+    draw.line(img, (round(cx - a_h * 0.24), round(cy + a_h * 0.14)),
+              (round(cx + a_h * 0.24), round(cy + a_h * 0.14)), light, tk_)
     return img
 
 
@@ -210,10 +210,19 @@ def _rounded_alpha(w: int, h: int, radius: float) -> np.ndarray:
     """Masque (0..255) d'un rectangle aux coins arrondis, dessiné en grand."""
     mask = np.zeros((h, w), np.uint8)
     r = int(max(0, min(radius, w / 2, h / 2)))
-    cv2.rectangle(mask, (r, 0), (w - 1 - r, h - 1), 255, -1)
-    cv2.rectangle(mask, (0, r), (w - 1, h - 1 - r), 255, -1)
+    mask[:, r:w - r] = 255
+    mask[r:h - r, :] = 255
     for cx, cy in ((r, r), (w - 1 - r, r), (r, h - 1 - r), (w - 1 - r, h - 1 - r)):
-        cv2.circle(mask, (cx, cy), r, 255, -1, cv2.LINE_AA)
+        draw.disc(mask, (cx, cy), r, 255)
+    return mask
+
+
+@functools.lru_cache(maxsize=32)
+def _corners(w: int, h: int) -> np.ndarray:
+    """Transparence (0..255) d'un drapeau ``w`` × ``h`` aux coins arrondis. Gardée en mémoire :
+    c'est la même pour toutes les nations."""
+    mask = draw.shrink(_rounded_alpha(w * SS, h * SS, 0.11 * h * SS), SS)
+    mask.flags.writeable = False  # partagée entre les drapeaux : personne ne doit la modifier
     return mask
 
 
@@ -224,13 +233,10 @@ def flag_array(nation: str, w: int = 48, h: int = 32, dim: bool = False) -> np.n
     img = _DRAW.get(nation, _auto)(big_w, big_h)
     # liseré discret : un drapeau blanc ou noir reste visible sur n'importe quel fond
     edge = max(1, SS // 2)
-    cv2.rectangle(img, (0, 0), (big_w - 1, big_h - 1), (120, 120, 120), edge)
-    alpha = _rounded_alpha(big_w, big_h, 0.11 * big_h)
+    img[:edge] = img[-edge:] = img[:, :edge] = img[:, -edge:] = (120, 120, 120)
     if dim:
         img = (img * 0.45).astype(np.uint8)
-    small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
-    small_a = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_AREA)
-    return np.dstack([small, small_a])
+    return np.dstack([draw.shrink(img, SS), _corners(w, h)])
 
 
 def _status(kind: str, size: int) -> np.ndarray:
@@ -249,49 +255,37 @@ def _status(kind: str, size: int) -> np.ndarray:
     img[:] = col  # le bord réduit se mélange avec la bonne couleur, pas avec du noir
     if kind == "warn":
         tri = np.array([(c, n * 0.08), (n * 0.96, n * 0.9), (n * 0.04, n * 0.9)])
-        pts = [np.round(tri * 16).astype(np.int32)]
-        cv2.fillPoly(img, pts, col, cv2.LINE_AA, 4)
-        cv2.fillPoly(alpha, pts, 255, cv2.LINE_AA, 4)
+        draw.polygon(alpha, tri, 255)
         dark = (20, 20, 20)
-        cv2.line(img, (round(c), round(n * 0.36)), (round(c), round(n * 0.62)), dark, t, cv2.LINE_AA)
-        cv2.circle(img, (round(c), round(n * 0.77)), max(1, round(t * 0.6)), dark, -1, cv2.LINE_AA)
+        draw.line(img, (round(c), round(n * 0.36)), (round(c), round(n * 0.62)), dark, t)
+        draw.disc(img, (round(c), round(n * 0.77)), max(1, round(t * 0.6)), dark)
     elif kind == "off":
-        cv2.circle(img, (round(c), round(c)), round(n * 0.36), col, t, cv2.LINE_AA)
-        cv2.circle(alpha, (round(c), round(c)), round(n * 0.36), 255, t, cv2.LINE_AA)
+        draw.ring(alpha, (round(c), round(c)), round(n * 0.36), 255, t)
     else:
-        cv2.circle(img, (round(c), round(c)), round(n * 0.46), col, -1, cv2.LINE_AA)
-        cv2.circle(alpha, (round(c), round(c)), round(n * 0.46), 255, -1, cv2.LINE_AA)
+        draw.disc(alpha, (round(c), round(c)), round(n * 0.46), 255)
         if kind == "ok":
             pts = np.array([(n * 0.27, n * 0.52), (n * 0.44, n * 0.68), (n * 0.74, n * 0.34)])
-            cv2.polylines(img, [np.round(pts * 16).astype(np.int32)], False, white, t,
-                          cv2.LINE_AA, 4)
+            draw.polyline(img, pts, white, t)
         elif kind == "error":
             a, b = round(n * 0.32), round(n * 0.68)
-            cv2.line(img, (a, a), (b, b), white, t, cv2.LINE_AA)
-            cv2.line(img, (a, b), (b, a), white, t, cv2.LINE_AA)
+            draw.line(img, (a, a), (b, b), white, t)
+            draw.line(img, (a, b), (b, a), white, t)
         elif kind == "pause":
             for x in (0.39, 0.61):
-                cv2.line(img, (round(n * x), round(n * 0.32)), (round(n * x), round(n * 0.68)),
-                         white, t, cv2.LINE_AA)
+                draw.line(img, (round(n * x), round(n * 0.32)), (round(n * x), round(n * 0.68)),
+                          white, t)
         elif kind == "info":
-            cv2.line(img, (round(c), round(n * 0.46)), (round(c), round(n * 0.72)), white, t,
-                     cv2.LINE_AA)
-            cv2.circle(img, (round(c), round(n * 0.29)), max(1, round(t * 0.6)), white, -1,
-                       cv2.LINE_AA)
+            draw.line(img, (round(c), round(n * 0.46)), (round(c), round(n * 0.72)), white, t)
+            draw.disc(img, (round(c), round(n * 0.29)), max(1, round(t * 0.6)), white)
         elif kind == "busy":
             for dx in (-0.2, 0.0, 0.2):
-                cv2.circle(img, (round(c + n * dx), round(c)), max(1, round(n * 0.06)), white, -1,
-                           cv2.LINE_AA)
-    small = cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA)
-    small_a = cv2.resize(alpha, (size, size), interpolation=cv2.INTER_AREA)
-    return np.dstack([small, small_a])
+                draw.disc(img, (round(c + n * dx), round(c)), max(1, round(n * 0.06)), white)
+    return np.dstack([draw.shrink(img, SS), draw.shrink(alpha, SS)])
 
 
 def png_bytes(bgra: np.ndarray) -> bytes:
-    ok, data = cv2.imencode(".png", bgra)
-    if not ok:  # pragma: no cover - ne devrait pas arriver
-        raise ValueError("image impossible à fabriquer")
-    return data.tobytes()
+    """Tableau d'image (gris, BGR ou BGRA, uint8) -> octets d'un fichier PNG."""
+    return screen.png_bytes(bgra)
 
 
 def to_photo(bgra: np.ndarray, master: tk.Misc | None = None) -> tk.PhotoImage:
@@ -307,7 +301,7 @@ def to_photo(bgra: np.ndarray, master: tk.Misc | None = None) -> tk.PhotoImage:
     if array.dtype != np.uint8:
         array = np.clip(array, 0, 255).astype(np.uint8)
     if array.ndim == 2:
-        array = cv2.cvtColor(array, cv2.COLOR_GRAY2BGR)
+        array = np.dstack([array] * 3)
     if array.ndim == 3 and array.shape[2] == 3:
         height, width = array.shape[:2]
         rgb = np.ascontiguousarray(array[:, :, ::-1])

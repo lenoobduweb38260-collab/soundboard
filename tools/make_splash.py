@@ -1,6 +1,6 @@
 """Fabrique assets/splash.png, l'image montrée pendant que l'exe se prépare (PyInstaller --splash).
 
-À relancer seulement pour changer l'image : il faut Pillow et la police Inter (pas nécessaires à l'appli).
+À relancer seulement pour changer l'image : il faut la police Inter (pas nécessaire à l'appli).
 """
 from __future__ import annotations
 

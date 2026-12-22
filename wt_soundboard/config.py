@@ -1,4 +1,4 @@
-"""Chargement / sauvegarde de la configuration (config.json à côté de l'application)."""
+"""Chargement / sauvegarde de la configuration (config.json dans le dossier des données, voir app_dir)."""
 
 from __future__ import annotations
 
@@ -37,11 +37,34 @@ def replace_retrying(src: Path, dest: Path, tries: int = WRITE_TRIES, wait: floa
             time.sleep(wait)
 
 
-def app_dir() -> Path:
-    """Dossier de l'application (à côté du .exe une fois compilé)."""
+DATA_FOLDER = "WT Soundboard"  # dossier des réglages et des sons, dans le profil Windows
+
+
+def exe_dir() -> Path:
+    """Dossier du programme : celui du .exe une fois compilé, sinon celui du code source."""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+def app_dir(*, frozen: bool | None = None, program: Path | None = None,
+            local: str | None = None) -> Path:
+    """Dossier des réglages, des sons et du journal.
+
+    L'exe est un seul fichier qu'on peut poser n'importe où (Téléchargements, Bureau…) : ses
+    données vont dans ``%LOCALAPPDATA%\\WT Soundboard``, jamais à côté de lui. Exception : un
+    dossier où une ancienne version a déjà rangé ``config.json`` à côté de l'exe (version 2.0.0)
+    est gardé tel quel, pour ne perdre ni sons ni réglages. Depuis le code source : le dossier
+    du code, comme avant.
+    """
+    if not (getattr(sys, "frozen", False) if frozen is None else frozen):
+        return Path(__file__).resolve().parent.parent
+    here = program if program is not None else exe_dir()
+    if (here / "config.json").is_file():
+        return here
+    root = local if local is not None else (os.environ.get("LOCALAPPDATA", "")
+                                            or str(Path.home() / "AppData" / "Local"))
+    return Path(root) / DATA_FOLDER
 
 
 DEFAULTS: dict[str, Any] = {
@@ -411,7 +434,7 @@ class Config:
 
     @property
     def captures_path(self) -> Path:
-        """Dossier des captures du son du PC (à côté de l'appli)."""
+        """Dossier des captures du son du PC (dans le dossier des données)."""
         return self.base / "captures"
 
     def ensure_sound_folders(self) -> None:

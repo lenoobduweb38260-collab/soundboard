@@ -738,7 +738,7 @@ def test_parse_distance_then_solve():
 
 def test_import_is_light_and_has_no_input_code():
     code = ("import sys; import wt_soundboard.artillery; "
-            "bad = [m for m in ('scipy', 'numpy', 'tkinter', 'pynput', 'sounddevice', 'cv2', 'mss') "
+            "bad = [m for m in ('scipy', 'numpy', 'tkinter', 'pynput', 'sounddevice', 'PIL', 'mss') "
             "if m in sys.modules]; print(bad)")
     out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr

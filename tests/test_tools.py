@@ -731,7 +731,7 @@ def test_vrai_processus_qui_plante(tmp_path, mode):
 def test_imports_legers():
     code = ("import sys; import wt_soundboard.logsetup, wt_soundboard.updater; "
             "lourds = [m for m in ('numpy', 'scipy', 'sounddevice', 'soundfile', 'tkinter', "
-            "'cv2', 'pyaudiowpatch') if m in sys.modules]; print(lourds)")
+            "'PIL', 'pyaudiowpatch') if m in sys.modules]; print(lourds)")
     done = subprocess.run([PY, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "[]"

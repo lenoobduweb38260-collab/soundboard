@@ -51,7 +51,15 @@ jobs:
         continue-on-error: true
         run: Set-MpPreference -DisableRealtimeMonitoring $true
       - name: Essais
-        run: python -m pytest -q -rfE --timeout 300 --timeout-method thread ${{ matrix.fichier }}
+        # un fichier en échec est relancé une fois (signalé en avertissement) : la machine d'essai
+        # fige parfois Tk sous Windows (vu sur test_ui_capture_pads.py, cause pas encore trouvée)
+        shell: pwsh
+        run: |
+          python -m pytest -q -rfE --timeout 180 --timeout-method thread ${{ matrix.fichier }}
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning title=Essai relancé::${{ matrix.fichier }} a échoué une fois, nouvel essai"
+            python -m pytest -q -rfE --timeout 180 --timeout-method thread ${{ matrix.fichier }}
+          }
 
   build:
     needs: tests

@@ -27,7 +27,7 @@ import numpy as np
 from wt_soundboard import clips
 from wt_soundboard.nations import COMMON, NATIONS, PADS
 from wt_soundboard.recorder import MicRecorder
-from wt_soundboard.ui import flags, theme, widgets
+from wt_soundboard.ui import draw, flags, theme, widgets
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import Dialog
 
@@ -238,8 +238,6 @@ class RoundButton(tk.Canvas):
 
     def _picture(self, hover: bool, focused: bool) -> np.ndarray:
         """Le bouton en image (dessiné 4 fois plus grand puis réduit : bords lisses)."""
-        import cv2
-
         def bgr(color: str) -> tuple[int, int, int]:
             h = color.lstrip("#")
             return int(h[4:6], 16), int(h[2:4], 16), int(h[0:2], 16)
@@ -254,19 +252,19 @@ class RoundButton(tk.Canvas):
         ring = c["accent"] if focused else c["fg"] if hover else c["muted"]
         if self.mode in ("wait", "off"):
             ring = c["border"]
-        cv2.circle(img, (mid, mid), outer, bgr(ring), -1, cv2.LINE_AA)
-        cv2.circle(img, (mid, mid), outer - max(ss, int(0.035 * big)), bgr(c["field"]), -1, cv2.LINE_AA)
+        draw.disc(img, (mid, mid), outer, bgr(ring))
+        draw.disc(img, (mid, mid), outer - max(ss, int(0.035 * big)), bgr(c["field"]))
         red = bgr(c["error"])
         if self.mode == "record":
-            cv2.circle(img, (mid, mid), int(big * (0.33 if hover else 0.31)), red, -1, cv2.LINE_AA)
+            draw.disc(img, (mid, mid), int(big * (0.33 if hover else 0.31)), red)
         elif self.mode == "stop":
             half = int(big * (0.19 if hover else 0.175))
-            cv2.rectangle(img, (mid - half, mid - half), (mid + half, mid + half), red, -1, cv2.LINE_AA)
+            draw.box(img, (mid - half, mid - half), (mid + half, mid + half), red)
         elif self.mode == "wait":  # trois points : « un instant »
             step = int(big * 0.15)
             for i in (-1, 0, 1):
-                cv2.circle(img, (mid + i * step, mid), int(big * 0.035), bgr(c["faint"]), -1, cv2.LINE_AA)
-        return cv2.resize(img, (self._size, self._size), interpolation=cv2.INTER_AREA)
+                draw.disc(img, (mid + i * step, mid), int(big * 0.035), bgr(c["faint"]))
+        return draw.shrink(img, ss)
 
 
 # ---------------------------------------------------------------- la fenêtre

@@ -15,13 +15,17 @@ la musique derrière, et même calculer tes tirs d'artillerie dans Hell Let Loos
 
 👉 **[Télécharger WTSoundboard.exe](https://github.com/lenoobduweb38260-collab/soundboard/releases/latest/download/WTSoundboard.exe)**
 
-Mets-le dans un dossier à toi, par exemple `Documents\WTSoundboard`, puis double-clique dessus.
-L'appli range ses réglages et tes sons dans ce dossier. Le premier lancement prend quelques
-secondes : attends la fenêtre, ne double-clique pas une deuxième fois.
+C'est **un seul fichier** : rien à décompresser, aucun dossier à télécharger. Pose-le où tu
+veux (Bureau, Téléchargements…) et double-clique dessus. Les sons arrivent tout seuls depuis
+GitHub au premier lancement.
 
-> Tu as pris le fichier **.zip** ? Fais d'abord un clic droit dessus → **Extraire tout**, puis
-> lance l'exe depuis le dossier extrait. Lancé depuis l'intérieur du zip, tes sons seraient perdus
-> (l'appli le refuse et te le dit).
+L'appli range ses réglages et tes sons dans ton profil Windows
+(`%LOCALAPPDATA%\WT Soundboard`), pas à côté de l'exe : tu peux le déplacer ou le remplacer
+par une nouvelle version sans rien perdre. Pour l'ouvrir : page **Réglages**, onglet
+**Appli**, bouton **📁 Ouvrir le dossier de l'appli**.
+
+Le premier lancement prend quelques secondes : une image « Démarrage en cours… » s'affiche,
+ne double-clique pas une deuxième fois.
 
 > Si Windows affiche « Windows a protégé votre ordinateur », clique sur
 > **Informations complémentaires**, puis **Exécuter quand même**. Ce message

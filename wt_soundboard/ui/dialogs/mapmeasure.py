@@ -54,7 +54,7 @@ CAPTURE_FAILED = ("Impossible de prendre une photo de ton écran. Réessaie ; si
 
 def grab_screen(monitor_index: int = 1) -> tuple[Any, tuple[int, int, int, int]]:
     """Photo d'un écran : (image BGR, (gauche, haut, largeur, hauteur)). À lancer hors du fil principal."""
-    from wt_soundboard import screen  # import paresseux (mss, opencv)
+    from wt_soundboard import screen  # import paresseux (mss)
 
     grabber = screen.ScreenGrabber(monitor_index)
     try:

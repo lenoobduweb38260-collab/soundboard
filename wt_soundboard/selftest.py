@@ -41,8 +41,8 @@ SR = 44100
 # Bibliothèques : (nom à importer, obligatoire ?). Les obligatoires sont dans requirements.txt
 # pour cette plateforme : leur absence dans l'exe est un défaut de fabrication.
 COMMON_LIBS: list[tuple[str, bool]] = [
-    ("numpy", True), ("soundfile", True), ("sounddevice", True), ("mss", True), ("cv2", True),
-    ("pynput", True), ("sv_ttk", True), ("scipy.signal", True),
+    ("numpy", True), ("soundfile", True), ("sounddevice", True), ("mss", True),
+    ("PIL.Image", True), ("pynput", True), ("sv_ttk", True), ("scipy.signal", True),
 ]
 WINDOWS_LIBS: list[str] = ["pyaudiowpatch", "proctap", "proctap._native", "pycaw.utils",
                            "comtypes", "psutil"]

@@ -43,7 +43,7 @@ def test_parse_args():
 
 def test_import_is_light():
     code = ("import sys, wt_soundboard.selftest; "
-            "print(sorted(m for m in ('scipy', 'cv2', 'sounddevice', 'tkinter') if m in sys.modules))")
+            "print(sorted(m for m in ('scipy', 'PIL', 'sounddevice', 'tkinter') if m in sys.modules))")
     out = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), capture_output=True,
                          text=True, timeout=60)
     assert out.returncode == 0, out.stderr

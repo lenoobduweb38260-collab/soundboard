@@ -401,28 +401,37 @@ def add_demo_content(app: Any) -> None:
 
 def demo_screen(width: int = 1280, height: int = 720) -> np.ndarray:
     """Une fausse photo d'écran (BGR) : une carte quadrillée avec des lettres et des chiffres."""
-    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+
+    from wt_soundboard.ui import draw
+
+    def font(size: int) -> Any:
+        try:
+            return ImageFont.load_default(size)
+        except TypeError:  # Pillow 10.0 : la police de secours n'a qu'une taille
+            return ImageFont.load_default()
 
     img = np.zeros((height, width, 3), np.uint8)
     img[:] = (64, 92, 78)
     rng = np.random.default_rng(4)
     for _ in range(40):  # des taches de terrain
         cx, cy, r = int(rng.integers(0, width)), int(rng.integers(0, height)), int(rng.integers(20, 90))
-        cv2.circle(img, (cx, cy), r, (58 + int(rng.integers(0, 20)), 84, 70), -1)
+        draw.disc(img, (cx, cy), r, (58 + int(rng.integers(0, 20)), 84, 70))
     cell = height // 7
+    img[:, ::cell] = (120, 140, 128)  # le quadrillage
+    img[:7 * cell + 1:cell] = (120, 140, 128)
+    draw.disc(img, (int(width * 0.3), int(height * 0.6)), 7, (40, 40, 220))  # « ping »
+    img[height - 90:height - 39, width - 260:width - 39] = (30, 30, 30)
+    # les textes : Pillow écrit dans le tableau tel quel, donc les couleurs restent en BGR
+    picture = Image.fromarray(img)
+    pen = ImageDraw.Draw(picture)
+    small = font(15)
     for i in range(0, width // cell + 1):
-        cv2.line(img, (i * cell, 0), (i * cell, height), (120, 140, 128), 1)
-        cv2.putText(img, "ABCDEFGHIJ"[i % 10], (i * cell + cell // 2 - 6, 18),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 230, 230), 1)
+        pen.text((i * cell + cell // 2 - 6, 5), "ABCDEFGHIJ"[i % 10], fill=(230, 230, 230), font=small)
     for j in range(0, 8):
-        cv2.line(img, (0, j * cell), (width, j * cell), (120, 140, 128), 1)
-        cv2.putText(img, str(j + 1), (4, j * cell + cell // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                    (230, 230, 230), 1)
-    cv2.circle(img, (int(width * 0.3), int(height * 0.6)), 7, (40, 40, 220), -1)  # « ping »
-    cv2.rectangle(img, (width - 260, height - 90), (width - 40, height - 40), (30, 30, 30), -1)
-    cv2.putText(img, "RELOAD", (width - 230, height - 55), cv2.FONT_HERSHEY_SIMPLEX, 0.9,
-                (60, 200, 240), 2)
-    return img
+        pen.text((4, j * cell + cell // 2 - 13), str(j + 1), fill=(230, 230, 230), font=small)
+    pen.text((width - 230, height - 79), "RELOAD", fill=(60, 200, 240), font=font(26))
+    return np.array(picture)
 
 
 def shoot_widget(app: Any, out: Path, name: str, opener: Callable[[], Any],

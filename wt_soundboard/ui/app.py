@@ -40,7 +40,7 @@ from tkinter import ttk
 from typing import Any, Callable
 
 from wt_soundboard import __version__, logsetup, updater
-from wt_soundboard.config import Config
+from wt_soundboard.config import Config, exe_dir
 from wt_soundboard.engine import HOTKEY_NAMES, Engine
 from wt_soundboard.inputs import InputManager
 from wt_soundboard.inputs import normalize as normalize_key
@@ -281,6 +281,8 @@ class App(tk.Tk):
         self.minsize(min(px(940), screen_w), min(px(640), screen_h))
         self._install_error_hook()
         updater.cleanup(self.base)
+        if exe_dir() != self.base:
+            updater.cleanup(exe_dir())
         install_wheel(self)
 
         mark("préparation")
@@ -1433,7 +1435,7 @@ class App(tk.Tk):
         self._updating = True
         token = self.set_busy("Téléchargement de la nouvelle version…")
         repo = str(self.cfg.get("github_repo", ""))
-        base = self.base
+        program_dir = exe_dir()  # le nouvel exe arrive à côté de l'ancien (pas dans les données)
         last = [0.0]
 
         def progress(done_bytes: int, total: int) -> None:
@@ -1448,7 +1450,8 @@ class App(tk.Tk):
             current = fresh if fresh is not None else info
             if not current.available:
                 return None
-            return updater.download(current.url, updater.new_exe_path(base), progress=progress,
+            return updater.download(current.url, updater.new_exe_path(program_dir),
+                                    progress=progress,
                                     expected_size=current.size, expected_sha256=current.sha256)
 
         def finish() -> None:
@@ -1646,7 +1649,7 @@ ZIP_TEXT = ("Tu as lancé l'appli depuis le fichier zip : tes sons et tes régla
             "depuis le dossier extrait.")
 ALREADY_OPEN_TEXT = "L'appli est déjà ouverte. Regarde dans la barre des tâches, en bas de l'écran."
 READ_ONLY_TEXT = ("Je ne peux rien enregistrer dans le dossier de l'appli ({folder}). Déplace "
-                  "WTSoundboard.exe dans un dossier à toi, par exemple Documents\\WTSoundboard, "
+                  "WTSoundboard.exe sur ton Bureau ou dans Documents, "
                   "puis relance-le.")
 _ERROR_ALREADY_EXISTS = 183  # Windows : le mutex nommé existe déjà
 
@@ -1792,7 +1795,7 @@ def main() -> None:
             from tkinter import messagebox
 
             messagebox.showerror(APP_NAME, "L'appli n'a pas pu démarrer.\n\nLe détail est dans le "
-                                           f"fichier {logsetup.LOG_NAME}, à côté de l'appli.")
+                                           f"fichier {Path(base) / logsetup.LOG_NAME}.")
         except Exception:  # noqa: BLE001 - pas d'écran du tout
             pass
         logsetup.disable_crash_log()
