@@ -200,8 +200,10 @@ def test_a_shifted_hotkey_is_reported_once(monkeypatch, caplog):
 def test_an_odd_character_in_the_settings_does_not_break_the_hotkeys(monkeypatch):
     """Un caractère que Windows ne sait pas chercher (emoji…) ne doit pas faire planter le
     réglage des raccourcis : il est simplement ignoré par la vérification « avec Maj »."""
-    def refuse(char):
-        raise TypeError("one character unicode string expected")
+    import ctypes
+
+    def refuse(char):  # ce que fait vraiment ctypes sous Windows (vu sur la machine d'essai)
+        raise ctypes.ArgumentError("argument 1: TypeError: one character unicode string expected")
     monkeypatch.setattr(inputs_mod, "WINDOWS", True)
     monkeypatch.setattr(inputs_mod, "_win_user32", lambda: types.SimpleNamespace(VkKeyScanW=refuse))
     assert inputs_mod.char_key("\U0001F600") is None

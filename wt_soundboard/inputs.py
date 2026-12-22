@@ -52,7 +52,7 @@ def char_key(char: str) -> tuple[int, bool] | None:
         return None
     try:
         res = _win_user32().VkKeyScanW(char)
-    except (OSError, TypeError, ValueError):  # caractère hors du plan de base (emoji…)
+    except (ctypes.ArgumentError, OSError, TypeError, ValueError):  # emoji… (hors du plan de base)
         return None
     if res == -1:
         return None
