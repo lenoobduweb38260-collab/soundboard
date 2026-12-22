@@ -856,9 +856,10 @@ class SoundLibrary:
     def add_file(self, src: Path, nation: str, event: str, name: str | None = None) -> Path:
         """Copie un fichier son dans la bibliothèque (jamais d'écrasement : nom, nom_2…).
 
-        Le même fichier déjà présent dans le dossier d'une nation n'est pas ajouté une deuxième
-        fois (il serait tiré au sort deux fois plus souvent) : ``LibraryError``. (Les boutons,
-        eux, peuvent jouer le même son : pas de contrôle pour ``pads``.)
+        Le même fichier ajouté une deuxième fois dans le dossier d'une nation (même son, même
+        nom aux numéros près : « gap », « gap_2 », « gap (1) ») est refusé, il serait tiré au
+        sort deux fois plus souvent : ``LibraryError``. (Les boutons, eux, peuvent jouer le même
+        son : pas de contrôle pour ``pads``.)
         """
         src = Path(src)
         if not src.is_file():
@@ -875,7 +876,7 @@ class SoundLibrary:
             raise LibraryError(f"{src.name} : {error}")
         folder = self._folder(nation, event)
         stem = safe_stem(strip_audio_ext(name) if name else src.stem)
-        twin = None if nation == PADS else self._same_file_in(folder, src)
+        twin = None if nation == PADS else self._same_file_in(folder, src, stem)
         if twin is not None:
             raise LibraryError(f"« {twin.stem} » est déjà là : je ne l'ajoute pas une deuxième fois.")
         with self._lock:
@@ -893,15 +894,22 @@ class SoundLibrary:
             self._fresh_meta(dest.relative_to(self._root).as_posix())
         return dest
 
-    def _same_file_in(self, folder: Path, src: Path) -> Path | None:
-        """Un son du dossier au contenu identique à ``src`` (même taille, mêmes octets)."""
+    def _same_file_in(self, folder: Path, src: Path, stem: str) -> Path | None:
+        """Un son du dossier déjà ajouté depuis ``src`` : même nom aux numéros près (« gap »,
+        « gap_2 », « gap (1) ») et mêmes octets. (Un son identique sous un tout autre nom est
+        un choix du joueur : il reste permis.)"""
+        def base(name: str) -> str:
+            return re.sub(r"(_\d{1,4}| \(\d{1,4}\))$", "", name).strip().casefold()
+
+        wanted = base(stem)
         try:
             size = src.stat().st_size
         except OSError:
             return None
         for path in self._audio_files(folder):
             try:
-                if path.stat().st_size == size and filecmp.cmp(src, path, shallow=False):
+                if (base(path.stem) == wanted and path.stat().st_size == size
+                        and filecmp.cmp(src, path, shallow=False)):
                     return path
             except OSError:
                 continue

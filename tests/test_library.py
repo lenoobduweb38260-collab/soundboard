@@ -148,7 +148,14 @@ def test_add_file_twice_the_same_sound_is_refused(tmp_path):
         with pytest.raises(LibraryError, match="« gap » est déjà là : je ne l'ajoute pas"):
             lib.add_file(again, "germany", "reload")
     assert [e.name for e in lib.entries("germany", "reload")] == ["a", "b", "gap"]
+    gap2 = lib.add_file(_wav(tmp_path / "v2" / "gap.wav", value=0.3), "germany", "reload")
+    assert gap2.name == "gap_2.wav"  # même nom, autre son : ajouté
+    with pytest.raises(LibraryError, match="« gap_2 » est déjà là"):
+        lib.add_file(tmp_path / "v2" / "gap.wav", "germany", "reload")
     assert lib.add_file(src, "usa", "reload").name == "gap.wav"  # ailleurs : permis
+    other = tmp_path / "ailleurs" / "boum.wav"  # le même son sous un tout autre nom : un choix
+    other.write_bytes(src.read_bytes())
+    assert lib.add_file(other, "germany", "reload").name == "boum.wav"
     # deux boutons peuvent jouer le même son (rien n'y est tiré au sort)
     assert [lib.add_file(src, "pads", "").name for _ in range(2)] == ["gap.wav", "gap_2.wav"]
     assert first.exists() and not [p for p in root.rglob("*.part")]

@@ -610,7 +610,7 @@ def test_add_files_reports_each_refused_file(app, page, monkeypatch, tmp_path):
     good, twin = src / "Nouveau son.wav", src / "Chargez.wav"
     sf.write(str(good), tone(level=0.3), SR)
     sf.write(str(twin), tone(level=0.2), SR)  # même nom qu'un son de la page, autre son
-    same = src / "Chargez (copie).wav"  # le même son qu'un de la page : pas deux fois
+    same = src / "Chargez (1).wav"  # le même son qu'un de la page, retéléchargé : pas deux fois
     same.write_bytes((app.cfg.sounds_path / "france" / "reload" / "Chargez.wav").read_bytes())
     (src / "notes.txt").write_text("x", encoding="utf-8")
     (src / "cassé.wav").write_bytes(b"\x00" * 20)
