@@ -1242,7 +1242,9 @@ class NationPicker(ttk.Frame):
     (``include_common``, « Toutes les nations »). ``flag`` : taille des drapeaux en pixels.
     ``columns`` : nombre MAXIMUM de colonnes ; s'il y a moins de place (carte en demi-largeur),
     la grille se replie toute seule sur plus de rangées, aucun drapeau n'est coupé.
-    ``show_names=False`` : drapeaux seuls (le nom apparaît en info-bulle), pour une barre compacte.
+    ``show_names=False`` : drapeaux seuls (le nom apparaît en info-bulle), pour une barre compacte ;
+    seule la tuile « Toutes » garde son mot sous le drapeau (« Toutes · 3 » avec un nombre), car
+    son drapeau n'est celui d'aucun pays.
     """
 
     def __init__(self, parent: tk.Misc, *, value: str = "auto",
@@ -1276,6 +1278,8 @@ class NationPicker(ttk.Frame):
             if not show_names:
                 Tooltip(tile, "Toutes les nations (sons de secours)" if key == "common" else label)
             self.tiles[key] = tile
+        if "common" in self.tiles and not show_names:
+            self.tiles["common"].set_badge(self._badge("common", ""))
         self._widths = self._measure_tiles()
         self._paint()
         self._reflow(self.max_columns)
@@ -1375,9 +1379,14 @@ class NationPicker(ttk.Frame):
             self._value = key
             self._paint()
 
+    def _badge(self, key: str, text: str) -> str:
+        if key == "common" and not self._show_names:
+            return f"Toutes · {text}" if text else "Toutes"
+        return text
+
     def set_badges(self, badges: dict[str, str]) -> None:
         for key, tile in self.tiles.items():
-            tile.set_badge(str(badges.get(key, "")))
+            tile.set_badge(self._badge(key, str(badges.get(key, ""))))
         self._remeasure()
 
     def set_label(self, key: str, text: str) -> None:

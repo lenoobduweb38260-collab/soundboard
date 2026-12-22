@@ -252,3 +252,26 @@ def test_vu_meter_redraws_only_when_the_bar_moves(app, box):
     meter.event_generate("<<ThemeChanged>>")
     assert calls
     meter.destroy()
+
+
+# ---------------------------------------------------------------- choix de la nation (PARCOURS-13)
+def test_compact_flag_row_names_the_all_nations_tile(app, box):
+    """Dans « Mes sons », la rangée de drapeaux n'a pas de noms : le drapeau de « Toutes les
+    nations » (inventé) n'était qu'un nombre. Il porte maintenant le mot « Toutes »."""
+    picker = widgets.NationPicker(box, include_auto=False, include_common=True, columns=11,
+                                  flag=(42, 28), show_names=False)
+    picker.pack(fill="x")
+    common = picker.tiles["common"]
+    assert common.badge_label.cget("text") == "Toutes"
+    picker.set_badges({"france": "0", "common": "3"})
+    pump(app, 0.1)
+    assert common.badge_label.cget("text") == "Toutes · 3"
+    assert picker.tiles["france"].badge_label.cget("text") == "0"  # les vrais drapeaux : le nombre
+    assert common.badge_label.winfo_width() >= common.badge_label.winfo_reqwidth()
+    # avec les noms (fenêtre « Ranger ce son ailleurs ») : rien ne change
+    named = widgets.NationPicker(box, include_auto=False, include_common=True)
+    named.set_badges({"common": "3"})
+    assert named.tiles["common"].badge_label.cget("text") == "3"
+    assert named.tiles["common"].text_label.cget("text") == "Toutes"
+    picker.destroy()
+    named.destroy()
