@@ -233,6 +233,15 @@ def format_number(value: float, decimals: int = 1) -> str:
     return text.replace(".", ",") or "0"
 
 
+def ready_cooldown(ready_delay: float) -> float:
+    """« Temps minimum entre deux sons » conseillé avec « Canon prêt » : le rechargement moins
+    une petite marge, comme le moteur (qui ne garde jamais plus que ça, pour qu'un vrai tir
+    juste après « Canon prêt » ne soit pas muet). La marge absorbe aussi un son parti en retard."""
+    margin = float(getattr(engine_mod, "READY_MARGIN", 0.5))
+    lowest = float(getattr(engine_mod, "READY_MIN_COOLDOWN", 1.5))
+    return round(max(lowest, float(ready_delay) - margin), 2)
+
+
 def parse_number(text: str) -> float:
     """« 0,25 », « 0.25 », « 5 s » -> nombre. Lève ValueError si ce n'en est pas un."""
     cleaned = str(text).strip().lower().replace(",", ".").replace(" ", "").replace("\u00a0", "")
@@ -1035,11 +1044,12 @@ class SettingsPage(Page):
             cooldown, delay = float(cfg.get("cooldown", 0.0)), float(cfg.get("ready_delay", 0.0))
         except (TypeError, ValueError):
             cooldown = delay = 0.0
-        if enabled and cooldown < delay:
-            wanted = format_number(delay)
+        target = ready_cooldown(delay)
+        if enabled and cooldown < target:
+            wanted = format_number(target, 2)
             self.advice_text.set("warn", f"Conseil : mets le « Temps minimum entre deux sons » à "
-                                         f"{wanted} s ou plus (il est à {format_number(cooldown)} s). "
-                                         "Sinon un tir trop tôt rejoue le son de rechargement et "
+                                         f"{wanted} s (il est à {format_number(cooldown)} s). "
+                                         "Sinon un clic pendant le rechargement rejoue le son et "
                                          "repousse « Canon prêt ».")
             self.advice_button.configure(text=f"Mettre {wanted} s")
             if not self.advice.winfo_manager():
@@ -1048,14 +1058,14 @@ class SettingsPage(Page):
             self.advice.pack_forget()
 
     def _apply_advice(self) -> None:
-        """Bouton du conseil : le temps minimum entre deux sons rejoint le délai « Canon prêt »."""
+        """Bouton du conseil : le temps minimum entre deux sons suit le délai « Canon prêt »."""
         try:
-            delay = float(self.app.cfg.get("ready_delay", 0.0))
+            target = ready_cooldown(float(self.app.cfg.get("ready_delay", 0.0)))
         except (TypeError, ValueError):
             return
-        self.cooldown.set(delay)
+        self.cooldown.set(target)
         self._show_advice()
-        self.app.toast(f"Temps minimum entre deux sons : {format_number(delay)} s.", "ok")
+        self.app.toast(f"Temps minimum entre deux sons : {format_number(target, 2)} s.", "ok")
 
     # ================================================================ onglet Raccourcis
     def _build_keys(self, tab: ttk.Frame) -> None:

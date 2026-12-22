@@ -678,17 +678,21 @@ def test_ready_sound_advice(app, page):
     # pas de son « Canon prêt » : c'est dit, avec le chemin
     assert page.ready_note.winfo_manager() and "Tu n'as pas encore de son « Canon prêt »" in \
         page.ready_note.text
-    # conseil : temps minimum entre deux sons (5 s) plus court que le délai « Canon prêt » (6 s)
+    # même règle que le moteur : avec « Canon prêt » (6 s), le temps minimum entre deux sons
+    # vaut le rechargement moins 0,5 s. Plus court (5 s), un clic pendant le rechargement
+    # rejouerait le son ; plus long, un vrai tir juste après « Canon prêt » serait muet.
+    assert settings.ready_cooldown(6.0) == 5.5 and settings.ready_cooldown(1.0) == 1.5
     assert page.advice.winfo_manager()
-    assert "à 6 s ou plus (il est à 5 s)" in page.advice_text.text
-    assert page.advice_button.cget("text") == "Mettre 6 s"
+    assert "à 5,5 s (il est à 5 s)" in page.advice_text.text and "ou plus" not in \
+        page.advice_text.text
+    assert page.advice_button.cget("text") == "Mettre 5,5 s"
     page.ready_delay.plus.invoke()
-    assert app.cfg["ready_delay"] == 6.5 and page.advice_button.cget("text") == "Mettre 6,5 s"
+    assert app.cfg["ready_delay"] == 6.5 and page.advice_button.cget("text") == "Mettre 6 s"
     page.advice_button.invoke()
-    assert app.cfg["cooldown"] == 6.5 and page.cooldown.var.get() == "6,5"
-    assert not page.advice.winfo_manager() and has_toast(app, "6,5 s", "ok")
+    assert app.cfg["cooldown"] == 6.0 and page.cooldown.var.get() == "6"
+    assert not page.advice.winfo_manager() and has_toast(app, "6 s", "ok")
     page.cooldown.minus.invoke()  # le joueur redescend : le conseil revient
-    assert app.cfg["cooldown"] == 6.0 and page.advice.winfo_manager()
+    assert app.cfg["cooldown"] == 5.5 and page.advice.winfo_manager()
     # un son « Canon prêt » est ajouté : l'avertissement part
     app.engine.library.add_array(np.zeros(4410, np.float32) + 0.1, 44100, "common", "ready", "Prêt")
     app.refresh_library()
