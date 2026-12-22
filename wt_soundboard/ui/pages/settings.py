@@ -1212,8 +1212,7 @@ class SettingsPage(Page):
         form = Form(card.body)
         form.pack(fill="x", pady=(px(12), 0))
         cell = form.row("Adresse du projet GitHub",
-                        "Sous la forme « nom/projet ». Elle sert aussi aux mises à jour : ne la "
-                        "change que si on te l'a demandé.")
+                        "Sous la forme « nom/projet ». Ne la change que si on te l'a demandé.")
         self.repo_var = tk.StringVar(master=self)
         self.repo_entry = ttk.Entry(cell, textvariable=self.repo_var)
         self.repo_entry.pack(fill="x")

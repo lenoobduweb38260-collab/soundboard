@@ -829,9 +829,12 @@ def test_check_updates_that_fails_or_never_answers(app, page, monkeypatch):
 
 
 def test_github_address_and_sync_button(app, page, monkeypatch):
-    open_tab(app, page, "app")
+    frame = open_tab(app, page, "app")
     default = config_mod.DEFAULTS["github_repo"]
     assert page.repo_var.get() == default
+    # l'adresse ne sert qu'aux sons : les mises à jour viennent toujours du projet officiel
+    assert "Sous la forme « nom/projet ». Ne la change que si on te l'a demandé." in all_text(frame)
+    assert "mises à jour" not in all_text(page.repo_entry.master.master)
     page.repo_var.set("https://github.com/quelquun/mes-sons.git")
     press_return(app, page.repo_entry)
     assert app.cfg["github_repo"] == "quelquun/mes-sons" and page.repo_var.get() == "quelquun/mes-sons"
