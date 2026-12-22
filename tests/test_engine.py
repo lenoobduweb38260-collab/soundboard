@@ -1519,3 +1519,41 @@ def test_engine_says_once_that_the_chosen_screen_is_missing(tmp_path, monkeypatc
     eng._say_missing_screen(types.SimpleNamespace(requested_index=0, used_index=1))  # « tous »
     eng._say_missing_screen(FakeGrabber([]))  # faux grabber sans numéro : rien
     assert _drain(eng) == []
+
+
+def test_choosing_another_screen_is_not_told_as_a_size_change(tmp_path, monkeypatch):
+    """Le joueur choisit l'écran n° 2 (plus petit) dans les réglages : le moteur le prend, sans
+    dire au journal que « la taille de ton écran a changé »."""
+    cfg, eng = _engine(tmp_path)
+    sizes = {1: (1920, 1080), 2: (1280, 1024)}
+    made = []
+
+    class Grabber:
+        def __init__(self, index):
+            self.size = sizes[index]
+            self.requested_index = self.used_index = index
+            made.append(index)
+
+        def grab_parts(self, boxes):
+            return [np.zeros((h, w, 3), np.uint8) for x, y, w, h in boxes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(engine_mod, "OUTPUT_CHECK", 0.05)
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", Grabber)
+    monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: sizes[index])
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
+    thread = threading.Thread(target=eng._run, daemon=True)
+    thread.start()
+    try:
+        assert _wait_until(lambda: made == [1])
+        time.sleep(0.2)
+        cfg["monitor_index"] = 2
+        assert _wait_until(lambda: made == [1, 2])
+        time.sleep(0.2)
+        assert made == [1, 2]
+    finally:
+        eng._stop.set()
+        thread.join(5)
+    assert [text for kind, text in _drain(eng) if kind == "log"] == []

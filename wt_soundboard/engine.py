@@ -794,11 +794,15 @@ class Engine:
             try:
                 if self._templates_dirty:
                     self._load_templates()
-                if grabber is not None and t0 >= next_size:
+                # (écran changé dans les réglages : recréé juste en dessous, sans parler de taille)
+                if (grabber is not None and monitor_idx == self.cfg["monitor_index"]
+                        and t0 >= next_size):
                     next_size = t0 + OUTPUT_CHECK
                     if self._screen_size_changed(grabber):
-                        grabber.close()  # recréé juste en dessous, à la nouvelle taille
-                        grabber = None
+                        try:
+                            grabber.close()  # recréé juste en dessous, à la nouvelle taille
+                        finally:
+                            grabber = None
                 if (grabber is None or monitor_idx != self.cfg["monitor_index"]) and t0 >= next_grab:
                     if grabber is not None:
                         grabber.close()
@@ -809,7 +813,9 @@ class Engine:
                         grab_error = ""
                         next_size = t0 + OUTPUT_CHECK
                         self._say_missing_screen(grabber)
-                        self._sizes_said.add(tuple(grabber.size))  # (aller-retour : dit une fois)
+                        size = getattr(grabber, "size", None)
+                        if size:  # (aller-retour vers cette taille : pas redit)
+                            self._sizes_said.add(tuple(size))
                     except Exception as exc:
                         next_grab = t0 + 2
                         if str(exc) != grab_error:  # on ne répète pas le même message
