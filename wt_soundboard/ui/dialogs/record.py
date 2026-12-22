@@ -50,7 +50,8 @@ NO_MIC = ("Je ne trouve aucun micro sur ce PC. Branche un micro (ou un casque av
           "ferme l'appli et relance-la.")
 MUTED = ("Je n'ai rien entendu. Ton micro est peut-être coupé (regarde le bouton du casque), ou "
          "ce n'est pas le bon : essaie-en un autre dans la liste. Vérifie aussi que Windows "
-         "laisse les applis utiliser le micro (Paramètres, Confidentialité, Micro).")
+         "laisse les applis utiliser le micro (Paramètres, Confidentialité et sécurité, "
+         "Microphone).")
 TOO_SHORT = "C'était trop court : je n'ai rien pu garder. Recommence et parle un peu plus longtemps."
 QUIET_HINT = "Rien ne bouge ? Ton micro est peut-être coupé."
 TRY_HINT = "Parle pour essayer : la barre doit bouger."

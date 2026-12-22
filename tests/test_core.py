@@ -1,4 +1,5 @@
-"""Essais des images (détection à l'écran, screen.py) et des dessins lissés (ui/draw.py)."""
+"""Essais des images (détection à l'écran, screen.py), des dessins lissés (ui/draw.py) et des
+fenêtres « Enregistrer ma voix » et « Nouveau modèle d'image » (ui/dialogs/record.py, region.py)."""
 import math
 from pathlib import Path
 
@@ -393,3 +394,21 @@ def test_dimmed_icon_is_distinguished():
     hay_dim = np.clip(hay_dim + rng.integers(0, 5, hay_dim.shape), 0, 255).astype(np.uint8)
     assert screen.match_score(hay_bright, icon) > 0.9
     assert screen.match_score(hay_dim, icon) < 0.8
+
+
+# ------------------------------------------------------------------ « Enregistrer ma voix »
+def _flat(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def test_the_mic_settings_of_windows_are_named_the_same_everywhere():
+    """« Je n'ai rien entendu » et « Ton micro ne s'ouvre pas » montrent le même menu de Windows
+    (« Microphone », pas « Micro » ; « Confidentialité et sécurité » sous Windows 11)."""
+    pytest.importorskip("tkinter")
+    from wt_soundboard import audio
+    from wt_soundboard.ui.dialogs import record
+
+    for text in (audio.MIC_BLOCKED_TEXT, record.MUTED):
+        assert "Confidentialité et sécurité" in _flat(text), text
+        assert "Microphone" in _flat(text), text
+    assert "Micro)" not in _flat(record.MUTED)
