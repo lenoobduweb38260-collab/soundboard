@@ -55,6 +55,28 @@ def pump(app, seconds: float = 0.2) -> None:
         time.sleep(0.005)
 
 
+def wait_for(app, condition, timeout: float = 5.0, what: str = "") -> None:
+    """Fait vivre l'interface jusqu'à ce que ``condition()`` soit vraie (s'arrête dès que c'est
+    vrai : pas d'attente fixe qui casse quand la machine a un passage lent)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        app.update()
+        if condition():
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"toujours pas : {what or condition}")
+
+
+class FakeClock:
+    """L'horloge de l'éditeur (``editor.time``) : avance seulement quand l'essai le dit."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
 def wait_idle(app, dlg, seconds: float = 30.0) -> None:
     """Attend la fin du travail de fond de l'éditeur, puis laisse l'interface se poser."""
     end = time.monotonic() + seconds
@@ -327,7 +349,9 @@ def test_auto_trim_says_when_nothing_to_remove(app, audio):
 
 
 # ---------------------------------------------------------------- écouter
-def test_listen_plays_selection_in_headphones_only(app, audio):
+def test_listen_plays_selection_in_headphones_only(app, audio, monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(editor, "time", clock)  # (tête de lecture : pas de course contre la montre)
     dlg = open_editor(app, voice(1.0, lead=0.5, tail=0.6))
     dlg.wave.set_selection(0.5, 1.5)
     dlg.play_button.invoke()
@@ -337,8 +361,9 @@ def test_listen_plays_selection_in_headphones_only(app, audio):
     assert sr == fx.SR and len(x) / sr == pytest.approx(1.0, abs=0.02)
     assert dlg.playing and dlg.status.kind == "ok" and "Toi seul" in dlg.status.text
     assert not disabled(dlg.stop_button) and not dlg.progress.winfo_manager()
-    pump(app, 0.25)
-    assert dlg.wave._playhead is not None and 0.5 < dlg.wave._playhead < 1.5
+    clock.now += 0.5  # la moitié de la sélection (0,5 à 1,5 s) est jouée
+    wait_for(app, lambda: dlg.wave._playhead is not None
+             and abs(dlg.wave._playhead - 1.0) < 0.01, what="la tête de lecture au milieu")
     dlg.stop_button.invoke()
     pump(app, 0.1)
     assert audio.stops >= 1 and not dlg.playing and dlg.wave._playhead is None
@@ -522,8 +547,8 @@ def test_effects_come_back_and_break_while_open(app, audio, monkeypatch):
     dlg = open_editor(app)
     assert str(dlg.effect_box.cget("state")) == "disabled"
     app.fx_ok = True  # la vérification de fond vient de finir
-    pump(app, 1.3)
-    assert str(dlg.effect_box.cget("state")) == "readonly"
+    wait_for(app, lambda: str(dlg.effect_box.cget("state")) == "readonly",
+             what="les effets de nouveau proposés")
     choose_effect(app, dlg, "Voix : Voix doublée")
     # scipy casse en plein calcul : FxError, puis fx.available() répond non
     state = {"ok": True}
