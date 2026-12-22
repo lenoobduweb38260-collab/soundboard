@@ -54,6 +54,8 @@ MUSIC_DUCK_ATTACK = 0.08  # secondes pour baisser la musique
 MUSIC_DUCK_RELEASE = 0.4  # secondes pour la remonter
 MUSIC_FADE = 0.05  # secondes pour que le volume de la musique passe de 0 à 1 (pas de clic)
 LIVE_SETTLE = 0.15  # attente maximale d'un fondu fait par le rappel audio
+CALLBACK_STALL = 2.0  # flux « actif » mais sans rappel depuis ce temps : il ne tourne plus
+CALLBACK_FAILS = 50  # rappels de suite en erreur (silence) : la sortie est comptée en panne
 CAPTURE_MIN, CAPTURE_MAX = 0.2, 30.0  # secondes pour « M'écouter »
 
 RADIO_PROBLEM = ("L'effet radio a eu un problème : il est coupé, ta voix passe normalement. "
@@ -314,6 +316,11 @@ MONITOR_MISSING_TEXT = ("Ton casque ne s'ouvre pas : tes coéquipiers entendent 
 class MicSource:
     """Capture le vrai micro et le met à disposition du mixeur (tampon circulaire)."""
 
+    # Valeurs par défaut au niveau de la classe : les essais fabriquent des MicSource sans
+    # passer par __init__.
+    last_callback = 0.0  # heure (time.monotonic) du dernier bloc reçu ; 0 = aucun encore
+    callback_errors = 0
+
     def __init__(self, device: int | None, target_rate: int, max_latency: float = 0.15,
                  latency: str = "low"):
         self.target_rate = target_rate
@@ -346,7 +353,30 @@ class MicSource:
             self.stream = None
 
     def _callback(self, indata, frames, time_info, status) -> None:
-        self.push(indata[:, 0].copy())
+        # Une exception ici arrêterait le flux du micro pour de bon (sounddevice l'abandonne) :
+        # on la note et on continue.
+        self.last_callback = time.monotonic()
+        try:
+            self.push(indata[:, 0].copy())
+        except Exception:
+            self.callback_errors += 1
+            if self.callback_errors == 1:
+                log.exception("Erreur dans le rappel du micro")
+
+    def stopped(self, now: float | None = None) -> bool:
+        """Le flux du micro ne donne plus rien : arrêté, ou plus aucun bloc depuis un moment.
+
+        On compte les blocs reçus, pas le son : un micro muet n'est pas en panne. Un flux qui
+        n'a encore jamais rien donné n'est pas compté (il peut mettre du temps à démarrer).
+        """
+        stream = self.stream
+        if stream is None:
+            return False
+        if not _stream_alive(stream):
+            return True
+        last = self.last_callback
+        now = time.monotonic() if now is None else now
+        return last > 0.0 and now - last > CALLBACK_STALL
 
     def push(self, mono: np.ndarray) -> None:
         if self.rate != self.target_rate and len(mono):
@@ -389,6 +419,10 @@ class OutputMixer:
     baissé pendant un son si ``music_duck``). Ces deux-là ne peuvent pas arrêter le flux : une
     erreur les débranche et se note dans ``problems``. La sortie finit par ``soft_clip``.
     """
+
+    _closed = False  # close() appelé : plus aucun son accepté
+    last_callback = 0.0  # heure du dernier rappel audio ; 0 = aucun encore
+    callback_failures = 0  # rappels de suite qui ont levé une erreur (silence joué)
 
     def __init__(self, device: int | None, volume: float = 1.0, mic: MicSource | None = None,
                  mic_volume: float = 1.0, latency: str = "low", samplerate: int | None = None,
@@ -433,6 +467,7 @@ class OutputMixer:
             self.stream.start()
 
     def close(self) -> None:
+        self._closed = True  # un son lancé pendant la fermeture ne part pas (play rend 0)
         if self.stream is not None:
             self.stream.stop()
             self.stream.close()
@@ -440,9 +475,23 @@ class OutputMixer:
 
     @property
     def alive(self) -> bool:
-        """Faux si le flux s'est arrêté tout seul (appareil débranché, erreur du pilote)."""
+        """Faux si le flux s'est arrêté tout seul (appareil débranché, erreur du pilote) ou s'il
+        a été fermé. Un mixeur sans flux (essais) est toujours vivant."""
+        if self._closed:
+            return False
         stream = self.stream
         return stream is None or _stream_alive(stream)
+
+    def stalled(self, now: float | None = None) -> bool:
+        """Flux « actif » qui ne tourne plus : plus aucun rappel depuis ``CALLBACK_STALL``
+        (appareil retiré avec MME), ou rappels qui échouent tous (silence)."""
+        if self.stream is None or self._closed:
+            return False
+        if self.callback_failures >= CALLBACK_FAILS:
+            return True
+        last = self.last_callback
+        now = time.monotonic() if now is None else now
+        return last > 0.0 and now - last > CALLBACK_STALL
 
     @property
     def busy(self) -> bool:
@@ -630,10 +679,13 @@ class OutputMixer:
         self.music = source
 
     def _callback(self, outdata, frames, time_info, status) -> None:
+        self.last_callback = time.monotonic()
         try:
             outdata[:] = self.mix(frames)
+            self.callback_failures = 0
         except Exception as exc:  # une erreur ici arrêterait le flux : on joue du silence
             outdata[:] = 0
+            self.callback_failures += 1
             if str(exc) != self._callback_error:
                 self._callback_error = str(exc)
                 log.exception("Erreur dans le mixage audio")
@@ -821,12 +873,21 @@ class AudioEngine:
         return any(m is not None and m.busy for m in (self.cable, self.monitor))
 
     def dead_outputs(self) -> list[str]:
-        """Sorties dont le flux s'est arrêté tout seul : ``"cable"``, ``"monitor"``, ``"preview"``.
+        """Flux qui se sont arrêtés tout seuls : ``"cable"``, ``"monitor"``, ``"preview"``, et
+        ``"mic"`` (ton micro ne donne plus rien alors que le faux micro tourne).
 
-        Liste vide = tout va bien. Sinon : proposer ``Engine.restart_audio()``.
+        Un flux compte aussi comme arrêté s'il se dit actif mais que son rappel ne vient plus
+        (appareil retiré : MME laisse parfois le flux « actif »). Liste vide = tout va bien.
+        Sinon : proposer ``Engine.restart_audio()``.
         """
+        now = time.monotonic()
         parts = (("cable", self.cable), ("monitor", self.monitor), ("preview", self._preview))
-        return [name for name, mixer in parts if mixer is not None and not mixer.alive]
+        dead = [name for name, mixer in parts
+                if mixer is not None and (not mixer.alive or mixer.stalled(now))]
+        mic, cable = self.mic, self.cable
+        if mic is not None and cable is not None and "cable" not in dead and mic.stopped(now):
+            dead.append("mic")
+        return dead
 
     @property
     def previewing(self) -> bool:

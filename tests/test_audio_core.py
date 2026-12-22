@@ -393,6 +393,57 @@ def test_stopped_stream_is_not_busy_and_refuses_new_sounds(tmp_path, monkeypatch
     assert not engine.monitor._voices
 
 
+def test_closed_output_refuses_a_sound_launched_just_before_the_stop(tmp_path, monkeypatch):
+    """Un son lancé juste avant l'arrêt du son (fermeture, « Relancer le son ») ne part pas sur
+    une sortie fermée : il n'est pas annoncé « joué » et n'appuie aucune touche pour parler."""
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    wav = tmp_path / "sounds" / "pads" / "x.wav"
+    _write_wav(wav, seconds=0.2, rate=48000)
+    real_load = engine.library.load
+
+    def slow_load(path, rate, channels):  # décodage long : l'appli se ferme pendant ce temps
+        engine.stop()
+        return real_load(path, rate, channels)
+
+    monkeypatch.setattr(engine.library, "load", slow_load)
+    assert engine.play_file(wav) == 0.0
+    mixer = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    assert mixer.alive and mixer.play(np.zeros((10, 2), np.float32)) > 0  # sans flux : vivant
+    mixer.close()
+    assert not mixer.alive and mixer.play(np.zeros((10, 2), np.float32)) == 0.0
+    assert not mixer.busy
+
+
+def test_a_microphone_or_output_that_stops_is_noticed(tmp_path, monkeypatch):
+    """Le micro qui s'arrête (ou un flux « actif » dont le rappel ne vient plus) est signalé."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.mic is not None and engine.dead_outputs() == []
+    # une exception dans le rappel du micro ne remonte jamais (sinon le flux meurt pour de bon)
+    engine.mic.push = lambda mono: 1 / 0
+    engine.mic._callback(np.zeros((480, 1), np.float32), 480, None, None)
+    assert engine.mic.callback_errors == 1
+    now = engine.mic.last_callback
+    assert not engine.mic.stopped(now + 1.0)  # un micro muet n'est pas en panne
+    assert engine.mic.stopped(now + audio_mod.CALLBACK_STALL + 0.1)  # plus aucun bloc
+    engine.mic.stream.active = False  # flux du micro arrêté
+    assert engine.dead_outputs() == ["mic"]
+    engine.mic.stream.active = True
+    engine.mic.last_callback = 0.0  # pas encore démarré : pas compté
+    assert engine.dead_outputs() == []
+    # sortie « active » dont le rappel ne vient plus (MME après un retrait)
+    out = np.empty((480, 2), np.float32)
+    engine.monitor._callback(out[:, :engine.monitor.channels], 480, None, None)
+    t = engine.monitor.last_callback
+    assert not engine.monitor.stalled(t + 0.5) and engine.monitor.stalled(t + audio_mod.CALLBACK_STALL + 0.1)
+    # mixage qui plante à chaque bloc : le faux micro ne joue que du silence, c'est une panne
+    engine.cable.mic = types.SimpleNamespace(read=lambda frames: 1 / 0)
+    for _ in range(audio_mod.CALLBACK_FAILS):
+        engine.cable._callback(out, 480, None, None)
+    assert "cable" in engine.dead_outputs() and "mic" not in engine.dead_outputs()
+
+
 @pytest.mark.parametrize("name, expected", [
     ("CABLE Input (VB-Audio Virtual Cable)", True),
     ("CABLE In 16ch (VB-Audio Virtual Cable)", True),
