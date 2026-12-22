@@ -486,10 +486,13 @@ class MicSource:
                 return
             mono = np.interp(np.linspace(0, len(mono) - 1, n_out),
                              np.arange(len(mono)), mono).astype(np.float32)
+        # Un micro qui donne de gros blocs (réglage « high ») garde au moins deux blocs : sinon
+        # un bout de voix serait jeté à chaque bloc (voix hachée).
+        limit = max(self.max_frames, 2 * len(mono))
         with self._lock:
             self._chunks.append(mono.astype(np.float32, copy=False))
             self._count += len(mono)
-            while self._count > self.max_frames and len(self._chunks) > 1:
+            while self._count > limit and len(self._chunks) > 1:
                 old = self._chunks.popleft()
                 self._count -= len(old)
                 self.dropped += 1

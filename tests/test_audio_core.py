@@ -114,6 +114,20 @@ def test_mic_delay_stays_small_and_cuts_have_no_click():
     assert back[0] < 0.02 and back[-1] == pytest.approx(0.5) and np.abs(np.diff(back)).max() < 0.02
 
 
+def test_mic_with_big_blocks_is_not_chopped():
+    """Un micro qui donne sa voix par gros blocs (0,08 s, plus que le retard maximal) : rien
+    n'est jeté, sinon la voix serait hachée à chaque bloc."""
+    rate = 48000
+    mic = _bare_mic(rate)
+    block = int(rate * 0.08)
+    assert block > mic.max_frames
+    for i in range(30):
+        mic.push(np.full(block, 0.3, np.float32))
+        while mic._count >= 500:  # le faux micro lit ~10 ms à la fois : il reste un bout
+            mic.read(500)
+    assert mic.dropped == 0
+
+
 def test_virtual_cable_names():
     from wt_soundboard.audio import is_virtual_cable
     assert is_virtual_cable("CABLE Output (VB-Audio Virtual Cable)")
