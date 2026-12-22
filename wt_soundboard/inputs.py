@@ -21,6 +21,7 @@ except Exception:  # pragma: no cover - pas d'affichage / pynput absent
 
 MOUSE_NAMES = ["mouse_left", "mouse_right", "mouse_middle", "mouse_x1", "mouse_x2"]
 REPEAT_WINDOW = 1.5  # une touche gardée enfoncée se répète : on ignore ces répétitions
+MAX_REVIVALS = 5  # relances de l'écoute au plus (si elle meurt sans cesse, le journal déborderait)
 WINDOWS = sys.platform == "win32"
 MARKER_NAME = "touche_tenue.json"  # touche pour parler appuyée en ce moment (voir PushToTalk)
 
@@ -153,6 +154,7 @@ class InputManager:
         self._queue: queue.SimpleQueue[str | None] = queue.SimpleQueue()
         self._worker: threading.Thread | None = None
         self._warned_shifted: set[str] = set()
+        self._revivals = 0  # relances de l'écoute (voir revive)
         self.available = keyboard is not None
 
     def configure(self, hotkeys: dict[str, Callable[[], None]], fire_key: str,
@@ -252,6 +254,13 @@ class InputManager:
         """À appeler de temps en temps (toutes les quelques secondes) : si l'écoute s'est arrêtée
         toute seule, la relance et le note au journal. Vrai si elle a été relancée."""
         if self._kb is None or self.alive():
+            return False
+        self._revivals += 1
+        if self._revivals > MAX_REVIVALS:  # elle meurt à chaque fois : on arrête d'essayer
+            if self._revivals == MAX_REVIVALS + 1:
+                log.warning("L'écoute du clavier et de la souris s'arrête sans cesse : je "
+                            "ne la relance plus. Redémarre l'appli pour que ta touche de tir "
+                            "et tes raccourcis remarchent.")
             return False
         log.warning("L'écoute du clavier et de la souris s'était arrêtée : je la relance.")
         for listener in (self._kb, self._ms):

@@ -456,6 +456,30 @@ def test_a_dead_listener_is_noticed_and_restarted(monkeypatch, caplog):
     assert not im.alive()
 
 
+def test_a_listener_that_keeps_dying_is_not_restarted_forever(monkeypatch, caplog):
+    """Une écoute qui meurt à chaque relance (crochet refusé par Windows) : sans limite, l'appli
+    la relançait toutes les 5 s et écrivait une ligne au journal à chaque fois, pour toujours."""
+    _FakeListener.made.clear()
+    monkeypatch.setattr(inputs_mod, "keyboard", types.SimpleNamespace(Listener=_FakeListener,
+                                                                     Key=type("Key", (), {})))
+    monkeypatch.setattr(inputs_mod, "mouse", types.SimpleNamespace(Listener=_FakeListener))
+    limit = getattr(inputs_mod, "MAX_REVIVALS", 5)
+    im = InputManager()
+    im.available = True
+    im.start()
+    try:
+        with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
+            results = []
+            for _ in range(limit + 10):
+                im._kb.running = False  # morte aussitôt relancée
+                results.append(im.revive())
+        assert results == [True] * limit + [False] * 10
+        lines = [r.getMessage() for r in caplog.records]
+        assert len(lines) == limit + 1 and "Redémarre l'appli" in lines[-1]
+    finally:
+        im.stop()
+
+
 # ------------------------------------------------------------------ vie privée
 def test_typed_keys_leave_no_trace(tmp_path, caplog):
     """L'écoute voit TOUT ce que le joueur tape (mots de passe compris) : rien ne doit en rester,
