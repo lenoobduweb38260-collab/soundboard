@@ -1335,25 +1335,30 @@ def test_whole_checklist_fits_the_default_window(app, page, monkeypatch):
 
 
 def test_home_reuses_the_count_of_the_app(app, page, monkeypatch):
-    """Le socle compte déjà les sons toutes les 4 s : l'Accueil relit son comptage (s'il est
-    récent) au lieu de reparcourir tous les dossiers de sons dans le fil de l'interface."""
+    """Le socle compte déjà les sons toutes les 4 s (``app.sound_counts(...)``, gardé jusqu'au
+    comptage suivant) : l'Accueil le relit au lieu de reparcourir tous les dossiers de sons dans
+    le fil de l'interface."""
     library = app.engine.library
     calls: list[bool] = []
     real = library.counts
     monkeypatch.setattr(library, "counts", lambda enabled_only=False: calls.append(enabled_only)
                         or real(enabled_only=enabled_only))
-    ready = {"france": {"reload": 2}, "common": {"reload": 1}}
-    every = {"france": {"reload": 3}, "common": {"reload": 1}}
+    add_sound(app, "france", name="Chargez")
+    add_sound(app, "common", name="Rechargez")
     app.set_nation("france")
-    monkeypatch.setattr(app, "sound_counts", (time.monotonic(), ready, every), raising=False)
+    pump(app, 0.1)
     calls.clear()
+    app._recount()  # le comptage régulier du socle (bandeau)
     page._recount()
-    assert calls == [] and page._counts == home.Counts(own=2, common=1, ready=3, total=4)
-    # comptage du socle trop vieux : l'Accueil compte lui-même
-    monkeypatch.setattr(app, "sound_counts", (time.monotonic() - 10, ready, every), raising=False)
     page._recount()
+    # une seule lecture des dossiers par sorte de comptage, pour le socle ET l'Accueil
     assert sorted(calls) == [False, True]
-    # sans comptage du socle (avant qu'il le partage) : comme avant
+    assert page._counts == home.Counts(own=1, common=1, ready=2, total=2)
+    # un son ajouté : le socle recompte avant de prévenir, l'Accueil voit le nouveau compte
+    add_sound(app, "france", name="On recharge")
+    page.refresh(recount=True)
+    assert page._counts == home.Counts(own=2, common=1, ready=3, total=3)
+    # sans comptage du socle : l'Accueil compte lui-même, comme avant
     calls.clear()
     monkeypatch.setattr(app, "sound_counts", None, raising=False)
     page._recount()

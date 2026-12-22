@@ -436,7 +436,6 @@ class HomePage(Page):
         self._counts = Counts()
         self._counted_at = 0.0
         self._count_stale = True
-        self._stale_since = 0.0  # un comptage du socle plus vieux que ça ne sert plus
         self._shown: tuple = ()
         self._pack_busy = False
         self._test_busy = False
@@ -640,10 +639,9 @@ class HomePage(Page):
             wanted.pack(fill="x", pady=(px(8), 0))
 
     def _mark_stale(self) -> None:
-        """Les sons ont changé : recompter. Le socle a recompté juste AVANT de prévenir les pages
-        (même appel, dans le fil de l'interface) : son comptage reste bon s'il date de là."""
+        """Les sons ont changé : recompter. (Le socle a recompté juste AVANT de prévenir les
+        pages, dans le même fil : son comptage partagé est déjà le bon.)"""
         self._count_stale = True
-        self._stale_since = time.monotonic() - 0.25
 
     def _minimized(self) -> bool:
         try:
@@ -652,20 +650,18 @@ class HomePage(Page):
             return False
 
     def _shared_counts(self) -> tuple[dict, dict] | None:
-        """Le comptage du socle, s'il est récent : ``app.sound_counts`` = (heure, prêts, tous).
+        """Le comptage du socle : ``app.sound_counts(enabled_only=…)``.
 
         Le socle compte déjà les sons toutes les 4 s (bandeau) et juste avant de prévenir les
-        pages d'un changement (« library », « nation ») : le relire évite de parcourir tous les
-        dossiers de sons une deuxième fois dans le fil de l'interface.
+        pages d'un changement (« library », « nation ») ; il garde ce comptage jusqu'au suivant.
+        Le relire évite de parcourir tous les dossiers de sons une deuxième fois dans le fil de
+        l'interface. ``None`` : pas de comptage partagé (on compte soi-même).
         """
-        shared = getattr(self.app, "sound_counts", None)
-        try:
-            at, ready, every = shared  # type: ignore[misc]
-            fresh = (float(at) >= self._stale_since
-                     and time.monotonic() - float(at) <= RECOUNT_EVERY)
-        except (TypeError, ValueError):
+        counts = getattr(self.app, "sound_counts", None)
+        if not callable(counts):
             return None
-        if fresh and isinstance(ready, dict) and isinstance(every, dict):
+        ready, every = counts(enabled_only=True), counts()
+        if isinstance(ready, dict) and isinstance(every, dict):
             return ready, every
         return None
 
