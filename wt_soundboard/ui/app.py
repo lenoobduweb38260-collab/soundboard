@@ -2208,15 +2208,15 @@ def single_instance(base: Path, *, kernel32: Any = None,
         return True, None
 
 
-def show_existing_window(*, user32: Any = None) -> bool:
+def show_existing_window(*, user32: Any = None) -> bool | None:
     """Windows : remet devant la fenêtre de l'appli déjà ouverte (réduite : restaurée).
 
-    Vrai si elle est passée au premier plan ; faux si elle n'est pas trouvée (appli en train de
-    se fermer : sa fenêtre est déjà cachée) ou si Windows refuse (elle clignote alors dans la
-    barre des tâches).
+    Vrai si elle est passée au premier plan ; faux si elle est là mais que Windows refuse (elle
+    clignote alors dans la barre des tâches) ; None si elle n'est pas trouvée (appli en train de
+    se fermer : sa fenêtre est déjà cachée), ou si rien n'a pu être regardé.
     """
     if user32 is None and not sys.platform.startswith("win"):
-        return False
+        return None
     try:
         import ctypes
         from ctypes import wintypes
@@ -2251,7 +2251,7 @@ def show_existing_window(*, user32: Any = None) -> bool:
 
         user32.EnumWindows(callback_type(visit), 0)
         if not found:
-            return False
+            return None
         hwnd = found[0]
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -2261,7 +2261,7 @@ def show_existing_window(*, user32: Any = None) -> bool:
         return False
     except Exception:  # noqa: BLE001 - pas grave : le message « déjà ouverte » suit
         log.debug("Fenêtre déjà ouverte non ramenée", exc_info=True)
-        return False
+        return None
 
 
 def is_new_download(executable: str | None = None, *, frozen: bool | None = None) -> bool:
@@ -2444,7 +2444,7 @@ def main() -> None:
             log.info("Deuxième lancement : la fenêtre déjà ouverte est remise devant")
             logsetup.shutdown()
             raise SystemExit(0)
-        if not shown:
+        if shown is None:  # pas de fenêtre visible : l'autre appli se ferme peut-être
             alone, instance = _wait_for_lock(base, per_folder, others)
         if not alone:
             log.info("Deuxième lancement : refusé")

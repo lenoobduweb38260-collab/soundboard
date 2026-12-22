@@ -2741,7 +2741,7 @@ def test_single_instance_has_one_fixed_name_for_the_player(tmp_path):
     assert app_mod.single_instance(two, kernel32=k5, last_error=lambda: k5.last)[0] is True
 
 
-def _second_launch(tmp_path, monkeypatch, *, shown=False, frees_after=None, newer=False):
+def _second_launch(tmp_path, monkeypatch, *, shown=None, frees_after=None, newer=False):
     """main() alors qu'une appli tient déjà le verrou ; rend (messages, applis créées)."""
     monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
     calls = {"n": 0}
@@ -2782,6 +2782,13 @@ def test_main_second_launch_brings_the_window_back(tmp_path, monkeypatch):
     assert code == 0 and told == [] and made == [] and tries == 1
 
 
+def test_main_window_seen_but_not_brought_back_says_it_at_once(tmp_path, monkeypatch):
+    """Fenêtre trouvée mais Windows refuse de la mettre devant (elle clignote) : l'autre appli
+    ne se ferme pas, inutile de faire attendre le joueur 8 s avant le message."""
+    code, told, made, tries = _second_launch(tmp_path, monkeypatch, shown=False)
+    assert code == 0 and told == [app_mod.ALREADY_OPEN_TEXT] and made == [] and tries == 1
+
+
 def test_main_waits_for_an_app_that_is_closing(tmp_path, monkeypatch):
     """L'ancienne appli se ferme (fenêtre déjà cachée) : la nouvelle attend son verrou et démarre."""
     code, told, made, _tries = _second_launch(tmp_path, monkeypatch, frees_after=3)
@@ -2798,7 +2805,7 @@ def test_main_new_download_says_to_close_the_old_version(tmp_path, monkeypatch):
 
 def test_show_existing_window_is_harmless_without_windows():
     if not sys.platform.startswith("win"):
-        assert app_mod.show_existing_window() is False
+        assert app_mod.show_existing_window() is None
 
 
 def test_main_offers_to_take_back_the_old_install(tmp_path, monkeypatch):
