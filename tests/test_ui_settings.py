@@ -432,11 +432,17 @@ def test_test_button_says_where_the_sound_went(app, page):
     assert wait_for(app, lambda: has_toast(app, "Son de test parti", "ok"))
     assert has_toast(app, "tes coéquipiers l'entendent aussi", "ok")
     assert app.engine.stats["total"] == before + 1  # un son est vraiment parti dans le mixeur
-    # 3) faux micro seul
+    # 3) faux micro seul : la raison donnée est la vraie
     app.toasts.clear()
     fake_outputs(app, monitor=False)
     page.test_button.invoke()
     assert wait_for(app, lambda: has_toast(app, "Tu ne l'entends pas", "ok"))
+    assert has_toast(app, "regarde le message sous « Ton casque »") and not has_toast(app, "décoché")
+    app.toasts.clear()
+    app.cfg["monitor_enabled"] = False
+    page.test_button.invoke()
+    assert wait_for(app, lambda: has_toast(app, "« M'entendre dans le casque » est décoché", "ok"))
+    app.cfg["monitor_enabled"] = True
     # 4) casque seul : prévenir que les coéquipiers n'entendent rien
     app.toasts.clear()
     fake_outputs(app, cable=False)
@@ -476,6 +482,29 @@ def test_headset_chosen_as_fake_mic_is_not_shown_as_fine(app, page, monkeypatch)
     page._devices = {"output": [HEADSET + " [MME]"], "input": []}
     page._fill_devices()
     assert list(box.cget("values")) == [settings.AUTO, HEADSET]
+
+
+def test_headset_missing_gives_the_real_reason(app, page, monkeypatch):
+    """« M'entendre dans le casque » coché mais pas de casque : la pastille dit pourquoi."""
+    open_tab(app, page, "audio")
+    assert wait_for(app, lambda: page._devices is not None)
+    fake_outputs(app, monitor=False)
+    audio = app.engine.audio
+    dot = page.device_dots["monitor_device"]
+    # la sortie par défaut de Windows est le faux micro : le casque est sauté exprès
+    monkeypatch.setattr(audio, "default_is_cable", True, raising=False)
+    page._show_audio_state(force=True)
+    assert dot.kind == "warn" and dot.text.startswith(
+        "Windows envoie le son de ton PC dans le faux micro : tes coéquipiers entendent ton jeu")
+    # le casque choisi ne s'ouvre pas
+    monkeypatch.setattr(audio, "default_is_cable", False, raising=False)
+    monkeypatch.setattr(audio, "part_problems", [audio_mod.MONITOR_MISSING_TEXT], raising=False)
+    page._show_audio_state()  # l'état a changé : redessiné sans forcer
+    assert dot.kind == "warn" and dot.text == audio_mod.MONITOR_MISSING_TEXT
+    # vraiment rien de branché
+    monkeypatch.setattr(audio, "part_problems", [], raising=False)
+    page._show_audio_state()
+    assert dot.text == "Aucun casque ni haut-parleur trouvé."
 
 
 def test_device_names_cut_by_windows_are_shown_whole(app, page):
