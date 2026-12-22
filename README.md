@@ -222,6 +222,9 @@ python tools/ui_shots.py dossier      # captures de toutes les pages et fenêtre
 - L'exe : `build_exe.bat` (PyInstaller, puis auto-test de l'exe :
   `WTSoundboard.exe --selftest dossier`).
 - L'icône de l'exe : `assets/icon.ico`, refaite par `python tools/make_icon.py`.
+- Versions exactes de l'exe publié et des essais de la CI : `requirements-lock.txt`, à refaire
+  avec `python tools/update_lock.py` après un changement de `requirements.txt` (`--upgrade`
+  pour prendre exprès les dernières versions permises).
 
 Chaque envoi sur GitHub recompile l'exe (GitHub Actions) et met à jour le lien de
 téléchargement. Ajouter des sons ne recompile rien.

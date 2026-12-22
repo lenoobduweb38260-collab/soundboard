@@ -1,6 +1,8 @@
 # Borne haute = prochaine version majeure : l'exe publié n'en prend jamais une sans qu'on l'ait
 # essayée (une version majeure peut tout casser). Pour en changer : relever la borne, puis
 # laisser passer les essais. pycaw est numérotée par dates (pas de version majeure).
+# L'exe publié et les essais de la CI prennent les versions exactes de requirements-lock.txt :
+# après un changement ici, refais-le avec « python tools/update_lock.py ».
 numpy>=1.26,<3
 scipy>=1.11,<2
 Pillow>=10,<14

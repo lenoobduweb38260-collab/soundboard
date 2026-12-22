@@ -271,6 +271,54 @@ def test_ci_workflow_uses_short_timeouts_and_a_read_only_token():
     assert "matrix.ecran" in json.dumps(jobs["tests"]["steps"])
 
 
+def test_ci_installs_the_frozen_versions_with_their_fingerprints():
+    """Les essais ET l'exe publié prennent les versions exactes de requirements-lock.txt, avec
+    leurs empreintes : une version nouvelle (ou piégée) d'une bibliothèque n'entre pas toute
+    seule dans l'exe à l'envoi suivant (CONFIANCE-2)."""
+    text = WORKFLOW.read_text("utf-8")
+    assert "pip install -r requirements.txt" not in text
+    assert text.count("pip install --require-hashes -r requirements-lock.txt") == 2
+    yaml = pytest.importorskip("yaml")
+    jobs = yaml.safe_load(text)["jobs"]
+    for name in ("tests", "build"):
+        runs = " ".join(str(step.get("run", "")) for step in jobs[name]["steps"])
+        assert "--require-hashes -r requirements-lock.txt" in runs, name
+
+
+def test_frozen_versions_match_the_requirements():
+    """requirements-lock.txt a toutes les bibliothèques de requirements.txt (plus pyinstaller,
+    pytest, pytest-timeout), chacune avec ses empreintes et dans les bornes de requirements.txt.
+    Sinon : ``python tools/update_lock.py``."""
+    tool = _load_tool("update_lock")
+    lock = tool.pins((ROOT / "requirements-lock.txt").read_text("utf-8"))
+    wanted = tool.requirement_names((ROOT / "requirements.txt").read_text("utf-8"))
+    assert len(wanted) >= 10
+    for name in wanted + [tool.canonical(n) for n in tool.EXTRA]:
+        assert name in lock, f"{name} manque : python tools/update_lock.py"
+    assert all(hashes >= 1 for _version, hashes in lock.values()), "empreintes manquantes"
+    specifiers = pytest.importorskip("packaging.requirements")
+    for line in (ROOT / "requirements.txt").read_text("utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        req = specifiers.Requirement(line)
+        if req.marker is not None and not req.marker.evaluate({"sys_platform": "win32"}):
+            continue
+        version = lock[tool.canonical(req.name)][0]
+        assert req.specifier.contains(version, prereleases=True), \
+            f"{req.name} {version} hors de « {req.specifier} » : python tools/update_lock.py"
+
+
+def test_update_lock_resolves_for_the_exe_machine():
+    tool = _load_tool("update_lock")
+    cmd = tool.command()
+    assert cmd[:3] == ["uv", "pip", "compile"] and "--generate-hashes" in cmd
+    assert cmd[cmd.index("--python-platform") + 1] == "windows"
+    assert cmd[cmd.index("--python-version") + 1] == "3.12"
+    assert "--upgrade" not in cmd and "--upgrade" in tool.command(upgrade=True)
+    assert tool.requirement_names("# x\nPyAudioWPatch>=0.2; sys_platform == 'win32'\n\nsv_ttk\n") \
+        == ["pyaudiowpatch", "sv-ttk"]
+
 def test_run_tests_retries_only_what_failed(tmp_path, monkeypatch):
     """Un fichier raté une fois est relancé seul ; dedans, seuls les essais ratés (--lf)."""
     tool = _load_tool("run_tests")
