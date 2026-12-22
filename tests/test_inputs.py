@@ -208,3 +208,32 @@ def test_push_to_talk_on_the_number_pad(monkeypatch, caplog):
         ptt.hold("touche_inconnue", 1)
     assert not ptt.held and len(caplog.records) == 1
     assert "choisis-en une autre" in caplog.records[0].getMessage()
+
+
+def _wait(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.01)
+    return cond()
+
+
+def test_push_to_talk_stays_down_until_the_longest_sound_ends(monkeypatch):
+    """Deux sons qui se chevauchent : la touche était relâchée à la fin du plus court."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    ptt = inputs_mod.PushToTalk()
+    ptt.hold("v", 1.0)  # une musique
+    ptt.hold("v", 0.05)  # un son court par-dessus
+    time.sleep(0.3)
+    assert ptt.held and pressed == [("down", "v")]
+    assert _wait(lambda: not ptt.held)
+    assert pressed == [("down", "v"), ("up", "v")]
+    # un 2e son plus long que le 1er prolonge la touche
+    pressed.clear()
+    ptt.hold("v", 0.05)
+    ptt.hold("v", 0.8)
+    time.sleep(0.3)
+    assert ptt.held and pressed == [("down", "v")]
+    ptt.release()  # « stop » : relâchée tout de suite, la minuterie ne relâche rien de plus
+    time.sleep(0.6)
+    assert not ptt.held and pressed == [("down", "v"), ("up", "v")]

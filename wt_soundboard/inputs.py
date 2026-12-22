@@ -264,6 +264,8 @@ class PushToTalk:
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._held: object | None = None
+        self._end = 0.0  # heure (time.monotonic) où le son le plus long se termine
+        self._gen = 0  # numéro de la minuterie en cours : une minuterie dépassée ne relâche rien
         # créés au premier appui seulement : sous Linux, chaque « Controller » ouvre une connexion
         # à l'écran (X), jamais refermée ; une par démarrage du moteur épuisait l'écran des essais
         self._kb_obj: object | None = None
@@ -319,20 +321,43 @@ class PushToTalk:
                             "choisis-en une autre dans les réglages.", name)
             return
         with self._lock:
-            if self._timer:
-                self._timer.cancel()
+            now = time.monotonic()
+            end = now + max(0.0, duration)
             if self._held is None:
                 self._press(key)
                 self._held = key
-            self._timer = threading.Timer(duration, self.release)
-            self._timer.daemon = True
-            self._timer.start()
+            elif end <= self._end:
+                return  # un son plus long tient déjà la touche : on la garde jusqu'à sa fin
+            self._end = end
+            self._start_timer(end - now)
+
+    def _start_timer(self, delay: float) -> None:
+        if self._timer:
+            self._timer.cancel()
+        self._gen += 1
+        self._timer = threading.Timer(delay, self._expire, args=(self._gen,))
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self, gen: int) -> None:
+        """Fin du son le plus long : on relâche (sauf si un son plus long a pris le relais)."""
+        with self._lock:
+            if gen == self._gen:
+                self._release_now()
 
     def release(self) -> None:
+        """Relâche tout de suite (son coupé, arrêt du moteur)."""
         with self._lock:
-            if self._held is not None:
-                self._release(self._held)
-                self._held = None
+            self._release_now()
+
+    def _release_now(self) -> None:
+        if self._timer:
+            self._timer.cancel()
+        self._gen += 1
+        self._end = 0.0
+        if self._held is not None:
+            self._release(self._held)
+            self._held = None
 
     def _press(self, key) -> None:
         if mouse is not None and isinstance(key, mouse.Button):
