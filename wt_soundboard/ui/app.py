@@ -73,7 +73,7 @@ TICK_PAUSE = 3.0  # après 3 erreurs de suite dans on_tick : pause, puis nouvel 
 TICK_REPORT_EVERY = 30.0  # une trace complète au plus toutes les 30 s par page
 MAX_ERRORS_KEPT = 200  # taille de app.errors
 EVENT_ERRORS_FULL = 3  # traces complètes par (page, genre d'événement) ; ensuite une ligne rare
-GENERIC_ERROR = "Une erreur est arrivée. Le détail est dans le journal."
+GENERIC_ERROR = logsetup.GENERIC_ERROR  # le même texte partout (« Copier le journal »…)
 RESTARTED_TEXT = "Le son est relancé."
 RESTART_LABEL = "⟳ Relancer le son"
 # flux audio arrêté : appareil débranché, ou Windows qui a relancé son service du son (réveil…)
@@ -102,7 +102,7 @@ GFN_HINT_TEXT = ("Clique sur ton drapeau, ici dans l'Accueil : c'est la nation d
 PC_HINT_TEXT = "D'accord : l'appli trouvera ta nation toute seule pendant la bataille."
 # pynput absent ou cassé : ni raccourcis ni touche de tir
 NO_INPUTS_TEXT = ("L'appli ne voit pas ta souris ni ton clavier : aucun son ne partira quand tu "
-                  "tires. Relance l'appli ; si ça continue, réinstalle-la.")
+                  "tires. Relance l'appli ; si ça continue, retélécharge-la.")
 CLOSE_TITLE = "Fermer l'appli ?"
 CLOSE_TEXT = ("Si tu fermes l'appli, tes coéquipiers n'entendent plus ta voix ni les sons.\n\n"
               "Tu peux la réduire à la place : elle continue, en bas dans la barre des tâches.")
@@ -1189,6 +1189,9 @@ class App(tk.Tk):
             voice = any(p != monitor_text for p in problems)
             title = "Ta voix ne passe pas" if voice else "Casque introuvable"
             return ("warn", title, " ".join(problems))
+        if getattr(audio, "default_is_cable", False) is True:
+            # sortie du son de Windows = le faux micro : le jeu part chez les coéquipiers
+            return ("warn", "Ton jeu part dans le micro", _audio_text("DEFAULT_IS_CABLE_TEXT"))
         cable_name = getattr(audio, "cable_name", "")
         if isinstance(cable_name, str) and cable_name.strip() and not _is_fake_mic(cable_name):
             return ("warn", "Le faux micro n'est pas le bon",
@@ -1308,7 +1311,8 @@ class App(tk.Tk):
             self._refresh_band(force=True)
             audio = self.engine.audio
             if audio.error:
-                self.toast(f"Le son ne redémarre pas : {audio.error}", "error", 6000)
+                reason = str(audio.error).strip().rstrip(".").rstrip()
+                self.toast(f"Le son ne redémarre pas : {reason}.", "error", 6000)
             elif getattr(audio, "cable", None) is None:
                 self.toast(CABLE_STILL_MISSING, "warn", 6000)
             elif self._missing_parts(audio):
@@ -1725,9 +1729,11 @@ class App(tk.Tk):
                 self.refresh_library()
                 changed = stats.get("downloaded", 0) or stats.get("removed", 0)
                 new = int(stats.get("downloaded", 0) or 0)
-                news = ("aucun nouveau son" if new == 0 else
-                        "1 nouveau son" if new == 1 else f"{new} nouveaux sons")
-                text = f"Sons de GitHub à jour : {stats.get('total', 0)} en ligne, {news}."
+                news = ("aucune nouvelle voix" if new == 0 else
+                        "1 nouvelle voix" if new == 1 else f"{new} nouvelles voix")
+                # (les mots de la page « Mes sons » ; « total » compterait aussi les voix que
+                # tu as supprimées : pas dit)
+                text = f"Voix toutes prêtes à jour : {news}."
                 if changed:
                     self.log(text)
                 if not quiet:

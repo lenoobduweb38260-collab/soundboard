@@ -222,6 +222,13 @@ def test_status_band_never_says_ready_when_something_is_missing(app, monkeypatch
     monkeypatch.setattr(app.engine.audio, "part_problems",
                         [audio_mod.MIC_BLOCKED_TEXT, audio_mod.MONITOR_MISSING_TEXT], raising=False)
     assert app.status()[:2] == ("warn", "Ta voix ne passe pas")
+    monkeypatch.setattr(app.engine.audio, "part_problems", [], raising=False)
+    monkeypatch.setattr(app.engine.audio, "mic", object(), raising=False)
+    # la sortie du son de Windows est le faux micro : le jeu part chez les coéquipiers
+    monkeypatch.setattr(app.engine.audio, "default_is_cable", True, raising=False)
+    assert app.status() == ("warn", "Ton jeu part dans le micro", audio_mod.DEFAULT_IS_CABLE_TEXT)
+    monkeypatch.setattr(app.engine.audio, "default_is_cable", False, raising=False)
+    assert app.status()[:2] == ("ok", "Prêt")
 
 
 def test_startup_texts_have_no_slow_emoji(app):
@@ -631,6 +638,10 @@ def test_run_bg_result_error_and_busy_text(app):
     app.run_bg(lambda: (_ for _ in ()).throw(KeyError("detail technique")))
     assert wait_for(app, lambda: any(t.kind == "error" for t in app.toasts.toasts))
     assert app.toasts.toasts[-1].text == app_mod.GENERIC_ERROR
+    # le même texte que celui du journal (Aide, « Copier le journal ») : un seul texte partout
+    from wt_soundboard import logsetup
+
+    assert app_mod.GENERIC_ERROR == logsetup.GENERIC_ERROR and "Copier le journal" in app_mod.GENERIC_ERROR
     app.toasts.clear()
 
 
@@ -840,12 +851,11 @@ def test_hidden_window_only_serves_messages_then_comes_back(app, monkeypatch):
     # en jeu, appli réduite : l'écoute du clavier et de la souris reste surveillée
     restarted: list = []
     app.inputs_active = True
-    monkeypatch.setattr(app.inputs, "alive", lambda: False, raising=False)
-    monkeypatch.setattr(app.inputs, "stop", lambda: restarted.append("stop"))
-    monkeypatch.setattr(app.inputs, "start", lambda: restarted.append("start"))
+    monkeypatch.setattr(app.inputs, "revive", lambda: restarted.append("revive") or True)
     app._inputs_checked_at = 0.0
     pump(app, 0.6)
-    assert restarted[:2] == ["stop", "start"] and app._hidden
+    assert restarted[:1] == ["revive"] and app._hidden
+    assert app_mod.LISTEN_AGAIN_TEXT in [t for _, t in app.activity]
     app.inputs_active = False
     app.deiconify()
     assert wait_for(app, lambda: "tick" in spy.calls, 2.0)
@@ -1217,7 +1227,7 @@ def test_sync_sounds_reports_and_refreshes(app, monkeypatch):
     assert results[0]["downloaded"] == 1 and not app.syncing and not app._busy
     states = [payload["state"] for kind, payload in spy.events if kind == "sync"]
     assert states == ["start", "done"] and ("library", None) in spy.events
-    assert any("1 nouveau son." in t.text for t in app.toasts.toasts)
+    assert any(t.text == "Voix toutes prêtes à jour : 1 nouvelle voix." for t in app.toasts.toasts)
     app.toasts.clear()
     given: dict = {}
 
@@ -1235,7 +1245,7 @@ def test_sync_sounds_reports_and_refreshes(app, monkeypatch):
     app.toasts.clear()
     app.sync_sounds(on_done=results.append)
     assert wait_for(app, lambda: len(results) == 3)
-    assert any("3 nouveaux sons." in t.text for t in app.toasts.toasts)
+    assert any("3 nouvelles voix." in t.text for t in app.toasts.toasts)
     assert not any("(x)" in t.text for t in app.toasts.toasts)
     results.pop()
     results.pop()
@@ -2459,7 +2469,7 @@ def test_no_keyboard_and_mouse_is_said_plainly(tmp_path, monkeypatch):
         pump(application, 0.15)
         settle(application)
         assert app_mod.NO_INPUTS_TEXT in [text for _, text in application.activity]
-        assert "tires" in app_mod.NO_INPUTS_TEXT
+        assert "tires" in app_mod.NO_INPUTS_TEXT and "retélécharge-la" in app_mod.NO_INPUTS_TEXT
     finally:
         application.close()
 
@@ -2697,6 +2707,14 @@ def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
                      + audio_mod.MONITOR_MISSING_TEXT]
     app.toasts.clear()
     monkeypatch.setattr(app.engine.audio, "part_problems", [], raising=False)
+    # le son ne repart pas : la phrase finit par un point (le texte du son n'en a pas)
+    monkeypatch.setattr(app.engine, "restart_audio", lambda: None)
+    monkeypatch.setattr(app.engine.audio, "error", audio_mod.CABLE_BLOCKED_TEXT, raising=False)
+    app.restart_audio()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    assert [t.text for t in app.toasts.toasts] == [
+        f"Le son ne redémarre pas : {audio_mod.CABLE_BLOCKED_TEXT}."]
+    app.toasts.clear()
 
 
 def test_live_error_message_is_shown_as_is():
