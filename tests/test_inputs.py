@@ -376,3 +376,46 @@ def test_a_key_left_down_by_a_killed_app_is_released_at_next_start(monkeypatch, 
     again.hold("v", 30)
     assert not marker.exists()
     again.release()
+
+
+class _FakeListener:
+    made: list["_FakeListener"] = []
+
+    def __init__(self, **callbacks):
+        self.callbacks, self.running, self.daemon = callbacks, False, False
+        _FakeListener.made.append(self)
+
+    def start(self):
+        self.running = True
+
+    def stop(self):
+        self.running = False
+
+    def is_alive(self):
+        return self.running
+
+
+def test_a_dead_listener_is_noticed_and_restarted(monkeypatch, caplog):
+    """Si l'écoute meurt (Windows retire son crochet, erreur dans pynput), la touche de tir ne
+    marchait plus sans aucun message. ``revive`` la relance et le note au journal."""
+    _FakeListener.made.clear()
+    monkeypatch.setattr(inputs_mod, "keyboard", types.SimpleNamespace(Listener=_FakeListener,
+                                                                     Key=type("Key", (), {})))
+    monkeypatch.setattr(inputs_mod, "mouse", types.SimpleNamespace(Listener=_FakeListener))
+    im = InputManager()
+    im.available = True
+    assert not im.alive() and not im.revive()  # pas démarrée : rien à relancer
+    im.start()
+    try:
+        assert im.alive() and not im.revive() and len(_FakeListener.made) == 2
+        _FakeListener.made[0].running = False  # le fil du clavier est mort
+        assert not im.alive()
+        with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
+            assert im.revive()
+        assert im.alive() and len(_FakeListener.made) == 4
+        assert not _FakeListener.made[1].running  # l'ancienne écoute de la souris est arrêtée
+        assert "relance" in caplog.records[-1].getMessage()
+        assert im._worker is not None and im._worker.is_alive()  # les actions marchent encore
+    finally:
+        im.stop()
+    assert not im.alive()

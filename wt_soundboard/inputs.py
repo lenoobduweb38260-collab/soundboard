@@ -240,6 +240,29 @@ class InputManager:
             log.exception("Impossible de démarrer l'écoute clavier/souris")
             self.available = False
 
+    def alive(self) -> bool:
+        """L'écoute du clavier et de la souris tourne-t-elle encore ? (faux si pas démarrée)"""
+        listeners = (self._kb, self._ms)
+        return all(lis is not None and lis.is_alive() for lis in listeners)
+
+    def revive(self) -> bool:
+        """À appeler de temps en temps (toutes les quelques secondes) : si l'écoute s'est arrêtée
+        toute seule, la relance et le note au journal. Vrai si elle a été relancée."""
+        if self._kb is None or self.alive():
+            return False
+        log.warning("L'écoute du clavier et de la souris s'était arrêtée : je la relance.")
+        for listener in (self._kb, self._ms):
+            if listener is not None:
+                try:
+                    listener.stop()
+                except Exception:  # noqa: BLE001
+                    log.debug("Arrêt d'une écoute déjà arrêtée", exc_info=True)
+        self._kb = self._ms = None
+        with _physical_lock:
+            _physical.clear()
+        self.start()
+        return self._kb is not None
+
     def stop(self) -> None:
         for listener in (self._kb, self._ms):
             if listener is not None:
