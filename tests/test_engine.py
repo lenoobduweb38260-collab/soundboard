@@ -17,6 +17,13 @@ from wt_soundboard.nations import EVENTS, event_label, folder_label, nation_from
 from _aides_core import CABLE_IN, HEADSET, FakeSD, _audio, _scene, _write_wav
 
 
+@pytest.fixture(autouse=True)
+def _screen_size_unknown(monkeypatch):
+    """Les faux grabbers ont leur propre taille : la vraie taille de l'écran (vérifiée toutes
+    les 2 s par le moteur) ne doit pas les faire recréer. Un essai peut la remplacer."""
+    monkeypatch.setattr(screen, "current_size", lambda *a, **k: None)
+
+
 # ------------------------------------------------------------------ nations
 @pytest.mark.parametrize("vtype,expected", [
     ("germ_pzkpfw_VI_ausf_h1_tiger", "germany"),
@@ -1378,3 +1385,100 @@ def test_ready_works_for_a_tank_that_reloads_faster_than_the_cooldown(tmp_path):
     assert eng.cooldown() == 2.0
     cfg.data.update({"ready_delay": 0.5, "cooldown": 5.0})
     assert eng.cooldown() == engine_mod.READY_MIN_COOLDOWN
+
+
+# ------------------------------------------------------------------ taille et numéro de l'écran
+def _wait_until(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return cond()
+
+
+def _run_loop(eng, until):
+    """Fait tourner la boucle du moteur (sans son ni API) jusqu'à ``until()``."""
+    thread = threading.Thread(target=eng._run, daemon=True)
+    thread.start()
+    try:
+        return _wait_until(until)
+    finally:
+        eng._stop.set()
+        thread.join(5)
+
+
+def test_engine_follows_a_screen_that_changes_size(tmp_path, monkeypatch):
+    """Le jeu passe en plein écran à une autre taille : la photo est reprise à la bonne taille."""
+    cfg, eng = _engine(tmp_path)
+    made: list[tuple[int, int]] = []
+    size = [(1920, 1080)]
+
+    class SizedGrabber:
+        def __init__(self, index):
+            self.size = size[0]
+            self.requested_index = self.used_index = index
+            made.append(self.size)
+
+        def grab_parts(self, boxes):
+            return [np.zeros((h, w, 3), np.uint8) for x, y, w, h in boxes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(engine_mod, "OUTPUT_CHECK", 0.05)
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", SizedGrabber)
+    monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: size[0])
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
+    thread = threading.Thread(target=eng._run, daemon=True)
+    thread.start()
+    try:
+        assert _wait_until(lambda: len(made) == 1)
+        time.sleep(0.2)
+        assert made == [(1920, 1080)]  # même taille : rien à refaire
+        for step, new in enumerate([(1280, 720), (1920, 1080), (1280, 720)], start=2):
+            size[0] = new  # le jeu en plein écran, le bureau (alt-tab), encore le jeu
+            assert _wait_until(lambda: len(made) == step)
+        time.sleep(0.2)
+    finally:
+        eng._stop.set()
+        thread.join(5)
+    assert made == [(1920, 1080), (1280, 720), (1920, 1080), (1280, 720)]
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["La taille de ton écran a changé (1920×1080 → 1280×720) : "
+                    "la détection s'adapte."]  # une fois, pas à chaque alt-tab
+    # taille illisible (écran en plein changement) : on ne touche à rien
+    monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: None)
+    grabber = SizedGrabber(1)
+    assert eng._screen_size_changed(grabber) is False
+
+
+def test_engine_says_once_that_the_chosen_screen_is_missing(tmp_path, monkeypatch):
+    import types
+
+    cfg, eng = _engine(tmp_path)
+    cfg["monitor_index"] = 2  # deuxième écran, débranché
+    made = []
+
+    class FallbackGrabber:
+        size = (600, 400)
+
+        def __init__(self, index):
+            self.requested_index, self.used_index = index, 1
+            made.append(index)
+
+        def grab_parts(self, boxes):
+            return [np.zeros((h, w, 3), np.uint8) for x, y, w, h in boxes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", FallbackGrabber)
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
+    assert _run_loop(eng, lambda: len(made) == 1)
+    eng._stop.clear()
+    assert _run_loop(eng, lambda: len(made) == 2)  # relancé : pas redit
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["L'écran n° 2 est introuvable (débranché ?) : je regarde l'écran principal."]
+    eng._say_missing_screen(types.SimpleNamespace(requested_index=1, used_index=1))  # trouvé
+    eng._say_missing_screen(types.SimpleNamespace(requested_index=0, used_index=1))  # « tous »
+    eng._say_missing_screen(FakeGrabber([]))  # faux grabber sans numéro : rien
+    assert _drain(eng) == []

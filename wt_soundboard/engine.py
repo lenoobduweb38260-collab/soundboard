@@ -194,6 +194,8 @@ class Engine:
         self._lock = threading.Lock()
         self.last_capture: np.ndarray | None = None
         self.last_capture_size: tuple[int, int] | None = None
+        self._sizes_said: set[tuple[int, int]] = set()  # tailles d'écran déjà dites au journal
+        self._screens_said: set[int] = set()  # écrans introuvables déjà dits au journal
 
     # ------------------------------------------------------------ cycle de vie
     def start(self) -> None:
@@ -780,6 +782,7 @@ class Engine:
         next_grab = 0.0
         next_scan = 0.0
         next_outputs = 0.0
+        next_size = 0.0
         grab_error = ""
         scan_error = ""
         frame = 0
@@ -789,6 +792,11 @@ class Engine:
             try:
                 if self._templates_dirty:
                     self._load_templates()
+                if grabber is not None and t0 >= next_size:
+                    next_size = t0 + OUTPUT_CHECK
+                    if self._screen_size_changed(grabber):
+                        grabber.close()  # recréé juste en dessous, à la nouvelle taille
+                        grabber = None
                 if (grabber is None or monitor_idx != self.cfg["monitor_index"]) and t0 >= next_grab:
                     if grabber is not None:
                         grabber.close()
@@ -797,6 +805,9 @@ class Engine:
                         grabber = screen.ScreenGrabber(int(self.cfg["monitor_index"]))
                         monitor_idx = self.cfg["monitor_index"]
                         grab_error = ""
+                        next_size = t0 + OUTPUT_CHECK
+                        self._say_missing_screen(grabber)
+                        self._sizes_said.add(tuple(grabber.size))  # (aller-retour : dit une fois)
                     except Exception as exc:
                         next_grab = t0 + 2
                         if str(exc) != grab_error:  # on ne répète pas le même message
@@ -861,6 +872,36 @@ class Engine:
                 grabber.close()
             except Exception:  # pragma: no cover
                 pass
+
+    def _screen_size_changed(self, grabber: screen.ScreenGrabber) -> bool:
+        """Le jeu a changé la taille de l'écran (plein écran à une autre résolution que le
+        bureau) : la photo garde l'ancienne taille, il faut un nouveau grabber. Les modèles
+        d'image sont remis à l'échelle tout seuls (``LoadedTemplate.for_size``). Dit une fois
+        par nouvelle taille ; rien si la taille ne se lit pas."""
+        try:
+            now = screen.current_size(int(self.cfg["monitor_index"]))
+            old = tuple(grabber.size)
+        except Exception:  # noqa: BLE001 - écran en plein changement, faux grabber
+            return False
+        if not now or tuple(now) == old:
+            return False
+        if tuple(now) not in self._sizes_said:
+            self._sizes_said.add(tuple(now))
+            self.post("log", f"La taille de ton écran a changé ({old[0]}×{old[1]} → "
+                             f"{now[0]}×{now[1]}) : la détection s'adapte.")
+        return True
+
+    def _say_missing_screen(self, grabber: screen.ScreenGrabber) -> None:
+        """L'écran choisi dans les réglages n'existe pas (débranché) : le grabber a pris
+        l'écran principal. On le dit une fois par écran."""
+        wanted = getattr(grabber, "requested_index", None)
+        used = getattr(grabber, "used_index", wanted)
+        if not isinstance(wanted, int) or wanted < 1 or used == wanted:
+            return
+        if wanted not in self._screens_said:
+            self._screens_said.add(wanted)
+            self.post("log", f"L'écran n° {wanted} est introuvable (débranché ?) : "
+                             "je regarde l'écran principal.")
 
     def _api_loop(self) -> None:
         """Fil « wt-api » : demande au jeu (port 8111) s'il est dans un véhicule, et lequel.
