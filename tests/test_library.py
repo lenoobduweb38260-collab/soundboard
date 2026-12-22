@@ -472,6 +472,94 @@ def test_cache_stays_bounded(tmp_path, monkeypatch):
     assert lib.load(root / "germany" / "reload" / "a.wav", 22050, 2).shape == (2205, 2)
 
 
+def test_cache_counts_the_copy_at_the_set_volume(tmp_path, monkeypatch):
+    """Un son à un volume réglé est gardé deux fois (tel quel + au volume) : les deux comptent."""
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    assert 96 * 2**20 <= library.CACHE_BYTES <= 128 * 2**20  # (au lieu de 256 Mo)
+    monkeypatch.setattr(library, "CACHE_BYTES", 40_000)
+    lib.set_volume(a, 0.5)
+    lib.load(b, 22050, 2)  # 17 640 octets
+    lib.load(a, 22050, 2)  # 2 x 17 640 octets
+    assert list(lib._cache) == [(str(a), 22050, 2)]
+
+
+def test_resample_matches_linear_interpolation_in_small_blocks(monkeypatch):
+    rng = np.random.default_rng(3)
+    monkeypatch.setattr(library, "RESAMPLE_BLOCK", 7)  # beaucoup de tranches
+    for n, src, dst, ch in ((1000, 44100, 48000, 2), (999, 48000, 22050, 1), (2, 8000, 48000, 1),
+                            (1, 8000, 48000, 2), (50, 48000, 1000, 1)):
+        data = rng.standard_normal((n, ch)).astype(np.float32)
+        n_out = max(1, int(round(n * dst / src)))
+        ref = np.stack([np.interp(np.linspace(0, n - 1, n_out), np.arange(n), data[:, c])
+                        for c in range(ch)], axis=1)
+        out = library.resample(data, src, dst)
+        assert out.dtype == np.float32 and out.shape == (n_out, ch)
+        assert np.allclose(out, ref, atol=1e-5)
+
+
+def test_long_sound_is_prepared_without_a_huge_memory_peak(tmp_path):
+    """Un son long à préparer pour le faux micro : plus de grosse copie en float64."""
+    import tracemalloc
+
+    path = tmp_path / "sounds" / "pads" / "long.wav"
+    path.parent.mkdir(parents=True)
+    sf.write(str(path), np.zeros((48000 * 20, 2), np.float32), 48000, subtype="PCM_16")
+    lib = SoundLibrary(tmp_path / "sounds")
+    lib.set_volume(path, 0.8)
+    tracemalloc.start()
+    try:
+        out = lib.load(path, 44100, 2)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert out.shape == (44100 * 20, 2)
+    # lu (7,7 Mo) + son prêt (7,1 Mo) + copie au volume (7,1 Mo) : avant, plus de 40 Mo
+    assert peak < 3.3 * out.nbytes, peak
+
+
+@pytest.mark.parametrize("channels,rate,heavy", [(16, 48000, True), (2, 384000, True),
+                                                 (6, 48000, False), (8, 192000, False)])
+def test_sound_too_heavy_once_opened_is_refused(tmp_path, channels, rate, heavy):
+    """Un petit fichier peut cacher un son énorme (64 pistes, 384 kHz…) : il est refusé avant
+    d'être ouvert, au lieu de prendre des Go de mémoire en pleine bataille."""
+    root, lib = _tree(tmp_path)
+    path = root / "germany" / "reload" / "gros.wav"
+    sf.write(str(path), np.zeros((rate // 20, channels), np.float32), rate)
+    if heavy:
+        assert lib.check(path) == library.TOO_HEAVY
+        with pytest.raises(LibraryError, match="trop lourd"):
+            lib.load(path, 48000, 2)
+        assert {lib.pick("germany", "reload").name for _ in range(10)} == {"a.wav", "b.wav"}
+        with pytest.raises(LibraryError, match="trop lourd"):
+            lib.add_file(path, "usa", "reload")
+    else:
+        assert lib.check(path) == "" and lib.load(path, 48000, 2).shape[1] == 2
+
+
+def test_sound_with_too_many_samples_is_refused(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    monkeypatch.setattr(library, "MAX_SAMPLES", 2204)  # (a.wav : 2 205 échantillons)
+    assert lib.check(root / "germany" / "reload" / "a.wav") == library.TOO_HEAVY
+
+
+def test_out_of_memory_while_loading_marks_the_sound_and_skips_it(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    real_read = library.sf.read
+
+    def no_memory(path, *args, **kwargs):
+        if str(path) == str(a):
+            raise MemoryError("Unable to allocate 3.56 GiB")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(library.sf, "read", no_memory)
+    with pytest.raises(LibraryError, match="trop lourd"):
+        lib.load(a, 48000, 2)
+    assert lib.problems() == {a: library.TOO_HEAVY}
+    assert {lib.pick("germany", "reload").name for _ in range(10)} == {"b.wav"}
+
+
 # ------------------------------------------------------------------ fichier illisible
 def test_unreadable_file_is_ignored_and_reported(tmp_path):
     root, lib = _tree(tmp_path)

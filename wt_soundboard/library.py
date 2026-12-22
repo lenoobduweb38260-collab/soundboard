@@ -50,7 +50,15 @@ GITHUB_MANIFEST = ".github_sync.json"  # écrit par sync.py
 REFUSED_FILE = ".github_refus.json"  # sons GitHub que le joueur a supprimés (lu par sync.py)
 VOLUME_MAX = 2.0
 MAX_SECONDS = 300.0  # au-delà, ce n'est plus un son de soundboard (et ça remplirait la mémoire)
-CACHE_BYTES = 256 * 1024 * 1024
+# un fichier minuscule peut cacher un son énorme une fois ouvert (OGG à 64 pistes, FLAC à 384 kHz…)
+MAX_CHANNELS = 8  # 7.1 au plus
+MAX_RATE = 192_000
+MAX_SAMPLES = 64 * 1024 * 1024  # échantillons ouverts d'un coup (256 Mo) : 5.1 à 96 kHz ≈ 110 s
+TOO_HEAVY = "Son trop lourd : il prendrait trop de mémoire."
+# sons décodés gardés en mémoire (les deux copies comptent : telle quelle et au volume réglé) ;
+# assez pour les sons du tir et du « canon prêt » d'une nation, sans trop prendre au jeu
+CACHE_BYTES = 128 * 1024 * 1024
+RESAMPLE_BLOCK = 1 << 16  # échantillons calculés à la fois (pas de grosse copie d'un coup)
 READ_TRIES = 3  # un fichier de réglages verrouillé un instant (antivirus…) : on réessaie
 READ_WAIT = 0.1
 
@@ -82,15 +90,26 @@ class SoundEntry:
 
 # ---------------------------------------------------------------- utilitaires audio
 def resample(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Rééchantillonnage linéaire (suffisant pour des voix)."""
+    """Rééchantillonnage linéaire (suffisant pour des voix).
+
+    Calculé par tranches, en float32 : un long son ne demande pas une grosse copie en plus.
+    """
     if src_rate == dst_rate or len(data) == 0:
         return data.astype(np.float32, copy=False)
-    n_out = max(1, int(round(len(data) * dst_rate / src_rate)))
-    x_old = np.arange(len(data), dtype=np.float64)
-    x_new = np.linspace(0, len(data) - 1, n_out)
+    n_in = len(data)
+    n_out = max(1, int(round(n_in * dst_rate / src_rate)))
     out = np.empty((n_out, data.shape[1]), dtype=np.float32)
-    for c in range(data.shape[1]):
-        out[:, c] = np.interp(x_new, x_old, data[:, c])
+    if n_in == 1 or n_out == 1:
+        out[:] = data[0]
+        return out
+    step = (n_in - 1) / (n_out - 1)  # (mêmes positions que np.linspace(0, n_in - 1, n_out))
+    for start in range(0, n_out, RESAMPLE_BLOCK):
+        stop = min(n_out, start + RESAMPLE_BLOCK)
+        x = np.arange(start, stop, dtype=np.float64) * step
+        i = np.minimum(x.astype(np.intp), n_in - 2)
+        frac = np.clip(x - i, 0.0, 1.0).astype(np.float32)[:, None]
+        a = data[i]
+        out[start:stop] = a + (data[i + 1] - a) * frac
     return out
 
 
@@ -603,6 +622,9 @@ class SoundLibrary:
                     error = "Fichier vide."
                 elif duration > MAX_SECONDS:
                     error = f"Son trop long (plus de {int(MAX_SECONDS // 60)} minutes)."
+                elif (info.channels > MAX_CHANNELS or info.samplerate > MAX_RATE
+                      or info.frames * info.channels > MAX_SAMPLES):
+                    error = TOO_HEAVY
             except Exception:  # soundfile lève des erreurs variées selon le format
                 error = "Fichier illisible (abîmé ou format non reconnu)."
         with self._lock:
@@ -761,22 +783,38 @@ class SoundLibrary:
             raise LibraryError(f"{path.name} : {error}")
         try:
             data, src_rate = sf.read(str(path), dtype="float32", always_2d=True)
+            if not np.isfinite(data).all():
+                np.nan_to_num(data, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
+            if data.shape[1] > channels:  # d'abord moins de pistes, puis la fréquence
+                base = resample(fit_channels(data, channels), src_rate, rate)
+            else:  # (l'inverse : la copie en plus de pistes se fait sur le son final)
+                base = fit_channels(resample(data, src_rate, rate), channels)
+            del data
+            base = np.ascontiguousarray(base)
+            item = {"stamp": stamp, "base": base, "volume": volume,
+                    "out": self._scaled(base, volume)}
+        except MemoryError as exc:  # pas assez de mémoire : ce son ne sera plus tiré au sort
+            with self._lock:
+                self._broken[str(path)] = (stamp, TOO_HEAVY)
+            raise LibraryError(f"{path.name} : {TOO_HEAVY[0].lower()}{TOO_HEAVY[1:]}") from exc
         except Exception as exc:
             with self._lock:
                 self._broken[str(path)] = (stamp, "Fichier illisible (abîmé ou format non reconnu).")
             raise LibraryError(f"{path.name} : fichier illisible (abîmé ou format non reconnu).") from exc
-        if not np.isfinite(data).all():
-            data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
-        base = np.ascontiguousarray(resample(fit_channels(data, channels), src_rate, rate))
-        item = {"stamp": stamp, "base": base, "volume": volume, "out": self._scaled(base, volume)}
         with self._lock:
             self._cache[key] = item
             self._cache.move_to_end(key)
-            total = sum(i["base"].nbytes for i in self._cache.values())
+            total = sum(self._bytes(i) for i in self._cache.values())
             while total > CACHE_BYTES and len(self._cache) > 1:
                 _, old = self._cache.popitem(last=False)
-                total -= old["base"].nbytes
+                total -= self._bytes(old)
         return item["out"]
+
+    @staticmethod
+    def _bytes(item: dict[str, Any]) -> int:
+        """Mémoire prise par un son du cache : la copie au volume réglé compte aussi."""
+        base, out = item["base"], item["out"]
+        return base.nbytes + (0 if out is base else out.nbytes)
 
     @staticmethod
     def _scaled(base: np.ndarray, volume: float) -> np.ndarray:
