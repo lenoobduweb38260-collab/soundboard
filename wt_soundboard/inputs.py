@@ -356,13 +356,27 @@ class PushToTalk:
             return getattr(mouse.Button, name[6:], None)
         if hasattr(keyboard.Key, name):
             return getattr(keyboard.Key, name)
+        vk = None
         if len(name) == 1:
-            return keyboard.KeyCode.from_char(name)
-        if name.startswith("vk") and name[2:].isdigit():
-            return keyboard.KeyCode.from_vk(int(name[2:]))
-        if name.startswith("num") and name[3:].isdigit() and len(name) == 4:
-            return keyboard.KeyCode.from_vk(0x60 + int(name[3:]))  # pavé numérique 0 à 9
-        return None
+            if not WINDOWS:
+                return keyboard.KeyCode.from_char(name)
+            # Windows : la touche est trouvée UNE fois, ici, avec la disposition de clavier de ce
+            # fil ; l'appui et le relâchement envoient ensuite exactement la même touche (sinon
+            # pynput la recherchait à chaque fois, et un fil avec une autre disposition relâchait
+            # une autre touche : « & » restait enfoncée)
+            found = char_key(name)
+            if found is None or found[1]:
+                return None  # caractère qui demande Maj ou AltGr : pas une vraie touche à appuyer
+            vk = found[0]
+        elif name.startswith("vk") and name[2:].isdigit():
+            vk = int(name[2:])
+        elif name.startswith("num") and name[3:].isdigit() and len(name) == 4:
+            vk = 0x60 + int(name[3:])  # pavé numérique 0 à 9
+        if vk is None:
+            return None
+        if WINDOWS:  # code de position figé lui aussi
+            return keyboard.KeyCode.from_vk(vk, _scan=_win_user32().MapVirtualKeyW(vk, 0))
+        return keyboard.KeyCode.from_vk(vk)
 
     @classmethod
     def can_hold(cls, name: str) -> bool:

@@ -118,15 +118,22 @@ def test_hotkey_actions_run_outside_the_listener_thread(monkeypatch):
     assert order == [("clic", threading.current_thread().name)]
 
 
-def test_real_push_to_talk_reports_whether_it_holds_a_key(monkeypatch):
-    pressed: list[tuple] = []
+def _fake_pynput(monkeypatch, pressed):
+    """Faux clavier et fausse souris de pynput : les appuis simulés vont dans ``pressed``."""
     fake_kb = types.SimpleNamespace(
-        Key=types.SimpleNamespace(), KeyCode=types.SimpleNamespace(from_char=lambda c: c),
+        Key=types.SimpleNamespace(),
+        KeyCode=types.SimpleNamespace(from_char=lambda c: c, from_vk=lambda vk, **kw: f"vk{vk}"),
         Controller=lambda: types.SimpleNamespace(press=lambda k: pressed.append(("down", k)),
                                                  release=lambda k: pressed.append(("up", k))))
     fake_ms = types.SimpleNamespace(Button=type("Button", (), {}), Controller=lambda: None)
     monkeypatch.setattr(inputs_mod, "keyboard", fake_kb)
     monkeypatch.setattr(inputs_mod, "mouse", fake_ms)
+    monkeypatch.setattr(inputs_mod, "WINDOWS", False)  # mêmes essais sous Windows et ailleurs
+
+
+def test_real_push_to_talk_reports_whether_it_holds_a_key(monkeypatch):
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
     ptt = inputs_mod.PushToTalk()
     assert ptt.held is False
     ptt.hold("v", 30)
@@ -191,18 +198,6 @@ def test_a_shifted_hotkey_is_reported_once(monkeypatch, caplog):
 
 
 # ------------------------------------------------------------------ touche pour parler
-def _fake_pynput(monkeypatch, pressed):
-    """Faux clavier et fausse souris de pynput : les appuis simulés vont dans ``pressed``."""
-    fake_kb = types.SimpleNamespace(
-        Key=types.SimpleNamespace(),
-        KeyCode=types.SimpleNamespace(from_char=lambda c: c, from_vk=lambda vk, **kw: f"vk{vk}"),
-        Controller=lambda: types.SimpleNamespace(press=lambda k: pressed.append(("down", k)),
-                                                 release=lambda k: pressed.append(("up", k))))
-    fake_ms = types.SimpleNamespace(Button=type("Button", (), {}), Controller=lambda: None)
-    monkeypatch.setattr(inputs_mod, "keyboard", fake_kb)
-    monkeypatch.setattr(inputs_mod, "mouse", fake_ms)
-
-
 def test_push_to_talk_on_the_number_pad(monkeypatch, caplog):
     """« Pavé 5 » n'était jamais appuyée, sans rien dire ; une touche impossible est signalée."""
     pressed: list[tuple] = []
@@ -310,3 +305,26 @@ def test_listener_callbacks_accept_the_injected_flag():
     assert len(inspect.signature(im._on_key).parameters) == 2
     assert len(inspect.signature(im._on_release).parameters) == 2
     assert len(inspect.signature(im._on_click).parameters) == 5
+
+
+def test_push_to_talk_sends_the_same_key_down_and_up_on_windows(monkeypatch):
+    """Windows : la touche d'un caractère (« & ») est trouvée une fois, à l'appui. Avant, elle
+    était recherchée à l'appui ET au relâchement, chacun avec la disposition de clavier de son
+    fil : avec deux dispositions, une autre touche était relâchée et « & » restait enfoncée."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    monkeypatch.setattr(inputs_mod.keyboard.KeyCode, "from_vk",
+                        lambda vk, **kw: ("vk", vk, kw.get("_scan")))
+    monkeypatch.setattr(inputs_mod, "WINDOWS", True)
+    layout = {"&": (0x31, False), "1": (0x31, True), "v": (0x56, False)}
+    monkeypatch.setattr(inputs_mod, "char_key", lambda c: layout.get(c))
+    monkeypatch.setattr(inputs_mod, "_win_user32", lambda: types.SimpleNamespace(
+        MapVirtualKeyW=lambda vk, kind: {0x31: 0x02, 0x56: 0x2F}.get(vk, 0)))
+    ptt = inputs_mod.PushToTalk()
+    ptt.key_is_down = lambda key: False
+    ptt.hold("&", 30)
+    layout["&"] = (0x37, True)  # le fil qui relâche a une autre disposition : sans effet
+    ptt.release()
+    assert pressed == [("down", ("vk", 0x31, 0x02)), ("up", ("vk", 0x31, 0x02))]
+    # un caractère qui demande Maj n'est pas une touche qu'on peut appuyer : refusé, signalé
+    assert not ptt.can_hold("1") and ptt.can_hold("v") and ptt.can_hold("num5")
