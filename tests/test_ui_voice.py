@@ -347,8 +347,8 @@ def test_talk_light_and_meters_follow_the_engine(app, live):
 
 def test_radio_reason_from_the_engine_is_shown(app, live):
     page = open_page(app)
-    live.radio["reason"] = ("Je ne trouve pas ton micro : l'effet radio n'a rien à traiter. "
-                            "Vérifie ton micro sur la page d'accueil.")
+    live.radio["reason"] = ("Je ne trouve pas ton micro : pas de voix à transformer. "
+                            "Branche-le, puis regarde l'Accueil.")
     page.radio_switch.invoke()
     assert wait_for(app, lambda: page.radio_dot.kind == "warn")
     assert page.radio_dot.text == live.radio["reason"]
@@ -668,6 +668,90 @@ def test_status_functions_that_fail_do_not_break_the_page(app, live, monkeypatch
     monkeypatch.setattr(app.engine.audio, "levels", lambda: {"mic": float("nan"), "music": "x"})
     pump(app, 0.5)
     assert page.mic_meter.level == 0.0 and page.music_meter.level == 0.0
+
+
+def test_failures_say_what_to_do_not_just_see_the_log():
+    """« Le détail est dans le journal » ne disait ni où il est, ni quoi faire."""
+    for text in (voice_mod.LISTEN_FAILED, voice_mod.APPLY_FAILED, voice_mod.CHOOSE_FAILED):
+        assert "Le détail est dans le journal" not in text
+        assert "éessaie" in text  # (« Réessaie » ou « réessaie » : quoi faire)
+    for text in (voice_mod.LISTEN_FAILED, voice_mod.APPLY_FAILED):
+        assert "Aide, « Copier le journal »" in text and "envoie-le" in text
+    assert "« Actualiser »" in voice_mod.CHOOSE_FAILED
+
+
+def test_choosing_an_app_that_fails_says_what_to_do(app, live, monkeypatch):
+    fake_apps(monkeypatch, some_apps())
+    page = open_page(app)
+    assert wait_for(app, lambda: bool(page._apps))
+    monkeypatch.setattr(page.app_combo, "current", lambda *a: 1 / 0)
+    page._app_selected()
+    assert voice_mod.CHOOSE_FAILED in toast_texts(app)
+    app.toasts.clear()
+
+
+def no_slow_symbols(widget) -> list[str]:
+    found: list[str] = []
+    for child in widget.winfo_children():
+        try:
+            text = str(child.cget("text"))
+        except tk.TclError:
+            text = ""
+        if any(ord(char) > 0xFFFF for char in text):
+            found.append(text)
+        found.extend(no_slow_symbols(child))
+    return found
+
+
+def test_page_has_no_slow_symbols(app, live):
+    """Un emoji (🎧 🔄…) fait parcourir à Tk toutes les polices du PC la première fois qu'il est
+    mesuré (0,2 s à chaque lancement, 1,4 s après le démarrage du PC, mesuré sous Windows), et
+    cette page est construite au lancement."""
+    page = open_page(app)
+    assert no_slow_symbols(page) == []
+    assert page.listen_button.cget("text").startswith("▶ M'écouter")
+
+
+def test_missing_mic_notice_says_there_is_no_voice_to_transform(app, live, monkeypatch):
+    page = open_page(app)
+    monkeypatch.setattr(page, "_hardware", lambda: ("", True, False))
+    assert wait_for(app, lambda: bool(page.notice.winfo_manager()))
+    assert "pas de voix à transformer" in page.notice_text.cget("text")
+    app.cfg["mic_passthrough"] = False
+    assert wait_for(app, lambda: "pas envoyé" in page.notice.title_label.cget("text"))
+    assert "pas de voix à transformer" in page.notice_text.cget("text")
+    assert "rien à traiter" not in page.notice_text.cget("text")
+
+
+def test_windows_10_gets_another_way_for_the_music(app, live, monkeypatch):
+    """Windows 10 ne donne pas le son d'une seule application à l'appli, mais il sait envoyer
+    Spotify directement dans le faux micro : la page l'explique, avec ses limites."""
+    page = open_page(app)
+    old = appaudio._MSG_OLD_WINDOWS
+    assert OLD_WINDOWS == old
+    live.music.update(available=False, reason=old)
+    assert wait_for(app, lambda: bool(page.music_blocked.winfo_manager()))
+    assert page.win10_box.winfo_manager() and page.win10_box.winfo_ismapped()
+    texts = " ".join(str(w.cget("text")) for row in page.win10_box.winfo_children()
+                     for w in [row, *row.winfo_children()] if "text" in w.keys())
+    for needle in ("CABLE Input", "Sortie", "tu ne l'entends plus", "ne baisse pas",
+                   "Par défaut"):
+        assert widgets.fr(needle) in texts, needle
+    import os
+
+    opened: list[str] = []
+    if hasattr(os, "startfile"):
+        monkeypatch.setattr(os, "startfile", lambda target: opened.append(target))
+    page.win10_button.invoke()
+    if hasattr(os, "startfile"):
+        assert wait_for(app, lambda: opened == [voice_mod.WIN10_SETTINGS])
+    else:  # pas Windows : le chemin à suivre à la main
+        assert wait_for(app, lambda: bool(toast_texts(app)))
+        assert "Volume des applications" in toast_texts(app)[0]
+    app.toasts.clear()
+    # une autre raison (pas Windows, bibliothèque absente) : pas de « Windows 10 »
+    live.music.update(reason="La musique d'une application ne marche que sous Windows.")
+    assert wait_for(app, lambda: not page.win10_box.winfo_manager())
 
 
 def test_music_not_possible_shows_the_reason_instead_of_the_settings(app, live):
