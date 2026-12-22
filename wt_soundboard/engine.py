@@ -906,7 +906,8 @@ class Engine:
         return True
 
     def _screen_is_back(self, grabber: screen.ScreenGrabber) -> bool:
-        """L'écran choisi manquait (le grabber a pris l'écran principal) et il est revenu."""
+        """L'écran choisi manquait (le grabber a pris l'écran principal) et il est revenu : il
+        faut un nouveau grabber. Le journal le dit une fois le nouveau grabber sur cet écran."""
         wanted = getattr(grabber, "requested_index", None)
         used = getattr(grabber, "used_index", wanted)
         if not isinstance(wanted, int) or wanted < 1 or used == wanted:
@@ -916,16 +917,19 @@ class Engine:
                 return False
         except Exception:  # noqa: BLE001 - écran en plein changement : on verra au tour suivant
             return False
-        self._screens_said.discard(wanted)  # s'il repart, on le redira
-        self.post("log", f"L'écran n° {wanted} est revenu : je le regarde de nouveau.")
         return True
 
     def _say_missing_screen(self, grabber: screen.ScreenGrabber) -> None:
         """L'écran choisi dans les réglages n'existe pas (débranché) : le grabber a pris
-        l'écran principal. On le dit une fois par écran."""
+        l'écran principal. On le dit une fois par écran, et aussi quand il revient."""
         wanted = getattr(grabber, "requested_index", None)
         used = getattr(grabber, "used_index", wanted)
-        if not isinstance(wanted, int) or wanted < 1 or used == wanted:
+        if not isinstance(wanted, int) or wanted < 1:
+            return
+        if used == wanted:
+            if wanted in self._screens_said:  # il manquait : rebranché
+                self._screens_said.discard(wanted)  # s'il repart, on le redira
+                self.post("log", f"L'écran n° {wanted} est revenu : je le regarde de nouveau.")
             return
         if wanted not in self._screens_said:
             self._screens_said.add(wanted)

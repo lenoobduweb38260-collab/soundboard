@@ -1566,6 +1566,17 @@ def test_engine_looks_again_at_the_chosen_screen_once_plugged_back(tmp_path, mon
     assert logs == ["L'écran n° 2 est introuvable (débranché ?) : je regarde l'écran principal.",
                     "L'écran n° 2 est revenu : je le regarde de nouveau."]
 
+    # compté mais encore impossible à prendre (écran en train de s'allumer) : on réessaie
+    # sans rien redire au journal
+    screens[0] = 1
+    eng._screens_said.clear()
+    monkeypatch.setattr(engine_mod.screen, "monitor_count", lambda: 2)
+    made.clear()
+    eng._stop.clear()
+    assert _run_loop(eng, lambda: len(made) >= 3)
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["L'écran n° 2 est introuvable (débranché ?) : je regarde l'écran principal."]
+
 
 def test_choosing_another_screen_is_not_told_as_a_size_change(tmp_path, monkeypatch):
     """Le joueur choisit l'écran n° 2 (plus petit) dans les réglages : le moteur le prend, sans
