@@ -91,7 +91,8 @@ FIRST_RUN_TITLE = "Bienvenue"
 FIRST_RUN_TEXT = ("Tu joues à War Thunder avec GeForce Now, ou avec le jeu installé sur ce PC ?\n\n"
                   "Avec GeForce Now, l'appli ne peut pas deviner ta nation : tu la choisis toi-même "
                   "en cliquant sur ton drapeau.")
-GFN_HINT_TEXT = ("Clique sur ton drapeau, juste en dessous : c'est la nation dont tes sons vont "
+# (les messages s'affichent en bas de la fenêtre : les drapeaux sont AU-DESSUS, dans l'Accueil)
+GFN_HINT_TEXT = ("Clique sur ton drapeau, ici dans l'Accueil : c'est la nation dont tes sons vont "
                  "partir. Tu peux en changer quand tu veux (touche F10 en jeu).")
 PC_HINT_TEXT = "D'accord : l'appli trouvera ta nation toute seule pendant la bataille."
 # lignes du journal écrites par Engine.toggle (raccourci F9 ou bouton Pause)

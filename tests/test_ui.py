@@ -369,6 +369,7 @@ def test_first_run_asks_geforce_now_once(app, monkeypatch):
     assert len(asked) == 1 and app.cfg["first_run_done"] is True
     assert app.current_page == "home"
     assert any(t.text == app_mod.GFN_HINT_TEXT for t in app.toasts.toasts)
+    assert "en dessous" not in app_mod.GFN_HINT_TEXT  # le message est en bas, sous les drapeaux
     assert app.nation_mode() == "auto"  # rien n'est deviné : c'est lui qui clique son drapeau
     app.ask_first_run()  # une seule fois
     assert len(asked) == 1
