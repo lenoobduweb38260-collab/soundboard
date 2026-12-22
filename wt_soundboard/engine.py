@@ -144,8 +144,8 @@ class Engine:
         self.ptt = PushToTalk()
         self.nation: str | None = cfg["manual_nation"] if cfg["nation_mode"] == "manual" else None
         self.nation_source = "manuel" if self.nation else ""
-        if "last_nation" not in cfg:  # posée ici, avant tout fil (nouvelle clé de réglage)
-            cfg["last_nation"] = None
+        if "last_nation" not in cfg:  # posée ici, avant tout fil (réglages remis à zéro…)
+            cfg["last_nation"] = ""  # comme config.DEFAULTS : "" (ou None, ou inconnue) = aucune
         if self.nation is None and cfg.get("last_nation") in NATIONS:
             # Auto : en attendant que le jeu la donne, la dernière nation sûre (jamais « usa »
             # par défaut). Sans elle, avec des sons rangés par nation, aucun son ne partirait.

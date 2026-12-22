@@ -1190,9 +1190,9 @@ def test_auto_starts_with_the_last_sure_nation(tmp_path):
     cfg["sounds_dir"] = str(tmp_path / "sounds")
     assert cfg["nation_mode"] == "auto"
     eng = Engine(cfg)
-    assert eng.nation is None and cfg.get("last_nation") is None  # jamais « usa » par défaut
+    assert eng.nation is None and cfg.get("last_nation") == ""  # jamais « usa » par défaut
     eng.set_nation("germany", "écran")  # pas sûr : pas gardé
-    assert cfg["last_nation"] is None
+    assert cfg["last_nation"] == ""
     eng.set_nation("japan", engine_mod.API_SOURCE)
     assert cfg["last_nation"] == "japan"
     eng.set_nation("ussr", "manuel")
@@ -1203,8 +1203,12 @@ def test_auto_starts_with_the_last_sure_nation(tmp_path):
     assert (again.nation, again.nation_source) == ("ussr", engine_mod.LAST_TIME)
     cfg["nation_mode"], cfg["manual_nation"] = "manual", "italy"
     assert Engine(cfg).nation == "italy"
-    cfg["nation_mode"], cfg["last_nation"] = "auto", "atlantide"
-    assert Engine(cfg).nation is None
+    cfg["nation_mode"] = "auto"
+    for nothing in ("atlantide", "", None):  # inconnue, vide (défaut), ou None : aucune nation
+        cfg["last_nation"] = nothing
+        assert Engine(cfg).nation is None
+    del cfg.data["last_nation"]  # clé absente (réglages remis à zéro) : posée vide, pas None
+    assert Engine(cfg).nation is None and cfg["last_nation"] == ""
 
 
 def test_geforce_now_without_game_api_is_noticed(tmp_path, monkeypatch):
