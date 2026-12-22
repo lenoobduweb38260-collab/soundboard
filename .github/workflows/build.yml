@@ -94,11 +94,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
       - name: Version de l'exe
+        # wt_soundboard/_build.py (mises à jour) et _version_info.txt (Propriétés → Détails)
         run: python tools/write_build_info.py ${{ github.sha }}
       - name: Compilation
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard --splash assets/splash.png
-          --icon assets/icon.ico
+          --icon assets/icon.ico --version-file wt_soundboard/_version_info.txt
           --collect-data sv_ttk --collect-submodules pynput --hidden-import scipy.signal
           --hidden-import pyaudiowpatch --collect-all proctap --collect-submodules pycaw
           --collect-submodules comtypes --hidden-import psutil

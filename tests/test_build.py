@@ -82,6 +82,65 @@ def test_make_icon_writes_a_new_file(tmp_path):
     assert sorted(_ico_images(target.read_bytes())) == [16, 24, 32, 48, 64, 128, 256]
 
 
+def test_both_exe_recipes_give_the_icon_and_the_version():
+    """build.yml (CI) et build_exe.bat (à la maison) fabriquent le même exe."""
+    for text in (WORKFLOW.read_text("utf-8"), (ROOT / "build_exe.bat").read_text("utf-8")):
+        assert "--icon assets/icon.ico" in text
+        assert "--version-file wt_soundboard/_version_info.txt" in text
+        assert "write_build_info.py" in text
+    assert "write_build_info.py --version-seule" in (ROOT / "build_exe.bat").read_text("utf-8")
+
+
+# ---------------------------------------------------------------- nom et version de l'exe
+class _Node:
+    def __init__(self, *args, **kwargs):
+        self.args, self.kwargs = args, kwargs
+
+
+def _read_version_info(text: str) -> dict:
+    names = ("VSVersionInfo", "FixedFileInfo", "StringFileInfo", "StringTable", "StringStruct",
+             "VarFileInfo", "VarStruct")
+    tree = eval(text, {name: type(name, (_Node,), {}) for name in names})  # noqa: S307
+    table = tree.kwargs["kids"][0].args[0][0]
+    return {"ffi": tree.kwargs["ffi"].kwargs, "lang": table.args[0],
+            "strings": {s.args[0]: s.args[1] for s in table.args[1]}}
+
+
+def test_version_info_names_the_exe(tmp_path, monkeypatch):
+    tool = _load_tool("write_build_info")
+    monkeypatch.setattr(tool, "TARGET", tmp_path / "_build.py")
+    version = tool.app_version()
+    assert version == __import__("wt_soundboard").__version__
+    assert tool.main(["ABCDEF0123456789"]) == 0
+    info = _read_version_info((tmp_path / "_version_info.txt").read_text("utf-8"))
+    numbers = tool.version_numbers(version)
+    assert info["ffi"]["filevers"] == numbers == info["ffi"]["prodvers"] and len(numbers) == 4
+    assert info["lang"] == "040C04B0"  # français
+    strings = info["strings"]
+    assert strings["FileDescription"] == strings["ProductName"] == "WT Soundboard"
+    assert strings["OriginalFilename"] == "WTSoundboard.exe"
+    assert strings["ProductVersion"] == f"{version} (abcdef0)"
+    assert (tmp_path / "_build.py").exists()
+
+
+def test_version_only_keeps_a_home_made_exe_in_dev(tmp_path, monkeypatch):
+    tool = _load_tool("write_build_info")
+    monkeypatch.setattr(tool, "TARGET", tmp_path / "_build.py")
+    assert tool.main(["--version-seule"]) == 0
+    info = _read_version_info((tmp_path / "_version_info.txt").read_text("utf-8"))
+    assert info["strings"]["ProductVersion"] == tool.app_version()
+    assert not (tmp_path / "_build.py").exists()  # pas de sha : l'exe reste « dev »
+
+
+def test_version_numbers_fit_windows():
+    tool = _load_tool("write_build_info")
+    assert tool.version_numbers("2.0.1") == (2, 0, 1, 0)
+    assert tool.version_numbers("3.1") == (3, 1, 0, 0)
+    assert tool.version_numbers("1.2.3.4.5") == (1, 2, 3, 4)
+    assert tool.version_numbers("99999.0") == (65535, 0, 0, 0)
+    assert tool.app_version(Path("/introuvable/__init__.py")) == "0.0.0"
+
+
 # ---------------------------------------------------------------- travaux de la CI
 def test_ci_matrix_runs_every_test_file_once():
     tool = _load_tool("run_tests")

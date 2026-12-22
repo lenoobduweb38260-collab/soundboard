@@ -12,6 +12,7 @@ sounds/.github_sync.json
 
 # v2
 wt_soundboard/_build.py
+wt_soundboard/_version_info.txt
 wt_soundboard.log*
 *.part
 WTSoundboard-nouveau*.exe
