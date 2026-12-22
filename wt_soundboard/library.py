@@ -856,8 +856,9 @@ class SoundLibrary:
     def add_file(self, src: Path, nation: str, event: str, name: str | None = None) -> Path:
         """Copie un fichier son dans la bibliothèque (jamais d'écrasement : nom, nom_2…).
 
-        Le même fichier déjà présent dans ce dossier n'est pas ajouté une deuxième fois (il
-        serait tiré au sort deux fois plus souvent) : ``LibraryError``.
+        Le même fichier déjà présent dans le dossier d'une nation n'est pas ajouté une deuxième
+        fois (il serait tiré au sort deux fois plus souvent) : ``LibraryError``. (Les boutons,
+        eux, peuvent jouer le même son : pas de contrôle pour ``pads``.)
         """
         src = Path(src)
         if not src.is_file():
@@ -874,7 +875,7 @@ class SoundLibrary:
             raise LibraryError(f"{src.name} : {error}")
         folder = self._folder(nation, event)
         stem = safe_stem(strip_audio_ext(name) if name else src.stem)
-        twin = self._same_file_in(folder, src)
+        twin = None if nation == PADS else self._same_file_in(folder, src)
         if twin is not None:
             raise LibraryError(f"« {twin.stem} » est déjà là : je ne l'ajoute pas une deuxième fois.")
         with self._lock:

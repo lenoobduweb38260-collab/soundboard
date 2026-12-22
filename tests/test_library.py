@@ -149,6 +149,8 @@ def test_add_file_twice_the_same_sound_is_refused(tmp_path):
             lib.add_file(again, "germany", "reload")
     assert [e.name for e in lib.entries("germany", "reload")] == ["a", "b", "gap"]
     assert lib.add_file(src, "usa", "reload").name == "gap.wav"  # ailleurs : permis
+    # deux boutons peuvent jouer le même son (rien n'y est tiré au sort)
+    assert [lib.add_file(src, "pads", "").name for _ in range(2)] == ["gap.wav", "gap_2.wav"]
     assert first.exists() and not [p for p in root.rglob("*.part")]
 
 
