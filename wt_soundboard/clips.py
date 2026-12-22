@@ -70,7 +70,7 @@ def _soundfile():
     try:
         import soundfile
     except (ImportError, OSError) as exc:
-        raise ClipError("Il manque un composant audio (soundfile) : réinstalle l'appli.") from exc
+        raise ClipError("Il manque un morceau de l'appli pour lire les sons : retélécharge-la.") from exc
     return soundfile
 
 

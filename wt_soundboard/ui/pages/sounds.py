@@ -24,10 +24,12 @@ from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
 
 EVENT_LABELS = widgets.EVENT_LABELS
+SYNC_TEXT = "🔄 Récupérer les voix"  # (la page Aide et l'Accueil disent le même nom)
+GITHUB_ORIGIN = "toute prête"  # colonne « Origine » d'une voix récupérée sur Internet
 COMMON_LABEL = "Toutes les nations"
 
 # colonnes de la liste (pixels logiques) : case, [nom], durée, origine, volume, boutons
-COL_CHECK, COL_DURATION, COL_ORIGIN, COL_VOLUME, COL_ACTIONS = 40, 58, 58, 152, 132
+COL_CHECK, COL_DURATION, COL_ORIGIN, COL_VOLUME, COL_ACTIONS = 40, 58, 88, 152, 132
 CAPTURE_LONG, CAPTURE_SHORT = "🎧 Depuis le son du jeu", "🎧 Son du jeu"
 FIRST_ROWS = 16  # lignes créées tout de suite (celles qu'on voit)
 ROWS_PER_PASS = 5  # puis par petits paquets, l'écran se redessine entre deux : rien ne se fige
@@ -194,7 +196,7 @@ class _Row:
             self.duration.configure(text="" if broken else duration_text(entry.duration))
         if old is None or old.source != entry.source or bool(old.error) != broken:
             self.origin.configure(text="" if broken else
-                                  "GitHub" if entry.source == "github" else "à toi")
+                                  GITHUB_ORIGIN if entry.source == "github" else "à toi")
         if old is None or bool(old.error) != broken:
             # un fichier illisible : son nom et la raison prennent aussi la place de la durée
             # et de l'origine (qu'il n'a pas)
@@ -289,15 +291,16 @@ class SoundsPage(Page):
         self._flag: Any = None
 
         # --- GitHub (à droite du titre)
-        self.upload_button = ttk.Button(self.header_actions, text="Déposer des sons sur GitHub",
+        self.upload_button = ttk.Button(self.header_actions, text="Partager mes sons…",
                                         style="Link.TButton", command=self.open_upload)
         self.upload_button.pack(side="left", padx=(0, px(14)))
         widgets.Tooltip(self.upload_button,
                         "Ouvre la page GitHub où déposer tes sons pour les partager "
                         "(il faut y être connecté).")
-        self.sync_button = ttk.Button(self.header_actions, text="🔄 GitHub", command=self.sync_github)
+        self.sync_button = ttk.Button(self.header_actions, text=SYNC_TEXT, command=self.sync_github)
         self.sync_button.pack(side="left")
-        widgets.Tooltip(self.sync_button, "Récupérer les sons partagés sur GitHub")
+        widgets.Tooltip(self.sync_button, "Récupérer les voix toutes prêtes, depuis Internet "
+                                          "(c'est gratuit)")
 
         # --- nation
         self.picker = widgets.NationPicker(self.body, value=self.nation, command=self._pick_nation,
@@ -386,6 +389,10 @@ class SoundsPage(Page):
         self.empty_dot.pack(anchor="w", pady=(px(18), px(6)))
         self.empty_text = widgets.WrapLabel(self.empty, text="", style="Muted.TLabel")
         self.empty_text.pack(fill="x")
+        # (pas d'Internet au 1er lancement, récupération coupée : les voix toutes prêtes)
+        self.empty_sync = ttk.Button(self.empty, text=SYNC_TEXT + " toutes prêtes",
+                                     command=self.sync_github)
+        self.empty_sync.pack(anchor="w", pady=(px(10), 0))
         self._empty_shown = False
 
         # --- menu d'une ligne
@@ -590,9 +597,12 @@ class SoundsPage(Page):
     def _show_counts(self) -> None:
         mine = self._counts.get(self.nation, {})
         self.tabs.set_counts({key: int(mine.get(key, 0)) for key in EVENT_LABELS})
-        # (un nombre sous chaque drapeau, même zéro : la rangée garde toujours la même hauteur)
-        self.picker.set_badges({nation: str(sum(self._counts.get(nation, {}).values()))
-                                for nation in (*NATIONS, COMMON)})
+        # (un nombre sous chaque drapeau, même zéro : la rangée garde toujours la même hauteur ;
+        # le drapeau « Toutes les nations » est inventé : son nom est écrit dessous)
+        badges = {nation: str(sum(self._counts.get(nation, {}).values()))
+                  for nation in (*NATIONS, COMMON)}
+        badges[COMMON] = f"Toutes · {badges[COMMON]}"
+        self.picker.set_badges(badges)
         n = self._trash_count
         self.trash_button.configure(text=f"🗑 Corbeille ({n})" if n else "🗑 Corbeille (vide)")
         self.trash_button.state(["!disabled"] if n or self._refused else ["disabled"])
@@ -961,8 +971,9 @@ class SoundsPage(Page):
                 return
             dlg.close(new)
             self._after_move(entry.path, new)
-            self.app.toast(f"« {entry.name} » est maintenant dans {place_label(nation, event)}.",
-                           "ok", 7000,
+            renamed = f", sous le nom « {new.stem} »" if new.stem != entry.name else ""
+            self.app.toast(f"« {entry.name} » est maintenant dans {place_label(nation, event)}"
+                           f"{renamed}.", "ok", 7000,
                            action=("Voir", lambda: self.show_folder(nation, event, focus=new)))
             self.app.refresh_library()
 
@@ -1246,7 +1257,7 @@ class SoundsPage(Page):
         """Fabrique un bruitage (dans un fil de travail) puis l'ouvre dans l'éditeur."""
         if not fx.available() or self.app.fx_ok is False:
             self.app.toast("Les bruitages ne marchent pas sur ce PC : il manque un morceau de "
-                           "l'appli. Réinstalle-la.", "warn", 7000)
+                           "l'appli. Retélécharge-la.", "warn", 7000)
             return
         if self._opening:  # un bruitage ou un son est déjà en train de s'ouvrir
             return
@@ -1275,8 +1286,9 @@ class SoundsPage(Page):
         self.app.sync_sounds()
 
     def _set_sync_state(self, running: bool) -> None:
-        self.sync_button.state(["disabled"] if running else ["!disabled"])
-        self.sync_button.configure(text="🔄 GitHub…" if running else "🔄 GitHub")
+        for button in (self.sync_button, self.empty_sync):
+            button.state(["disabled"] if running else ["!disabled"])
+        self.sync_button.configure(text=SYNC_TEXT + "…" if running else SYNC_TEXT)
 
     def open_upload(self) -> None:
         """Ouvre la page GitHub où déposer des sons pour la nation et l'événement affichés."""
@@ -1291,7 +1303,7 @@ class SoundsPage(Page):
         def done(opened: bool) -> None:
             if opened:
                 self.app.toast(f"J'ouvre GitHub dans ton navigateur, dossier {place}. Dépose tes "
-                               "sons sur la page, valide, puis reviens cliquer sur « 🔄 GitHub ».",
+                               f"sons sur la page, valide, puis reviens cliquer sur « {SYNC_TEXT} ».",
                                "info", 9000)
             else:
                 failed(None)

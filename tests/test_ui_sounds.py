@@ -179,7 +179,12 @@ def test_page_builds_and_lists_sounds(app, page):
     assert str(page.files_button.cget("text")) == "📁 Ajouter des fichiers…"
     assert str(page.capture_button.cget("text")) in ("🎧 Depuis le son du jeu", "🎧 Son du jeu")
     assert str(page.fx_button.cget("text")) == "➕ Bruitages"
-    assert str(page.sync_button.cget("text")) == "🔄 GitHub"
+    # récupérer les voix toutes prêtes : dit avec des mots du joueur, pas « GitHub »
+    assert str(page.sync_button.cget("text")) == "🔄 Récupérer les voix"
+    assert str(page.upload_button.cget("text")) == "Partager mes sons…"
+    # le drapeau inventé « Toutes les nations » a son nom écrit dessous
+    assert page.picker.tiles["common"].badge_label.cget("text") == "Toutes · 0"
+    assert page.picker.tiles["france"].badge_label.cget("text") == "4"  # (3 + 1 « Canon prêt »)
 
 
 def test_empty_folder_says_what_to_do(app):
@@ -191,6 +196,17 @@ def test_empty_folder_says_what_to_do(app):
     assert page.empty.winfo_manager() and not page.list_box.winfo_manager()
     assert page.empty_dot.text == "Aucun son ici pour l'instant."
     assert "Enregistre ta voix" in str(page.empty_text.cget("text"))
+    # pas d'Internet au premier lancement : la liste vide propose les voix toutes prêtes
+    assert page.empty_sync.winfo_manager() and "voix toutes prêtes" in str(page.empty_sync.cget("text"))
+    calls = []
+    app.sync_sounds = lambda *a, **k: calls.append("sync")
+    page.empty_sync.invoke()
+    assert calls == ["sync"]
+    page.on_event("sync", {"state": "start"})
+    assert page.empty_sync.instate(["disabled"])
+    page.on_event("sync", {"state": "done"})
+    assert page.empty_sync.instate(["!disabled"])
+    del app.sync_sounds
     # avec un son de secours, la page dit que l'appli joue celui-là en attendant
     app.engine.library.add_array(tone(), SR, "common", "reload", "Secours")
     app.refresh_library()
@@ -424,9 +440,22 @@ def test_move_to_another_nation(app, page):
     assert new.exists()
     wait(app, lambda: loaded(page) and len(shown_rows(page)) == 2)
     assert any("Allemagne · Canon prêt" in text for _, text in toasts(app))
+    assert not any("sous le nom" in text for _, text in toasts(app))
     toast_button(app, "Voir").invoke()
     wait(app, lambda: loaded(page) and [r.entry.name for r in shown_rows(page)] == ["Chargez"])
     assert (page.nation, page.event) == ("germany", "ready")
+
+
+def test_move_says_the_new_name_when_it_changes(app, page):
+    """Le nom était pris dans l'autre nation : le message dit le nom que le son a pris."""
+    app.engine.library.add_array(tone(), SR, "germany", "reload", "Chargez")
+    dlg = page.move_sound(row_named(page, "Chargez"))
+    pump(app, 0.1)
+    dlg.picker.set("germany")
+    dlg.accept()
+    assert dlg.closed and (app.cfg.sounds_path / "germany" / "reload" / "Chargez_2.wav").exists()
+    assert any("Allemagne · Rechargement, sous le nom « Chargez_2 »" in text
+               for _, text in toasts(app))
 
 
 def test_row_menu(app, page, monkeypatch):
@@ -481,7 +510,7 @@ def test_github_sound_goes_to_the_trash_for_good(app, page):
     (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps({rel: "abc"}), encoding="utf-8")
     lib.clear_cache()
     page.reload()
-    wait(app, lambda: loaded(page) and str(row.origin.cget("text")) == "GitHub")
+    wait(app, lambda: loaded(page) and str(row.origin.cget("text")) == "toute prête")
     row.trash.invoke()
     assert not path.exists() and len(lib.trash()) == 1 and lib.refused_count() == 1
     assert ("info", "« Obus engagé » est dans la corbeille : il ne reviendra pas.") in toasts(app)
@@ -658,7 +687,8 @@ def test_effects_errors_are_shown(app, page, monkeypatch):
     app.toasts.clear()
     monkeypatch.setattr(fx, "available", lambda load=False: False)
     page.make_effect("canon")
-    assert any(kind == "warn" and "bruitages ne marchent pas" in text for kind, text in toasts(app))
+    assert any(kind == "warn" and "bruitages ne marchent pas" in text and "Retélécharge-la" in text
+               for kind, text in toasts(app))
 
 
 def test_real_effect_reaches_real_editor(app, page):
