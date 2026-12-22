@@ -24,7 +24,7 @@ from wt_soundboard import logsetup, updater
 
 PY = sys.executable
 ROOT = Path(__file__).resolve().parent.parent
-REPO = "quelquun/soundboard"
+REPO = updater.UPDATE_REPO  # la mise à jour ne vient que du dépôt officiel
 OLD = "a" * 40
 NEW = "b" * 40
 EXE = b"MZ" + bytes(range(256)) * 40  # faux exe : commence par « MZ »
@@ -815,14 +815,20 @@ def test_check_champs_bizarres_mais_version_lisible(build):
     assert info is not None and info.size == 0 and info.sha256 == ""
 
 
-@pytest.mark.parametrize("repo", ["", "  ", "pas un dépôt", "a/b/c", "../../etc", "a/b?x=1",
-                                  "a/b#c", "https://github.com/a/b", "/b", "a/", "a/..", "a/.",
-                                  None, 12])
-def test_check_depot_invalide(build, repo):
+@pytest.mark.parametrize("repo", ["copain-sympa/sons-de-ouf", "quelquun/soundboard", "", "  ",
+                                  "pas un dépôt", "a/b/c", "../../etc", "a/b?x=1", "a/b#c",
+                                  "https://github.com/a/b", "/b", "a/", "a/..", "a/.", None, 12])
+def test_check_demande_toujours_au_depot_officiel(build, repo):
+    """Le dépôt des sons (réglable) ne décide jamais d'où vient le nouvel exe."""
     build(OLD)
     fetch = Fetch(release(NEW))
-    assert updater.check(repo, fetch=fetch) is None
-    assert fetch.urls == []  # rien n'est demandé à Internet
+    info = updater.check(repo, fetch=fetch)
+    assert fetch.urls == [
+        "https://api.github.com/repos/lenoobduweb38260-collab/soundboard/releases/tags/latest"]
+    assert info is not None and info.available
+    assert info.url == ("https://github.com/lenoobduweb38260-collab/soundboard/releases/latest/"
+                        "download/WTSoundboard.exe")
+    assert updater.check(fetch=Fetch(release(NEW))) == info  # sans dépôt du tout : pareil
 
 
 def test_check_version_identique(build):
@@ -1337,6 +1343,14 @@ def test_cleanup_supprime_les_restes_d_un_telechargement_tue(tmp_path, monkeypat
     "https://github.com.exemple.invalid/a/b/WTSoundboard.exe",
     "https://exemple.invalid/@github.com/x.exe",
     "ftp://github.com/x.exe", "file:///C:/x.exe", "", "github.com/a/b", None,
+    # GitHub, mais pas le dépôt de l'appli : le dépôt d'un copain ne fournit jamais l'exe
+    "https://github.com/copain-sympa/sons-de-ouf/releases/latest/download/WTSoundboard.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard-pirate/releases/latest/download/x.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard/../../pirate/x/releases/a.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard/%2e%2e/%2e%2e/pirate/releases/a.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard/archive/main.zip",
+    "https://a:b@github.com/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    "https://github.com:8443/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
 ])
 def test_download_adresse_refusee(tmp_path, url):
     fetch = Fetch(EXE)

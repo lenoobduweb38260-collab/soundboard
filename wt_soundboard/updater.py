@@ -4,6 +4,11 @@ La CI publie l'exe dans la « release » GitHub ``latest`` et écrit ``_build.py
 (``BUILD_SHA``, ``BUILD_DATE``) dans le paquet. On compare les deux. Le nouvel exe est
 rangé À CÔTÉ de l'exe en cours (``WTSoundboard-nouveau.exe``) : on ne remplace jamais
 le programme qui tourne.
+
+La mise à jour vient TOUJOURS du dépôt officiel ``UPDATE_REPO``, quel que soit le dépôt
+passé par l'appelant : le réglage « Adresse du projet GitHub » ne sert qu'aux sons. Sinon,
+mettre le dépôt d'un copain ferait télécharger et lancer SON programme (ou couperait les
+mises à jour en silence, s'il n'a pas de publication).
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from typing import Any, Callable, Iterable, Iterator
 
 log = logging.getLogger(__name__)
 
+UPDATE_REPO = "lenoobduweb38260-collab/soundboard"  # le seul dépôt d'où vient l'appli
 API = "https://api.github.com"
 SITE = "https://github.com"
 USER_AGENT = "wt-soundboard-auto"  # le même que sync.py
@@ -125,16 +131,20 @@ def _get(url: str, timeout: float = 8) -> bytes:
 
 # ------------------------------------------------------------------ vérification
 
-def check(repo: str, fetch: Callable[[str], bytes] | None = None,
+def check(repo: Any = None, fetch: Callable[[str], bytes] | None = None,
           timeout: float = 8) -> UpdateInfo | None:
     """Regarde s'il existe une version plus récente de l'appli sur GitHub.
 
-    Renvoie ``None`` si on ne peut pas savoir (pas d'Internet, GitHub trop sollicité,
-    réponse inattendue…) ; ne lève jamais d'erreur. ``fetch(url) -> bytes`` est
-    remplaçable pour les tests, comme dans ``sync.py``.
+    ``repo`` est ignoré (gardé pour les anciens appels) : on demande toujours au dépôt
+    officiel ``UPDATE_REPO``. Renvoie ``None`` si on ne peut pas savoir (pas d'Internet,
+    GitHub trop sollicité, réponse inattendue…) ; ne lève jamais d'erreur.
+    ``fetch(url) -> bytes`` est remplaçable pour les tests, comme dans ``sync.py``.
     """
+    if isinstance(repo, str) and repo.strip().lower() != UPDATE_REPO.lower():
+        log.info("Mise à jour : le dépôt « %s » est ignoré, elle vient toujours de %s",
+                 repo.strip()[:100], UPDATE_REPO)
     try:
-        return _check(repo, fetch, timeout)
+        return _check(UPDATE_REPO, fetch, timeout)
     except Exception as exc:
         log.info("Vérification de mise à jour impossible : %s: %s",
                  exc.__class__.__name__, exc)
@@ -142,7 +152,7 @@ def check(repo: str, fetch: Callable[[str], bytes] | None = None,
 
 
 def _check(repo: str, fetch: Callable[[str], bytes] | None, timeout: float) -> UpdateInfo:
-    repo = repo.strip() if isinstance(repo, str) else ""
+    repo = repo.strip()
     if not _REPO_RE.fullmatch(repo) or repo.split("/")[1] in (".", ".."):
         raise ValueError(f"nom de dépôt invalide : {repo!r}")
     get = fetch if fetch is not None else (lambda url: _get(url, timeout))
@@ -190,9 +200,22 @@ def _check(repo: str, fetch: Callable[[str], bytes] | None, timeout: float) -> U
                       notes=notes, size=size, sha256=sha256)
 
 
-def download_url(repo: str) -> str:
+def download_url(repo: str = UPDATE_REPO) -> str:
     """Lien direct vers le dernier exe publié."""
     return f"{SITE}/{repo}/releases/latest/download/{EXE_NAME}"
+
+
+def _official(url: Any) -> bool:
+    """Vrai si ``url`` mène à une publication du dépôt officiel (https, github.com)."""
+    parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+    if parts.scheme != "https" or (parts.hostname or "").lower() != "github.com":
+        return False
+    if parts.username or parts.password or parts.port not in (None, 443):
+        return False
+    path = urllib.parse.unquote(parts.path)
+    if "/../" in path or "/./" in path or "\\" in path:
+        return False
+    return path.lower().startswith(f"/{UPDATE_REPO.lower()}/releases/")
 
 
 def _parse_date(text: str) -> datetime | None:
@@ -273,11 +296,12 @@ def download(url: str, dest: Path,
     - ``expected_size`` / ``expected_sha256`` (voir ``UpdateInfo``) : vérifiés si donnés ;
       si le serveur annonce déjà une autre taille, on s'arrête avant de télécharger ;
     - en cas de problème : ``UpdateError`` (et rien d'autre) avec une phrase en français,
-      rien n'est laissé sur le disque et un ancien fichier ``dest`` n'est pas touché.
+      rien n'est laissé sur le disque et un ancien fichier ``dest`` n'est pas touché ;
+    - ``url`` doit mener au dépôt officiel ``UPDATE_REPO`` : toute autre adresse est
+      refusée, même sur GitHub.
     """
-    parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
-    if parts.scheme != "https" or (parts.hostname or "").lower() != "github.com":
-        raise UpdateError("Adresse de téléchargement refusée (ce n'est pas GitHub).")
+    if not _official(url):
+        raise UpdateError("Adresse de téléchargement refusée (ce n'est pas celle de l'appli).")
     try:
         dest = _safe_dest(Path(dest))
         part = dest.with_name(dest.name + ".part")
