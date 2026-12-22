@@ -351,6 +351,7 @@ def test_preview_fails_politely(tmp_path, monkeypatch):
     sd = FakeSD([HEADSET], default_out=0, fail_output={0})
     cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
     assert engine.preview(_tone(0.2), 44100) == 0.0 and "Impossible d'écouter" in engine.preview_error
+    assert "PaErrorCode" not in engine.preview_error and "Error" not in engine.preview_error
     # 3) fichier illisible / absent / tableau sans fréquence / pas un son
     sd = FakeSD([HEADSET], default_out=0)
     cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)

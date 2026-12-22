@@ -1195,9 +1195,10 @@ class AudioEngine:
                 return None
             mixer = OutputMixer(idx, self._preview_volume(), latency=self.cfg["audio_latency"])
             mixer.start()
-        except Exception as exc:
+        except Exception:  # le détail technique (souvent en anglais) reste dans le journal
             log.exception("Aperçu impossible")
-            self.preview_error = f"Impossible d'écouter le son dans ton casque ({exc})."
+            self.preview_error = ("Impossible d'écouter le son dans ton casque. Vérifie qu'il est "
+                                  "branché, puis réessaie.")
             return None
         self._preview = mixer
         self.preview_name = devices[idx]["name"]
