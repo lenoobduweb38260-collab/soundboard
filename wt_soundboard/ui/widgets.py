@@ -77,6 +77,44 @@ def _tk_key_name(event: tk.Event) -> str:
     return sym.lower()
 
 
+def is_typing_key(name: str | None) -> bool:
+    """Touche qui sert aussi à écrire : lettre, chiffre, signe de la rangée du haut, Espace.
+
+    Un raccourci sur une telle touche part aussi quand le joueur écrit (Discord, tchat du jeu) :
+    l'écoute du clavier ne sait pas dans quelle fenêtre il tape.
+    """
+    name = (name or "").strip().lower()
+    if name == "space":
+        return True
+    return len(name) == 1 and name.isprintable() and not name.isspace()
+
+
+def can_press(name: str | None) -> bool:
+    """L'appli sait-elle appuyer sur cette touche pour le joueur (touche pour parler) ?
+
+    Vrai aussi quand on ne peut pas le savoir ici (pas de clavier simulé) : on ne refuse une
+    touche que si on est sûr de ne pas savoir l'appuyer.
+    """
+    name = (name or "").strip()
+    if not name:
+        return True
+    try:
+        from wt_soundboard import inputs
+    except Exception:  # pragma: no cover - pynput cassé : rien à vérifier
+        return True
+    if getattr(inputs, "keyboard", None) is None:
+        return True
+    try:
+        return inputs.PushToTalk._resolve(name) is not None  # noqa: SLF001
+    except Exception:  # pragma: no cover - par prudence : ne jamais bloquer le choix
+        return True
+
+
+TYPING_WARNING = ("Attention : {key} sert aussi à écrire. Le son partira aussi quand tu écris "
+                  "dans Discord ou le tchat du jeu. Mieux vaut F1 à F12 ou le pavé numérique.")
+CANNOT_PRESS = "L'appli ne sait pas appuyer sur la touche {key} pour toi. Choisis-en une autre."
+
+
 def fr(text: str) -> str:
     """Espaces insécables du français : « mot », « mot : », « mot ! » ne se coupent plus en fin de ligne."""
     text = str(text).replace("« ", "«\u00a0").replace(" »", "\u00a0»")
@@ -1432,6 +1470,10 @@ class KeyPicker(ttk.Frame):
     pour le clic gauche il faut cliquer sur le texte « … clique ici », un clic ailleurs annule.
     ``compact=True`` : un seul bouton qui porte le nom de la touche, et ✕ (pour les grilles
     serrées ; le clic gauche ne peut pas y être choisi). ``width`` : place du texte, en lettres.
+    ``allow_clear=False`` : pas de ✕, la touche ne peut pas être enlevée (touche de tir).
+    ``must_press=True`` (touche pour parler) : refuse une touche que l'appli ne sait pas
+    appuyer pour le joueur. ``warn_typing=True`` (raccourci qui joue un son, bouton de
+    soundboard) : prévient quand la touche sert aussi à écrire (lettre, chiffre, Espace).
     Échap, ou un clic sur « Annuler », arrête l'attente sans rien changer.
     Dans une carte étroite, les boutons restent entiers : c'est le texte qui se raccourcit.
     """
@@ -1442,12 +1484,15 @@ class KeyPicker(ttk.Frame):
     def __init__(self, parent: tk.Misc, app: Any, variable: tk.StringVar, *,
                  on_change: Callable[[str], None] | None = None, exclusive: bool = False,
                  allow_clear: bool = True, mouse: bool = False, compact: bool = False,
-                 width: int | None = None):
+                 width: int | None = None, must_press: bool = False, warn_typing: bool = False):
         super().__init__(parent)
         self.app = app
         self.variable = variable
         self.on_change = on_change
         self.exclusive = exclusive
+        self.allow_clear = allow_clear
+        self.must_press = must_press
+        self.warn_typing = warn_typing
         self.mouse = mouse
         self.compact = compact
         self.listening = False
@@ -1659,7 +1704,8 @@ class KeyPicker(ttk.Frame):
 
     def clear(self) -> None:
         self._stop_listening()
-        self.choose("")
+        if self.allow_clear:
+            self.choose("")
 
     def choose(self, name: str) -> bool:
         """Applique une touche (comme si le joueur venait de l'appuyer). Faux si refusée."""
@@ -1670,6 +1716,9 @@ class KeyPicker(ttk.Frame):
         if name == old:
             return True
         app = self.app
+        if name and self.must_press and not can_press(name):
+            app.toast(CANNOT_PRESS.format(key=key_label(name)), "error", 6000)
+            return False
         users: list[tuple[str, str]] = []
         if name and hasattr(app, "key_users"):
             users = list(app.key_users(name))
@@ -1680,6 +1729,8 @@ class KeyPicker(ttk.Frame):
                           "error", 6000)
                 return False
             app.toast(f"Attention : {key_label(name)} sert aussi pour {names}.", "warn", 6000)
+        if self.warn_typing and is_typing_key(name):
+            app.toast(TYPING_WARNING.format(key=key_label(name)), "warn", 9000)
         self.variable.set(name)
         if hasattr(app, "rebind_inputs"):
             app.rebind_inputs()

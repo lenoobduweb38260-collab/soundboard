@@ -119,3 +119,99 @@ def test_work_area_and_frame_have_sane_values(app):
     assert bottom <= app.winfo_screenheight() + 1
     extra_w, extra_h = widgets.frame_extra(app)
     assert extra_w >= 0 and 0 < extra_h < 200
+
+
+# ---------------------------------------------------------------- choix de touche
+def _fake_app(root):
+    toasts: list[tuple[str, str]] = []
+    fake = types.SimpleNamespace(
+        toasts=toasts, key_users=lambda _name: [], rebind_inputs=lambda: None,
+        toast=lambda text, kind="info", ms=3500, **_kw: toasts.append((kind, text)))
+    return fake
+
+
+def test_push_to_talk_picker_refuses_a_key_the_app_cannot_press(app, monkeypatch):
+    """ENTREES-6 : « Pavé 5 » était accepté pour la touche pour parler, mais l'appli ne savait pas
+    l'appuyer : le son partait sans que le jeu ou Discord transmette. Elle est refusée, avec un
+    message simple, tant que l'appli ne sait pas l'appuyer."""
+    fake = _fake_app(app)
+    var = tk.StringVar(master=app, value="f8")
+    picker = widgets.KeyPicker(app, fake, var, must_press=True, mouse=True)
+    real = inputs.PushToTalk._resolve
+    monkeypatch.setattr(inputs.PushToTalk, "_resolve",
+                        staticmethod(lambda name: None if name == "num5" else real(name)))
+    assert picker.choose("num5") is False
+    assert var.get() == "f8"
+    assert fake.toasts == [("error", "L'appli ne sait pas appuyer sur la touche Pavé 5 pour toi. "
+                                     "Choisis-en une autre.")]
+    assert picker.choose("f9") is True and var.get() == "f9"
+    assert picker.choose("") is True and var.get() == ""  # « pas de touche » reste possible
+    # sans l'option (raccourcis, touche de tir) : rien n'est refusé
+    other = widgets.KeyPicker(app, fake, tk.StringVar(master=app, value=""))
+    assert other.choose("num5") is True
+    picker.destroy()
+    other.destroy()
+
+
+def test_can_press_follows_the_push_to_talk(monkeypatch):
+    assert widgets.can_press("") is True
+    if inputs.keyboard is None:  # pas de clavier simulé ici : on ne refuse rien
+        assert widgets.can_press("num5") is True
+        return
+    for name in ("f8", "a", "mouse_left", "num5", "vk65", "zzz"):
+        assert widgets.can_press(name) == (inputs.PushToTalk._resolve(name) is not None)
+    monkeypatch.setattr(inputs, "keyboard", None)
+    assert widgets.can_press("zzz") is True
+
+
+def test_typing_keys_are_letters_digits_and_space():
+    for name in ("a", "Z", "5", "&", "é", "space", "ù"):
+        assert widgets.is_typing_key(name), name
+    for name in ("", "f8", "num5", "mouse_x1", "enter", "ctrl_l", "vk65", "page_up"):
+        assert not widgets.is_typing_key(name), name
+
+
+def test_play_key_on_a_letter_warns_that_it_also_fires_while_typing(app):
+    """ENTREES-8 : un son sur « A » part aussi quand le joueur écrit dans Discord ou le tchat :
+    on le prévient au moment du choix, sans refuser la touche."""
+    fake = _fake_app(app)
+    var = tk.StringVar(master=app, value="")
+    picker = widgets.KeyPicker(app, fake, var, warn_typing=True, compact=True)
+    assert picker.choose("a") is True and var.get() == "a"
+    assert fake.toasts == [("warn", "Attention : A sert aussi à écrire. Le son partira aussi quand "
+                                    "tu écris dans Discord ou le tchat du jeu. Mieux vaut F1 à "
+                                    "F12 ou le pavé numérique.")]
+    fake.toasts.clear()
+    assert picker.choose("space") is True
+    assert fake.toasts and "Espace sert aussi à écrire" in fake.toasts[0][1]
+    fake.toasts.clear()
+    for name in ("f8", "num3", ""):
+        assert picker.choose(name) is True
+    assert fake.toasts == []  # F1…F12, pavé numérique, rien : pas d'avertissement
+    # « Pause », « Nation suivante »… (option non demandée) : jamais d'avertissement
+    quiet = widgets.KeyPicker(app, fake, tk.StringVar(master=app, value=""))
+    assert quiet.choose("p") is True and fake.toasts == []
+    picker.destroy()
+    quiet.destroy()
+
+
+def test_fire_key_picker_without_clear_cannot_be_emptied(app, box):
+    """TEXTES-2 : la touche de tir ne doit pas pouvoir être enlevée (le bandeau disait « Prêt »
+    alors qu'aucun son ne partait plus au tir) : sans ✕, et ``clear()`` ne vide rien."""
+    fake = _fake_app(app)
+    var = tk.StringVar(master=app, value="mouse_left")
+    picker = widgets.KeyPicker(box, fake, var, mouse=True, allow_clear=False)
+    picker.pack()
+    pump(app, 0.05)
+    assert not picker.clear_button.winfo_ismapped()
+    picker.clear()
+    assert var.get() == "mouse_left"
+    assert picker.choose("mouse_x1") is True and var.get() == "mouse_x1"
+    usual = widgets.KeyPicker(box, fake, tk.StringVar(master=app, value="f8"))
+    usual.pack()
+    pump(app, 0.05)
+    assert usual.clear_button.winfo_ismapped()
+    usual.clear()
+    assert usual.variable.get() == ""
+    picker.destroy()
+    usual.destroy()
