@@ -944,7 +944,9 @@ class SoundLibrary:
             try:
                 refused = self._refuse(rel)
             except LibraryError as exc:
-                raise LibraryError(f"Impossible de mettre {full.name} à la corbeille : {exc}") from exc
+                why = str(exc)
+                raise LibraryError(f"Impossible de mettre {full.name} à la corbeille : "
+                                   f"{why[:1].lower()}{why[1:]}") from exc
             target_dir = (self.trash_dir / rel).parent
             try:
                 target_dir.mkdir(parents=True, exist_ok=True)

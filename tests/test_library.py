@@ -1007,8 +1007,9 @@ def test_github_sound_does_not_move_when_its_refusal_cannot_be_saved(tmp_path, m
     monkeypatch.setattr(library, "update_refused", full_disk)
     for action in (lambda: lib.rename(a, "copie"), lambda: lib.move(a, "usa", "reload"),
                    lambda: lib.remove(a)):
-        with pytest.raises(LibraryError):
+        with pytest.raises(LibraryError) as err:
             action()
+        assert str(err.value).count("Impossible") == 1, str(err.value)
         assert a.exists() and lib.is_enabled(a) and lib.trash() == []
     assert not (a.parent / "copie.wav").exists() and not (root / "usa" / "reload" / "a.wav").exists()
 
