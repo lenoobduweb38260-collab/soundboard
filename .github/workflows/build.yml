@@ -7,8 +7,9 @@ on:
       - "**.md"
   workflow_dispatch:
 
+# Jeton en lecture seule partout ; seul le travail « build » (qui publie l'exe) peut écrire.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
@@ -16,27 +17,33 @@ concurrency:
 
 jobs:
   liste:
+    # un travail par fichier d'essais avec fenêtres, un seul pour tous les fichiers sans fenêtre,
+    # et l'accueil sur un grand écran (voir tools/run_tests.py : la CI n'a que 20 machines à la fois)
     runs-on: ubuntu-latest
     outputs:
-      fichiers: ${{ steps.l.outputs.fichiers }}
+      matrice: ${{ steps.l.outputs.matrice }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - id: l
-        run: echo "fichiers=$(python3 -c 'import glob,json;print(json.dumps(sorted(glob.glob("tests/test_*.py"))))')" >> "$GITHUB_OUTPUT"
+        run: echo "matrice=$(python3 tools/run_tests.py --matrice)" >> "$GITHUB_OUTPUT"
 
   tests:
+    name: essais ${{ matrix.entree }}
     needs: liste
     runs-on: windows-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
-      matrix:
-        fichier: ${{ fromJSON(needs.liste.outputs.fichiers) }}
+      matrix: ${{ fromJSON(needs.liste.outputs.matrice) }}
     env:
       PYTHONUTF8: "1"
       PYTHONFAULTHANDLER: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -50,24 +57,35 @@ jobs:
         shell: pwsh
         continue-on-error: true
         run: Set-MpPreference -DisableRealtimeMonitoring $true
-      - name: Essais
-        # un fichier en échec est relancé une fois (signalé en avertissement) : la machine d'essai
-        # fige parfois Tk sous Windows (vu sur test_ui_capture_pads.py, cause pas encore trouvée)
+      - name: Taille de l'écran
+        if: ${{ matrix.ecran != '' }}
         shell: pwsh
+        env:
+          ESSAI_RESOLUTION: ${{ matrix.ecran }}
         run: |
-          python -m pytest -q -rfE --timeout 180 --timeout-method thread ${{ matrix.fichier }}
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::warning title=Essai relancé::${{ matrix.fichier }} a échoué une fois, nouvel essai"
-            python -m pytest -q -rfE --timeout 180 --timeout-method thread ${{ matrix.fichier }}
-          }
+          $parts = $env:ESSAI_RESOLUTION -split 'x'
+          Set-DisplayResolution -Width ([int]$parts[0]) -Height ([int]$parts[1]) -Force
+          Get-DisplayResolution
+      - name: Essais
+        # 60 s au plus par essai (le plus long mesuré sous Windows : ~18 s). Un fichier en échec
+        # est relancé une fois, seul, et seulement ses essais ratés quand pytest a pu les noter
+        # (avertissement + résumé du travail) : la machine d'essai fige parfois Tk sous Windows.
+        shell: pwsh
+        env:
+          ENTREE: ${{ matrix.entree }}
+        run: python tools/run_tests.py --entree "$env:ENTREE" --relance -- -rfE --timeout 60 --timeout-method thread
 
   build:
     needs: tests
     runs-on: windows-latest
+    permissions:
+      contents: write  # pour la publication (gh release, avec GH_TOKEN)
     env:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -76,10 +94,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
       - name: Version de l'exe
+        # wt_soundboard/_build.py (mises à jour) et _version_info.txt (Propriétés → Détails)
         run: python tools/write_build_info.py ${{ github.sha }}
       - name: Compilation
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard --splash assets/splash.png
+          --icon assets/icon.ico --version-file wt_soundboard/_version_info.txt
           --collect-data sv_ttk --collect-submodules pynput --hidden-import scipy.signal
           --hidden-import pyaudiowpatch --collect-all proctap --collect-submodules pycaw
           --collect-submodules comtypes --hidden-import psutil
