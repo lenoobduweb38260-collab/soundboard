@@ -818,7 +818,7 @@ class Engine:
                                              "Le son du tir continue de marcher.")
                 self._update_battle(gate)
                 frame += 1
-            except Exception as exc:  # on ne laisse jamais mourir le thread
+            except Exception:  # on ne laisse jamais mourir le thread
                 log.exception("Erreur moteur")
                 self.post("log", INTERNAL_ERROR)
                 self._stop.wait(1)
@@ -830,7 +830,7 @@ class Engine:
                 if poll_live is not None:  # effet radio / musique coupés par le rappel audio
                     poll_live()
                 self.poll_timers()
-            except Exception as exc:
+            except Exception:
                 log.exception("Erreur moteur (minuteries)")
                 self.post("log", INTERNAL_ERROR)
             fps = max(1.0, float(self.cfg["scan_fps"]))

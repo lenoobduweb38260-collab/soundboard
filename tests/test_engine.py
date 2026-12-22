@@ -578,6 +578,9 @@ def test_fire_key_works_even_when_screen_capture_fails(tmp_path, monkeypatch):
         raise RuntimeError("pas d'écran")
 
     monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", no_screen)
+    # case « en bataille » décochée : le son part… si le jeu est devant. Sous Windows, la fenêtre
+    # devant pendant l'essai est un terminal : on fait comme si on ne pouvait pas le savoir.
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
     eng.start()
     try:
         deadline = time.monotonic() + 5
@@ -786,6 +789,7 @@ def test_scan_error_does_not_block_the_fire_sound(tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", BrokenGrabber)
     monkeypatch.setattr(engine_mod, "SCAN_RETRY", 0.05)
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)  # voir plus haut
     eng.start()
     try:
         deadline = time.monotonic() + 5
