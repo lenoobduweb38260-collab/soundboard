@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import queue
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Callable
 
 log = logging.getLogger(__name__)
@@ -20,6 +22,7 @@ except Exception:  # pragma: no cover - pas d'affichage / pynput absent
 MOUSE_NAMES = ["mouse_left", "mouse_right", "mouse_middle", "mouse_x1", "mouse_x2"]
 REPEAT_WINDOW = 1.5  # une touche gardée enfoncée se répète : on ignore ces répétitions
 WINDOWS = sys.platform == "win32"
+MARKER_NAME = "touche_tenue.json"  # touche pour parler appuyée en ce moment (voir PushToTalk)
 
 _user32 = None
 
@@ -332,6 +335,7 @@ class PushToTalk:
         self._ms_obj: object | None = None
         self._warned: set[str] = set()  # touches impossibles à appuyer, déjà signalées
         self._closed = False  # appli fermée : plus aucun appui
+        self._marker: Path | None = None  # fichier témoin (voir release_leftover)
         # remplaçables dans les essais : le joueur tient-il la touche ? Windows la voit-il enfoncée ?
         self.player_holds: Callable[[str], bool] = player_holds
         self.key_is_down: Callable[[object], bool | None] = key_is_down
@@ -413,6 +417,7 @@ class PushToTalk:
                 self._ours = not self._player_has(self._held_name, key)
                 if self._ours:
                     self._press(key)
+                    self._write_marker(key)
                 self._held = key
             elif end <= self._end:
                 return  # un son plus long tient déjà la touche : on la garde jusqu'à sa fin
@@ -463,8 +468,75 @@ class PushToTalk:
             # le joueur a appuyé lui-même pendant le son : il la tient, c'est lui qui la lâchera
             if self._ours and not self.player_holds(self._held_name):
                 self._release(self._held)
+            if self._ours:
+                self._erase_marker()
             self._held = None
             self._ours = False
+
+    # ---------------------------------------------------------------- fichier témoin
+    def release_leftover(self, folder) -> str:
+        """Au démarrage. Si l'appli s'est arrêtée net pendant un son (tuée, plantée, PC en
+        veille), Windows et le jeu croient la touche pour parler encore appuyée : le micro du
+        joueur reste ouvert. Un petit fichier dans ``folder`` note la touche tant qu'elle est
+        appuyée ; s'il est encore là, on relâche cette touche. Le dossier est retenu pour la
+        suite. Rend le nom de la touche relâchée ('' s'il n'y avait rien)."""
+        path = Path(folder) / MARKER_NAME
+        with self._lock:
+            self._marker = path
+            if self._held is not None:  # un son tient la touche : ce fichier est le sien
+                return ""
+            try:
+                note = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return ""
+            except (OSError, ValueError):
+                note = None
+            name = str(note.get("name") or "") if isinstance(note, dict) else ""
+            key = self._key_from_note(note) if isinstance(note, dict) else None
+            if key is not None:
+                try:
+                    self._release(key)
+                except Exception:  # noqa: BLE001
+                    log.exception("Relâchement de la touche restée appuyée")
+            self._erase_marker()
+        if key is not None:
+            log.warning("Ta touche pour parler « %s » était restée appuyée (l'appli s'était "
+                        "arrêtée net) : je l'ai relâchée.", name)
+            return name
+        return ""
+
+    def _key_from_note(self, note: dict):
+        button = note.get("mouse")
+        if button:
+            return getattr(mouse.Button, str(button), None) if mouse is not None else None
+        vk, scan = note.get("vk"), note.get("scan")
+        if WINDOWS and keyboard is not None and isinstance(vk, int):
+            if isinstance(scan, int):
+                return keyboard.KeyCode.from_vk(vk, _scan=scan)
+            return keyboard.KeyCode.from_vk(vk)
+        return self._resolve(str(note.get("name") or ""))
+
+    def _write_marker(self, key) -> None:
+        """Dans le fil qui appuie (jamais dans l'écoute) : quelques octets."""
+        if self._marker is None:
+            return
+        is_button = mouse is not None and isinstance(key, mouse.Button)
+        note = {"name": self._held_name,
+                "mouse": getattr(key, "name", None) if is_button else None,
+                "vk": None if is_button else _vk_of(key),
+                "scan": None if is_button else getattr(key, "_scan", None)}
+        try:
+            self._marker.write_text(json.dumps(note), encoding="utf-8")
+        except (OSError, TypeError, ValueError):
+            log.debug("Fichier témoin de la touche pour parler impossible à écrire", exc_info=True)
+
+    def _erase_marker(self) -> None:
+        if self._marker is None:
+            return
+        try:
+            self._marker.unlink(missing_ok=True)
+        except OSError:
+            log.debug("Fichier témoin de la touche pour parler impossible à effacer", exc_info=True)
 
     def _press(self, key) -> None:
         if mouse is not None and isinstance(key, mouse.Button):

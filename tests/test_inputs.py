@@ -344,3 +344,35 @@ def test_push_to_talk_stays_up_after_shutdown(monkeypatch):
     ptt.shutdown()  # deux fois : sans effet
     ptt.release()
     assert pressed == [("down", "v"), ("up", "v")]
+
+
+def test_a_key_left_down_by_a_killed_app_is_released_at_next_start(monkeypatch, tmp_path, caplog):
+    """L'appli tuée pendant un son laissait la touche pour parler enfoncée dans Windows et le jeu.
+    Un fichier témoin note la touche pendant le son ; au démarrage suivant, elle est relâchée."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    marker = tmp_path / inputs_mod.MARKER_NAME
+    first = inputs_mod.PushToTalk()
+    assert first.release_leftover(tmp_path) == "" and pressed == []
+    first.hold("v", 30)
+    assert marker.exists()
+    first.release()  # fin normale du son : plus de témoin
+    assert not marker.exists() and pressed == [("down", "v"), ("up", "v")]
+    first.hold("v", 30)
+    first._timer.cancel()  # ... et l'appli est tuée ici
+    pressed.clear()
+    again = inputs_mod.PushToTalk()  # appli relancée
+    with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
+        assert again.release_leftover(tmp_path) == "v"
+    assert pressed == [("up", "v")] and not marker.exists()
+    assert "restée appuyée" in caplog.records[-1].getMessage()
+    assert again.release_leftover(tmp_path) == ""  # une seule fois
+    # un témoin abîmé est effacé sans rien relâcher
+    marker.write_text("{pas du json", encoding="utf-8")
+    assert again.release_leftover(tmp_path) == "" and not marker.exists()
+    assert pressed == [("up", "v")]
+    # la touche tenue par le joueur n'est pas notée (l'appli ne l'a pas appuyée)
+    again.key_is_down = lambda key: True
+    again.hold("v", 30)
+    assert not marker.exists()
+    again.release()
