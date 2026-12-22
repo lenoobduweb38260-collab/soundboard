@@ -35,6 +35,7 @@ if not _has_display():
 
 import wt_soundboard.audio as audio_mod  # noqa: E402
 from wt_soundboard import fx  # noqa: E402
+from wt_soundboard import engine as engine_mod  # noqa: E402
 from wt_soundboard.engine import LastPlayed  # noqa: E402
 from wt_soundboard.nations import NATIONS  # noqa: E402
 from wt_soundboard.ui import app as app_mod  # noqa: E402
@@ -221,18 +222,37 @@ def test_mic_step_says_what_is_wrong():
         "ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")
     step = home.mic_step(audio, cfg, ["cable"])
     assert (step.kind, step.mode) == ("warn", "stopped") and "Relancer le son" in step.text
+    # seul le micro s'est arrêté (débranché) : c'est sa voix qui ne passe plus
+    step = home.mic_step(audio, cfg, ["mic"])
+    assert (step.kind, step.mode) == ("warn", "stopped")
+    assert step.text.startswith("Ta voix ne passe plus : ton micro s'est arrêté")
+    assert "Relancer le son" in step.text
+    assert home.mic_step(audio, cfg, ["mic", "cable"]).text.startswith("Un appareil de son")
 
 
-def test_never_seen_devices_say_to_restart_the_app_or_the_pc():
-    """La liste des appareils n'est lue qu'au lancement : un appareil jamais vu demande de
-    relancer l'appli (ou le PC après l'installation de VB-Cable), pas seulement « réessaie »."""
+def test_fake_mic_that_refuses_to_start_asks_to_restart_the_sound():
+    """Le pilote du faux micro refuse de démarrer (audio.CABLE_BLOCKED_TEXT) : rien à corriger
+    dans Réglages, seulement « Relancer le son » (avant : « corrige le réglage du son »)."""
+    cfg = {"mic_passthrough": True, "output_device": ""}
+    audio = types.SimpleNamespace(error=audio_mod.CABLE_BLOCKED_TEXT, cable=None, mic=None)
+    step = home.mic_step(audio, cfg)
+    assert (step.kind, step.mode, step.todo) == ("error", "nocard", "relance le son")
+    assert step.text == f"Le son ne marche pas : {audio_mod.CABLE_BLOCKED_TEXT}."
+    assert "Relancer le son" in step.text
+
+
+def test_new_devices_are_found_by_restarting_the_sound():
+    """« Relancer le son » relit la liste des appareils (audio.refresh_devices) : un micro
+    branché après le lancement est trouvé sans relancer l'appli. Seule l'installation de
+    VB-Cable demande de redémarrer le PC."""
     cfg = {"mic_passthrough": True, "output_device": ""}
     audio = types.SimpleNamespace(error=None, cable=None, mic=None)
     assert "Si tu viens de l'installer, redémarre le PC." in home.mic_step(audio, cfg).text
     audio.cable = object()
     step = home.mic_step(audio, cfg)
     assert step.mode == "novoice" and "réessaie" not in step.text
-    assert "clique sur « Relancer le son »" in step.text and "relance l'appli" in step.text
+    assert step.text.endswith("Branche-le, puis clique sur « Relancer le son ».")
+    assert "relance l'appli" not in step.text
 
 
 def test_windows_output_on_the_fake_mic_is_a_warning():
@@ -248,6 +268,8 @@ def test_windows_output_on_the_fake_mic_is_a_warning():
     # (son casque peut encore donner les sons de l'appli : c'est le jeu qu'il n'entend plus)
     assert "tu ne l'entends plus" in step.text and "n'entends rien" not in step.text
     assert step.todo == "choisis ton casque dans Windows"
+    # (vu au lancement du son : après le changement dans Windows, il faut le relancer)
+    assert step.text.endswith("Puis clique sur « Relancer le son ».")
     audio.default_is_cable = "oui"  # (seul un vrai True compte)
     assert home.mic_step(audio, cfg).kind == "ok"
 
@@ -304,6 +326,16 @@ def test_nation_battle_and_headline_texts():
     assert "véhicule" in home.battle_line(False, "API du jeu")[1]
     assert home.battle_line(True, "vérification désactivée", "off")[1] == "En bataille : pas vérifié"
     assert home.battle_line(True, "non vérifié")[0] == "info"
+    # case décochée : le son ne part que si le jeu est devant (plus « partout »)
+    for in_battle, reason in ((True, "vérification désactivée"), (False, engine_mod.NOT_IN_FRONT)):
+        kind, title, detail = home.battle_line(in_battle, reason, "off")
+        assert (kind, title) == ("info", "En bataille : pas vérifié")
+        assert detail.startswith("Le son part à chaque tir dès que le jeu est devant")
+        assert "partout" not in detail
+    # en avion ou en hélicoptère : aucun son, même case décochée (raison du moteur)
+    for detect in ("auto", "off"):
+        kind, title, detail = home.battle_line(False, engine_mod.IN_PLANE, detect)
+        assert (kind, title) == ("off", "En bataille : non (tu es en avion ou en hélicoptère)")
 
     ok = home.Step("ok", "")
     assert home.headline([ok, ok, ok], False).startswith("Tout est prêt.")
@@ -319,10 +351,10 @@ def test_nation_step_says_last_nation_and_geforce_now():
     counts = home.Counts
     # Auto, le jeu n'a encore rien dit, le moteur garde la dernière nation sûre : pas « trouvée »
     step = home.nation_step("auto", "germany", counts(own=2, ready=2, total=2), "",
-                            "dernière nation")
+                            engine_mod.LAST_TIME)
     assert (step.kind, step.mode) == ("info", "last") and "Trouvée" not in step.text
     assert "Allemagne (ta dernière nation)" in step.text and "clique sur ton drapeau" in step.text
-    assert home.nation_step("auto", "germany", counts(), "", "API du jeu").mode == "found"
+    assert home.nation_step("auto", "germany", counts(), "", engine_mod.API_SOURCE).mode == "found"
     # GeForce Now vu devant, le jeu ne répond jamais : un avertissement, même avec des sons
     # « Toutes les nations » (avant : une simple information)
     step = home.nation_step("auto", None, counts(common=2, ready=5, total=5), cloud=True)
@@ -330,6 +362,14 @@ def test_nation_step_says_last_nation_and_geforce_now():
     assert step.text.startswith("Tu joues avec GeForce Now")
     assert home.nation_step("auto", None, counts(common=2, ready=5, total=5)).kind == "info"
     assert home.nation_step("manual", "france", counts(), cloud=True).kind == "ok"
+    # GeForce Now et la nation de la dernière fois : elle ne changera jamais toute seule
+    step = home.nation_step("auto", "germany", counts(own=2, ready=2, total=2), "",
+                            engine_mod.LAST_TIME, cloud=True)
+    assert (step.kind, step.todo, step.mode) == ("warn", "choisis ton drapeau", "cloud")
+    assert step.text.startswith("Tu joues avec GeForce Now")
+    assert "Allemagne (ta dernière nation)" in step.text and "clique sur ton drapeau" in step.text
+    # (une nation lue à l'écran reste « trouvée », même avec GeForce Now)
+    assert home.nation_step("auto", "germany", counts(), "", "écran", cloud=True).mode == "found"
 
 
 def test_refused_shot_text():
@@ -345,6 +385,10 @@ def test_refused_shot_text():
     assert home.refusal_text((now - 3600, "pause"), None, now) == ""  # trop vieux
     for broken in (None, (), ("x", "y"), (now, ""), "texte", (float("nan"), "pause")):
         assert home.refusal_text(broken, None, now) == ""
+    # la vraie valeur du moteur (Refusal) et ses vraies raisons
+    why = engine_mod.REFUSAL_WHY[engine_mod.NOT_IN_FRONT]
+    assert home.refusal_text(engine_mod.Refusal(now - 30, why), None, now) == (
+        f"Dernier tir entendu à {stamp} : pas de son, {why}.")
 
 
 def test_session_and_trigger_texts():
@@ -809,7 +853,11 @@ def test_clicking_a_flag_chooses_the_nation(app, page, monkeypatch):
     assert app.cfg["nation_mode"] == "auto" and app.engine.nation is None
     assert text_of(page.nation_text).startswith("Auto :")
 
-    # le jeu donne la nation tout seul (fil du moteur) : la page suit
+    # le jeu donne la nation tout seul (fil du moteur) : la page suit. Le jeu est « devant »
+    # (sous Windows, c'est la fenêtre de l'essai qui l'est : le moteur dirait « pas en bataille »)
+    from wt_soundboard import gamestate
+
+    monkeypatch.setattr(gamestate, "front_title", lambda: "War Thunder")
     monkeypatch.setattr(app.engine.api, "poll", lambda: {
         "reachable": True, "in_vehicle": True, "type": "germ_tiger", "nation": "germany"})
     assert wait_for(app, lambda: "Trouvée toute seule : Allemagne" in text_of(page.nation_text), 8)
@@ -969,7 +1017,12 @@ def test_battle_pause_and_counter_follow_the_engine(app, page, monkeypatch):
     # « Jouer seulement en bataille » décoché
     app.cfg["battle_detect"] = "off"
     assert wait_for(app, lambda: text_of(page.battle_dot._label) == "En bataille : pas vérifié", 3)
-    assert "partout" in text_of(page.battle_detail)
+    assert "dès que le jeu est devant" in text_of(page.battle_detail)
+    assert "partout" not in text_of(page.battle_detail)
+    # le jeu dit « en avion » : pas de son, même case décochée
+    engine.in_battle, engine.battle_reason = False, engine_mod.IN_PLANE
+    assert wait_for(app, lambda: text_of(page.battle_dot._label) == (
+        "En bataille : non (tu es en avion ou en hélicoptère)"), 3)
 
 
 def test_test_button_says_why_the_headset_is_silent():
@@ -984,6 +1037,7 @@ def test_test_button_says_why_the_headset_is_silent():
     audio.part_problems = []
     audio.default_is_cable = True  # Windows envoie le son du PC dans le faux micro
     assert "Windows envoie le son de ton PC dans le faux micro" in home.monitor_reason(audio, cfg)
+    assert home.monitor_reason(audio, cfg).endswith("Puis clique sur « Relancer le son ».")
 
 
 def test_test_failure_has_a_button_to_the_log(app, page, monkeypatch):
@@ -1027,6 +1081,8 @@ def test_windows_output_on_the_fake_mic_on_the_page(app, page, monkeypatch):
     assert "étape 1 : choisis ton casque dans Windows" in text_of(page.subtitle_label)
     assert shown(page.windows_sound_button)
     assert str(page.windows_sound_button.cget("style")) == "Accent.TButton"
+    # puis « Relancer le son » (la sortie de Windows est lue au lancement du son)
+    assert shown(page.retry_button) and str(page.retry_button.cget("style")) == "TButton"
     assert shown(page.cable_link)
     import os
 
@@ -1059,6 +1115,24 @@ def test_last_refused_shot_is_shown_on_the_play_card(app, page, monkeypatch):
     page.test_button.invoke()
     assert wait_for(app, lambda: not page.refusal_label.winfo_manager(), 10)
     app.stop_sounds()
+
+
+def test_geforce_now_seen_asks_for_the_flag(app, page, monkeypatch):
+    """Le moteur a vu GeForce Now devant et le jeu ne répond jamais (engine.gfn_without_api) :
+    l'étape 3 demande de cliquer sur le drapeau, même avec des sons « Toutes les nations »."""
+    soundcard(app, monkeypatch)
+    add_sound(app, "common")
+    engine = app.engine
+    assert engine.nation is None and page.steps["nation"].mode == "unknown"
+    monkeypatch.setattr(engine, "gfn_seen", True)
+    monkeypatch.setattr(engine, "api_ever_answered", False)
+    monkeypatch.setattr(engine, "_api_since", time.monotonic() - engine_mod.GFN_SILENT - 1)
+    assert engine.gfn_without_api is True
+    page.refresh()
+    pump(app, 0.1)
+    assert (page.steps["nation"].kind, page.steps["nation"].mode) == ("warn", "cloud")
+    assert text_of(page.nation_text).startswith("Tu joues avec GeForce Now")
+    assert "étape 3 : choisis ton drapeau" in text_of(page.subtitle_label)
 
 
 def test_fetch_voices_button_when_there_is_no_sound(app, page, monkeypatch):
@@ -1126,9 +1200,20 @@ def test_help_texts_answer_the_known_problems(app):
     assert "Paramètres du son → Entrée" in gfn and "réglages de son de Windows" not in gfn
     # (la nation peut quand même se lire à l'écran : ne pas dire « jamais »)
     assert "« Détection à l'écran »" in gfn
+    # administrateur et antivirus : le même texte que le LISEZ-MOI
+    readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(
+        encoding="utf-8").replace("**", "").split())
     admin = answers["Les touches F8, F9… ne marchent pas pendant que je joue."]
-    assert admin.startswith("Seulement si War Thunder est lui-même lancé en administrateur")
-    assert "autre compte" in admin
+    assert admin.startswith("Ça arrive quand le jeu est lancé en administrateur. Dans ce cas "
+                            "seulement : ferme l'appli")
+    assert "autre compte" in admin and "ne le fais pas" in admin
+    assert admin.replace("« ", "").replace(" »", "") in readme
+    virus = answers["Mon antivirus dit que l'appli est un virus."]
+    assert virus.startswith("C'est une fausse alerte fréquente pour les programmes non signés "
+                            "comme celui-ci.")
+    assert "Historique de protection. Choisis le fichier, puis Actions → Restaurer." in virus
+    # avec GeForce Now, l'appli ne voit pas l'avion : la pause (F9) évite les sons de char
+    assert "en avion, mets-la en pause (F9)" in gfn
     never = answers["Le son ne part jamais quand je tire."]
     assert "En bataille : non" not in never and "Dernier tir entendu" in never
     assert any("antivirus" in question for question in answers)
@@ -1151,6 +1236,16 @@ def test_help_texts_answer_the_known_problems(app):
     blob = " ".join(texts)
     assert "fenêtré sans bordure »." in blob  # aussi pour « Mesurer sur la carte »
     assert "Ce que l'appli fait sur ton PC" in blob
+    assert "en avion, mets-la en pause (F9)" in blob
+    # la touche de pause dite dans la réponse GeForce Now est celle que le joueur a réglée
+    help_page = app.pages["help"]
+    app.cfg["hotkeys"] = {**app.cfg["hotkeys"], "toggle": "f6"}
+    help_page._refresh_keys()
+    texts.clear()
+    walk(help_page)
+    blob = " ".join(texts)
+    assert "en avion, mets-la en pause (F6)" in blob and "(F9)" not in blob
+    assert "pause (bouton « Pause » en haut de l'appli)" in help_mod.with_keys(gfn, {"toggle": ""})
 
 
 def no_slow_symbols(widget) -> list[str]:
@@ -1335,25 +1430,36 @@ def test_whole_checklist_fits_the_default_window(app, page, monkeypatch):
 
 
 def test_home_reuses_the_count_of_the_app(app, page, monkeypatch):
-    """Le socle compte déjà les sons toutes les 4 s : l'Accueil relit son comptage (s'il est
-    récent) au lieu de reparcourir tous les dossiers de sons dans le fil de l'interface."""
+    """Le socle compte déjà les sons toutes les 4 s (``app.sound_counts(...)``, gardé jusqu'au
+    comptage suivant) : l'Accueil le relit au lieu de reparcourir tous les dossiers de sons dans
+    le fil de l'interface."""
     library = app.engine.library
-    calls: list[bool] = []
+    calls: list = []  # lectures des dossiers : True / False (counts), "both" (counts_both)
     real = library.counts
     monkeypatch.setattr(library, "counts", lambda enabled_only=False: calls.append(enabled_only)
                         or real(enabled_only=enabled_only))
-    ready = {"france": {"reload": 2}, "common": {"reload": 1}}
-    every = {"france": {"reload": 3}, "common": {"reload": 1}}
+    real_both = getattr(library, "counts_both", None)
+    if real_both is not None:  # (le socle peut compter les deux d'un coup)
+        monkeypatch.setattr(library, "counts_both", lambda: calls.append("both") or real_both())
+    add_sound(app, "france", name="Chargez")
+    add_sound(app, "common", name="Rechargez")
     app.set_nation("france")
-    monkeypatch.setattr(app, "sound_counts", (time.monotonic(), ready, every), raising=False)
+    pump(app, 0.1)
     calls.clear()
+    app._recount()  # le comptage régulier du socle (bandeau)…
+    app.sound_counts(), app.sound_counts(enabled_only=True)  # … et ce qu'il garde pour les pages
+    by_the_app = sorted(calls, key=str)
+    assert by_the_app in ([False, True], ["both"])
     page._recount()
-    assert calls == [] and page._counts == home.Counts(own=2, common=1, ready=3, total=4)
-    # comptage du socle trop vieux : l'Accueil compte lui-même
-    monkeypatch.setattr(app, "sound_counts", (time.monotonic() - 10, ready, every), raising=False)
     page._recount()
-    assert sorted(calls) == [False, True]
-    # sans comptage du socle (avant qu'il le partage) : comme avant
+    # l'Accueil ne relit aucun dossier : il reprend le comptage du socle
+    assert sorted(calls, key=str) == by_the_app
+    assert page._counts == home.Counts(own=1, common=1, ready=2, total=2)
+    # un son ajouté : le socle recompte avant de prévenir, l'Accueil voit le nouveau compte
+    add_sound(app, "france", name="On recharge")
+    page.refresh(recount=True)
+    assert page._counts == home.Counts(own=2, common=1, ready=3, total=3)
+    # sans comptage du socle : l'Accueil compte lui-même, comme avant
     calls.clear()
     monkeypatch.setattr(app, "sound_counts", None, raising=False)
     page._recount()

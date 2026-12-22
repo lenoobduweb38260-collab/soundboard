@@ -116,6 +116,10 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
         if reason.lower().startswith(NO_CARD):  # rien à choisir dans Réglages : on réessaie
             return Step("error", f"Le son ne marche pas : {reason}.", "fais marcher le son",
                         "nocard")
+        blocked = str(getattr(audio_mod, "CABLE_BLOCKED_TEXT", "") or "")
+        if blocked and reason.lower().startswith(blocked.split(".")[0].lower()):
+            # le pilote du faux micro refuse de démarrer : rien à choisir dans Réglages non plus
+            return Step("error", f"Le son ne marche pas : {reason}.", "relance le son", "nocard")
         # appareil introuvable, micro mal choisi… : le remède est dans Réglages
         return Step("error", f"Le son ne marche pas : {reason}.", "corrige le réglage du son",
                     "error")
@@ -124,11 +128,15 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
         if chosen:
             return Step("error", f"Le faux micro choisi dans Réglages est introuvable ({chosen}).",
                         "retrouve le faux micro", "missing")
-        # (la liste des appareils n'est lue qu'au lancement de l'appli : un faux micro installé
-        # après n'est vu qu'en relançant l'appli, et l'installation demande de redémarrer le PC)
+        # (« Relancer le son » relit la liste des appareils, mais l'installation de VB-Cable
+        # demande de redémarrer le PC)
         return Step("error", "Il n'est pas installé sur ce PC, ou pas trouvé. Si tu viens de "
                              "l'installer, redémarre le PC.",
                     "installe le faux micro", "missing")
+    if audio_problem and set(audio_problem) == {"mic"}:  # le flux du micro s'est arrêté
+        return Step("warn", "Ta voix ne passe plus : ton micro s'est arrêté (débranché ?). "
+                            "Rebranche-le, puis clique sur « Relancer le son ».",
+                    "relance le son", "stopped")
     if audio_problem:
         return Step("warn", "Un appareil de son s'est arrêté (débranché ?). Rebranche-le, puis "
                             "clique sur « Relancer le son ».", "relance le son", "stopped")
@@ -140,18 +148,19 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
         return Step("warn", text, "relance le son", "stopped")
     if getattr(audio, "default_is_cable", False) is True:
         # tout le son du PC part dans le micro (et le joueur n'entend plus son jeu)
+        # (vu au lancement du son : après le changement dans Windows, il faut le relancer)
         return Step("warn", "Windows envoie tout le son de ton PC dans le faux micro : tes "
                             "coéquipiers entendent ton jeu, et toi, tu ne l'entends plus. "
                             f"Choisis ton casque comme sortie de Windows : {SOUND_SETTINGS} → "
-                            "Sortie.",
+                            "Sortie. Puis clique sur « Relancer le son ».",
                     "choisis ton casque dans Windows", "default_cable")
     if getattr(audio, "mic", None) is not None:
         return Step("ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")
     if cfg.get("mic_passthrough", True):
-        # micro débranché puis rebranché : la relance suffit ; micro jamais vu depuis le
-        # lancement de l'appli : il faut la relancer (la liste des appareils est lue une fois)
+        # (« Relancer le son » relit la liste des appareils : un micro branché après le
+        # lancement de l'appli est trouvé, sauf pendant un enregistrement)
         return Step("warn", "Les sons passent, mais pas ta voix : ton micro n'est pas trouvé. "
-                            "Branche-le, puis clique sur « Relancer le son », ou relance l'appli.",
+                            "Branche-le, puis clique sur « Relancer le son ».",
                     "fais passer ta voix", "novoice")
     return Step("ok", "Prêt : les sons passent par le faux micro. Ta voix n'y est pas renvoyée "
                       "(c'est ton réglage).", "", "ok")
@@ -201,15 +210,22 @@ def nation_step(mode: str, nation: str | None, counts: Counts, next_key: str = "
     """Étape 3 : la nation (Auto ou choisie à la main).
 
     ``source`` : d'où vient la nation (``engine.nation_source``). En Auto, tant que le jeu n'a
-    rien dit, le moteur peut garder la dernière nation sûre (source qui contient « dernière ») :
-    on le dit, ce n'est pas une nation « trouvée ». ``cloud`` : l'appli a vu GeForce Now devant
-    et le jeu ne lui a jamais répondu (``engine.cloud_gaming``) : elle ne trouvera pas la nation.
+    rien dit, le moteur peut garder la dernière nation sûre (``engine.LAST_TIME``, « la dernière
+    fois ») : on le dit, ce n'est pas une nation « trouvée ». ``cloud`` : l'appli a vu GeForce
+    Now devant et le jeu ne lui a jamais répondu (``engine.gfn_without_api``) : elle ne
+    trouvera pas la nation.
     """
     if mode == "manual" and nation:
         key = f" (ou appuie sur {key_label(next_key)})" if next_key else ""
         return Step("ok", f"Choisie par toi : {nation_label(nation)}. Si tu changes de nation "
                           f"en jeu, change de drapeau ici{key}.", "", "manual")
-    if nation and "dernière" in (source or "").lower():
+    last = bool(nation) and "dernière" in (source or "").lower()
+    if last and cloud:  # GeForce Now : la nation de la dernière fois ne changera jamais seule
+        return Step("warn", "Tu joues avec GeForce Now : l'appli ne peut pas voir ta nation. "
+                            f"Elle joue tes sons de {nation_label(nation)} (ta dernière nation). "
+                            "Si ce n'est pas la bonne, clique sur ton drapeau.",
+                    "choisis ton drapeau", "cloud")
+    if last:
         return Step("info", f"Auto : pas encore trouvée. En attendant, l'appli joue tes sons de "
                             f"{nation_label(nation)} (ta dernière nation). Si ce n'est pas la "
                             "bonne, clique sur ton drapeau.", "", "last")
@@ -227,13 +243,24 @@ def nation_step(mode: str, nation: str | None, counts: Counts, next_key: str = "
 
 
 def battle_line(in_battle: bool, reason: str, detect: str = "auto") -> tuple[str, str, str]:
-    """(pastille, titre, précision) de la ligne « En bataille : oui / non »."""
+    """(pastille, titre, précision) de la ligne « En bataille : oui / non ».
+
+    ``reason`` : ``engine.battle_reason``. Le moteur ne fait partir aucun son quand le jeu n'est
+    pas devant (``engine.NOT_IN_FRONT``), ni en avion (``engine.IN_PLANE``), même si « Jouer
+    seulement en bataille » est décoché.
+    """
     reason = (reason or "").lower()
-    everywhere = "Les sons partent partout, même au hangar."
+    if "avion" in reason:  # (même case décochée : pas de son de char en avion)
+        return ("off", "En bataille : non (tu es en avion ou en hélicoptère)",
+                "Pas de son de char en avion : les sons attendent ton char.")
     if detect == "off" or "désactivée" in reason:
-        return "info", "En bataille : pas vérifié", everywhere + " C'est ton réglage."
+        # (quand il regarde l'appli, le jeu n'est jamais devant : pas de « non » ici)
+        return ("info", "En bataille : pas vérifié",
+                "Le son part à chaque tir dès que le jeu est devant, même au hangar. C'est ton "
+                "réglage.")
     if "non vérifié" in reason:
-        return "info", "En bataille : impossible à vérifier ici", everywhere
+        return "info", "En bataille : impossible à vérifier ici", (
+            "Les sons partent partout, même au hangar.")
     if in_battle:
         return "ok", "En bataille : oui", ""
     if "premier plan" in reason:
@@ -347,7 +374,8 @@ def monitor_reason(audio: Any, cfg: Any) -> str:
         return "ton casque ne s'ouvre pas. Rebranche-le, puis clique sur « Relancer le son »."
     if getattr(audio, "default_is_cable", False) is True:
         return ("Windows envoie le son de ton PC dans le faux micro. Choisis ton casque comme "
-                f"sortie de Windows : {SOUND_SETTINGS} → Sortie.")
+                f"sortie de Windows : {SOUND_SETTINGS} → Sortie. Puis clique sur « Relancer le "
+                "son ».")
     return "ton casque n'est pas trouvé. Regarde Réglages, onglet « Audio »."
 
 
@@ -436,7 +464,6 @@ class HomePage(Page):
         self._counts = Counts()
         self._counted_at = 0.0
         self._count_stale = True
-        self._stale_since = 0.0  # un comptage du socle plus vieux que ça ne sert plus
         self._shown: tuple = ()
         self._pack_busy = False
         self._test_busy = False
@@ -640,10 +667,9 @@ class HomePage(Page):
             wanted.pack(fill="x", pady=(px(8), 0))
 
     def _mark_stale(self) -> None:
-        """Les sons ont changé : recompter. Le socle a recompté juste AVANT de prévenir les pages
-        (même appel, dans le fil de l'interface) : son comptage reste bon s'il date de là."""
+        """Les sons ont changé : recompter. (Le socle a recompté juste AVANT de prévenir les
+        pages, dans le même fil : son comptage partagé est déjà le bon.)"""
         self._count_stale = True
-        self._stale_since = time.monotonic() - 0.25
 
     def _minimized(self) -> bool:
         try:
@@ -652,20 +678,18 @@ class HomePage(Page):
             return False
 
     def _shared_counts(self) -> tuple[dict, dict] | None:
-        """Le comptage du socle, s'il est récent : ``app.sound_counts`` = (heure, prêts, tous).
+        """Le comptage du socle : ``app.sound_counts(enabled_only=…)``.
 
         Le socle compte déjà les sons toutes les 4 s (bandeau) et juste avant de prévenir les
-        pages d'un changement (« library », « nation ») : le relire évite de parcourir tous les
-        dossiers de sons une deuxième fois dans le fil de l'interface.
+        pages d'un changement (« library », « nation ») ; il garde ce comptage jusqu'au suivant.
+        Le relire évite de parcourir tous les dossiers de sons une deuxième fois dans le fil de
+        l'interface. ``None`` : pas de comptage partagé (on compte soi-même).
         """
-        shared = getattr(self.app, "sound_counts", None)
-        try:
-            at, ready, every = shared  # type: ignore[misc]
-            fresh = (float(at) >= self._stale_since
-                     and time.monotonic() - float(at) <= RECOUNT_EVERY)
-        except (TypeError, ValueError):
+        counts = getattr(self.app, "sound_counts", None)
+        if not callable(counts):
             return None
-        if fresh and isinstance(ready, dict) and isinstance(every, dict):
+        ready, every = counts(enabled_only=True), counts()
+        if isinstance(ready, dict) and isinstance(every, dict):
             return ready, every
         return None
 
@@ -696,6 +720,13 @@ class HomePage(Page):
         except Exception:  # noqa: BLE001 - son en cours de redémarrage
             return False
 
+    def _cloud(self) -> bool:
+        """GeForce Now vu devant, et le jeu ne répond jamais : la nation ne viendra pas seule."""
+        try:
+            return getattr(self.app.engine, "gfn_without_api", False) is True
+        except Exception:  # noqa: BLE001 - simple indication
+            return False
+
     def _snapshot(self) -> tuple:
         """Tout ce dont l'affichage dépend (peu coûteux : comparé à chaque tour)."""
         app = self.app
@@ -714,7 +745,7 @@ class HomePage(Page):
             tuple(app.audio_problem),
             engine.nation, app.nation_mode(), cfg.get("manual_nation"),
             str(getattr(engine, "nation_source", "") or ""),
-            getattr(engine, "cloud_gaming", False) is True,
+            self._cloud(),
             bool(engine.in_battle), str(getattr(engine, "battle_reason", "")),
             str(cfg.get("battle_detect", "auto")), bool(cfg.get("enabled", True)),
             int(engine.stats.get("total", 0)), engine.last_played,
@@ -749,7 +780,7 @@ class HomePage(Page):
         sounds = sounds_step(counts, nation)
         where = nation_step(app.nation_mode(), nation, counts, str(hotkeys.get("next_nation", "")),
                             str(getattr(engine, "nation_source", "") or ""),
-                            getattr(engine, "cloud_gaming", False) is True)
+                            self._cloud())
         self.steps = {"mic": mic, "sounds": sounds, "nation": where}
         self.set_subtitle(headline([mic, sounds, where], paused))
 
@@ -770,8 +801,8 @@ class HomePage(Page):
             self.mic_buttons.show(self.settings_button, self.retry_button)
         elif mic.mode in ("nocard", "stopped", "novoice"):
             self.mic_buttons.show(self.retry_button)
-        elif mic.mode == "default_cable":
-            self.mic_buttons.show(self.windows_sound_button)
+        elif mic.mode == "default_cable":  # (puis relancer : c'est vu au lancement du son)
+            self.mic_buttons.show(self.windows_sound_button, self.retry_button)
         else:
             self.mic_buttons.show()
         # le lien « Réglages du son » ferait doublon avec le gros bouton
