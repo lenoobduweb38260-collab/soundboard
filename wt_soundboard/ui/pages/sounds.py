@@ -428,8 +428,10 @@ class SoundsPage(Page):
 
     def _app_nation(self) -> str:
         """La nation de l'appli ; inconnue (Auto, rien vu dans le jeu) : « Toutes les nations »,
-        jamais une nation choisie au hasard (le titre dit où vont les sons ajoutés)."""
-        nation = self.app.current_nation()
+        jamais une nation choisie au hasard (le titre dit où vont les sons ajoutés).
+        (``app.known_nation`` : ``current_nation`` rend « usa » quand rien n'est sûr.)"""
+        known = getattr(self.app, "known_nation", None)
+        nation = known() if callable(known) else self.app.current_nation()
         return nation if nation in NATIONS else COMMON
 
     def on_hide(self) -> None:
@@ -604,10 +606,9 @@ class SoundsPage(Page):
         mine = self._counts.get(self.nation, {})
         self.tabs.set_counts({key: int(mine.get(key, 0)) for key in EVENT_LABELS})
         # (un nombre sous chaque drapeau, même zéro : la rangée garde toujours la même hauteur ;
-        # le drapeau « Toutes les nations » est inventé : son nom est écrit dessous)
+        # le drapeau « Toutes les nations » est inventé : NationPicker écrit lui-même « Toutes · N »)
         badges = {nation: str(sum(self._counts.get(nation, {}).values()))
                   for nation in (*NATIONS, COMMON)}
-        badges[COMMON] = f"Toutes · {badges[COMMON]}"
         self.picker.set_badges(badges)
         n = self._trash_count
         self.trash_button.configure(text=f"🗑 Corbeille ({n})" if n else "🗑 Corbeille (vide)")

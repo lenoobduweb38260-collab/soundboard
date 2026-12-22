@@ -124,7 +124,7 @@ def app(tmp_path):
 def page(app):
     """La page ouverte sur France / Rechargement avec trois sons."""
     lib = app.engine.library
-    app.cfg["nation_mode"], app.cfg["manual_nation"] = "manual", "france"
+    app.set_nation("france")  # (comme un clic sur le drapeau : la nation est sûre)
     for name in ("Chargez", "Obus engagé", "On recharge"):
         lib.add_array(tone(), SR, "france", "reload", name)
     lib.add_array(tone(), SR, "france", "ready", "Canon prêt")
@@ -188,7 +188,7 @@ def test_page_builds_and_lists_sounds(app, page):
 
 
 def test_empty_folder_says_what_to_do(app):
-    app.cfg["nation_mode"], app.cfg["manual_nation"] = "manual", "italy"
+    app.set_nation("italy")
     app.show_page("sounds")
     page = app.pages["sounds"]
     wait(app, lambda: loaded(page) and page._loaded_once, what="le dossier vide")  # noqa: SLF001
@@ -219,8 +219,11 @@ def test_empty_folder_says_what_to_do(app):
 
 def test_unknown_nation_shows_all_nations_not_a_random_one(app, monkeypatch):
     """Nation pas encore connue : la page s'ouvre sur « Toutes les nations », pas sur une
-    nation que le joueur n'a pas choisie (les sons ajoutés iraient là sans qu'il le sache)."""
-    monkeypatch.setattr(app, "current_nation", lambda: None)
+    nation que le joueur n'a pas choisie (les sons ajoutés iraient là sans qu'il le sache) :
+    ni « États-Unis » (la valeur de départ), ni une nation choisie à la main un jour."""
+    app.cfg["nation_mode"], app.cfg["manual_nation"], app.cfg["last_nation"] = "auto", "italy", ""
+    monkeypatch.setattr(app.engine, "nation", None)
+    assert app.known_nation() is None and app.current_nation() == "italy"
     app.show_page("sounds")
     page = app.pages["sounds"]
     wait(app, lambda: loaded(page) and page._loaded_once, what="la page")  # noqa: SLF001
@@ -238,7 +241,7 @@ def test_nation_and_event_choice(app, page):
     assert "éteint" in str(page.info.cget("text"))  # « Canon prêt » n'est pas allumé dans Réglages
     # la page suit la nation du jeu tant que le joueur n'a rien choisi ici… ensuite elle reste
     app.show_page("home")
-    app.cfg["manual_nation"] = "usa"
+    app.set_nation("usa")
     app.show_page("sounds")
     pump(app, 0.1)
     assert page.nation == "france"
@@ -783,7 +786,7 @@ def test_upload_link_error_paths(app, page, monkeypatch):
 # ================================================================ 200 sons : fluide, rien de recréé
 def test_two_hundred_sounds_stay_smooth(app, monkeypatch):
     lib = app.engine.library
-    app.cfg["nation_mode"], app.cfg["manual_nation"] = "manual", "ussr"
+    app.set_nation("ussr")
     short = tone(0.05)
     for i in range(200):
         lib.add_array(short, SR, "ussr", "reload", f"Son numéro {i:03d}")
@@ -877,6 +880,7 @@ def test_close_app_during_background_work(tmp_path, monkeypatch):
         a.geometry("+0+0")
         lib = a.engine.library
         lib.add_array(tone(), SR, "usa", "reload", "Un")
+        a.set_nation("usa")
         a.show_page("sounds")
         page = a.pages["sounds"]
         wait(a, lambda: loaded(page) and len(shown_rows(page)) == 1)
@@ -961,6 +965,22 @@ def open_dialog(app, **kw):
     wait(app, lambda: dlg.state in ("idle", "nomic") and not dlg._monitor_busy,  # noqa: SLF001
          what="la fenêtre prête")
     return dlg
+
+
+def press(app, dlg, keysym: str) -> None:
+    """Une touche tapée dans la fenêtre ``dlg``. Tk donne une touche à la fenêtre qui a le
+    clavier : sur une machine chargée, celui-ci n'est pas toujours encore arrivé dans la fenêtre
+    qui vient de s'ouvrir (la touche partirait alors dans la fenêtre principale). On le lui
+    donne, et on attend qu'il y soit, avant de taper."""
+    dlg.focus_force()
+    end = time.monotonic() + 3.0
+    while time.monotonic() < end:
+        app.update()
+        focus = app.focus_get()
+        if focus is not None and focus.winfo_toplevel() is dlg:
+            break
+        time.sleep(0.01)
+    dlg.event_generate(f"<{keysym}>")
 
 
 def test_open_recorder_signature():
@@ -1198,12 +1218,34 @@ def test_recorder_mic_choice(app, mic):
     again.cancel()
 
 
+def test_recorder_without_sure_nation_lets_the_editor_ask(app, mic, monkeypatch):
+    """Auto, rien vu dans le jeu, aucun drapeau cliqué : « Enregistrer ma voix » ne range pas
+    la voix dans une nation au hasard (ni « États-Unis », ni une nation choisie à la main un
+    jour) : la fenêtre le dit, et l'éditeur reçoit nation=None pour la faire choisir."""
+    app.cfg["nation_mode"], app.cfg["manual_nation"], app.cfg["last_nation"] = "auto", "italy", ""
+    monkeypatch.setattr(app.engine, "nation", None)
+    assert app.known_nation() is None and app.current_nation() == "italy"
+    opened = {}
+    monkeypatch.setattr(app, "open_editor", lambda x, sr, **kw: opened.update(kw, x=x))
+    dlg = record.open_recorder(app)
+    wait(app, lambda: dlg.state in ("idle", "nomic") and not dlg._monitor_busy)  # noqa: SLF001
+    assert dlg.nation is None and dlg._flag is None  # noqa: SLF001 - pas de drapeau au hasard
+    labels = [str(w.cget("text")) for w in dlg.body.winfo_children()[2].winfo_children()]
+    assert "Rechargement · nation à choisir dans l'éditeur" in labels, labels
+    dlg.toggle()
+    wait(app, lambda: dlg.state == "rec")
+    dlg.toggle()
+    wait(app, lambda: "x" in opened, what="l'éditeur")
+    assert opened["nation"] is None and opened["name"] == record.DEFAULT_NAME
+
+
 def test_recorder_close_while_recording_releases_mic(app, mic):
     dlg = open_dialog(app)
     dlg.toggle()
     wait(app, lambda: dlg.state == "rec")
     rec = mic.instances[1]
-    dlg.event_generate("<Escape>")
+    app.focus_force()  # (le clavier est ailleurs : la touche doit quand même arriver ici)
+    press(app, dlg, "Escape")
     assert dlg.closed
     wait(app, lambda: rec.calls == ["start", "cancel"], what="le micro rendu")
     assert not any(r.recording for r in mic.instances) and record._open == []  # noqa: SLF001
@@ -1213,7 +1255,8 @@ def test_recorder_enter_key_and_double_click(app, mic, monkeypatch):
     opened = []
     monkeypatch.setattr(app, "open_editor", lambda x, sr, **kw: opened.append(kw))
     dlg = open_dialog(app)
-    dlg.event_generate("<Return>")
+    app.focus_force()  # (le clavier est ailleurs : la touche doit quand même arriver ici)
+    press(app, dlg, "Return")
     dlg.event_generate("<Return>")  # pendant « Je prépare le micro… » : sans effet
     wait(app, lambda: dlg.state == "rec")
     assert len(mic.instances) == 2
@@ -1357,6 +1400,7 @@ def test_place_text_and_small_helpers():
     assert record.place_text("france", "ready") == "France · Canon prêt"
     assert record.place_text("common", "reload") == "Toutes les nations · Rechargement"
     assert record.place_text("pads", "") == "Boutons"
+    assert record.place_text(None, "reload") == "Rechargement · nation à choisir dans l'éditeur"
     assert sounds_mod.place_label("usa", "reload") == "États-Unis · Rechargement"
     assert sounds_mod.duration_text(1.44) == "1,4 s" and sounds_mod.duration_text(0) == "—"
     assert sounds_mod.duration_text(65.2) == "1 min 05"

@@ -148,8 +148,11 @@ def prepare_clip(x: Any, sr: int, skip: float = 0.0) -> tuple[np.ndarray, int, s
     return np.ascontiguousarray(data), rate, ""
 
 
-def next_name(library: Any, nation: str, event: str) -> str:
-    """« Ma voix », puis « Ma voix 2 », « Ma voix 3 »… selon ce qui existe déjà."""
+def next_name(library: Any, nation: str | None, event: str) -> str:
+    """« Ma voix », puis « Ma voix 2 », « Ma voix 3 »… selon ce qui existe déjà
+    (nation pas encore choisie : « Ma voix », l'éditeur évite lui-même un nom déjà pris)."""
+    if nation is None:
+        return DEFAULT_NAME
     try:
         taken = {entry.name.lower() for entry in library.entries(nation, event if nation != PADS else None)}
     except Exception:  # noqa: BLE001 - un nom par défaut ne vaut pas une erreur
@@ -162,12 +165,29 @@ def next_name(library: Any, nation: str, event: str) -> str:
     return f"{DEFAULT_NAME} {number}"
 
 
-def place_text(nation: str, event: str) -> str:
-    """« France · Rechargement » : où le son sera proposé au rangement."""
+NATION_LATER = "nation à choisir dans l'éditeur"
+
+
+def place_text(nation: str | None, event: str) -> str:
+    """« France · Rechargement » : où le son sera proposé au rangement (nation pas encore
+    sûre : « Rechargement · nation à choisir dans l'éditeur »)."""
     if nation == PADS:
         return "Boutons"
+    if nation is None:
+        return f"{widgets.EVENT_LABELS.get(event, event)} · {NATION_LATER}"
     name = "Toutes les nations" if nation == COMMON else NATIONS.get(nation, nation)
     return f"{name} · {widgets.EVENT_LABELS.get(event, event)}"
+
+
+def _sure_nation(app: Any) -> str | None:
+    """La nation SÛRE de l'appli (``app.known_nation``), sinon None."""
+    try:
+        known = getattr(app, "known_nation", None)
+        nation = known() if callable(known) else app.current_nation()
+    except Exception:  # noqa: BLE001 - au pire, le joueur la choisit dans l'éditeur
+        log.debug("Nation en cours inconnue", exc_info=True)
+        return None
+    return nation if nation in NATIONS else None
 
 
 # ---------------------------------------------------------------- le gros bouton rond
@@ -286,7 +306,10 @@ class RecorderDialog(Dialog):
         super().__init__(app, "Enregistrer ma voix", modal=True)
         self.app = app
         self.on_saved = on_saved
-        self.nation = nation if nation in NATIONS or nation in (COMMON, PADS) else app.current_nation()
+        # nation pas encore sûre (Auto, rien vu dans le jeu) : None, l'éditeur la fera choisir ;
+        # jamais une nation au hasard (``current_nation`` rend « usa » quand rien n'est sûr)
+        self.nation: str | None = (nation if nation in NATIONS or nation in (COMMON, PADS)
+                                   else _sure_nation(app))
         self.event = event if event in widgets.EVENT_LABELS else "reload"
         self.state = "search"
         self.mics: list[tuple[str, int]] = []
@@ -323,7 +346,7 @@ class RecorderDialog(Dialog):
         place = ttk.Frame(body)
         place.pack(fill="x", pady=(px(8), 0))
         ttk.Label(place, text="Pour :", style="Muted.TLabel").pack(side="left")
-        if self.nation != PADS:
+        if self.nation is not None and self.nation != PADS:
             self._flag = flags.flag_image(self.nation, px(27), px(18), self)
             ttk.Label(place, image=self._flag).pack(side="left", padx=(px(8), 0))
         ttk.Label(place, text=place_text(self.nation, self.event), style="Strong.TLabel").pack(
@@ -763,7 +786,8 @@ def open_recorder(app: Any, *, nation: str | None = None, event: str = "reload",
                   on_saved: Callable[[Path], None] | None = None) -> RecorderDialog:
     """Ouvre « Enregistrer ma voix » et rend la fenêtre (non bloquant).
 
-    ``nation`` : clé de nation, "common" ou "pads" (défaut : la nation en cours).
+    ``nation`` : clé de nation, "common" ou "pads" (défaut : la nation sûre de l'appli, sinon
+    aucune : l'éditeur la fera choisir).
     ``on_saved(chemin)`` : appelé par l'éditeur quand le son est enregistré.
     """
     dialog = RecorderDialog(app, nation=nation, event=event, on_saved=on_saved)
@@ -771,5 +795,5 @@ def open_recorder(app: Any, *, nation: str | None = None, event: str = "reload",
     return dialog
 
 
-__all__ = ["RecorderDialog", "RoundButton", "close_all", "next_name", "open_recorder",
+__all__ = ["NATION_LATER", "RecorderDialog", "RoundButton", "close_all", "next_name", "open_recorder",
            "place_text", "prepare_clip", "scan_mics"]

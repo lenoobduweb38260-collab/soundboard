@@ -206,9 +206,11 @@ def write_sound(lib: Any, y: np.ndarray, sr: int, nation: str, event: str, name:
 
 
 def _known_nation(app: Any) -> str:
-    """La nation que l'appli connaît (choisie ou vue dans le jeu), sinon "" : à choisir."""
+    """La nation SÛRE de l'appli (choisie ou vue dans le jeu), sinon "" : à choisir.
+    (``app.known_nation`` ; ``current_nation`` rend « usa » quand rien n'est sûr.)"""
     try:
-        nation = app.current_nation()
+        known = getattr(app, "known_nation", None)
+        nation = known() if callable(known) else app.current_nation()
     except Exception:  # noqa: BLE001 - au pire, le joueur choisit lui-même
         log.debug("Nation en cours inconnue", exc_info=True)
         return ""

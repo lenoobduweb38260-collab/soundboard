@@ -944,7 +944,9 @@ def test_play_failure_and_missing_file_are_explained(app, toasts, monkeypatch):
     monkeypatch.setattr(app.engine, "play_pad", crash)
     page.tiles[pad["id"]].button.invoke()
     idle(app)
-    assert toasts.has("n'est pas parti. Une erreur est arrivée", "error")
+    # le texte d'erreur commun de l'appli (celui de logsetup : « Ça n'a pas marché… »)
+    assert toasts.has(f"n'est pas parti. {app_mod.GENERIC_ERROR}", "error")
+    assert not toasts.has("boum")
 
 
 def test_mouse_click_on_the_big_button(app, monkeypatch):
@@ -998,6 +1000,19 @@ def test_key_change_rebinds_and_reports_conflicts(app, toasts, monkeypatch):
     app.var("hotkeys.play").set("num2")
     pump(app, 0.2)
     assert "« Jouer un son »" in str(page.tiles[other["id"]].note.cget("text")).replace("\u00a0", " ")
+
+
+def test_letter_key_on_a_pad_warns_it_also_types(app, toasts):
+    """Une lettre, un chiffre ou Espace sur un bouton : le son partirait aussi quand le joueur
+    écrit dans Discord ou le tchat du jeu (les boutons jouent même en pause). Prévenu, mais
+    la touche est gardée ; F1 à F12 et le pavé numérique ne préviennent pas."""
+    pad = add_pad(app, "Rire")
+    tile = pads_page(app).tiles[pad["id"]]
+    assert tile.key_picker.choose("num7") and not toasts.has("sert aussi à écrire")
+    assert tile.key_picker.choose("g")
+    assert app.cfg.pad(pad["id"])["key"] == "g"
+    assert toasts.has("Attention : G sert aussi à écrire.", "warn")
+    assert toasts.has("Mieux vaut F1 à F12 ou le pavé numérique.", "warn")
 
 
 def test_volume_slider_is_saved(app):
@@ -1446,3 +1461,35 @@ def test_new_effect_pad_through_the_real_editor(app, toasts, monkeypatch):
     assert [p["label"] for p in pads] == [label]  # un seul bouton, pas deux
     assert app.engine.pad_path(pads[0]).is_file()
     assert list(page.tiles) == [pads[0]["id"]] and not page.tiles[pads[0]["id"]].button.missing
+
+
+def test_region_nation_template_never_guesses_the_nation(app):
+    """« Reconnaître ma nation » (Réglages, photo de l'écran) : sans nation sûre, la liste est
+    vide et il faut la choisir ; ni « États-Unis » (la valeur de départ), ni une nation choisie
+    à la main un jour. Avec une nation sûre (drapeau cliqué, F10, lue dans le jeu), elle est là."""
+    from wt_soundboard.ui.dialogs import region
+
+    picture = np.full((360, 640, 3), 90, np.uint8)
+    app.cfg["nation_mode"], app.cfg["manual_nation"], app.cfg["last_nation"] = "auto", "italy", ""
+    app.engine.nation = None
+    assert app.known_nation() is None and app.current_nation() == "italy"
+    dialog = region.open_region(app, picture, (640, 360))
+    pump(app, 0.2)
+    try:
+        assert dialog.nation.get() == ""
+        dialog.kind.set("nation")
+        dialog._update_form()  # noqa: SLF001 - comme un clic sur « Reconnaître ma nation »
+        assert dialog.select(10, 10, 60, 40)
+        dialog.save()
+        assert not dialog.closed and app.cfg["templates"] == []
+        assert "Choisis une nation dans la liste." in str(dialog.info.cget("text"))
+    finally:
+        dialog.cancel()
+    app.cfg["last_nation"] = "germany"
+    dialog = region.open_region(app, picture, (640, 360))
+    pump(app, 0.2)
+    try:
+        assert dialog.nation.get() == "Allemagne"
+    finally:
+        dialog.cancel()
+    pump(app, 0.1)
