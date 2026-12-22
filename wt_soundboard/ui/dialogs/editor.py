@@ -51,6 +51,7 @@ FX_MISSING = ("⚠ Les effets ne marchent pas sur ce PC : il manque un morceau d
 HINT = ("Tire les deux poignées pour couper le début et la fin. "
         "Quand tu écoutes, toi seul entends le son.")
 EMPTY_SOUND = "Ce son est vide : il n'y a rien à modifier."
+NATION_MISSING = "Choisis la nation de ce son (liste « Nation ») : il sera joué quand tu la joues."
 NOT_SAVED = ("Ce son n'est pas encore dans tes sons. Pour le garder, appuie sur « Continuer » "
              "puis sur « Enregistrer ».")
 
@@ -204,6 +205,16 @@ def write_sound(lib: Any, y: np.ndarray, sr: int, nation: str, event: str, name:
     return stored
 
 
+def _known_nation(app: Any) -> str:
+    """La nation que l'appli connaît (choisie ou vue dans le jeu), sinon "" : à choisir."""
+    try:
+        nation = app.current_nation()
+    except Exception:  # noqa: BLE001 - au pire, le joueur choisit lui-même
+        log.debug("Nation en cours inconnue", exc_info=True)
+        return ""
+    return nation if nation in NATIONS or nation == COMMON else ""
+
+
 def _stop_preview(audio: Any) -> None:
     try:
         audio.stop_preview()
@@ -274,7 +285,8 @@ class EditorDialog(Dialog):
         self.always_confirm = source_path is None
         self._flag: tk.PhotoImage | None = None
         # --- variables
-        start_nation = nation if nation in NATIONS or nation == COMMON else app.current_nation()
+        # nation inconnue (Auto, rien vu dans le jeu) : à choisir, jamais une nation au hasard
+        start_nation = nation if nation in NATIONS or nation == COMMON else _known_nation(app)
         self.name_var = tk.StringVar(master=self, value=(name or "").strip() or "Nouveau son")
         self.volume_var = tk.DoubleVar(master=self, value=1.0)
         self.level_var = tk.BooleanVar(master=self, value=True)
@@ -282,7 +294,8 @@ class EditorDialog(Dialog):
         self.amount_var = tk.DoubleVar(master=self, value=0.5)
         self.use_var = tk.StringVar(
             master=self, value=PAD_USE if nation == PADS else (event if event in EVENTS else "reload"))
-        self.nation_var = tk.StringVar(master=self, value=folder_label(start_nation))
+        self.nation_var = tk.StringVar(master=self,
+                                       value=folder_label(start_nation) if start_nation else "")
         self._nation_keys = {folder_label(key): key for key in (*NATIONS, COMMON)}
         self.compact = False  # version basse pour petit écran (voir _fit_screen)
         self._build()
@@ -474,7 +487,7 @@ class EditorDialog(Dialog):
         """(nation, événement) où ranger le son ; ("pads", "") pour un bouton."""
         if self.use_var.get() == PAD_USE:
             return PADS, ""
-        nation = self._nation_keys.get(self.nation_var.get()) or self.app.current_nation()
+        nation = self._nation_keys.get(self.nation_var.get(), "")  # "" : pas encore choisie
         event = self.use_var.get()
         return nation, event if event in EVENTS else "reload"
 
@@ -559,14 +572,16 @@ class EditorDialog(Dialog):
         # zone Ranger
         pad = self.use_var.get() == PAD_USE
         self.nation_box.configure(state="disabled" if pad or not usable or saving else "readonly")
-        nation = self._nation_keys.get(self.nation_var.get()) or self.app.current_nation()
+        nation = self._nation_keys.get(self.nation_var.get(), "")
         try:
-            self._flag = flags.flag_image(nation, px(36), px(24), self, dim=pad)
-            self.flag_label.configure(image=self._flag)
+            self._flag = flags.flag_image(nation, px(36), px(24), self, dim=pad) if nation else None
+            self.flag_label.configure(image=self._flag or "")
         except Exception:  # noqa: BLE001 - le drapeau n'est qu'un décor
             log.debug("Drapeau indisponible", exc_info=True)
         if pad:
             hint = "Un bouton marche avec toutes les nations. Tu le retrouveras dans « Boutons »."
+        elif not nation:
+            hint = NATION_MISSING
         elif nation == COMMON:
             hint = "Ce son servira pour les nations qui n'ont pas encore de son à elles."
         else:
@@ -836,6 +851,10 @@ class EditorDialog(Dialog):
         if not library_mod.safe_stem(library_mod.strip_audio_ext(name), fallback=""):
             self.set_status("error", "Donne un nom à ton son avant de l'enregistrer.")
             self.name_entry.focus_set()
+            return
+        if not self.destination()[0]:
+            self.set_status("warn", NATION_MISSING)
+            self.nation_box.focus_set()
             return
         mode = "new"
         if self.source is not None:

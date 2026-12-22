@@ -268,7 +268,7 @@ class SoundsPage(Page):
     # ================================================================ construction
     def build(self) -> None:
         app = self.app
-        self.nation: str = app.current_nation()
+        self.nation: str = self._app_nation()
         self.event: str = "reload"
         self.entries: list[SoundEntry] = []
         self.rows: list[_Row] = []
@@ -417,7 +417,7 @@ class SoundsPage(Page):
     # ================================================================ rendez-vous du socle
     def on_show(self) -> None:
         if not self._picked:
-            nation = self.app.current_nation()
+            nation = self._app_nation()
             if nation != self.nation:
                 self.nation = nation
                 self.picker.set(nation)
@@ -425,6 +425,12 @@ class SoundsPage(Page):
         self._set_sync_state(self.app.syncing)
         self._ticks = 0
         self.reload()
+
+    def _app_nation(self) -> str:
+        """La nation de l'appli ; inconnue (Auto, rien vu dans le jeu) : « Toutes les nations »,
+        jamais une nation choisie au hasard (le titre dit où vont les sons ajoutés)."""
+        nation = self.app.current_nation()
+        return nation if nation in NATIONS else COMMON
 
     def on_hide(self) -> None:
         self.stop_listening()

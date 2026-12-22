@@ -260,6 +260,25 @@ def test_pads_and_ready_are_preselected(app, audio):
     dlg.close()
 
 
+def test_unknown_nation_must_be_chosen_before_saving(app, audio, monkeypatch):
+    """Nation pas encore connue (Auto, GeForce Now) : rien n'est rangé dans une nation au hasard."""
+    monkeypatch.setattr(app, "current_nation", lambda: None)
+    dlg = open_editor(app, name="Feuer")
+    assert dlg.nation_var.get() == "" and dlg.destination() == ("", "reload")
+    assert "Choisis la nation de ce son" in str(dlg.store_hint.cget("text"))
+    dlg.save_button.invoke()
+    pump(app, 0.1)
+    assert not dlg.closed and "Choisis la nation de ce son" in dlg.status.text
+    assert not list(app.cfg.sounds_path.rglob("Feuer*.wav"))
+    dlg.nation_var.set("Allemagne")
+    dlg.nation_box.event_generate("<<ComboboxSelected>>")
+    pump(app, 0.05)
+    assert "Allemagne" in dlg.store_hint.cget("text")
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.closed and dlg.result == app.cfg.sounds_path / "germany" / "reload" / "Feuer.wav"
+
+
 def test_small_screen_keeps_the_buttons_visible(app, audio, monkeypatch):
     normal = open_editor(app)
     assert normal.compact is False

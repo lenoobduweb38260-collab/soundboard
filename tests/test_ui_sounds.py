@@ -217,6 +217,17 @@ def test_empty_folder_says_what_to_do(app):
     assert "éteint" in str(page.empty_text.cget("text"))
 
 
+def test_unknown_nation_shows_all_nations_not_a_random_one(app, monkeypatch):
+    """Nation pas encore connue : la page s'ouvre sur « Toutes les nations », pas sur une
+    nation que le joueur n'a pas choisie (les sons ajoutés iraient là sans qu'il le sache)."""
+    monkeypatch.setattr(app, "current_nation", lambda: None)
+    app.show_page("sounds")
+    page = app.pages["sounds"]
+    wait(app, lambda: loaded(page) and page._loaded_once, what="la page")  # noqa: SLF001
+    assert page.nation == "common" and page.picker.get() == "common"
+    assert str(page.nation_label.cget("text")) == "Toutes les nations"
+
+
 def test_nation_and_event_choice(app, page):
     page.picker._clicked("usa")  # noqa: SLF001 - comme un clic sur le drapeau
     wait(app, lambda: loaded(page) and [r.entry.name for r in shown_rows(page)] == ["Reloading"])
