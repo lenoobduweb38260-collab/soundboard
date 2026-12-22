@@ -1416,7 +1416,7 @@ def test_home_reuses_the_count_of_the_app(app, page, monkeypatch):
     comptage suivant) : l'Accueil le relit au lieu de reparcourir tous les dossiers de sons dans
     le fil de l'interface."""
     library = app.engine.library
-    calls: list[bool] = []
+    calls: list = []  # lectures des dossiers : True / False (counts), "both" (counts_both)
     real = library.counts
     monkeypatch.setattr(library, "counts", lambda enabled_only=False: calls.append(enabled_only)
                         or real(enabled_only=enabled_only))
@@ -1425,11 +1425,14 @@ def test_home_reuses_the_count_of_the_app(app, page, monkeypatch):
     app.set_nation("france")
     pump(app, 0.1)
     calls.clear()
-    app._recount()  # le comptage régulier du socle (bandeau)
+    app._recount()  # le comptage régulier du socle (bandeau)…
+    app.sound_counts(), app.sound_counts(enabled_only=True)  # … et ce qu'il garde pour les pages
+    by_the_app = sorted(calls, key=str)
+    assert by_the_app in ([False, True], ["both"])
     page._recount()
     page._recount()
-    # une seule lecture des dossiers par sorte de comptage, pour le socle ET l'Accueil
-    assert sorted(calls) == [False, True]
+    # l'Accueil ne relit aucun dossier : il reprend le comptage du socle
+    assert sorted(calls, key=str) == by_the_app
     assert page._counts == home.Counts(own=1, common=1, ready=2, total=2)
     # un son ajouté : le socle recompte avant de prévenir, l'Accueil voit le nouveau compte
     add_sound(app, "france", name="On recharge")
@@ -1438,6 +1441,9 @@ def test_home_reuses_the_count_of_the_app(app, page, monkeypatch):
     # sans comptage du socle : l'Accueil compte lui-même, comme avant
     calls.clear()
     monkeypatch.setattr(app, "sound_counts", None, raising=False)
+    real_both = getattr(library, "counts_both", None)
+    if real_both is not None:  # (le socle peut compter les deux d'un coup)
+        monkeypatch.setattr(library, "counts_both", lambda: calls.append("both") or real_both())
     page._recount()
     assert sorted(calls) == [False, True]
     # fenêtre réduite : le tour régulier ne relit pas les dossiers
