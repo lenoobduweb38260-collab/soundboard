@@ -75,6 +75,10 @@ EVENT_ERRORS_FULL = 3  # traces complètes par (page, genre d'événement) ; ens
 GENERIC_ERROR = "Une erreur est arrivée. Le détail est dans le journal."
 RESTARTED_TEXT = "Le son est relancé."
 RESTART_LABEL = "⟳ Relancer le son"
+# flux audio arrêté : appareil débranché, ou Windows qui a relancé son service du son (réveil…)
+AUDIO_STOPPED_TEXT = ("Le son s'est arrêté. Clique sur « Relancer le son ». Si ça ne repart pas, "
+                      "rebranche ton casque ou ton micro.")
+AUDIO_BACK_TEXT = "Le son s'était coupé, il est reparti tout seul."
 # « ❚❚ » : deux barres nettes sous Windows (« ⏸ » y ressemble au carré « ⏹ Tout couper »)
 PAUSE_LABEL = "❚❚ Pause"
 # bandeau : aucun micro trouvé (le faux micro marche : les sons partent)
@@ -1165,9 +1169,7 @@ class App(tk.Tk):
                     "Le faux micro (VB-Cable) n'est pas installé ou pas trouvé. "
                     "Regarde la page Accueil.")
         if self.audio_problem:
-            return ("warn", "Le son s'est arrêté",
-                    "Un appareil audio a été débranché. Rebranche-le, puis clique sur "
-                    "« Relancer le son ».")
+            return ("warn", "Le son s'est arrêté", AUDIO_STOPPED_TEXT)
         problems = getattr(audio, "part_problems", None)
         if isinstance(problems, list) and problems:
             # le titre suit le message : seul le casque manque -> « Casque introuvable »
@@ -1483,11 +1485,10 @@ class App(tk.Tk):
             self.audio_problem = list(payload or [])
             self._refresh_band(force=True)
             if self.audio_problem:
-                self.toast("Le son s'est arrêté (appareil débranché ?). Rebranche-le, puis "
-                           "relance le son.", "warn", 0,
+                self.toast(AUDIO_STOPPED_TEXT, "warn", 0,
                            action=("Relancer le son", self.restart_audio))
-            elif was:
-                self.toast("Le son est reparti.", "ok")
+            elif was and not self.audio_restarting:  # (relance demandée : done() le dit)
+                self.toast(AUDIO_BACK_TEXT, "ok")
         self._emit(kind, payload)
 
     def _release_leftover_ptt(self) -> None:

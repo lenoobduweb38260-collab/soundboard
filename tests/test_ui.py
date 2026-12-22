@@ -719,7 +719,20 @@ def test_engine_events_reach_pages_and_are_handled(app, monkeypatch):
     assert wait_for(app, lambda: app.audio_problem == [])
     pump(app, 0.2)
     assert not app._restart_button.winfo_manager()
-    assert any("reparti" in t.text for t in app.toasts.toasts)
+    assert any(t.text == app_mod.AUDIO_BACK_TEXT for t in app.toasts.toasts)
+    app.toasts.clear()
+    # pendant une relance demandée par le joueur, c'est la relance qui dit le résultat
+    post("audio_problem", ["cable"])
+    assert wait_for(app, lambda: app.audio_problem == ["cable"])
+    assert any(t.text == app_mod.AUDIO_STOPPED_TEXT for t in app.toasts.toasts)
+    assert "débranché ?" not in app_mod.AUDIO_STOPPED_TEXT  # Windows coupe aussi le son seul
+    app.toasts.clear()
+    app.audio_restarting = True
+    post("audio_problem", [])
+    assert wait_for(app, lambda: app.audio_problem == [])
+    pump(app, 0.1)
+    assert not any(t.text == app_mod.AUDIO_BACK_TEXT for t in app.toasts.toasts)
+    app.audio_restarting = False
     app.toasts.clear()
 
     # une page qui plante dans on_event ne bloque pas les autres
