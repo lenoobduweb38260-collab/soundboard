@@ -115,6 +115,7 @@ def fake_audio_ok(app, monkeypatch) -> None:
     """Fait croire que le faux micro marche (il n'y a pas de carte son ici)."""
     monkeypatch.setattr(app.engine.audio, "error", None, raising=False)
     monkeypatch.setattr(app.engine.audio, "cable", object(), raising=False)
+    monkeypatch.setattr(app.engine.audio, "mic", object(), raising=False)
     monkeypatch.setattr(app.engine.audio, "levels", lambda: {"mic": 0.5, "out": 0.25})
     monkeypatch.setattr(app.engine.audio, "stop", lambda: None)
 
@@ -172,6 +173,7 @@ def test_status_band_says_what_is_wrong_then_ready(app, monkeypatch):
     assert app.status()[:2] == ("warn", expected)
     app.engine.nation = "germany"  # nation connue : il manque vraiment des sons
     assert app.status()[:2] == ("warn", "Aucun son pour cette nation")
+    assert "Rien pour la nation « Allemagne »" in app.status()[2]
     app.engine.nation = None
     assert app.status()[:2] == ("warn", "Choisis ta nation") and "drapeau" in app.status()[2]
     monkeypatch.setattr(app.engine.library, "counts", lambda *a, **k: {})
@@ -179,6 +181,43 @@ def test_status_band_says_what_is_wrong_then_ready(app, monkeypatch):
     assert app.status()[:2] == ("warn", "Aucun son pour l'instant")
     monkeypatch.setattr(app.engine.audio, "cable", None, raising=False)
     assert app.status()[:2] == ("error", "Faux micro introuvable")
+
+
+def test_status_band_never_says_ready_when_something_is_missing(app, monkeypatch):
+    """« Prêt » promet qu'un son partira au tir et que la voix passe : jamais si c'est faux."""
+    from wt_soundboard import audio as audio_mod
+
+    fake_audio_ok(app, monkeypatch)
+    monkeypatch.setattr(app.engine.library, "files", lambda nation, event: [Path("a.wav")])
+    monkeypatch.setattr(app.engine.library, "counts", lambda *a, **k: {"usa": {"reload": 1}})
+    app._recount()
+    assert app.status()[:2] == ("ok", "Prêt")
+    # aucun micro trouvé (micro Bluetooth pas encore connecté…) : la voix ne passe pas
+    monkeypatch.setattr(app.engine.audio, "mic", None, raising=False)
+    kind, text, detail = app.status()
+    assert (kind, text) == ("warn", "Ta voix ne passe pas") and "micro n'est pas trouvé" in detail
+    pump(app, 0.4)
+    assert app._status_dot.text == "Ta voix ne passe pas"
+    app.cfg["mic_passthrough"] = False  # voix coupée exprès : rien à dire
+    assert app.status()[:2] == ("ok", "Prêt")
+    app.cfg["mic_passthrough"] = True
+    monkeypatch.setattr(app.engine.audio, "mic", object(), raising=False)
+    # plus de touche de tir (✕ dans Réglages) : rien ne partira au tir
+    app.cfg["fire_key"] = ""
+    kind, text, detail = app.status()
+    assert (kind, text) == ("warn", "Pas de touche de tir") and "Déclenchement" in detail
+    app.cfg["reload_mode"] = "both"  # la détection à l'écran déclenche encore
+    assert app.status()[:2] == ("ok", "Prêt")
+    app.cfg["reload_mode"], app.cfg["fire_key"] = "fire_key", "mouse_left"
+    # seul le casque manque : le titre parle du casque, pas de la voix
+    monkeypatch.setattr(app.engine.audio, "part_problems", [audio_mod.MONITOR_MISSING_TEXT],
+                        raising=False)
+    assert app.status()[:2] == ("warn", "Casque introuvable")
+    monkeypatch.setattr(app.engine.audio, "mic", None, raising=False)  # pas de micro du tout
+    assert app.status()[:2] == ("warn", "Casque introuvable")  # le message parle du casque
+    monkeypatch.setattr(app.engine.audio, "part_problems",
+                        [audio_mod.MIC_BLOCKED_TEXT, audio_mod.MONITOR_MISSING_TEXT], raising=False)
+    assert app.status()[:2] == ("warn", "Ta voix ne passe pas")
 
 
 def test_nation_choice(app):
@@ -1946,6 +1985,19 @@ def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
     assert seen.count("audio") == 2  # les pages sont prévenues même après une panne
     assert any("relancer le son" in t.text for t in app.toasts.toasts)
     app.toasts.clear()
+
+    # le faux micro repart mais le casque manque encore : on ne dit pas « tout est relancé »
+    fake_audio_ok(app, monkeypatch)
+    monkeypatch.setattr(app.engine.audio, "part_problems", ["Ton casque ne s'ouvre pas."],
+                        raising=False)
+    monkeypatch.setattr(app.engine, "restart_audio", lambda: None)
+    app.restart_audio()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    texts = [t.text for t in app.toasts.toasts]
+    assert app_mod.RESTARTED_TEXT not in texts
+    assert any(t.startswith("Le son est relancé, mais") and "casque" in t for t in texts)
+    app.toasts.clear()
+    monkeypatch.setattr(app.engine.audio, "part_problems", [], raising=False)
 
 
 def test_live_error_message_is_shown_as_is():

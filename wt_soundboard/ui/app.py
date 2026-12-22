@@ -73,6 +73,11 @@ MAX_ERRORS_KEPT = 200  # taille de app.errors
 EVENT_ERRORS_FULL = 3  # traces complètes par (page, genre d'événement) ; ensuite une ligne rare
 GENERIC_ERROR = "Une erreur est arrivée. Le détail est dans le journal."
 RESTARTED_TEXT = "Le son est relancé."
+# bandeau : aucun micro trouvé (le faux micro marche : les sons partent)
+NO_MIC_TEXT = ("Les sons partent, mais ton micro n'est pas trouvé : tes coéquipiers n'entendent pas "
+               "ta voix. Branche-le, puis regarde l'étape 1 de l'Accueil.")
+NO_FIRE_KEY_TEXT = ("Aucune touche de tir : rien ne part quand tu tires. Choisis-en une dans "
+                    "Réglages, onglet « Déclenchement ».")
 CABLE_STILL_MISSING = ("Le faux micro est toujours introuvable. Si tu viens de l'installer, "
                        "redémarre le PC.")
 # erreurs dont le message est déjà une phrase en français à montrer telle quelle
@@ -87,6 +92,16 @@ HOTKEY_LABELS: dict[str, str] = {
     "save_capture": "Garder le son du jeu",
     "stop": "Couper tous les sons",
 }
+
+
+def _audio_text(name: str) -> str:
+    """Un texte du module audio (MONITOR_MISSING_TEXT…), vide s'il n'existe pas."""
+    try:
+        from wt_soundboard import audio as audio_mod
+
+        return str(getattr(audio_mod, name, "") or "")
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _is_fake_mic(name: str) -> bool:
@@ -384,7 +399,8 @@ class App(tk.Tk):
         except Exception as exc:  # noqa: BLE001
             log.exception("Capture du son du PC indisponible")
             self.capture = None
-            self.capture_reason = f"La capture du son du PC ne marche pas ici ({exc})."
+            # le détail technique est au journal (log.exception ci-dessus)
+            self.capture_reason = "La capture du son du PC ne marche pas ici."
 
     def _startup_messages(self) -> None:
         build = updater.current_build()
@@ -977,16 +993,24 @@ class App(tk.Tk):
                     "« Relancer le son ».")
         problems = getattr(audio, "part_problems", None)
         if isinstance(problems, list) and problems:
-            title = "Ta voix ne passe pas" if getattr(audio, "mic", None) is None and \
-                self.cfg.get("mic_passthrough", True) else "Casque introuvable"
+            # le titre suit le message : seul le casque manque -> « Casque introuvable »
+            monitor_text = _audio_text("MONITOR_MISSING_TEXT")
+            voice = any(str(p) != monitor_text for p in problems)
+            title = "Ta voix ne passe pas" if voice else "Casque introuvable"
             return ("warn", title, " ".join(str(p) for p in problems))
         cable_name = getattr(audio, "cable_name", "")
         if isinstance(cable_name, str) and cable_name.strip() and not _is_fake_mic(cable_name):
             return ("warn", "Le faux micro n'est pas le bon",
                     f"Les sons partent dans « {cable_name.strip()} », qui n'est pas un faux micro : "
                     "tes coéquipiers ne les entendent pas. Va dans Réglages, onglet « Audio ».")
+        if getattr(audio, "mic", None) is None and self.cfg.get("mic_passthrough", True):
+            # aucun micro trouvé (pas seulement « refuse de s'ouvrir ») : même alerte que l'Accueil
+            return ("warn", "Ta voix ne passe pas", NO_MIC_TEXT)
         if not self.cfg["enabled"]:
             return ("pause", "En pause", "Les sons automatiques sont arrêtés. Clique sur Reprendre.")
+        if self.cfg.get("reload_mode", "fire_key") == "fire_key" and \
+                not normalize_key(str(self.cfg.get("fire_key", "") or "")):
+            return ("warn", "Pas de touche de tir", NO_FIRE_KEY_TEXT)
         if not self._has_sound:
             if self._sound_total == 0:
                 return ("warn", "Aucun son pour l'instant",
@@ -997,7 +1021,7 @@ class App(tk.Tk):
                         "joues (avec GeForce Now, elle ne peut pas la deviner). Clique sur ton "
                         "drapeau dans la page Accueil.")
             return ("warn", "Aucun son pour cette nation",
-                    f"Il n'y a pas de son pour {nation_label(self.engine.nation)}. "
+                    f"Rien pour la nation « {nation_label(self.engine.nation)} ». "
                     "Ajoutes-en dans « Mes sons ».")
         return ("ok", "Prêt", "Tout est en place : un son partira quand tu tireras.")
 
@@ -1067,6 +1091,11 @@ class App(tk.Tk):
                 self.toast(f"Le son ne redémarre pas : {audio.error}", "error", 6000)
             elif getattr(audio, "cable", None) is None:
                 self.toast(CABLE_STILL_MISSING, "warn", 6000)
+            elif isinstance(getattr(audio, "part_problems", None), list) and audio.part_problems:
+                # le faux micro repart, mais le micro ou le casque manque encore : le dire
+                self.toast("Le son est relancé, mais : " + " ".join(str(p) for p in
+                                                                     audio.part_problems),
+                           "warn", 8000)
             else:
                 self.toast(RESTARTED_TEXT, "ok")
             self._emit("audio", None)
