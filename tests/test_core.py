@@ -1,6 +1,7 @@
 """Essais des images (détection à l'écran, screen.py), des dessins lissés (ui/draw.py) et des
 fenêtres « Enregistrer ma voix » et « Nouveau modèle d'image » (ui/dialogs/record.py, region.py)."""
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -412,3 +413,79 @@ def test_the_mic_settings_of_windows_are_named_the_same_everywhere():
         assert "Confidentialité et sécurité" in _flat(text), text
         assert "Microphone" in _flat(text), text
     assert "Micro)" not in _flat(record.MUTED)
+
+
+def _tk_app(tmp_path):
+    """L'appli entière, sans réseau ni écoute (fenêtres « Enregistrer ma voix » et suivantes)."""
+    tk = pytest.importorskip("tkinter")
+    pytest.importorskip("sv_ttk")
+    try:
+        tk.Tk().destroy()
+    except tk.TclError:
+        pytest.skip("pas d'écran")
+    from wt_soundboard.ui import app as app_mod
+
+    app = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    app.geometry("+0+0")
+    return app
+
+
+def _spin(app, seconds: float = 0.2, until=None) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not (until is not None and until()):
+        app.update()
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def tk_app(tmp_path):
+    app = _tk_app(tmp_path)
+    _spin(app, 0.15)
+    yield app
+    from wt_soundboard.ui import widgets
+
+    widgets.Dialog.auto = None
+    _spin(app, 60, until=lambda: not app._bg_threads)  # noqa: SLF001 - fils de fond du démarrage
+    errors, violations = list(app.errors), list(app.thread_violations)
+    app.close()
+    assert app.live_threads() == [] and errors == [] and violations == []
+
+
+def _open_recorder(app):
+    dlg = app.open_recorder(event="reload")
+    _spin(app, 8, until=lambda: dlg.state in ("idle", "nomic") and not dlg._monitor_busy)  # noqa: SLF001
+    assert dlg.state in ("idle", "nomic")
+    return dlg
+
+
+def test_recorder_shrinks_on_a_small_screen(tk_app, monkeypatch):
+    """Portable de 768 px de haut avec l'interface agrandie : la fenêtre était plus haute que
+    l'écran (mesuré sous Windows : 812 px pour 720 utiles) et « Annuler » passait sous la barre
+    des tâches. Elle se fait plus basse : moins de marges et un rond plus petit, puis sans la
+    phrase d'explication si ça ne suffit pas."""
+    from wt_soundboard.ui import theme
+    from wt_soundboard.ui.dialogs import record
+
+    normal = _open_recorder(tk_app)
+    assert normal.compact is False and normal.intro_label.winfo_ismapped()
+    full = normal.winfo_reqheight()
+    normal.close(None)
+    margin = theme.px(record.SCREEN_MARGIN)
+
+    small = full + margin - theme.px(40)  # il manque un peu de place
+    monkeypatch.setattr(record.RecorderDialog, "winfo_screenheight", lambda self: small)
+    dlg = _open_recorder(tk_app)
+    assert dlg.compact is True
+    assert dlg.winfo_reqheight() + margin <= small
+    assert dlg.intro_label.winfo_ismapped()  # la phrase du haut reste : assez de place sans elle
+    assert dlg.cancel_button.winfo_ismapped() and dlg.button.winfo_ismapped()
+    assert int(dlg.button.cget("height")) == theme.px(record.COMPACT_BUTTON_SIZE)
+    dlg.close(None)
+
+    tiny = full + margin - theme.px(140)  # il en manque beaucoup
+    monkeypatch.setattr(record.RecorderDialog, "winfo_screenheight", lambda self: tiny)
+    dlg = _open_recorder(tk_app)
+    assert dlg.compact is True and not dlg.intro_label.winfo_ismapped()
+    assert dlg.winfo_reqheight() + margin <= tiny
+    assert dlg.cancel_button.winfo_ismapped() and dlg.status.winfo_exists()
+    dlg.close(None)

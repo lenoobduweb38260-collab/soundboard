@@ -41,6 +41,9 @@ MIN_SECONDS = 0.2  # en dessous : rien d'utilisable
 SILENT_DB = -60.0  # crête en dessous : le micro n'a rien entendu
 TRIM_PAD_MS = 80  # marge gardée autour de la voix (l'éditeur permet de couper plus près)
 QUIET_AFTER = 4.0  # secondes sans rien entendre avant de proposer de vérifier le micro
+SCREEN_MARGIN = 90  # barre de titre de la fenêtre + barre des tâches de Windows (comme l'éditeur)
+BUTTON_SIZE = 96  # le gros bouton rond
+COMPACT_BUTTON_SIZE = 64  # le même sur un petit écran
 AUTO = "Automatique"
 DEFAULT_NAME = "Ma voix"
 
@@ -175,7 +178,7 @@ class RoundButton(tk.Canvas):
     ``invoke()`` fait comme un clic. ``set(mode, digit="")`` : record | stop | count | wait | off.
     """
 
-    def __init__(self, parent: tk.Misc, command: Callable[[], None], size: int = 96):
+    def __init__(self, parent: tk.Misc, command: Callable[[], None], size: int = BUTTON_SIZE):
         self._size = px(size)
         super().__init__(parent, width=self._size, height=self._size, highlightthickness=0,
                          borderwidth=0, background=theme.colors["bg"], cursor="hand2", takefocus=1)
@@ -199,6 +202,12 @@ class RoundButton(tk.Canvas):
 
     def _forget_photo(self) -> None:
         self._photo = None
+
+    def resize(self, size: int) -> None:
+        """Change la taille du bouton (``size`` avant mise à l'échelle, comme à la création)."""
+        self._size = px(size)
+        self.configure(width=self._size, height=self._size)
+        self._draw(force=True)
 
     @property
     def enabled(self) -> bool:
@@ -294,7 +303,9 @@ class RecorderDialog(Dialog):
         self._hw = threading.Lock()  # une seule commande au micro à la fois
         self._flag: Any = None
         self._hint = ""
+        self.compact = False  # version basse pour petit écran (voir _fit_screen)
         self._build()
+        self._fit_screen()
         self.bind("<Destroy>", self._on_destroy, add="+")
         self.bind("<Return>", lambda _e: self.toggle(), add="+")
         _open.append(self)
@@ -306,7 +317,9 @@ class RecorderDialog(Dialog):
     def _build(self) -> None:
         app, body = self.app, self.body
         ttk.Frame(body, width=px(450)).pack()  # largeur de la fenêtre
-        widgets.WrapLabel(body, text=INTRO, style="Muted.TLabel", wraplength=px(450)).pack(fill="x")
+        self.intro_label = widgets.WrapLabel(body, text=INTRO, style="Muted.TLabel",
+                                             wraplength=px(450))
+        self.intro_label.pack(fill="x")
         place = ttk.Frame(body)
         place.pack(fill="x", pady=(px(8), 0))
         ttk.Label(place, text="Pour :", style="Muted.TLabel").pack(side="left")
@@ -316,7 +329,7 @@ class RecorderDialog(Dialog):
         ttk.Label(place, text=place_text(self.nation, self.event), style="Strong.TLabel").pack(
             side="left", padx=(px(8), 0))
 
-        grid = ttk.Frame(body)
+        self.grid_frame = grid = ttk.Frame(body)
         grid.pack(fill="x", pady=(px(16), 0))
         grid.columnconfigure(1, weight=1)
         ttk.Label(grid, text="Micro").grid(row=0, column=0, sticky="w", padx=(0, px(12)))
@@ -352,13 +365,39 @@ class RecorderDialog(Dialog):
         self.countdown_box.pack(anchor="w", pady=(px(14), 0))
 
         # la place du message est réservée : la fenêtre ne change pas de taille quand il arrive
-        holder = ttk.Frame(body, height=px(98))
+        self.message_holder = holder = ttk.Frame(body, height=px(98))
         holder.pack(fill="x", pady=(px(10), 0))
         holder.pack_propagate(False)
         self.status = widgets.StatusDot(holder, "info", "", wrap=True)
         self._status_shown = False
         self.status_kind, self.status_text = "", ""
         self.cancel_button = self.add_button("Annuler", self.cancel)
+
+    def _fit_screen(self) -> None:
+        """Petit écran (portable de 768 px de haut avec l'affichage agrandi) : la fenêtre se
+        fait plus basse pour que le bouton « Annuler » reste visible. D'abord moins de marges et
+        un rond plus petit, puis, s'il le faut encore, sans la phrase d'explication du haut."""
+        try:
+            self.update_idletasks()
+            room = self.winfo_screenheight() - px(SCREEN_MARGIN)
+            if self.winfo_reqheight() <= room:
+                return
+            self.compact = True
+            self.heading_label.pack_forget()  # le titre reste écrit dans la barre de la fenêtre
+            pad = px(14)
+            self.body.configure(padding=(pad, pad, pad, px(8)))
+            self.buttons.configure(padding=(pad, 0, pad, pad))
+            self.grid_frame.pack_configure(pady=(px(8), 0))
+            self.button.resize(COMPACT_BUTTON_SIZE)
+            self.button.pack_configure(pady=(px(6), px(2)))
+            self.time_label.pack_configure(pady=(px(2), px(2)))
+            self.countdown_box.pack_configure(pady=(px(6), 0))
+            self.message_holder.pack_configure(pady=(px(4), 0))
+            self.update_idletasks()
+            if self.winfo_reqheight() > room:
+                self.intro_label.pack_forget()
+        except tk.TclError:
+            log.debug("Mesure de l'écran impossible", exc_info=True)
 
     # ------------------------------------------------------------ affichage
     def set_status(self, kind: str = "", text: str = "") -> None:
