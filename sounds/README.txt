@@ -25,10 +25,11 @@ Autres dossiers :
   .corbeille  = les sons que tu as mis à la corbeille. Rien n'est effacé pour de bon :
                 « Corbeille » dans la page « Mes sons » les remet à leur place.
 
-Les captures du « son du jeu » sont à part, dans le dossier « captures » à côté de l'appli.
+Les captures du « son du jeu » sont à part, dans le dossier « captures », à côté de ce
+dossier « sounds ».
 
 Sons partagés : mets-les sur GitHub (« Partager mes sons… » dans la page « Mes sons »).
 L'appli les récupère toute seule à chaque démarrage (ou avec « 🔄 Récupérer les voix »),
 sans jamais écraser un son que tu as fait ou modifié (l'ancienne version va dans la
-corbeille). Une voix que tu mets à la corbeille ne revient pas ; « Tout remettre » (dans
-la corbeille) les fait revenir.
+corbeille). Une voix que tu mets à la corbeille ne revient pas toute seule : pour la ravoir,
+ouvre « 🗑 Corbeille » et clique sur « Remettre » (ou « Tout remettre »).

@@ -177,9 +177,11 @@ Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 
 ## 🛠️ Pour aller plus loin (facultatif)
 
-- **Sons partagés sur GitHub** : **Mes sons** → **Déposer des sons sur GitHub** ouvre le bon
-  dossier ; **🔄 GitHub** les récupère (c'est aussi fait à chaque démarrage). Un son que tu as
-  modifié n'est jamais écrasé : l'ancienne version va dans la corbeille.
+- **Sons partagés sur GitHub** : **Mes sons** → **Partager mes sons…** ouvre GitHub dans ton
+  navigateur, au bon dossier (il faut y être connecté) ; **🔄 Récupérer les voix** les récupère
+  (c'est aussi fait à chaque démarrage). Un son que tu as modifié n'est jamais écrasé : l'ancienne
+  version va dans la corbeille. Une voix que tu mets à la corbeille ne revient pas toute seule :
+  pour la ravoir, ouvre **🗑 Corbeille** et clique sur **Remettre** (ou **Tout remettre**).
 - **Détection à l'écran (avancé)** (**Réglages**) : l'appli peut reconnaître l'indicateur de
   rechargement, le drapeau de ta nation ou la mini-carte. Appuie sur **F7** en jeu, puis
   **➕ Nouveau modèle…** et entoure l'élément.
@@ -221,6 +223,9 @@ python tools/ui_shots.py dossier      # captures de toutes les pages et fenêtre
 - L'exe : `build_exe.bat` (PyInstaller, puis auto-test de l'exe :
   `WTSoundboard.exe --selftest dossier`).
 - L'icône de l'exe : `assets/icon.ico`, refaite par `python tools/make_icon.py`.
+- Versions exactes de l'exe publié et des essais de la CI : `requirements-lock.txt`, à refaire
+  avec `python tools/update_lock.py` après un changement de `requirements.txt` (`--upgrade`
+  pour prendre exprès les dernières versions permises).
 
 Chaque envoi sur GitHub recompile l'exe (GitHub Actions) et met à jour le lien de
 téléchargement. Ajouter des sons ne recompile rien.

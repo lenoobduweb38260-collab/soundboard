@@ -192,9 +192,10 @@ def test_stuck_selftest_stops_and_writes_its_report(tmp_path):
 
 
 def test_requirements_never_take_a_new_major_version():
-    """L'exe publié est construit avec ``pip install -r requirements.txt`` : chaque bibliothèque a
-    une borne haute (prochaine version majeure), pour qu'une version qui casse tout n'arrive pas
-    chez le joueur sans avoir été essayée. pycaw est numérotée par dates : pas de version majeure."""
+    """Chaque bibliothèque a une borne haute (prochaine version majeure), pour qu'une version qui
+    casse tout n'arrive pas chez le joueur sans avoir été essayée : requirements-lock.txt (les
+    versions exactes de l'exe publié) est refait dans ces bornes. pycaw est numérotée par dates :
+    pas de version majeure."""
     import re
 
     lines = [line.split("#", 1)[0].strip()

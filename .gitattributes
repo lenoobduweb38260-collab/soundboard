@@ -1,0 +1,4 @@
+# Fichiers de commandes de Windows : toujours des fins de ligne Windows (CRLF) une fois
+# sortis du dépôt (copie, « Download ZIP »). Avec des fins de ligne Linux, cmd.exe lit
+# mal un .bat qui a des accents et « chcp 65001 » : rien ne marche.
+*.bat text eol=crlf

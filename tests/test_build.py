@@ -2,12 +2,15 @@
 d'essai. Rien de lourd ici (ni Tk, ni son) : ce fichier tourne partout."""
 from __future__ import annotations
 
+import ast
 import ctypes
 import importlib.util
+import io
 import json
 import struct
 import subprocess
 import sys
+import tarfile
 import zlib
 from pathlib import Path
 
@@ -94,10 +97,86 @@ def test_both_exe_recipes_give_the_icon_and_the_version():
 def test_batch_files_have_windows_line_ends():
     """Un .bat avec des fins de ligne Linux, des accents et « chcp 65001 » est mal lu par
     cmd.exe (mesuré sur la machine Windows : « '001' is not recognized… », rien n'est
-    fabriqué) ; « Download ZIP » de GitHub garde les fins de ligne telles quelles."""
+    fabriqué). Voir aussi .gitattributes et l'essai suivant."""
     for name in ("build_exe.bat", "lancer.bat"):
         data = (ROOT / name).read_bytes()
         assert data.count(b"\n") == data.count(b"\r\n") > 0, name
+
+
+def test_batch_files_take_python_3_12_first():
+    """L'exe publié est fait avec Python 3.12 (build.yml). Avec « py -3 », une machine qui a
+    aussi un Python plus récent le prend (3.15 sur la machine Windows de GitHub) : proc-tap
+    n'y a pas sa partie native, et l'auto-test de l'exe fait à la maison échoue (mesuré)."""
+    workflow = WORKFLOW.read_text("utf-8")
+    assert workflow.count('python-version: "3.12"') >= 2
+    for name in ("build_exe.bat", "lancer.bat"):
+        lines = (ROOT / name).read_text("utf-8").splitlines()
+        assert "where py >nul 2>nul && py -3.12 -c \"\" >nul 2>nul && set PY=py -3.12" in lines, name
+        assert "where py >nul 2>nul && set PY=py -3" in lines, name  # repli : le plus récent
+        first = lines.index("where py >nul 2>nul && set PY=py -3")
+        assert lines.index("where py >nul 2>nul && py -3.12 -c \"\" >nul 2>nul && set PY=py -3.12") > first
+        assert not any("(set PY=py -3)" in line for line in lines), name
+    bat = (ROOT / "build_exe.bat").read_text("utf-8")
+    assert "sys.version_info[:2] != (3, 12)" in bat  # un vieux .venv d'un autre Python : il le dit
+
+
+def _git(*args: str) -> subprocess.CompletedProcess:
+    try:
+        done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("git introuvable")
+    if done.returncode != 0:
+        pytest.skip(f"pas un dépôt git : {done.stderr[:200]!r}")
+    return done
+
+
+def test_batch_files_keep_windows_line_ends_whoever_copies_them():
+    """.gitattributes : un .bat sort TOUJOURS du dépôt avec des fins de ligne Windows, même
+    s'il a été modifié sous Linux, quel que soit le réglage git de la copie, et dans le ZIP
+    de GitHub, qui suit .gitattributes comme « git archive » (vérifié sur 3 projets publics :
+    gradlew.bat rangé en LF, en CRLF dans le ZIP)."""
+    for name in ("build_exe.bat", "lancer.bat"):
+        attrs = _git("check-attr", "text", "eol", "--", name).stdout.decode()
+        assert f"{name}: text: set" in attrs and f"{name}: eol: crlf" in attrs, attrs
+        data = _git("archive", "--format=tar", "HEAD", "--", name).stdout
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            body = tar.extractfile(name).read()
+        assert body.count(b"\n") == body.count(b"\r\n") > 0, name
+
+
+# ---------------------------------------------------------------- LISEZ-MOI
+def _constant(module: str, name: str) -> str:
+    """Un texte de l'interface, lu dans le code sans l'importer (pas de Tk ici)."""
+    tree = ast.parse((ROOT / module).read_text("utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == name for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{name} introuvable dans {module}")
+
+
+def test_readme_names_the_buttons_like_the_app():
+    """Le LISEZ-MOI dit les mêmes noms que les boutons (le joueur les cherche à l'écran)."""
+    readme = (ROOT / "README.md").read_text("utf-8")
+    sounds = (ROOT / "wt_soundboard" / "ui" / "pages" / "sounds.py").read_text("utf-8")
+    sync = _constant("wt_soundboard/ui/pages/sounds.py", "SYNC_TEXT")
+    assert f"**{sync}**" in readme
+    assert 'text="Partager mes sons…"' in sounds and "**Partager mes sons…**" in readme
+    assert '"Tout remettre"' in sounds and "**Tout remettre**" in readme
+    assert 'text="Remettre"' in sounds and "**Remettre**" in readme  # une voix à la fois
+    assert 'text="🗑 Corbeille"' in sounds and "**🗑 Corbeille**" in readme
+    # le petit LISEZ-MOI du dossier des sons dit les mêmes noms
+    folder = (ROOT / "sounds" / "README.txt").read_text("utf-8")
+    for name in (sync, "Partager mes sons…", "🗑 Corbeille", "Remettre", "Tout remettre"):
+        assert f"« {name} »" in folder, name
+    for old in ("Déposer des sons sur GitHub", "🔄 GitHub**", "Réinstalle"):
+        assert old not in readme, old
+    # le même chemin de Windows que l'Accueil (GeForce Now : où choisir le micro)
+    where = _constant("wt_soundboard/ui/pages/home.py", "SOUND_SETTINGS")
+    assert "haut-parleur" in where and "Paramètres du son" in where
+    assert "**Paramètres du son** → **Entrée**" in readme
+    # tout effacer : appli fermée d'abord (une appli ouverte tient ses fichiers)
+    assert "Pour tout effacer : ferme l'appli" in readme
+    assert readme.count("fenêtré sans bordure") >= 1
 
 
 # ---------------------------------------------------------------- nom et version de l'exe
@@ -173,6 +252,24 @@ def test_ci_matrix_runs_every_test_file_once():
     assert all((ROOT / f).is_file() for e in big for f in e["fichiers"])
 
 
+def test_big_screen_entry_runs_a_real_test():
+    """L'entrée « accueil 1920x1080 » prend une machine à chaque envoi : son essai doit exister
+    et tourner pour de vrai sous Windows (sauté seulement sur un écran trop petit), sinon
+    c'est une machine pour rien."""
+    tool = _load_tool("run_tests")
+    for entry in tool.BIG_SCREEN_ENTRIES:
+        pattern = entry["options"][entry["options"].index("-k") + 1]
+        for name in entry["fichiers"]:
+            tree = ast.parse((ROOT / name).read_text("utf-8"))
+            tests = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                     and n.name.startswith("test_") and pattern in n.name]
+            assert len(tests) == 1, (name, pattern)
+            marks = " ".join(ast.unparse(d) for d in tests[0].decorator_list)
+            assert "skip" not in marks and "win32" not in marks, marks
+            body = ast.unparse(tests[0])
+            assert "winfo_screenwidth" in body, "sauté seulement si l'écran est trop petit"
+
+
 def test_ci_matrix_groups_new_quick_files(tmp_path):
     tool = _load_tool("run_tests")
     for name in ("test_ui_neuf.py", "test_selftest.py", "test_a.py", "test_b.py"):
@@ -198,6 +295,55 @@ def test_ci_workflow_uses_short_timeouts_and_a_read_only_token():
             if str(step.get("uses", "")).startswith("actions/checkout"):
                 assert step.get("with", {}).get("persist-credentials") is False, name
     assert "matrix.ecran" in json.dumps(jobs["tests"]["steps"])
+
+
+def test_ci_installs_the_frozen_versions_with_their_fingerprints():
+    """Les essais ET l'exe publié prennent les versions exactes de requirements-lock.txt, avec
+    leurs empreintes : une version nouvelle (ou piégée) d'une bibliothèque n'entre pas toute
+    seule dans l'exe à l'envoi suivant (CONFIANCE-2)."""
+    text = WORKFLOW.read_text("utf-8")
+    assert "pip install -r requirements.txt" not in text
+    assert text.count("pip install --require-hashes -r requirements-lock.txt") == 2
+    yaml = pytest.importorskip("yaml")
+    jobs = yaml.safe_load(text)["jobs"]
+    for name in ("tests", "build"):
+        runs = " ".join(str(step.get("run", "")) for step in jobs[name]["steps"])
+        assert "--require-hashes -r requirements-lock.txt" in runs, name
+
+
+def test_frozen_versions_match_the_requirements():
+    """requirements-lock.txt a toutes les bibliothèques de requirements.txt (plus pyinstaller,
+    pytest, pytest-timeout), chacune avec ses empreintes et dans les bornes de requirements.txt.
+    Sinon : ``python tools/update_lock.py``."""
+    tool = _load_tool("update_lock")
+    lock = tool.pins((ROOT / "requirements-lock.txt").read_text("utf-8"))
+    wanted = tool.requirement_names((ROOT / "requirements.txt").read_text("utf-8"))
+    assert len(wanted) >= 10
+    for name in wanted + [tool.canonical(n) for n in tool.EXTRA]:
+        assert name in lock, f"{name} manque : python tools/update_lock.py"
+    assert all(hashes >= 1 for _version, hashes in lock.values()), "empreintes manquantes"
+    specifiers = pytest.importorskip("packaging.requirements")
+    for line in (ROOT / "requirements.txt").read_text("utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        req = specifiers.Requirement(line)
+        if req.marker is not None and not req.marker.evaluate({"sys_platform": "win32"}):
+            continue
+        version = lock[tool.canonical(req.name)][0]
+        assert req.specifier.contains(version, prereleases=True), \
+            f"{req.name} {version} hors de « {req.specifier} » : python tools/update_lock.py"
+
+
+def test_update_lock_resolves_for_the_exe_machine():
+    tool = _load_tool("update_lock")
+    cmd = tool.command()
+    assert cmd[:3] == ["uv", "pip", "compile"] and "--generate-hashes" in cmd
+    assert cmd[cmd.index("--python-platform") + 1] == "windows"
+    assert cmd[cmd.index("--python-version") + 1] == "3.12"
+    assert "--upgrade" not in cmd and "--upgrade" in tool.command(upgrade=True)
+    assert tool.requirement_names("# x\nPyAudioWPatch>=0.2; sys_platform == 'win32'\n\nsv_ttk\n") \
+        == ["pyaudiowpatch", "sv-ttk"]
 
 
 def test_run_tests_retries_only_what_failed(tmp_path, monkeypatch):

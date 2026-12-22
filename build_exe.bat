@@ -2,8 +2,13 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 rem Fabrique dist\WTSoundboard.exe (un seul fichier, sans console), puis le vérifie avec son auto-test.
-where py >nul 2>nul && (set PY=py -3) || (set PY=python)
+rem Python 3.12 si possible, comme l'exe publié : avec un Python plus récent, proc-tap n'a pas
+rem sa partie native et l'auto-test de l'exe échoue (« manquantes : proctap._native »).
+set PY=python
+where py >nul 2>nul && set PY=py -3
+where py >nul 2>nul && py -3.12 -c "" >nul 2>nul && set PY=py -3.12
 if not exist .venv %PY% -m venv .venv
+.venv\Scripts\python -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))" || echo Attention : .venv n'est pas en Python 3.12. Installe Python 3.12, efface le dossier .venv, puis relance.
 .venv\Scripts\python -m pip install -r requirements.txt pyinstaller || (pause & exit /b 1)
 rem nom et version du fichier : Propriétés, onglet Détails. L exe fait ici reste « dev » : pas de mises à jour.
 .venv\Scripts\python tools\write_build_info.py --version-seule || (pause & exit /b 1)

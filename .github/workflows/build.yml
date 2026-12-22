@@ -48,9 +48,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Dépendances
+        # les versions exactes de l'exe publié (requirements-lock.txt, refait exprès par
+        # tools/update_lock.py) : une nouvelle version n'arrive jamais toute seule
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest pytest-timeout
+          pip install --require-hashes -r requirements-lock.txt
       - name: Antivirus de la machine d'essai en pause
         # il examine les fichiers de Python juste après leur installation et fait rater à Tcl la
         # lecture de ses propres fichiers à la première fenêtre (essais d'interface en échec)
@@ -90,9 +92,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Dépendances
+        # les mêmes versions exactes que les essais (pyinstaller compris)
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install --require-hashes -r requirements-lock.txt
       - name: Version de l'exe
         # wt_soundboard/_build.py (mises à jour) et _version_info.txt (Propriétés → Détails)
         run: python tools/write_build_info.py ${{ github.sha }}
