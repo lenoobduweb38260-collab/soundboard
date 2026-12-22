@@ -834,14 +834,14 @@ def test_pads_page_empty_then_filled(app):
     assert not page.empty_card.winfo_manager() and page.grid_box.winfo_manager()
     assert [page.tiles[i].button.full_text for i in page._order] == [
         "Rire", "Hourra", "Rechargement mécanique", "Cri", "Musique"]
-    # autant de colonnes que la largeur en laisse (l'écran d'essai change d'une machine à l'autre),
-    # et 4 dès que la place le permet (la fenêtre normale) : le 5e bouton passe alors à la ligne
+    # autant de colonnes que la largeur en laisse (l'écran d'essai change d'une machine à l'autre)
     width = page.grid_box.winfo_width()
-    tile = px(pads_mod.TILE_MIN)
-    expected = max(2, min(pads_mod.MAX_COLUMNS, width // tile))
-    if 4 * tile <= width < 5 * tile:
-        assert page._columns == 4
+    expected = max(2, min(pads_mod.MAX_COLUMNS, width // px(pads_mod.TILE_MIN)))
     assert page._columns == expected
+    # la promesse : 4 colonnes dans la fenêtre à sa taille normale (1060 de large), quand un petit
+    # écran ne l'a pas rétrécie ; le 5e bouton passe alors à la ligne
+    if app.winfo_width() >= px(1060):
+        assert page._columns == 4, (app.winfo_width(), width)
     rows = [int(page.tiles[i].grid_info()["row"]) for i in page._order]
     assert rows == [i // expected for i in range(5)]
     # (tailles en pixels « logiques » : l'écran d'essai n'est pas toujours à 100 %)
