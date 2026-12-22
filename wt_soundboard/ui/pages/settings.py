@@ -119,6 +119,18 @@ def _cut_from(short: str, long_: str) -> bool:
     return len(short) >= 30 and len(long_) > len(short) and long_.startswith(short)
 
 
+def whole_name(name: str, labels: list[str]) -> str:
+    """Nom entier d'un appareil pour l'afficher (Windows coupe certains noms à 31 lettres :
+    « Speakers (VB-Audio Virtual Cabl »). Cherché parmi les appareils de la liste ; le nom
+    rangé dans les réglages ne change pas."""
+    best = name
+    for label in labels:
+        other = _split_label(str(label))[0]
+        if _cut_from(name, other) and len(other) > len(best):
+            best = other
+    return best
+
+
 NOT_FAKE_MIC = " (pas un faux micro)"
 
 
@@ -694,9 +706,11 @@ class SettingsPage(Page):
         audio, cfg = app.engine.audio, app.cfg
         error = plain(str(getattr(audio, "error", "") or "")).strip()
         cable = getattr(audio, "cable", None) is not None
-        cable_name = str(getattr(audio, "cable_name", "") or "")
-        monitor_name = str(getattr(audio, "monitor_name", "") or "")
-        mic_name = str(getattr(audio, "mic_name", "") or "")
+        devices = self._devices or {"output": [], "input": []}
+        # noms entiers (pas « Speakers (VB-Audio Virtual Cabl ») : ceux de la liste des appareils
+        cable_name = whole_name(str(getattr(audio, "cable_name", "") or ""), devices["output"])
+        monitor_name = whole_name(str(getattr(audio, "monitor_name", "") or ""), devices["output"])
+        mic_name = whole_name(str(getattr(audio, "mic_name", "") or ""), devices["input"])
         monitor_on, mic_on = bool(cfg.get("monitor_enabled")), bool(cfg.get("mic_passthrough"))
         missing = {key: box.get().endswith(MISSING) for key, box in self.device_boxes.items()}
         state = (error, cable, cable_name, monitor_name, mic_name, monitor_on, mic_on,
@@ -723,8 +737,8 @@ class SettingsPage(Page):
             elif cable and cable_name and not is_fake_mic(cable_name):
                 dots["output_device"].set(
                     "warn", f"Les sons partent dans « {plain(cable_name)} », qui n'est pas un faux "
-                            "micro : tes coéquipiers ne les entendent pas. Choisis « CABLE Input » "
-                            f"ou « {AUTO} » dans cette liste.")
+                            f"micro : tes coéquipiers ne les entendent pas. Choisis « {AUTO} » "
+                            "dans cette liste.")
             elif cable:
                 dots["output_device"].set("ok", f"Utilisé en ce moment : {cable_name or 'trouvé'}")
             else:
@@ -829,9 +843,10 @@ class SettingsPage(Page):
                 app.toast(f"Le son de test n'est pas parti. {plain(reason)}", "error", 7000)
             elif cable and (cable_name := str(getattr(audio, "cable_name", "") or "")) \
                     and not is_fake_mic(cable_name):
+                cable_name = whole_name(cable_name, (self._devices or {}).get("output", []))
                 app.toast(f"Son de test parti dans « {plain(cable_name)} », qui n'est pas un "
                           "faux micro : tes coéquipiers ne l'entendent pas. Dans « Faux micro », "
-                          f"choisis « CABLE Input » ou « {AUTO} ».", "warn", 8000)
+                          f"choisis « {AUTO} ».", "warn", 8000)
             elif cable and monitor:
                 app.toast("Son de test parti : tu dois l'entendre dans ton casque, et tes "
                           "coéquipiers l'entendent aussi.", "ok", 5000)
@@ -982,7 +997,7 @@ class SettingsPage(Page):
             self.sounds_link.pack_forget()
         elif enabled and self._ready_missing:
             nation = app.engine.nation
-            where = f" pour {nation_label(nation)}" if nation in NATIONS else ""
+            where = f" pour la nation « {nation_label(nation)} »" if nation in NATIONS else ""
             self.ready_note.set("warn", f"Tu n'as pas encore de son « Canon prêt »{where} : rien "
                                         "ne sera joué. Ajoutes-en un dans « Mes sons », onglet "
                                         "« Canon prêt ».")

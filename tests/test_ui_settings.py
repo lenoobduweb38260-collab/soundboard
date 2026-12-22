@@ -464,14 +464,50 @@ def test_headset_chosen_as_fake_mic_is_not_shown_as_fine(app, page, monkeypatch)
     dot = page.device_dots["output_device"]
     assert dot.kind == "warn" and "n'est pas un faux micro" in dot.text
     assert "Utilisé en ce moment" not in dot.text
+    # le seul conseil juste avec tous les pilotes VB-Cable : « Automatique » (le nouveau pilote
+    # n'a plus d'appareil « CABLE Input »)
+    assert "Choisis « Automatique » dans cette liste." in dot.text and "CABLE Input" not in dot.text
     page.test_button.invoke()
     assert wait_for(app, lambda: has_toast(app, "n'est pas un faux micro", "warn"))
+    assert has_toast(app, "choisis « Automatique ».", "warn") and not has_toast(app, "CABLE Input")
     assert not has_toast(app, "l'entendent aussi")
     # aucun faux micro reconnu (autre câble virtuel ?) : on ne colle pas l'étiquette partout
     app.cfg["output_device"] = ""
     page._devices = {"output": [HEADSET + " [MME]"], "input": []}
     page._fill_devices()
     assert list(box.cget("values")) == [settings.AUTO, HEADSET]
+
+
+def test_device_names_cut_by_windows_are_shown_whole(app, page):
+    """Windows coupe certains noms à 31 lettres (« Speakers (VB-Audio Virtual Cabl ») : sous
+    chaque liste, on montre le nom entier, pris dans la liste des appareils."""
+    assert settings.whole_name("Speakers (VB-Audio Virtual Cabl", [
+        "Speakers (VB-Audio Virtual Cabl [MME]",
+        "Speakers (VB-Audio Virtual Cable) [Windows WASAPI]"]) == "Speakers (VB-Audio Virtual Cable)"
+    assert settings.whole_name("Casque", ["Casque USB [MME]"]) == "Casque"  # nom court : tel quel
+    assert settings.whole_name("", ["Casque USB [MME]"]) == ""
+    open_tab(app, page, "audio")
+    assert wait_for(app, lambda: page._devices is not None)
+    page._devices = {
+        "output": ["Speakers (VB-Audio Virtual Cabl [MME]",
+                   "Speakers (VB-Audio Virtual Cable) [Windows WASAPI]",
+                   "Casque (Logitech G Pro X Gaming [MME]",
+                   "Casque (Logitech G Pro X Gaming Headset) [Windows WASAPI]"],
+        "input": ["Microphone (Logitech G Pro X Ga [MME]",
+                  "Microphone (Logitech G Pro X Gaming Headset) [Windows WASAPI]"]}
+    fake_outputs(app)
+    audio = app.engine.audio
+    audio.cable_name = "Speakers (VB-Audio Virtual Cabl"  # nom donné par Windows (MME)
+    audio.monitor_name = "Casque (Logitech G Pro X Gaming"
+    audio.mic_name = "Microphone (Logitech G Pro X Ga"
+    page._show_audio_state(force=True)
+    dots = page.device_dots
+    assert dots["output_device"].text == "Utilisé en ce moment : Speakers (VB-Audio Virtual Cable)"
+    assert dots["monitor_device"].text == ("Utilisé en ce moment : Casque (Logitech G Pro X Gaming "
+                                           "Headset)")
+    assert dots["mic_device"].text == ("Utilisé en ce moment : Microphone (Logitech G Pro X "
+                                       "Gaming Headset)")
+    assert audio.cable_name == "Speakers (VB-Audio Virtual Cabl"  # rien d'autre ne change
 
 
 def test_test_button_survives_an_exception(app, page, monkeypatch):
@@ -632,6 +668,17 @@ def test_ready_sound_advice(app, page):
     page.sounds_link.invoke() if page.sounds_link.winfo_manager() else None
     page.ready_switch.invoke()
     assert app.cfg["ready_enabled"] is False and not page.advice.winfo_manager()
+
+
+def test_ready_note_names_the_nation(app, page):
+    app.cfg["ready_enabled"] = True
+    app.sync_vars()
+    app.engine.nation = "germany"
+    open_tab(app, page, "trigger")
+    page._check_ready_sound()
+    assert page.ready_note.kind == "warn"
+    assert "Tu n'as pas encore de son « Canon prêt » pour la nation « Allemagne » : rien ne " \
+        "sera joué." in page.ready_note.text
 
 
 def test_ready_note_when_nation_not_found_yet(app, page):
