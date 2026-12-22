@@ -500,7 +500,14 @@ def test_tail_cache_le_dossier_personnel(tmp_path, quiet, monkeypatch):
     (r"'C:\\Users\\JEANDU~1\\x.py'", r"'~\\x.py'"),
     # un autre compte que le dossier personnel connu : caché aussi
     (r"D:\Users\Marie Curie\Music\a.wav", r"~\Music\a.wav"),
-    (r"dossier C:\Users\Paul introuvable", "dossier ~ introuvable"),
+    # sans séparateur après le nom : on cache jusqu'à la fin de la ligne (un peu trop,
+    # plutôt que de laisser voir la fin d'un nom à espaces)
+    (r"dossier C:\Users\Paul introuvable", "dossier ~"),
+    (r"dossier « C:\Users\Marie Curie » introuvable", "dossier « ~ » introuvable"),
+    (r"(C:\Users\Marie Curie)", "(~)"),
+    ("'C:\\Users\\Marie Curie' absent", "'~' absent"),
+    ("C:\\Users\\Marie Curie\nligne suivante", "~\nligne suivante"),
+    (r"x_C:\Users\Marie\a.wav", r"x_~\a.wav"),  # collé derrière « _ »
     # un nom qui commence pareil n'est pas coupé en deux
     (r"C:\Users\Jean Dupontel\a.wav", r"~\a.wav"),
     # rien à cacher : inchangé
@@ -511,6 +518,23 @@ def test_masque_du_dossier_personnel_sous_windows(monkeypatch, texte, attendu):
     home = PureWindowsPath(r"C:\Users\Jean Dupont")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert logsetup._mask_home(texte) == attendu
+
+
+@pytest.mark.parametrize("texte, attendu", [
+    ("connecté : runneradmin sur RUNNERVM8Z2IT", "connecté : <toi> sur <PC>"),
+    ("Casque de RunnerAdmin (Bluetooth)", "Casque de <toi> (Bluetooth)"),
+    ("runneradmin2 et xrunneradmin et runneradmin-bis", "runneradmin2 et xrunneradmin et runneradmin-bis"),
+    ("rien à cacher", "rien à cacher"),
+])
+def test_masque_le_nom_d_utilisateur_et_du_pc(monkeypatch, texte, attendu):
+    home = PureWindowsPath(r"C:\Users\runneradmin")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("USERNAME", "runneradmin")
+    monkeypatch.setenv("COMPUTERNAME", "runnervm8z2it")
+    assert logsetup._mask_home(texte) == attendu
+    assert logsetup.mask(texte) == attendu  # pour les textes copiés ailleurs que tail()
+    monkeypatch.setenv("USERNAME", "Al")  # trop court : on ne cache pas des bouts de mots
+    assert logsetup._mask_home("Al a lancé l'appli") == "Al a lancé l'appli"
 
 
 def test_masque_du_dossier_personnel_cas_limites(monkeypatch):
@@ -663,7 +687,9 @@ def test_install_tk(tmp_path, quiet):
         root.report_callback_exception(*sys.exc_info())
     text = path.read_text(encoding="utf-8")
     assert "KeyError: 'clic cassé'" in text and "interface" in text
-    assert len(seen) == 1 and "journal" in seen[0]
+    # dit où trouver le journal et quoi en faire, pas seulement « le détail est dans le journal »
+    assert seen == [logsetup.GENERIC_ERROR]
+    assert "Aide" in seen[0] and "Copier le journal" in seen[0] and "envoie" in seen[0]
 
     def notify_casse(_msg):
         raise RuntimeError("fenêtre fermée")
