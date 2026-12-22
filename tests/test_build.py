@@ -59,6 +59,29 @@ def _ico_images(data: bytes) -> dict[int, bytes]:
     return images
 
 
+# ---------------------------------------------------------------- icône de l'exe
+def test_the_app_has_its_own_icon_file():
+    """assets/icon.ico : 7 tailles, et c'est bien le dessin de tools/make_icon.py."""
+    tool = _load_tool("make_icon")
+    images = _ico_images((ROOT / "assets" / "icon.ico").read_bytes())
+    assert sorted(images) == [16, 24, 32, 48, 64, 128, 256]
+    for size, png in images.items():
+        read, rows = _png_pixels(png)
+        assert read == size
+        assert rows == [list(row) for row in tool.pixels(size)], f"{size} px : à refaire"
+    # le dessin : coins transparents, fond sombre, haut-parleur bleu
+    _size, rows = _png_pixels(images[256])
+    assert rows[0][0][3] == 0 and rows[128][10] == (0x1C, 0x1C, 0x1C, 255)
+    assert rows[128][60] == (0x57, 0xC8, 0xFF, 255)
+
+
+def test_make_icon_writes_a_new_file(tmp_path):
+    tool = _load_tool("make_icon")
+    target = tmp_path / "sous-dossier" / "icone.ico"
+    assert tool.main([str(target)]) == 0
+    assert sorted(_ico_images(target.read_bytes())) == [16, 24, 32, 48, 64, 128, 256]
+
+
 # ---------------------------------------------------------------- travaux de la CI
 def test_ci_matrix_runs_every_test_file_once():
     tool = _load_tool("run_tests")
