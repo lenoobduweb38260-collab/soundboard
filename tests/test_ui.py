@@ -220,6 +220,18 @@ def test_status_band_never_says_ready_when_something_is_missing(app, monkeypatch
     assert app.status()[:2] == ("warn", "Ta voix ne passe pas")
 
 
+def test_startup_texts_have_no_slow_emoji(app):
+    """Aucun symbole hors du plan de base dans la barre latérale et le bandeau : le premier
+    emoji « double » mesuré par Tk coûte 1,2 s au premier lancement (mesuré sous Windows)."""
+    texts = [icon for _, _, icon in pages_pkg.NAV]
+    texts += [str(w.cget("text")) for w in (app._restart_button, app._pause_button)]
+    for item in app.nav.values():
+        texts.append(str(item.icon.cget("text")))
+    assert all(ord(ch) <= 0xFFFF for text in texts for ch in text), texts
+    assert app._pause_button.cget("text") == "❚❚ Pause"  # pas « ⏸ », pris pour « ⏹ » sous Windows
+    assert "Relancer le son" in app._restart_button.cget("text")
+
+
 def test_nation_choice(app):
     assert app.nation_mode() == "auto"
     assert app.current_nation() in nations.NATIONS
@@ -718,6 +730,56 @@ def test_engine_events_reach_pages_and_are_handled(app, monkeypatch):
     assert len(app.errors) == 1 and "home" in app.errors[0]
     app.errors.clear()
     app.toasts.clear()
+
+
+def test_hidden_window_only_serves_messages_then_comes_back(app, monkeypatch):
+    """Fenêtre réduite (le joueur joue) : plus de vumètres, de page ni de comptage des sons ;
+    les messages (toasts, mini-fenêtre, moteur) passent toujours. Elle revient : tout repart."""
+    spy = app.add_page(SpyPage)
+    app.show_page("spy")
+    counted: list = []
+    real_files = app.engine.library.files
+    monkeypatch.setattr(app.engine.library, "files",
+                        lambda *a, **k: counted.append(1) or real_files(*a, **k))
+    pump(app, 0.4)
+    assert spy.calls.count("tick") >= 2
+    app.withdraw()  # (sous Xvfb, sans gestionnaire de fenêtres, iconify ne réduit pas)
+    pump(app, 0.3)
+    spy.calls.clear()
+    counted.clear()
+    app._recount_at = 0.0  # un comptage serait dû
+    ran: list = []
+    app.call_soon(ran.append, 1)
+    app.engine.post("log", "pendant que c'est réduit")
+    pump(app, 1.0)
+    assert ran == [1] and "pendant que c'est réduit" in [t for _, t in app.activity]
+    assert "tick" not in spy.calls and counted == []
+    assert app._hidden
+    app.deiconify()
+    assert wait_for(app, lambda: "tick" in spy.calls, 2.0)
+    assert not app._hidden and counted  # comptage refait dès le retour
+    app.show_page("home")
+
+
+def test_sound_counts_are_read_once_per_recount(app, monkeypatch):
+    """Les pages relisent les comptages du socle au lieu de reparcourir tous les dossiers."""
+    reads: list = []
+    monkeypatch.setattr(app.engine.library, "counts",
+                        lambda enabled_only=False: reads.append(enabled_only) or
+                        {"usa": {"reload": 2 if enabled_only else 3}})
+    app._recount()
+    assert reads == [False] and app._sound_total == 3
+    assert app.sound_counts() == {"usa": {"reload": 3}} and reads == [False]
+    assert app.sound_counts(enabled_only=True) == {"usa": {"reload": 2}}
+    app.sound_counts(enabled_only=True)
+    assert reads == [False, True]
+    app.refresh_library()  # un son ajouté : le socle relit (et l'Accueil, qui compte encore seule)
+    assert reads[2] is False
+    app.sound_counts(enabled_only=True)
+    done = len(reads)
+    app.sound_counts(enabled_only=True)
+    app.sound_counts()
+    assert len(reads) == done
 
 
 def test_page_lifecycle_show_tick_hide_close(tmp_path):
@@ -2245,6 +2307,38 @@ def test_pc_shutdown_saves_settings_right_away(app):
     app.tk.call(app.protocol("WM_SAVE_YOURSELF"))
     assert json.loads((app.base / "config.json").read_text("utf-8"))["cooldown"] == 8.5
     assert not app.closing  # Windows peut encore annuler l'arrêt
+
+
+def test_start_does_not_load_the_effects_library_for_nothing(tmp_path):
+    """Sans effet radio coché, scipy (58 Mo, ~1 s de calcul) n'est pas chargé au démarrage."""
+    script = (
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "from wt_soundboard.ui import app as app_mod\n"
+        f"a = app_mod.App({str(tmp_path / 'a')!r}, network=False, listen=False)\n"
+        "end = time.monotonic() + 3\n"
+        "while time.monotonic() < end:\n"
+        "    a.update(); time.sleep(0.02)\n"
+        "print('scipy' in sys.modules, a.fx_ok)\n"
+        "a.close()\n")
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          timeout=120)
+    assert done.stdout.split()[-2:] == ["False", "None"], done.stdout + done.stderr[-2000:]
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "config.json").write_text('{"radio_enabled": true}', "utf-8")
+    done = subprocess.run([sys.executable, "-c", script.replace(str(tmp_path / "a"),
+                                                                str(tmp_path / "b"))],
+                          capture_output=True, text=True, timeout=120)
+    assert done.stdout.split()[-2:] == ["True", "True"], done.stdout + done.stderr[-2000:]
+
+
+def test_run_py_keeps_the_maths_library_to_one_thread():
+    script = (f"import sys, os; sys.path.insert(0, {str(ROOT)!r}); os.environ.pop("
+              "'OPENBLAS_NUM_THREADS', None); import run; "
+              "print(os.environ.get('OPENBLAS_NUM_THREADS'), 'numpy' in sys.modules)")
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          timeout=60, cwd=str(ROOT))
+    assert done.stdout.split() == ["1", "False"], done.stderr
 
 
 def test_main_sets_up_the_log_and_closes_cleanly(tmp_path, monkeypatch):

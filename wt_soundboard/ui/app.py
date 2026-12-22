@@ -57,6 +57,7 @@ activity_log = logging.getLogger("wt_soundboard.activite")
 
 APP_NAME = "WT Soundboard"
 POLL_MS = 40  # file d'appels + événements du moteur + vumètres du bandeau
+POLL_HIDDEN_MS = 250  # fenêtre réduite : on vide seulement les files (messages, moteur)
 # attentes (secondes) avant chaque nouvel essai quand Tcl n'arrive pas à lire ses fichiers au démarrage
 START_RETRY_WAITS = (0.3, 0.8, 1.5, 2.5)
 TICK_EVERY = 3  # un « tick » de page tous les 3 tours (~8 fois par seconde)
@@ -73,6 +74,9 @@ MAX_ERRORS_KEPT = 200  # taille de app.errors
 EVENT_ERRORS_FULL = 3  # traces complètes par (page, genre d'événement) ; ensuite une ligne rare
 GENERIC_ERROR = "Une erreur est arrivée. Le détail est dans le journal."
 RESTARTED_TEXT = "Le son est relancé."
+RESTART_LABEL = "⟳ Relancer le son"
+# « ❚❚ » : deux barres nettes sous Windows (« ⏸ » y ressemble au carré « ⏹ Tout couper »)
+PAUSE_LABEL = "❚❚ Pause"
 # bandeau : aucun micro trouvé (le faux micro marche : les sons partent)
 NO_MIC_TEXT = ("Les sons partent, mais ton micro n'est pas trouvé : tes coéquipiers n'entendent pas "
                "ta voix. Branche-le, puis regarde l'étape 1 de l'Accueil.")
@@ -369,6 +373,8 @@ class App(tk.Tk):
         self._has_sound = True
         self._sound_total = 0
         self._recount_at = 0.0
+        self._counts: dict[bool, dict] = {}  # comptages des sons, partagés (voir sound_counts)
+        self._hidden = False  # fenêtre réduite : la boucle ralentit
         self._band_state: tuple = ()
         self._no_nation_said = False  # « aucun son : choisis ta nation », une fois par lancement
         self._ui_nation: tuple[str | None, float] = (None, 0.0)  # dernier drapeau cliqué ici
@@ -457,6 +463,7 @@ class App(tk.Tk):
         # programme sans passer par close() : on enregistre tout de suite ce qui ne l'est pas
         self.protocol("WM_SAVE_YOURSELF", self._session_ending)
         self._poll_job = self.after(POLL_MS, self._poll)
+        self.bind("<Map>", self._on_map, add="+")
         mark("affichage")
         close_splash()
         self.deiconify()
@@ -562,7 +569,14 @@ class App(tk.Tk):
                 self.log("Les effets sonores ne sont pas disponibles sur ce PC.")
             self._emit("fx", self.fx_ok)
 
-        self.run_bg(lambda: fx.available(load=True), fx_done, lambda _exc: fx_done(False))
+        if self.cfg.get("radio_enabled", False):
+            # effet radio coché : le son le prépare de toute façon (scipy chargé avant d'ouvrir
+            # les flux) ; la réponse sûre ne coûte presque rien de plus
+            self.run_bg(lambda: fx.available(load=True), fx_done, lambda _exc: fx_done(False))
+        elif not fx.available():
+            fx_done(False)  # scipy absent : on le sait tout de suite, sans rien charger
+        # sinon scipy n'est PAS chargé au démarrage (58 Mo et ~1 s de calcul pour rien) :
+        # fx_ok reste None (« sans doute oui ») jusqu'au premier effet
         if self.network and self.cfg.get("check_updates", True):
             self.after(1500, lambda: self.check_updates(manual=False))
         if self.network and self.cfg.get("auto_sync", False):
@@ -625,9 +639,11 @@ class App(tk.Tk):
         for w in (self._status_dot, *self._status_dot.winfo_children()):
             w.bind("<Button-1>", lambda _e: self.show_page("home"), add="+")
             Tooltip(w, lambda: self.status()[2])
-        self._restart_button = ttk.Button(band, text="🔄 Relancer le son", command=self.restart_audio)
+        # symboles du plan de base seulement : le premier emoji « double » (🔄, 🎧…) fait parcourir
+        # toutes les polices du PC à Tk (1,2 s au premier lancement après démarrage de Windows)
+        self._restart_button = ttk.Button(band, text=RESTART_LABEL, command=self.restart_audio)
 
-        self._pause_button = ttk.Button(band, text="⏸ Pause", width=11, style="Big.TButton",
+        self._pause_button = ttk.Button(band, text=PAUSE_LABEL, width=11, style="Big.TButton",
                                         command=self.toggle_pause)
         self._pause_button.pack(side="right")
         Tooltip(self._pause_button, lambda: self._pause_tip())
@@ -1188,12 +1204,23 @@ class App(tk.Tk):
     def _recount(self) -> None:
         """Y a-t-il un son jouable pour la nation en cours ? (lecture de dossier : pas à chaque tour)"""
         self._recount_at = time.monotonic()
+        self._counts = {}
         try:
             lib = self.engine.library
             self._has_sound = bool(lib.files(self.engine.nation, "reload"))
-            self._sound_total = sum(sum(ev.values()) for ev in lib.counts().values())
+            self._sound_total = sum(sum(ev.values()) for ev in self.sound_counts().values())
         except Exception:  # noqa: BLE001
             log.debug("Comptage des sons impossible", exc_info=True)
+
+    def sound_counts(self, enabled_only: bool = False) -> dict[str, dict[str, int]]:
+        """``library.counts(...)``, lu au plus une fois par recomptage du socle (toutes les 4 s,
+        et après chaque ajout ou suppression) : les pages qui comptent les sons le relisent
+        ici au lieu de reparcourir tous les dossiers à chaque fois."""
+        key = bool(enabled_only)
+        if key not in self._counts:
+            self._counts[key] = self.engine.library.counts(enabled_only=key) if key \
+                else self.engine.library.counts()
+        return self._counts[key]
 
     def _refresh_band(self, force: bool = False) -> None:
         kind, text, _detail = self.status()
@@ -1214,7 +1241,7 @@ class App(tk.Tk):
         else:
             self._nation_label.configure(text="Nation : auto")
             self._nation_hint.configure(text="pas encore trouvée")
-        self._pause_button.configure(text="⏸ Pause" if enabled else "▶ Reprendre",
+        self._pause_button.configure(text=PAUSE_LABEL if enabled else "▶ Reprendre",
                                      style="Big.TButton" if enabled else "Big.Accent.TButton")
         if self.audio_problem and not self._restart_button.winfo_manager():
             self._restart_button.pack(side="left", padx=(px(14), 0), after=self._status_dot)
@@ -1338,11 +1365,15 @@ class App(tk.Tk):
         self._poll_job = None
         if self._closing:
             return
+        hidden = self._window_hidden()
+        self._hidden = hidden
         # le prochain tour est prévu AVANT de travailler : si un rappel ouvre une fenêtre
         # bloquante (confirm, éditeur…), la boucle continue de tourner pendant qu'elle est ouverte
-        self._poll_job = self.after(POLL_MS, self._poll)
-        self._drain_calls()
+        self._poll_job = self.after(POLL_HIDDEN_MS if hidden else POLL_MS, self._poll)
+        self._drain_calls()  # (toasts, mini-fenêtre, erreurs du moteur : toujours servis)
         self._drain_engine()
+        if hidden:
+            return  # réduite : ni vumètres, ni page, ni comptage des sons (personne ne les voit)
         self._poll_count += 1
         try:
             self._update_meters()
@@ -1353,6 +1384,27 @@ class App(tk.Tk):
             if now - self._loop_reported >= TICK_REPORT_EVERY:
                 self._loop_reported = now
                 self._report("la boucle de l'interface", exc)
+
+    def _window_hidden(self) -> bool:
+        """Fenêtre réduite (ou retirée, pendant la mesure d'artillerie) et aucune boîte ouverte."""
+        try:
+            return self.state() in ("iconic", "withdrawn") and Dialog.current is None
+        except tk.TclError:
+            return False
+
+    def _on_map(self, event: Any) -> None:
+        """La fenêtre réapparaît : la boucle reprend tout de suite son rythme normal."""
+        if event.widget is not self or not self._hidden or self._closing:
+            return
+        self._hidden = False
+        if self._poll_job is not None:
+            try:
+                self.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
+        self._poll_count = TICK_EVERY - 1  # le prochain tour fait aussi un tick de la page
+        self._poll_job = self.after_idle(self._poll)
+        self._refresh_band(force=True)
 
     def _drain_calls(self) -> None:
         for _ in range(MAX_EVENTS_PER_POLL):
