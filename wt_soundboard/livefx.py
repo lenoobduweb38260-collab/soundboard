@@ -117,7 +117,7 @@ class RadioVoice:
             from scipy import signal
         except Exception as exc:
             raise LiveFxError("L'effet radio ne marche pas sur ce PC : il manque un morceau de "
-                              "l'appli. Réinstalle-la.") from exc
+                              "l'appli. Retélécharge-la.") from exc
         try:
             sr = int(samplerate)
         except (TypeError, ValueError, OverflowError):

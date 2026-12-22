@@ -86,8 +86,21 @@ def _run_with_timeout(fn: Callable[[], None], timeout: float, what: str) -> bool
     return True
 
 
+def _portaudio_hold() -> Callable[[], None] | None:
+    """Prévient le moteur audio qu'un flux du micro s'ouvre : il ne relira pas la liste des
+    appareils (ce qui fermerait ce flux) tant qu'il est ouvert. Rend la fonction qui libère.
+    Sans moteur audio chargé, rien à prévenir."""
+    audio = sys.modules.get("wt_soundboard.audio")
+    hold = getattr(audio, "portaudio_hold", None)
+    release = getattr(audio, "portaudio_release", None)
+    if hold is None or release is None:
+        return None
+    hold()
+    return release
+
+
 # ---------------------------------------------------------------- micro
-_MIC_MISSING = "Il manque le composant audio (sounddevice) : réinstalle l'appli."
+_MIC_MISSING = "Il manque un morceau de l'appli pour le micro : retélécharge-la."
 _MIC_OPEN = ("Impossible d'ouvrir ton micro. Vérifie qu'il est branché et que Windows "
              "autorise les applis à utiliser le micro.")
 _MIC_LOST = "Le micro s'est arrêté tout seul (débranché ?). Rebranche-le puis recommence."
@@ -127,6 +140,7 @@ class MicRecorder:
         self._stream: Any = None
         self._last_audio = 0.0
         self._meter = _Meter(lambda: self._clock())
+        self._pa_release: Callable[[], None] | None = None  # voir _portaudio_hold
 
     # -- état
     @property
@@ -180,11 +194,14 @@ class MicRecorder:
             except (ImportError, OSError):
                 self.error = _MIC_MISSING
                 return
+            if self._pa_release is None:
+                self._pa_release = _portaudio_hold()
             try:
                 stream, rate = self._open(sd, gen)
             except Exception:
                 log.exception("Ouverture du micro impossible")
                 self.error = _MIC_OPEN
+                self._portaudio_release()
                 return
             with self._lock:
                 self.samplerate = rate
@@ -327,14 +344,23 @@ class MicRecorder:
             finally:
                 stream.close()
 
-        _run_with_timeout(close, self._close_timeout, "fermeture du micro")
+        if _run_with_timeout(close, self._close_timeout, "fermeture du micro"):
+            self._portaudio_release()
+        # sinon le flux est peut-être encore ouvert : on ne libère pas (pas de relecture)
+
+    def _portaudio_release(self) -> None:
+        release, self._pa_release = self._pa_release, None
+        if release is not None:
+            try:
+                release()
+            except Exception:  # noqa: BLE001
+                log.exception("Libération du micro")
 
 
 # ---------------------------------------------------------------- son du PC
 _LB_SUFFIX = " [Loopback]"
 _LB_NOT_WINDOWS = "La capture du son du PC ne marche que sous Windows."
-_LB_MISSING = ("Il manque le composant de capture du son du PC (PyAudioWPatch) : "
-               "réinstalle l'appli.")
+_LB_MISSING = "Il manque un morceau de l'appli pour écouter le son du PC : retélécharge-la."
 _LB_NO_DEVICE = ("Aucune sortie audio à capturer. Vérifie qu'un casque ou des haut-parleurs "
                  "sont branchés.")
 _LB_OPEN = ("Impossible de capturer le son du PC. Vérifie que ton casque ou tes haut-parleurs "

@@ -1573,6 +1573,31 @@ def test_source_retries_after_errors(world):
     assert source.error is None
 
 
+def test_source_search_error_is_said_simply(world, monkeypatch):
+    """Une panne imprévue pendant la recherche du programme : une phrase simple, sans nom
+    d'erreur technique, et la recherche reprend toute seule."""
+    psutil = sys.modules["psutil"]
+    real_iter = psutil.process_iter
+    broken = {"on": True}
+
+    def flaky(*args, **kwargs):
+        if broken["on"]:
+            raise OSError("accès refusé")
+        return real_iter(*args, **kwargs)
+
+    monkeypatch.setattr(psutil, "process_iter", flaky)
+    source = new_source("Spotify.exe")
+    source.start()
+    assert wait_until(lambda: source.error is not None)
+    assert source.error == "Je n'arrive pas à trouver Spotify pour l'instant. Je réessaie tout seul."
+    assert "OSError" not in source.status
+    broken["on"] = False
+    ids = spotify(world)
+    assert wait_until(lambda: attached(source, ids["root"]), 8.0)
+    assert source.error is None
+    source.close()
+
+
 def test_source_retry_waits_longer_each_time(world):
     spotify(world)
     world.init_error = True

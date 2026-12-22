@@ -72,6 +72,62 @@ def test_mic_resampling_keeps_rate():
     assert mic._count == 48000
 
 
+def _bare_mic(rate=48000, max_latency=None):
+    mic = MicSource.__new__(MicSource)  # sans flux : on pousse la voix à la main
+    import collections
+    mic.target_rate = mic.rate = rate
+    mic.max_frames = int(rate * (audio_mod.MIC_MAX_LATENCY if max_latency is None else max_latency))
+    mic._chunks = collections.deque()
+    mic._count = 0
+    mic._lock = threading.Lock()
+    mic._phase = 0.0
+    mic.stream = None
+    return mic
+
+
+def test_mic_delay_stays_small_and_cuts_have_no_click():
+    """Le micro qui va plus vite que le faux micro : ta voix ne prend jamais plus de 0,07 s de
+    retard, et le bout jeté (ou le trou quand il va moins vite) se fait en fondu, sans clic."""
+    rate = 48000
+    assert audio_mod.MIC_MAX_LATENCY <= 0.07
+    mic = _bare_mic(rate)
+    t = np.arange(rate) / rate
+    wave = (0.5 * np.sin(2 * np.pi * 733 * t)).astype(np.float32)
+    step = float(np.abs(np.diff(wave)).max())  # plus grand pas du son lui-même (~0,048)
+    pos, out = 0, []
+    for i in range(60):  # 2 blocs reçus pour 1 lu, de temps en temps : le tampon déborde
+        for _ in range(2 if i % 3 == 0 else 1):
+            mic.push(wave[pos:pos + 480])
+            pos += 480
+        out.append(mic.read(480))
+        assert mic._count <= mic.max_frames + 480
+    out = np.concatenate(out)
+    assert mic.dropped > 0
+    assert np.abs(np.diff(out)).max() < step * 2.5  # avant : sauts jusqu'à 1,0
+    # le micro va moins vite : le tampon se vide, la voix s'éteint puis revient en douceur
+    mic = _bare_mic(rate)
+    mic.push(np.full(1000, 0.5, np.float32))
+    gap = mic.read(1500)
+    assert mic.underruns == 1 and gap[999] < 0.02 and np.abs(np.diff(gap)).max() < 0.02
+    mic.push(np.full(480, 0.5, np.float32))
+    back = mic.read(480)
+    assert back[0] < 0.02 and back[-1] == pytest.approx(0.5) and np.abs(np.diff(back)).max() < 0.02
+
+
+def test_mic_with_big_blocks_is_not_chopped():
+    """Un micro qui donne sa voix par gros blocs (0,08 s, plus que le retard maximal) : rien
+    n'est jeté, sinon la voix serait hachée à chaque bloc."""
+    rate = 48000
+    mic = _bare_mic(rate)
+    block = int(rate * 0.08)
+    assert block > mic.max_frames
+    for i in range(30):
+        mic.push(np.full(block, 0.3, np.float32))
+        while mic._count >= 500:  # le faux micro lit ~10 ms à la fois : il reste un bout
+            mic.read(500)
+    assert mic.dropped == 0
+
+
 def test_virtual_cable_names():
     from wt_soundboard.audio import is_virtual_cable
     assert is_virtual_cable("CABLE Output (VB-Audio Virtual Cable)")
@@ -121,6 +177,16 @@ def _out_devices(sd):
 
 def _tone(seconds=0.5, rate=44100, value=0.5):
     return np.full(int(rate * seconds), value, np.float32)
+
+
+def _playing(mixer):
+    """Sons en cours, sans ceux qui finissent en fondu après une coupure."""
+    return sum(1 for v in mixer._voices if len(v) < 5 or v[4] is None)
+
+
+def _skip_stop_fade(mixer):
+    """Laisse passer le fondu d'un son coupé (quelques millisecondes)."""
+    mixer.mix(int(mixer.samplerate * audio_mod.STOP_FADE) + 1)
 
 
 def _bare_audio(tmp_path, cable=True, monitor=True):
@@ -178,6 +244,30 @@ def test_play_array_options(tmp_path):
     assert silent.play_array(_tone(0.1), 44100) == 0.0 and silent.play_file(None) == 0.0
 
 
+def test_a_cut_sound_fades_out_instead_of_clicking(tmp_path, monkeypatch):
+    """Couper un son (Stop, un bouton qui remplace l'autre, le tir qui coupe « canon prêt ») :
+    il descend à zéro en quelques millisecondes au lieu de s'arrêter net (clic dans le micro)."""
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False, sound_volume=1.0)
+    cable = engine.cable
+    rate = cable.samplerate
+    t = np.arange(rate) / rate
+    engine.play_array((0.8 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), rate)
+    first = cable.mix(int(rate * 0.0011))  # le son est en plein milieu de son onde (0,7 environ)
+    assert abs(first[-1, 0]) > 0.5
+    engine.stop_sounds()
+    assert not cable.busy and not engine.busy  # coupé tout de suite pour le moteur
+    fade = cable.mix(int(rate * audio_mod.STOP_FADE) + 50)[:, 0]
+    steps = np.abs(np.diff(np.concatenate([first[-1:, 0], fade])))
+    assert steps.max() < 0.05  # pas de saut : le plus grand pas d'un sinus à 220 Hz est ~0,023
+    assert not fade[-50:].any() and not cable._voices  # puis le silence, et le son est rangé
+    # sans flux qui tourne (rien pour jouer le fondu) : coupé tout de suite
+    mixer = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    mixer.play(np.full((480, 2), 0.5, np.float32))
+    mixer.stop_all()
+    assert not mixer._voices and not mixer.mix(10).any()
+
+
 def test_play_file_volume_and_targets(tmp_path):
     cfg, engine = _bare_audio(tmp_path)
     wav = tmp_path / "sounds" / "pads" / "x.wav"
@@ -206,7 +296,9 @@ def test_preview_never_goes_to_the_virtual_mic(tmp_path, monkeypatch):
     assert np.allclose(engine._preview.mix(100), 0.5 * cfg["preview_volume"], atol=1e-4)
     # une nouvelle écoute remplace la précédente ; le flux est réutilisé
     engine.preview(_tone(0.2, value=0.1), 44100)
-    assert len(engine._preview._voices) == 1 and _out_devices(sd) == [0, 1]
+    assert _playing(engine._preview) == 1 and _out_devices(sd) == [0, 1]
+    _skip_stop_fade(engine._preview)
+    assert len(engine._preview._voices) == 1  # la précédente a fini son fondu
     engine.stop_sounds()  # « Stop » coupe tout, aperçu compris
     assert not engine.previewing
     engine.preview(_tone(0.2), 44100)
@@ -228,6 +320,7 @@ def test_preview_without_cable_and_with_monitor_off(tmp_path, monkeypatch):
     _write_wav(wav, seconds=0.1, rate=48000, value=0.5)
     engine.library.set_volume(wav, 0.5)
     assert engine.preview(wav) == pytest.approx(0.1)
+    _skip_stop_fade(engine._preview)  # l'écoute d'avant finit en fondu
     assert np.allclose(engine._preview.mix(100), 0.25 * cfg["preview_volume"], atol=1e-3)
     assert engine.preview(str(wav)) == pytest.approx(0.1)
 
@@ -258,6 +351,7 @@ def test_preview_fails_politely(tmp_path, monkeypatch):
     sd = FakeSD([HEADSET], default_out=0, fail_output={0})
     cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
     assert engine.preview(_tone(0.2), 44100) == 0.0 and "Impossible d'écouter" in engine.preview_error
+    assert "PaErrorCode" not in engine.preview_error and "Error" not in engine.preview_error
     # 3) fichier illisible / absent / tableau sans fréquence / pas un son
     sd = FakeSD([HEADSET], default_out=0)
     cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
@@ -281,15 +375,22 @@ def test_preview_fails_politely(tmp_path, monkeypatch):
 def test_audio_start_error_messages_are_french(tmp_path, monkeypatch):
     sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, fail_output={0})
     cfg, engine = _audio(tmp_path, monkeypatch, sd)
-    assert engine.error.startswith("le son ne démarre pas") and engine.cable is None
+    # le faux micro refuse de s'ouvrir : une phrase simple, sans l'anglais de PortAudio
+    assert engine.error == audio_mod.CABLE_BLOCKED_TEXT and engine.cable is None
+    assert "PaErrorCode" not in engine.error and "Relancer le son" in engine.error
     sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2)
     cfg, engine = _audio(tmp_path, monkeypatch, sd, mic_device="CABLE Output (VB-Audio Virtual Cable) [MME]")
     # micro mal choisi : dit clairement, mais le faux micro reste ouvert (les sons partent)
     assert engine.error is None and engine.cable is not None and engine.mic is None
     assert any("choisis ton vrai micro" in p for p in engine.part_problems)
+    # le réglage s'appelle « Ton micro » dans Réglages ; « lui-même » sert à l'Accueil
+    assert engine.part_problems[0].startswith("« Ton micro » est réglé sur le faux micro lui-même")
+    for text in (audio_mod.RADIO_PROBLEM, audio_mod.MUSIC_PROBLEM):  # ce sont des interrupteurs
+        assert "Éteins puis rallume" in text and "coche" not in text
     engine.stop()
     cfg, engine = _audio(tmp_path, monkeypatch, sd, output_device="Débranché [MME]")
-    assert engine.error.startswith("Appareil audio introuvable")
+    assert engine.error.startswith("« Débranché » est introuvable") and "[MME]" not in engine.error
+    assert "Automatique" in engine.error and not engine.error.endswith(".")  # l'interface le met
     engine.stop()
     cfg, engine = _audio(tmp_path, monkeypatch, sd)  # réglages normaux
     assert engine.error is None and engine.mic_name == MIC[0] and engine.monitor_name == HEADSET[0]
@@ -309,6 +410,154 @@ def test_missing_mic_or_headset_keeps_the_fake_mic_open(tmp_path, monkeypatch):
     assert engine.mic is not None and "casque" in engine.part_problems[0]
     open_kinds = sorted(s.kind for s in sd.streams if not s.closed)
     assert open_kinds.count("output") >= 1 and "input" in open_kinds
+
+
+class _RefusingSD(FakeSD):
+    """Le micro ou le casque s'ouvre, mais refuse de démarrer."""
+
+    def __init__(self, *args, refuse=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refuse = set(refuse)
+
+    def _stream(self, kind, kw):
+        stream = (FakeSD.OutputStream if kind == "output" else FakeSD.InputStream)(self, **kw)
+        if kw.get("device") in self.refuse:
+            def start():
+                raise RuntimeError("Error starting stream: Unanticipated host error [PaErrorCode -9999]")
+            stream.start = start
+        return stream
+
+    def OutputStream(self, **kw):  # noqa: N802
+        return self._stream("output", kw)
+
+    def InputStream(self, **kw):  # noqa: N802
+        return self._stream("input", kw)
+
+
+def test_mic_or_headset_that_refuses_to_start_keeps_the_fake_mic(tmp_path, monkeypatch):
+    sd = _RefusingSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, refuse={2})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.error is None and engine.cable is not None and engine.cable.stream.active
+    assert engine.mic is None and engine.cable.mic is None and engine.mic_name == ""
+    assert engine.part_problems == [audio_mod.MIC_BLOCKED_TEXT]
+    assert engine.monitor is not None and engine.monitor.stream.active
+    sd = _RefusingSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, refuse={1})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.error is None and engine.cable.stream.active and engine.mic is not None
+    assert engine.monitor is None and engine.part_problems == [audio_mod.MONITOR_MISSING_TEXT]
+    # le faux micro lui-même refuse : tout est refermé, avec une phrase simple
+    sd = _RefusingSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, refuse={0})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.error == audio_mod.CABLE_BLOCKED_TEXT and engine.cable is None
+    assert all(s.closed for s in sd.streams)
+
+
+class _ReloadableSD(FakeSD):
+    """Faux sounddevice qui, comme PortAudio, ne voit un nouvel appareil qu'après relecture."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.plugged = list(self.devices)  # ce qui est vraiment branché
+        self.reloads = 0
+
+    def _terminate(self):
+        assert not [s for s in self.streams if not s.closed], "un flux ouvert serait coupé"
+        self.devices = []
+
+    def _initialize(self):
+        self.reloads += 1
+        self.devices = list(self.plugged)
+
+
+def test_restart_sees_a_device_plugged_after_the_launch(tmp_path, monkeypatch):
+    """VB-Cable (ou un casque) branché après le lancement : « Relancer le son » le trouve."""
+    sd = _ReloadableSD([HEADSET, MIC], default_out=0, default_in=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.cable is None and sd.reloads == 0  # au lancement : liste déjà fraîche
+    sd.plugged.append({"name": CABLE_IN[0], "hostapi": 0, "max_input_channels": 0,
+                       "max_output_channels": 2, "default_samplerate": 48000.0})
+    engine.preview(_tone(0.1), 44100)  # une écoute ouverte est fermée avant la relecture
+    engine.start()  # « Relancer le son »
+    assert sd.reloads == 1 and engine.cable is not None and engine.cable_name == CABLE_IN[0]
+    # un enregistrement en cours (flux ouvert ailleurs) : la liste n'est pas relue
+    audio_mod.portaudio_hold()
+    try:
+        engine.start()
+        assert sd.reloads == 1 and engine.cable is not None
+    finally:
+        audio_mod.portaudio_release()
+    engine.start()
+    assert sd.reloads == 2
+    # un vieux sounddevice sans ces fonctions : on démarre quand même, sans relire
+    engine.stop()
+    assert audio_mod.refresh_devices() is True
+    monkeypatch.setattr(audio_mod, "sd", FakeSD([CABLE_IN, HEADSET], default_out=1))
+    assert audio_mod.refresh_devices() is False
+    engine.start()
+    assert engine.error is None and engine.cable is not None
+
+
+def test_restart_never_reports_a_fake_breakdown(tmp_path, monkeypatch):
+    """Pendant « Relancer le son », les flux sont fermés puis pas encore lancés : la boucle du
+    moteur ne doit pas croire à une panne (« Le son s'est arrêté » pour rien)."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    seen = []
+    real_open = engine._open_monitor
+
+    def open_monitor(*args):  # le faux micro et le micro sont prêts, mais pas encore lancés
+        seen.append(engine.dead_outputs())
+        real_open(*args)
+
+    monkeypatch.setattr(engine, "_open_monitor", open_monitor)
+    engine.start()
+    assert seen == [[]] and engine.dead_outputs() == []
+    engine.cable.stream.active = False  # après la relance, une vraie panne est vue
+    assert engine.dead_outputs() == ["cable"]
+
+
+class _DeadPortAudioSD(_ReloadableSD):
+    """Comme sounddevice : PortAudio refuse de redémarrer une fois, puis accepte."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._initialized = 1
+        self.refuse_init = 3  # les 3 essais d'une relance échouent
+
+    def _terminate(self):
+        if self._initialized <= 0:
+            raise RuntimeError("PortAudio not initialized [PaErrorCode -10000]")
+        super()._terminate()
+        self._initialized -= 1
+
+    def _initialize(self):
+        if self.refuse_init:
+            self.refuse_init -= 1
+            raise RuntimeError("Error initializing PortAudio")
+        super()._initialize()
+        self._initialized += 1
+
+
+def test_portaudio_that_failed_to_restart_is_restarted_next_time(tmp_path, monkeypatch):
+    """Une relance où PortAudio ne redémarre pas : la relance suivante le redémarre (sinon plus
+    aucun son jusqu'à la fermeture de l'appli)."""
+    monkeypatch.setattr(audio_mod.time, "sleep", lambda s: None)
+    sd = _DeadPortAudioSD([CABLE_IN, HEADSET], default_out=1)
+    monkeypatch.setattr(audio_mod, "sd", sd)
+    assert audio_mod.refresh_devices() is False and sd._initialized == 0
+    assert audio_mod.refresh_devices() is True and sd._initialized == 1 and sd.devices
+
+
+def test_default_output_of_windows_going_to_the_fake_mic_is_known(tmp_path, monkeypatch):
+    """Sortie par défaut de Windows = le faux micro : le son du PC part chez les coéquipiers."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=0, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.default_is_cable and engine.monitor is None
+    assert "Relancer le son" in audio_mod.DEFAULT_IS_CABLE_TEXT
+    sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert not engine.default_is_cable and engine.monitor is not None
+    assert [d["name"] for d in engine.devices] == [CABLE_IN[0], HEADSET[0], MIC[0]]
 
 
 def test_levels_for_vu_meters(tmp_path):
@@ -391,6 +640,57 @@ def test_stopped_stream_is_not_busy_and_refuses_new_sounds(tmp_path, monkeypatch
     assert engine.monitor.play(np.zeros((10, engine.monitor.channels), np.float32)) == 0.0
     assert engine.play_array(_tone(0.2), 44100) == pytest.approx(0.2, abs=0.001)  # câble seul
     assert not engine.monitor._voices
+
+
+def test_closed_output_refuses_a_sound_launched_just_before_the_stop(tmp_path, monkeypatch):
+    """Un son lancé juste avant l'arrêt du son (fermeture, « Relancer le son ») ne part pas sur
+    une sortie fermée : il n'est pas annoncé « joué » et n'appuie aucune touche pour parler."""
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    wav = tmp_path / "sounds" / "pads" / "x.wav"
+    _write_wav(wav, seconds=0.2, rate=48000)
+    real_load = engine.library.load
+
+    def slow_load(path, rate, channels):  # décodage long : l'appli se ferme pendant ce temps
+        engine.stop()
+        return real_load(path, rate, channels)
+
+    monkeypatch.setattr(engine.library, "load", slow_load)
+    assert engine.play_file(wav) == 0.0
+    mixer = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    assert mixer.alive and mixer.play(np.zeros((10, 2), np.float32)) > 0  # sans flux : vivant
+    mixer.close()
+    assert not mixer.alive and mixer.play(np.zeros((10, 2), np.float32)) == 0.0
+    assert not mixer.busy
+
+
+def test_a_microphone_or_output_that_stops_is_noticed(tmp_path, monkeypatch):
+    """Le micro qui s'arrête (ou un flux « actif » dont le rappel ne vient plus) est signalé."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.mic is not None and engine.dead_outputs() == []
+    # une exception dans le rappel du micro ne remonte jamais (sinon le flux meurt pour de bon)
+    engine.mic.push = lambda mono: 1 / 0
+    engine.mic._callback(np.zeros((480, 1), np.float32), 480, None, None)
+    assert engine.mic.callback_errors == 1
+    now = engine.mic.last_callback
+    assert not engine.mic.stopped(now + 1.0)  # un micro muet n'est pas en panne
+    assert engine.mic.stopped(now + audio_mod.CALLBACK_STALL + 0.1)  # plus aucun bloc
+    engine.mic.stream.active = False  # flux du micro arrêté
+    assert engine.dead_outputs() == ["mic"]
+    engine.mic.stream.active = True
+    engine.mic.last_callback = 0.0  # pas encore démarré : pas compté
+    assert engine.dead_outputs() == []
+    # sortie « active » dont le rappel ne vient plus (MME après un retrait)
+    out = np.empty((480, 2), np.float32)
+    engine.monitor._callback(out[:, :engine.monitor.channels], 480, None, None)
+    t = engine.monitor.last_callback
+    assert not engine.monitor.stalled(t + 0.5) and engine.monitor.stalled(t + audio_mod.CALLBACK_STALL + 0.1)
+    # mixage qui plante à chaque bloc : le faux micro ne joue que du silence, c'est une panne
+    engine.cable.mic = types.SimpleNamespace(read=lambda frames: 1 / 0)
+    for _ in range(audio_mod.CALLBACK_FAILS):
+        engine.cable._callback(out, 480, None, None)
+    assert "cable" in engine.dead_outputs() and "mic" not in engine.dead_outputs()
 
 
 @pytest.mark.parametrize("name, expected", [

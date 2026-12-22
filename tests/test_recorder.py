@@ -235,6 +235,26 @@ def test_mic_records_and_returns_mono(sd):
     assert np.array_equal(again, x)
 
 
+def test_mic_tells_the_sound_engine_while_its_stream_is_open(sd):
+    """Pendant un enregistrement, « Relancer le son » ne relit pas la liste des appareils
+    (ce qui fermerait le micro au milieu de l'enregistrement)."""
+    from wt_soundboard import audio
+
+    base = audio._pa_users  # un autre essai a pu laisser un enregistrement ouvert
+    rec = MicRecorder(device=3)
+    rec.start()
+    assert rec.recording and audio._pa_users == base + 1
+    rec.start()  # déjà en cours : rien de plus
+    assert audio._pa_users == base + 1
+    rec.stop()
+    assert audio._pa_users == base
+    rec.stop()
+    assert audio._pa_users == base
+    sd.fail_all = True  # le micro refuse de s'ouvrir : rien ne reste compté
+    rec.start()
+    assert rec.error and audio._pa_users == base
+
+
 def test_mic_stops_alone_at_max_seconds(sd):
     rec = MicRecorder(samplerate=44100, max_seconds=0.5)
     rec.start()
@@ -359,7 +379,7 @@ def test_mic_without_sounddevice(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", None)  # import impossible
     rec = MicRecorder()
     rec.start()
-    assert not rec.recording and "sounddevice" in rec.error
+    assert not rec.recording and rec.error == recorder._MIC_MISSING and "sounddevice" not in rec.error
     assert len(rec.stop()[0]) == 0
 
 
@@ -882,7 +902,7 @@ def test_available_reasons(monkeypatch):
     assert ok is False and "Windows" in why
     monkeypatch.setattr(recorder, "_platform", lambda: "win32")
     ok, why = LoopbackCapture.available()
-    assert ok is False and "PyAudioWPatch" in why and "réinstalle" in why
+    assert ok is False and "retélécharge" in why and "PyAudioWPatch" not in why
     install(monkeypatch, FakeWorld())
     assert LoopbackCapture.available() == (True, "")
 
@@ -1318,7 +1338,7 @@ def test_loopback_without_library(monkeypatch):
     monkeypatch.setattr(recorder, "_platform", lambda: "win32")
     cap = LoopbackCapture()
     cap.start()
-    assert not cap.running and "PyAudioWPatch" in cap.error
+    assert not cap.running and cap.error == recorder._LB_MISSING and "PyAudioWPatch" not in cap.error
     cap.stop()
 
 
@@ -1328,7 +1348,7 @@ def test_loopback_start_outside_windows_gives_the_same_reason_as_available(monke
     cap = LoopbackCapture()
     cap.start()
     assert not cap.running and cap.error == LoopbackCapture.available()[1]
-    assert "Windows" in cap.error and "réinstalle" not in cap.error
+    assert "Windows" in cap.error and "retélécharge" not in cap.error
     cap.stop()
 
 

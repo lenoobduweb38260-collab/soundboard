@@ -54,12 +54,17 @@ MUSIC_DUCK_ATTACK = 0.08  # secondes pour baisser la musique
 MUSIC_DUCK_RELEASE = 0.4  # secondes pour la remonter
 MUSIC_FADE = 0.05  # secondes pour que le volume de la musique passe de 0 à 1 (pas de clic)
 LIVE_SETTLE = 0.15  # attente maximale d'un fondu fait par le rappel audio
+CALLBACK_STALL = 2.0  # flux « actif » mais sans rappel depuis ce temps : il ne tourne plus
+CALLBACK_FAILS = 50  # rappels de suite en erreur (silence) : la sortie est comptée en panne
+STOP_FADE = 0.005  # secondes de fondu quand un son est coupé (sinon un clic dans le micro)
+MIC_MAX_LATENCY = 0.07  # retard maximal de ta voix dans l'appli : au-delà, le plus vieux est jeté
+MIC_FADE = 64  # échantillons de fondu quand un bout de voix est jeté ou manque (pas de clic)
 CAPTURE_MIN, CAPTURE_MAX = 0.2, 30.0  # secondes pour « M'écouter »
 
 RADIO_PROBLEM = ("L'effet radio a eu un problème : il est coupé, ta voix passe normalement. "
-                 "Décoche puis recoche l'effet pour le relancer.")
+                 "Éteins puis rallume l'effet radio pour réessayer.")
 MUSIC_PROBLEM = ("La musique de fond a eu un problème : elle est coupée, ta voix passe "
-                 "normalement. Décoche puis recoche la musique pour la relancer.")
+                 "normalement. Éteins puis rallume la musique pour réessayer.")
 
 
 class LiveError(RuntimeError):
@@ -74,9 +79,83 @@ def beep(rate: int = 48000, channels: int = 2, freq: float = 880.0, dur: float =
     return fit_channels(tone.astype(np.float32), channels)
 
 
+# ---------------------------------------------------------------- PortAudio partagé
+# PortAudio lit la liste des appareils une seule fois. Pour voir un appareil branché après le
+# lancement, il faut le fermer puis le rouvrir (``refresh_devices``) : cela couperait tout flux
+# encore ouvert. Les flux ouverts hors d'AudioEngine (enregistreur, « M'écouter » sans faux
+# micro) se déclarent donc avec ``portaudio_hold`` / ``portaudio_release``.
+_PA_LOCK = threading.RLock()
+_pa_users = 0
+
+
+def portaudio_hold() -> None:
+    """Un flux PortAudio va s'ouvrir hors d'AudioEngine : pas de relecture tant qu'il vit."""
+    global _pa_users
+    with _PA_LOCK:
+        _pa_users += 1
+
+
+def portaudio_release() -> None:
+    global _pa_users
+    with _PA_LOCK:
+        _pa_users = max(0, _pa_users - 1)
+
+
+def refresh_devices() -> bool:
+    """Relit la liste des appareils (un casque, un micro ou VB-Cable branché après le lancement
+    de l'appli devient visible). Ne fait rien si un autre flux est ouvert. Vrai si relue."""
+    if sd is None:
+        return False
+    terminate = getattr(sd, "_terminate", None)
+    initialize = getattr(sd, "_initialize", None)
+    if terminate is None or initialize is None:
+        return False
+    with _PA_LOCK:
+        if _pa_users:
+            log.info("Liste des appareils non relue : un enregistrement est en cours")
+            return False
+        try:
+            terminate()
+        except Exception:
+            # PortAudio déjà arrêté (une relecture d'avant n'a pas pu le relancer) : on le
+            # relance quand même, sinon plus aucun son jusqu'à la fermeture de l'appli.
+            if getattr(sd, "_initialized", 1) > 0:
+                log.exception("Relecture des appareils audio impossible")
+                return False
+        for attempt in range(3):  # sans PortAudio, plus aucun son : on insiste
+            try:
+                initialize()
+                return True
+            except Exception:
+                log.exception("PortAudio ne redémarre pas (essai %d)", attempt + 1)
+                time.sleep(0.2)
+    return False
+
+
+def full_name(name: str, devices: list[dict] | None = None) -> str:
+    """Nom entier d'un appareil, pour l'afficher : MME coupe les noms à 31 caractères
+    (« Speakers (VB-Audio Virtual Cabl »), les autres façons de parler à Windows non. Ne
+    change rien d'autre (le nom enregistré dans les réglages reste celui de MME)."""
+    name = str(name or "").strip()
+    if len(name) < 31:
+        return name
+    if devices is None:
+        try:
+            devices = describe_devices()
+        except Exception:
+            return name
+    best = name
+    for dev in devices or ():
+        other = str(dev.get("name", "")).strip()
+        if len(other) > len(best) and other.startswith(name):
+            best = other
+    return best
+
+
 def device_label(index: int) -> str:
-    info = sd.query_devices(index)
-    api = sd.query_hostapis(info["hostapi"])["name"]
+    with _PA_LOCK:  # jamais pendant une relecture de la liste
+        info = sd.query_devices(index)
+        api = sd.query_hostapis(info["hostapi"])["name"]
     return f"{info['name']} [{api}]"
 
 
@@ -87,9 +166,10 @@ def list_devices(kind: str) -> list[str]:
     key = "max_output_channels" if kind == "output" else "max_input_channels"
     labels = []
     try:
-        for i, info in enumerate(sd.query_devices()):
-            if info[key] > 0:
-                labels.append(device_label(i))
+        with _PA_LOCK:  # jamais pendant une relecture de la liste
+            for i, info in enumerate(sd.query_devices()):
+                if info[key] > 0:
+                    labels.append(device_label(i))
     except Exception:  # pragma: no cover
         log.exception("Impossible de lister les périphériques audio")
     return labels
@@ -100,9 +180,11 @@ def find_device(label: str, kind: str) -> int | None:
     if not label or sd is None:
         return None
     key = "max_output_channels" if kind == "output" else "max_input_channels"
-    devices = sd.query_devices()
+    with _PA_LOCK:
+        devices = sd.query_devices()
+        labels = {i: device_label(i) for i, info in enumerate(devices) if info[key] > 0}
     for i, info in enumerate(devices):
-        if info[key] > 0 and device_label(i) == label:
+        if info[key] > 0 and labels.get(i) == label:
             return i
     name = label.rsplit(" [", 1)[0].lower()  # le libellé a pu changer d'API
     for i, info in enumerate(devices):
@@ -111,7 +193,9 @@ def find_device(label: str, kind: str) -> int | None:
     for i, info in enumerate(devices):
         if info[key] > 0 and name in info["name"].lower():
             return i
-    raise ValueError(f"Appareil audio introuvable : {label} (débranché ?)")
+    # Sans point final : l'interface l'écrit après « Le son ne marche pas : ».
+    raise ValueError(f"« {label.rsplit(' [', 1)[0].strip()} » est introuvable (débranché ?) : "
+                     f"rebranche-le, ou choisis « Automatique » dans Réglages")
 
 
 _CABLE_IN = re.compile(r"\bcable\b.*\bin(put)?\b")  # « CABLE In 16ch », « CABLE-A Input »…
@@ -234,10 +318,11 @@ _NOT_A_MIC = ("mapper", "mappeur", "principal", "primary", "stereo mix", "mixage
 
 def describe_devices() -> list[dict]:
     out = []
-    for i, info in enumerate(sd.query_devices()):
-        api = sd.query_hostapis(info["hostapi"])["name"]
-        out.append({"index": i, "name": info["name"], "api": api,
-                    "in": info["max_input_channels"], "out": info["max_output_channels"]})
+    with _PA_LOCK:  # jamais pendant une relecture de la liste
+        for i, info in enumerate(sd.query_devices()):
+            api = sd.query_hostapis(info["hostapi"])["name"]
+            out.append({"index": i, "name": info["name"], "api": api,
+                        "in": info["max_input_channels"], "out": info["max_output_channels"]})
     return out
 
 
@@ -259,10 +344,12 @@ def auto_cable(devices: list[dict]) -> int | None:
 def _real_default_input(devices: list[dict]) -> int | None:
     """Le micro par défaut de Windows (WASAPI donne le vrai nom, MME dit « Mappeur »)."""
     try:
-        for api in sd.query_hostapis():
-            if api["name"] == "Windows WASAPI" and api.get("default_input_device", -1) >= 0:
-                return api["default_input_device"]
-        default = sd.default.device[0]
+        with _PA_LOCK:  # jamais pendant une relecture de la liste
+            for api in sd.query_hostapis():
+                if api["name"] == "Windows WASAPI" and api.get("default_input_device", -1) >= 0:
+                    idx = api["default_input_device"]
+                    return idx if 0 <= idx < len(devices) else None
+            default = sd.default.device[0]
     except Exception:
         return None
     return default if default is not None and 0 <= default < len(devices) else None
@@ -271,11 +358,12 @@ def _real_default_input(devices: list[dict]) -> int | None:
 def _real_default_output(devices: list[dict]) -> int | None:
     """La sortie par défaut de Windows sous son vrai nom (pas « Mappeur de sons »)."""
     try:
-        for api in sd.query_hostapis():
-            if api["name"] == "Windows WASAPI" and api.get("default_output_device", -1) >= 0:
-                idx = api["default_output_device"]
-                return idx if 0 <= idx < len(devices) else None
-        default = sd.default.device[1]
+        with _PA_LOCK:  # jamais pendant une relecture de la liste
+            for api in sd.query_hostapis():
+                if api["name"] == "Windows WASAPI" and api.get("default_output_device", -1) >= 0:
+                    idx = api["default_output_device"]
+                    return idx if 0 <= idx < len(devices) else None
+            default = sd.default.device[1]
     except Exception:
         return None
     return default if default is not None and 0 <= default < len(devices) else None
@@ -309,12 +397,30 @@ MIC_BLOCKED_TEXT = ("Ton micro ne s'ouvre pas : les sons partent, mais pas ta vo
                     "Clique ensuite sur « Relancer le son ».")
 MONITOR_MISSING_TEXT = ("Ton casque ne s'ouvre pas : tes coéquipiers entendent les sons, mais pas "
                         "toi. Rebranche-le, puis clique sur « Relancer le son ».")
+# La sortie par défaut de Windows est le faux micro : le son du jeu part chez les coéquipiers.
+DEFAULT_IS_CABLE_TEXT = ("Windows envoie le son de ton PC dans le faux micro : tes coéquipiers "
+                         "entendent ton jeu, et toi tu n'entends rien. Dans les paramètres du son "
+                         "de Windows, choisis ton casque comme sortie, puis clique sur « Relancer "
+                         "le son ».")
+# Le faux micro lui-même refuse de démarrer (erreur du pilote). Sans point final : l'interface
+# l'écrit après « Le son ne marche pas : ».
+CABLE_BLOCKED_TEXT = ("le faux micro ne s'ouvre pas. Clique sur « Relancer le son ». Si ça "
+                      "continue, redémarre le PC")
 
 
 class MicSource:
     """Capture le vrai micro et le met à disposition du mixeur (tampon circulaire)."""
 
-    def __init__(self, device: int | None, target_rate: int, max_latency: float = 0.15,
+    # Valeurs par défaut au niveau de la classe : les essais fabriquent des MicSource sans
+    # passer par __init__.
+    last_callback = 0.0  # heure (time.monotonic) du dernier bloc reçu ; 0 = aucun encore
+    callback_errors = 0
+    dropped = 0  # morceaux de voix jetés (tampon trop plein : le micro va plus vite)
+    underruns = 0  # lectures incomplètes (tampon vide : le micro va moins vite)
+    _xfade: np.ndarray | None = None  # début du morceau jeté : fondu vers la suite
+    _fade_in = False  # le tampon s'est vidé : la voix suivante revient en fondu
+
+    def __init__(self, device: int | None, target_rate: int, max_latency: float = MIC_MAX_LATENCY,
                  latency: str = "low"):
         self.target_rate = target_rate
         self.max_frames = int(target_rate * max_latency)
@@ -346,7 +452,30 @@ class MicSource:
             self.stream = None
 
     def _callback(self, indata, frames, time_info, status) -> None:
-        self.push(indata[:, 0].copy())
+        # Une exception ici arrêterait le flux du micro pour de bon (sounddevice l'abandonne) :
+        # on la note et on continue.
+        self.last_callback = time.monotonic()
+        try:
+            self.push(indata[:, 0].copy())
+        except Exception:
+            self.callback_errors += 1
+            if self.callback_errors == 1:
+                log.exception("Erreur dans le rappel du micro")
+
+    def stopped(self, now: float | None = None) -> bool:
+        """Le flux du micro ne donne plus rien : arrêté, ou plus aucun bloc depuis un moment.
+
+        On compte les blocs reçus, pas le son : un micro muet n'est pas en panne. Un flux qui
+        n'a encore jamais rien donné n'est pas compté (il peut mettre du temps à démarrer).
+        """
+        stream = self.stream
+        if stream is None:
+            return False
+        if not _stream_alive(stream):
+            return True
+        last = self.last_callback
+        now = time.monotonic() if now is None else now
+        return last > 0.0 and now - last > CALLBACK_STALL
 
     def push(self, mono: np.ndarray) -> None:
         if self.rate != self.target_rate and len(mono):
@@ -357,11 +486,18 @@ class MicSource:
                 return
             mono = np.interp(np.linspace(0, len(mono) - 1, n_out),
                              np.arange(len(mono)), mono).astype(np.float32)
+        # Un micro qui donne de gros blocs (réglage « high ») garde au moins deux blocs : sinon
+        # un bout de voix serait jeté à chaque bloc (voix hachée).
+        limit = max(self.max_frames, 2 * len(mono))
         with self._lock:
             self._chunks.append(mono.astype(np.float32, copy=False))
             self._count += len(mono)
-            while self._count > self.max_frames and len(self._chunks) > 1:
-                self._count -= len(self._chunks.popleft())
+            while self._count > limit and len(self._chunks) > 1:
+                old = self._chunks.popleft()
+                self._count -= len(old)
+                self.dropped += 1
+                if self._xfade is None:  # la suite naturelle de ce qui a déjà été lu
+                    self._xfade = old[:MIC_FADE].copy()
 
     def read(self, frames: int) -> np.ndarray:
         out = np.zeros(frames, dtype=np.float32)
@@ -377,6 +513,22 @@ class MicSource:
                 else:
                     self._chunks[0] = chunk[take:]
                 self._count -= take
+            if pos and (self._fade_in or self._xfade is not None):
+                n = min(pos, MIC_FADE)
+                ramp = np.arange(1, n + 1, dtype=np.float32) / np.float32(n)
+                if self._fade_in:  # après un trou : la voix revient en douceur
+                    out[:n] *= ramp
+                else:  # après un bout jeté : fondu enchaîné, pas de saut
+                    old = self._xfade
+                    m = min(n, len(old))
+                    out[:m] = old[:m] * (1.0 - ramp[:m]) + out[:m] * ramp[:m]
+                self._fade_in, self._xfade = False, None
+            if pos < frames:  # plus rien dans le tampon : la voix s'éteint en douceur
+                if pos:
+                    n = min(pos, MIC_FADE)
+                    out[pos - n:pos] *= np.arange(n, 0, -1, dtype=np.float32) / np.float32(n + 1)
+                    self.underruns += 1
+                self._fade_in, self._xfade = True, None
         return out
 
 
@@ -389,6 +541,10 @@ class OutputMixer:
     baissé pendant un son si ``music_duck``). Ces deux-là ne peuvent pas arrêter le flux : une
     erreur les débranche et se note dans ``problems``. La sortie finit par ``soft_clip``.
     """
+
+    _closed = False  # close() appelé : plus aucun son accepté
+    last_callback = 0.0  # heure du dernier rappel audio ; 0 = aucun encore
+    callback_failures = 0  # rappels de suite qui ont levé une erreur (silence joué)
 
     def __init__(self, device: int | None, volume: float = 1.0, mic: MicSource | None = None,
                  mic_volume: float = 1.0, latency: str = "low", samplerate: int | None = None,
@@ -433,6 +589,7 @@ class OutputMixer:
             self.stream.start()
 
     def close(self) -> None:
+        self._closed = True  # un son lancé pendant la fermeture ne part pas (play rend 0)
         if self.stream is not None:
             self.stream.stop()
             self.stream.close()
@@ -440,13 +597,28 @@ class OutputMixer:
 
     @property
     def alive(self) -> bool:
-        """Faux si le flux s'est arrêté tout seul (appareil débranché, erreur du pilote)."""
+        """Faux si le flux s'est arrêté tout seul (appareil débranché, erreur du pilote) ou s'il
+        a été fermé. Un mixeur sans flux (essais) est toujours vivant."""
+        if self._closed:
+            return False
         stream = self.stream
         return stream is None or _stream_alive(stream)
 
+    def stalled(self, now: float | None = None) -> bool:
+        """Flux « actif » qui ne tourne plus : plus aucun rappel depuis ``CALLBACK_STALL``
+        (appareil retiré avec MME), ou rappels qui échouent tous (silence)."""
+        if self.stream is None or self._closed:
+            return False
+        if self.callback_failures >= CALLBACK_FAILS:
+            return True
+        last = self.last_callback
+        now = time.monotonic() if now is None else now
+        return last > 0.0 and now - last > CALLBACK_STALL
+
     @property
     def busy(self) -> bool:
-        """Un son est en cours. Un son que le flux ne joue plus ne compte pas : il est jeté."""
+        """Un son est en cours. Un son que le flux ne joue plus ne compte pas : il est jeté.
+        Un son coupé (en train de finir en fondu) ne compte pas non plus."""
         alive = self.alive
         with self._lock:
             if not alive:
@@ -454,7 +626,7 @@ class OutputMixer:
             elif self._voices:
                 now = self.clock()
                 self._voices = [v for v in self._voices if now < v[3]]
-            return bool(self._voices)
+            return any(len(v) < 5 or v[4] is None for v in self._voices)
 
     def play(self, data: np.ndarray, volume: float = 1.0) -> float:
         """Ajoute un son au mixage. Renvoie sa durée (0 si le flux ne tourne plus)."""
@@ -472,8 +644,15 @@ class OutputMixer:
         return self.out_meter.value()
 
     def stop_all(self) -> None:
+        """Coupe tous les sons. Si le flux tourne, ils finissent par un fondu de quelques
+        millisecondes (``STOP_FADE``) : couper net fait un clic dans le micro des coéquipiers."""
         with self._lock:
-            self._voices.clear()
+            if not self._callback_runs():
+                self._voices.clear()
+                return
+            n = max(1, int(self.samplerate * STOP_FADE))
+            self._voices = [v if len(v) > 4 and v[4] is not None else v[:4] + [[n, n]]
+                            for v in self._voices]
 
     def mix(self, frames: int) -> np.ndarray:
         out = np.zeros((frames, self.channels), dtype=np.float32)
@@ -485,14 +664,23 @@ class OutputMixer:
                 data, pos, vol = voice[:3]
                 if now >= voice[3]:  # flux resté bloqué : on ne rejoue pas un vieux son en retard
                     continue
+                fade = voice[4] if len(voice) > 4 else None  # [reste, durée] : son coupé
                 try:
                     chunk = data[pos:pos + frames]
-                    out[:len(chunk)] += chunk * vol
+                    if fade is None:
+                        out[:len(chunk)] += chunk * vol
+                    else:
+                        left, total = fade
+                        chunk = chunk[:left]
+                        gain = (left - np.arange(len(chunk), dtype=np.float32)) / np.float32(total + 1)
+                        out[:len(chunk)] += chunk * (vol * gain)[:, None]
+                        fade[0] = left - len(chunk)
                 except Exception:  # une voix fautive ne doit pas arrêter le flux (ni le micro)
                     continue
-                playing = True
+                if fade is None:
+                    playing = True
                 voice[1] = pos + len(chunk)
-                if voice[1] < len(data):
+                if voice[1] < len(data) and (fade is None or fade[0] > 0):
                     alive.append(voice)
             self._voices = alive
         out *= self.volume
@@ -630,10 +818,13 @@ class OutputMixer:
         self.music = source
 
     def _callback(self, outdata, frames, time_info, status) -> None:
+        self.last_callback = time.monotonic()
         try:
             outdata[:] = self.mix(frames)
+            self.callback_failures = 0
         except Exception as exc:  # une erreur ici arrêterait le flux : on joue du silence
             outdata[:] = 0
+            self.callback_failures += 1
             if str(exc) != self._callback_error:
                 self._callback_error = str(exc)
                 log.exception("Erreur dans le mixage audio")
@@ -641,6 +832,8 @@ class OutputMixer:
 
 class AudioEngine:
     """Regroupe : câble virtuel (+ micro), retour casque et écoute d'un son (aperçu)."""
+
+    _starting = False  # (re)mise en route en cours : les flux ne tournent pas encore
 
     def __init__(self, cfg, library: SoundLibrary):
         self.cfg = cfg
@@ -672,11 +865,33 @@ class AudioEngine:
         self._capture_lock = threading.Lock()
         self._sleep: Callable[[float], None] = time.sleep  # remplaçable dans les tests
         self.part_problems: list[str] = []  # micro / casque en panne, faux micro ouvert
+        # la sortie par défaut de Windows mène au faux micro (DEFAULT_IS_CABLE_TEXT)
+        self.default_is_cable = False
+        self.devices: list[dict] = []  # appareils vus au dernier démarrage (pour full_name)
+        self._started_once = False
 
     def start(self) -> None:
-        self.stop()
-        with self._live_lock:
-            self._start()
+        """Démarre le son. Une relance relit d'abord la liste des appareils : un appareil
+        branché depuis le lancement de l'appli est alors trouvé."""
+        # Pendant ce temps, les flux sont fermés ou pas encore lancés : ce n'est pas une panne
+        # (sinon « Le son s'est arrêté » s'afficherait le temps de la relance).
+        self._starting = True
+        try:
+            self.stop()
+            if self._started_once:
+                with self._preview_lock:  # aucune écoute ne s'ouvre pendant la relecture
+                    preview, self._preview = self._preview, None
+                    if preview is not None:
+                        try:
+                            preview.close()
+                        except Exception:  # pragma: no cover
+                            pass
+                    refresh_devices()
+            self._started_once = True
+            with self._live_lock:
+                self._start()
+        finally:
+            self._starting = False
         self.apply_live_settings()  # effet radio et musique : préparés dans un fil à part
 
     def _open_mic(self, devices: list[dict], latency: Any) -> None:
@@ -688,7 +903,7 @@ class AudioEngine:
         if mic_idx is None:
             return
         if is_virtual_cable(devices[mic_idx]["name"]):
-            raise ValueError("« Mon micro » est réglé sur le faux micro lui-même : choisis ton "
+            raise ValueError("« Ton micro » est réglé sur le faux micro lui-même : choisis ton "
                              "vrai micro dans Réglages, onglet « Audio » (sinon écho).")
         self.mic = MicSource(mic_idx, self.cable.samplerate, latency=latency)
         self.mic_name = devices[mic_idx]["name"]
@@ -727,6 +942,8 @@ class AudioEngine:
     def _start(self) -> None:
         self.error = None
         self.part_problems: list[str] = []  # micro / casque en panne, faux micro ouvert
+        self.default_is_cable = False
+        self.devices = []
         self.cable_name = self.mic_name = self.monitor_name = ""
         if sd is None:
             self.error = "carte son introuvable"
@@ -734,7 +951,7 @@ class AudioEngine:
         cfg = self.cfg
         latency = cfg["audio_latency"]
         try:
-            devices = describe_devices()
+            devices = self.devices = describe_devices()
             # 1) micro virtuel : choisi, sinon trouvé automatiquement
             if cfg["output_device"]:
                 out_idx = find_device(cfg["output_device"], "output")
@@ -743,6 +960,7 @@ class AudioEngine:
             if out_idx is not None:
                 self.cable = OutputMixer(out_idx, cfg["sound_volume"], latency=latency)
                 self.cable_name = devices[out_idx]["name"]
+            self.default_is_cable = self._default_output_is_cable(devices)
             # 2) vrai micro renvoyé dans le micro virtuel. Seul le faux micro est indispensable :
             # un micro ou un casque qui ne s'ouvre pas est signalé, mais les sons partent quand même.
             if self.cable is not None and cfg["mic_passthrough"]:
@@ -766,17 +984,40 @@ class AudioEngine:
                 # mise en route charge un gros composant de calcul (une demi-seconde) ; faite
                 # pendant que le son tourne, elle retarderait le rappel audio (voix hachée).
                 self._reconcile_radio(self._live_plan())
-            for part in (self.mic, self.cable, self.monitor):
-                if part is not None:
-                    part.start()
+            # le faux micro d'abord : lui seul est indispensable
+            if self.cable is not None:
+                self.cable.start()
+            self._start_part("mic", MIC_BLOCKED_TEXT)
+            self._start_part("monitor", MONITOR_MISSING_TEXT)
         except ValueError as exc:  # nos propres messages, déjà en français simple
             log.exception("Erreur audio")
             self.error = str(exc)
             self._teardown()
-        except Exception as exc:
+        except Exception:  # le détail technique reste dans le journal (ci-dessus)
             log.exception("Erreur audio")
-            self.error = f"le son ne démarre pas, vérifie tes appareils audio ({exc})"
+            self.error = CABLE_BLOCKED_TEXT
             self._teardown()
+
+    def _default_output_is_cable(self, devices: list[dict]) -> bool:
+        """La sortie par défaut de Windows mène au faux micro (le son du PC part dans le micro)."""
+        try:
+            idx = _real_default_output(devices)
+            return idx is not None and leads_to_mic(devices[idx]["name"], self.cable_name)
+        except Exception:  # noqa: BLE001 - jamais une raison de ne pas démarrer
+            return False
+
+    def _start_part(self, name: str, problem: str) -> None:
+        """Démarre le micro ou le casque ; s'il refuse, il est refermé et signalé, le faux micro
+        continue (les sons partent)."""
+        part = getattr(self, name)
+        if part is None:
+            return
+        try:
+            part.start()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s : démarrage impossible : %s", name, exc, exc_info=True)
+            self._close_part(name)
+            self.part_problems.append(problem)
 
     def stop(self) -> None:
         with self._live_lock:
@@ -821,12 +1062,23 @@ class AudioEngine:
         return any(m is not None and m.busy for m in (self.cable, self.monitor))
 
     def dead_outputs(self) -> list[str]:
-        """Sorties dont le flux s'est arrêté tout seul : ``"cable"``, ``"monitor"``, ``"preview"``.
+        """Flux qui se sont arrêtés tout seuls : ``"cable"``, ``"monitor"``, ``"preview"``, et
+        ``"mic"`` (ton micro ne donne plus rien alors que le faux micro tourne).
 
-        Liste vide = tout va bien. Sinon : proposer ``Engine.restart_audio()``.
+        Un flux compte aussi comme arrêté s'il se dit actif mais que son rappel ne vient plus
+        (appareil retiré : MME laisse parfois le flux « actif »). Liste vide = tout va bien.
+        Sinon : proposer ``Engine.restart_audio()``. Vide pendant une (re)mise en route.
         """
+        if self._starting:
+            return []
+        now = time.monotonic()
         parts = (("cable", self.cable), ("monitor", self.monitor), ("preview", self._preview))
-        return [name for name, mixer in parts if mixer is not None and not mixer.alive]
+        dead = [name for name, mixer in parts
+                if mixer is not None and (not mixer.alive or mixer.stalled(now))]
+        mic, cable = self.mic, self.cable
+        if mic is not None and cable is not None and "cable" not in dead and mic.stopped(now):
+            dead.append("mic")
+        return dead
 
     @property
     def previewing(self) -> bool:
@@ -943,9 +1195,10 @@ class AudioEngine:
                 return None
             mixer = OutputMixer(idx, self._preview_volume(), latency=self.cfg["audio_latency"])
             mixer.start()
-        except Exception as exc:
+        except Exception:  # le détail technique (souvent en anglais) reste dans le journal
             log.exception("Aperçu impossible")
-            self.preview_error = f"Impossible d'écouter le son dans ton casque ({exc})."
+            self.preview_error = ("Impossible d'écouter le son dans ton casque. Vérifie qu'il est "
+                                  "branché, puis réessaie.")
             return None
         self._preview = mixer
         self.preview_name = devices[idx]["name"]
@@ -1278,19 +1531,19 @@ class AudioEngine:
         reason = ""
         if not self._radio_avail:
             reason = ("L'effet radio ne marche pas sur ce PC : il manque un morceau de "
-                      "l'appli. Réinstalle-la.")
+                      "l'appli. Retélécharge-la.")
         elif enabled and error:
             reason = error
         elif enabled and cable is None:
-            reason = ("Le faux micro n'est pas branché : l'effet radio n'a rien à traiter. "
-                      "Vérifie le faux micro sur l'Accueil.")
+            reason = ("Faux micro introuvable : l'effet radio ne peut pas partir. Regarde "
+                      "l'étape 1 de l'Accueil.")
         elif enabled and cable.mic is None:
             if self.cfg.get("mic_passthrough"):
-                reason = ("Je ne trouve pas ton micro : l'effet radio n'a rien à traiter. "
-                          "Vérifie ton micro sur l'Accueil.")
+                reason = ("Je ne trouve pas ton micro : pas de voix à transformer. Branche-le, "
+                          "puis regarde l'Accueil.")
             else:
-                reason = ("Ton micro n'est pas envoyé dans le faux micro : l'effet radio n'a "
-                          "rien à traiter. Active l'envoi de ton micro dans les réglages audio.")
+                reason = ("Ta voix n'est pas envoyée dans le faux micro. Dans Réglages, onglet "
+                          "« Audio », allume « Envoyer ma voix dans le faux micro ».")
         if reason:
             status = reason
         elif not enabled:
@@ -1330,8 +1583,8 @@ class AudioEngine:
         elif not app:
             status = "Aucune application n'est choisie pour la musique."
         elif cable is None:
-            status = error = ("Le faux micro n'est pas branché : la musique n'a nulle part où "
-                              "aller. Vérifie le faux micro sur l'Accueil.")
+            status = error = ("Faux micro introuvable : la musique ne peut pas partir. Regarde "
+                              "l'étape 1 de l'Accueil.")
         elif source is None:
             status = "La musique se prépare…"
         else:
@@ -1390,6 +1643,7 @@ class AudioEngine:
             raise LiveError("Pas de carte son sur ce PC : impossible d'écouter ton micro.")
         cfg = self.cfg
         mic: MicSource | None = None
+        portaudio_hold()  # pas de relecture des appareils pendant que ce flux est ouvert
         try:
             devices = describe_devices()
             idx = find_device(cfg["mic_device"], "input") if cfg["mic_device"] else auto_mic(devices)
@@ -1397,8 +1651,8 @@ class AudioEngine:
                 raise LiveError("Je ne trouve pas de micro sur ce PC. Branche un micro, "
                                 "puis réessaie.")
             if is_virtual_cable(devices[idx]["name"]):
-                raise LiveError("« Mon micro » est réglé sur le micro virtuel lui-même : "
-                                "choisis ton vrai micro.")
+                raise LiveError("« Ton micro » est réglé sur le faux micro lui-même : "
+                                "choisis ton vrai micro dans Réglages.")
             rate = int(sd.query_devices(idx, "input")["default_samplerate"])
             mic = MicSource(idx, rate, max_latency=seconds + 2.0, latency=cfg["audio_latency"])
             mic.start()
@@ -1409,8 +1663,8 @@ class AudioEngine:
             voice = mic.read(min(want, mic._count))
         except LiveError:
             raise
-        except ValueError as exc:  # « Appareil audio introuvable… » : déjà en français
-            raise LiveError(str(exc)) from exc
+        except ValueError as exc:  # « … est introuvable » : déjà en français, sans point final
+            raise LiveError(str(exc).rstrip(".") + ".") from exc
         except Exception as exc:
             log.exception("Écoute du micro impossible")
             raise LiveError("Impossible d'ouvrir ton micro. Vérifie qu'il est branché et que "
@@ -1421,6 +1675,7 @@ class AudioEngine:
                     mic.close()
                 except Exception:
                     pass
+            portaudio_release()
         if not len(voice):
             raise LiveError("Je n'ai rien reçu de ton micro. Vérifie qu'il est branché et que "
                             "Windows autorise les applis à l'utiliser.")
