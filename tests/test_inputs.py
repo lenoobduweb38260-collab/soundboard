@@ -3,8 +3,18 @@ import threading
 import time
 import types
 
+import pytest
+
 from wt_soundboard import inputs as inputs_mod
 from wt_soundboard.inputs import InputManager
+
+
+@pytest.fixture(autouse=True)
+def _no_key_held():
+    """Chaque essai part sans touche « tenue par le joueur »."""
+    getattr(inputs_mod, "_physical", set()).clear()
+    yield
+    getattr(inputs_mod, "_physical", set()).clear()
 
 
 # ------------------------------------------------------------------ raccourcis
@@ -237,3 +247,66 @@ def test_push_to_talk_stays_down_until_the_longest_sound_ends(monkeypatch):
     ptt.release()  # « stop » : relâchée tout de suite, la minuterie ne relâche rien de plus
     time.sleep(0.6)
     assert not ptt.held and pressed == [("down", "v"), ("up", "v")]
+
+
+def test_push_to_talk_leaves_alone_a_key_the_player_holds(monkeypatch):
+    """Le joueur parle (il tient V) quand un son part : le « relâché » de la fin du son lui
+    coupait la voix. Les appuis simulés (par l'appli elle-même) ne comptent pas."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    monkeypatch.setattr(inputs_mod, "key_name", lambda key: key)
+    im = InputManager()
+    ptt = inputs_mod.PushToTalk()
+    ptt.key_is_down = lambda key: None  # pas de Windows : seule l'écoute dit ce qui est tenu
+    # 1) il tient V AVANT le son : l'appli n'appuie pas et ne relâche pas
+    im._on_key("v", False)
+    ptt.hold("v", 30)
+    assert ptt.held and pressed == []
+    ptt.release()
+    assert not ptt.held and pressed == []
+    im._on_release("v", False)
+    # 2) il appuie sur V PENDANT le son : l'appli le laisse la lâcher lui-même
+    ptt.hold("v", 30)
+    im._on_key("v", True)  # l'appui simulé par l'appli, vu par l'écoute : ignoré
+    assert pressed == [("down", "v")] and not inputs_mod.player_holds("v")
+    im._on_key("v", False)  # son vrai doigt
+    ptt.release()
+    assert pressed == [("down", "v")]
+    im._on_release("v", False)
+    # 3) personne ne la tient : appuyée puis relâchée comme avant
+    pressed.clear()
+    ptt.hold("v", 30)
+    ptt.release()
+    assert pressed == [("down", "v"), ("up", "v")]
+    # un bouton de souris tenu par le joueur compte aussi
+    im._on_click(0, 0, types.SimpleNamespace(name="x1"), True, False)
+    assert inputs_mod.player_holds("mouse_x1")
+    im._on_click(0, 0, types.SimpleNamespace(name="x1"), False, False)
+    assert not inputs_mod.player_holds("mouse_x1")
+
+
+def test_push_to_talk_trusts_windows_before_pressing(monkeypatch):
+    """Sous Windows, l'état réel de la touche décide juste avant d'appuyer : une touche vue tenue
+    dont le relâchement a été manqué ne bloque pas la touche pour parler pour toujours."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    ptt = inputs_mod.PushToTalk()
+    down = [True]
+    ptt.key_is_down = lambda key: down[0]
+    ptt.hold("v", 30)  # Windows la voit enfoncée (le joueur, ou un autre programme)
+    ptt.release()
+    assert pressed == []
+    inputs_mod._set_physical("v", True)  # relâchement manqué par l'écoute
+    down[0] = False
+    ptt.hold("v", 30)
+    ptt.release()
+    assert pressed == [("down", "v"), ("up", "v")] and not inputs_mod.player_holds("v")
+
+
+def test_listener_callbacks_accept_the_injected_flag():
+    """pynput passe ``injected`` aux rappels qui ont deux paramètres (clavier) ou cinq (souris)."""
+    import inspect
+    im = InputManager()
+    assert len(inspect.signature(im._on_key).parameters) == 2
+    assert len(inspect.signature(im._on_release).parameters) == 2
+    assert len(inspect.signature(im._on_click).parameters) == 5

@@ -52,6 +52,55 @@ def char_key(char: str) -> tuple[int, bool] | None:
     return res & 0xFF, bool((res >> 8) & 0xFF)
 
 
+_MOUSE_VK = {"left": 0x01, "right": 0x02, "middle": 0x04, "x1": 0x05, "x2": 0x06}
+SM_SWAPBUTTON = 23
+
+# Touches que le joueur tient LUI-MÊME en ce moment (vues par l'écoute ; les appuis simulés par
+# l'appli ou un autre programme ne comptent pas). Sert à la touche pour parler : l'appli ne doit
+# pas relâcher une touche que le joueur tient pour parler. Seulement des noms de touches, en
+# mémoire, retirés dès que la touche est lâchée.
+_physical_lock = threading.Lock()
+_physical: set[str] = set()
+
+
+def _set_physical(name: str, down: bool) -> None:
+    with _physical_lock:
+        if down:
+            _physical.add(name)
+        else:
+            _physical.discard(name)
+
+
+def player_holds(name: str) -> bool:
+    """Le joueur tient-il lui-même cette touche ? (faux si l'écoute ne tourne pas)"""
+    with _physical_lock:
+        return normalize(name) in _physical
+
+
+def _vk_of(key) -> int | None:
+    """Code virtuel Windows d'une touche ou d'un bouton pynput (None si inconnu)."""
+    if mouse is not None and isinstance(key, mouse.Button):
+        vk = _MOUSE_VK.get(getattr(key, "name", ""))
+        if vk in (0x01, 0x02) and _win_user32().GetSystemMetrics(SM_SWAPBUTTON):
+            vk = 0x03 - vk  # souris pour gaucher : Windows lit les boutons physiques
+        return vk
+    vk = getattr(key, "vk", None)
+    if vk is None:  # keyboard.Key : le code est dans sa valeur
+        vk = getattr(getattr(key, "value", None), "vk", None)
+    return vk if isinstance(vk, int) else None
+
+
+def key_is_down(key) -> bool | None:
+    """Sous Windows : la touche est-elle enfoncée en ce moment (par qui que ce soit) ?
+    None hors Windows ou si la touche n'a pas de code connu."""
+    if not WINDOWS:
+        return None
+    vk = _vk_of(key)
+    if vk is None:
+        return None
+    return bool(_win_user32().GetAsyncKeyState(vk) & 0x8000)
+
+
 def key_name(key) -> str:
     """Nom normalisé d'une touche pynput ('f8', 'a', 'space', 'ctrl_l'...)."""
     if keyboard is not None and isinstance(key, keyboard.Key):
@@ -193,6 +242,8 @@ class InputManager:
             if listener is not None:
                 listener.stop()
         self._kb = self._ms = None
+        with _physical_lock:
+            _physical.clear()  # plus d'écoute : on ne sait plus ce que le joueur tient
         self._stop_worker()
 
     def _dispatch(self, name: str) -> None:
@@ -233,26 +284,33 @@ class InputManager:
         except Exception:  # noqa: BLE001 - disposition inconnue : on garde la touche telle quelle
             return key
 
-    def _on_key(self, key) -> None:
+    def _on_key(self, key, injected: bool = False) -> None:
         try:
             name = key_name(self._canonical(key))
+            if not injected:
+                _set_physical(name, True)
             if not self._is_repeat(name):
                 self._submit(name)
         except Exception:  # pragma: no cover
             log.exception("Erreur raccourci")
 
-    def _on_release(self, key) -> None:
+    def _on_release(self, key, injected: bool = False) -> None:
         try:
+            name = key_name(self._canonical(key))
+            if not injected:
+                _set_physical(name, False)
             with self._lock:
-                self._down.pop(key_name(self._canonical(key)), None)
+                self._down.pop(name, None)
         except Exception:  # pragma: no cover
             log.exception("Erreur raccourci")
 
-    def _on_click(self, x, y, button, pressed) -> None:
-        if not pressed:
-            return
+    def _on_click(self, x, y, button, pressed, injected: bool = False) -> None:
         try:
-            self._submit(button_name(button))
+            name = button_name(button)
+            if not injected:
+                _set_physical(name, pressed)
+            if pressed:
+                self._submit(name)
         except Exception:  # pragma: no cover
             log.exception("Erreur clic")
 
@@ -264,6 +322,8 @@ class PushToTalk:
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._held: object | None = None
+        self._ours = False  # la touche tenue a-t-elle été appuyée par l'appli (pas par le joueur) ?
+        self._held_name = ""
         self._end = 0.0  # heure (time.monotonic) où le son le plus long se termine
         self._gen = 0  # numéro de la minuterie en cours : une minuterie dépassée ne relâche rien
         # créés au premier appui seulement : sous Linux, chaque « Controller » ouvre une connexion
@@ -271,6 +331,9 @@ class PushToTalk:
         self._kb_obj: object | None = None
         self._ms_obj: object | None = None
         self._warned: set[str] = set()  # touches impossibles à appuyer, déjà signalées
+        # remplaçables dans les essais : le joueur tient-il la touche ? Windows la voit-il enfoncée ?
+        self.player_holds: Callable[[str], bool] = player_holds
+        self.key_is_down: Callable[[object], bool | None] = key_is_down
 
     @property
     def _kb(self):
@@ -308,7 +371,8 @@ class PushToTalk:
 
     @property
     def held(self) -> bool:
-        """La touche push-to-talk est-elle enfoncée par l'appli en ce moment ?"""
+        """Un son tient-il la touche pour parler en ce moment ? (appuyée par l'appli, ou déjà
+        tenue par le joueur au début du son)"""
         return self._held is not None
 
     def hold(self, name: str, duration: float) -> None:
@@ -324,12 +388,25 @@ class PushToTalk:
             now = time.monotonic()
             end = now + max(0.0, duration)
             if self._held is None:
-                self._press(key)
+                self._held_name = normalize(name)
+                # le joueur tient déjà la touche (il parle) : on n'y touche pas, sinon le
+                # « relâché » envoyé à la fin du son lui couperait la voix
+                self._ours = not self._player_has(self._held_name, key)
+                if self._ours:
+                    self._press(key)
                 self._held = key
             elif end <= self._end:
                 return  # un son plus long tient déjà la touche : on la garde jusqu'à sa fin
             self._end = end
             self._start_timer(end - now)
+
+    def _player_has(self, name: str, key) -> bool:
+        down = self.key_is_down(key)  # Windows : l'état réel, juste avant d'appuyer
+        if down is None:
+            return self.player_holds(name)
+        if not down:
+            _set_physical(name, False)  # vue tenue mais levée : un relâchement a été manqué
+        return down
 
     def _start_timer(self, delay: float) -> None:
         if self._timer:
@@ -356,8 +433,11 @@ class PushToTalk:
         self._gen += 1
         self._end = 0.0
         if self._held is not None:
-            self._release(self._held)
+            # le joueur a appuyé lui-même pendant le son : il la tient, c'est lui qui la lâchera
+            if self._ours and not self.player_holds(self._held_name):
+                self._release(self._held)
             self._held = None
+            self._ours = False
 
     def _press(self, key) -> None:
         if mouse is not None and isinstance(key, mouse.Button):
