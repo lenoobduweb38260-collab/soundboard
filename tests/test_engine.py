@@ -17,6 +17,14 @@ from wt_soundboard.nations import EVENTS, event_label, folder_label, nation_from
 from _aides_core import CABLE_IN, HEADSET, FakeSD, _audio, _scene, _write_wav
 
 
+@pytest.fixture(autouse=True)
+def _screen_size_unknown(monkeypatch):
+    """Les faux grabbers ont leur propre taille : la vraie taille de l'écran (vérifiée toutes
+    les 2 s par le moteur) ne doit pas les faire recréer. Un essai peut la remplacer."""
+    monkeypatch.setattr(screen, "current_size", lambda *a, **k: None)
+    monkeypatch.setattr(screen, "monitor_count", lambda: 1)  # (un seul écran, comme ici)
+
+
 # ------------------------------------------------------------------ nations
 @pytest.mark.parametrize("vtype,expected", [
     ("germ_pzkpfw_VI_ausf_h1_tiger", "germany"),
@@ -82,6 +90,22 @@ class FakeGrabber:
         return img[y:y + h, x:x + w]
 
 
+class PartsGrabber(FakeGrabber):
+    """Comme le vrai : ``grab_parts`` (une photo, seules les zones copiées) ; jamais tout l'écran."""
+
+    def __init__(self, frames):
+        super().__init__(frames)
+        self.calls: list[list[tuple]] = []
+
+    def grab(self, box=None):
+        raise AssertionError("le moteur doit passer par grab_parts")
+
+    def grab_parts(self, boxes):
+        self.calls.append(list(boxes))
+        img = self.frames[min(self.i, len(self.frames) - 1)]
+        return [img[y:y + h, x:x + w] for x, y, w, h in boxes]
+
+
 def _engine(tmp_path):
     cfg = Config(tmp_path / "config.json")
     cfg.base = tmp_path
@@ -95,7 +119,8 @@ def _engine(tmp_path):
     return cfg, eng
 
 
-def test_engine_screen_detection_end_to_end(tmp_path):
+@pytest.mark.parametrize("grabber_class", [FakeGrabber, PartsGrabber])
+def test_engine_screen_detection_end_to_end(tmp_path, grabber_class):
     cfg, eng = _engine(tmp_path)
     _write_wav(tmp_path / "sounds" / "germany" / "reload" / "nachladen.wav")
     _write_wav(tmp_path / "sounds" / "usa" / "reload" / "reloading.wav")
@@ -121,7 +146,7 @@ def test_engine_screen_detection_end_to_end(tmp_path):
         return img
 
     frames = [with_flag(off)] * 8 + [with_flag(on)] * 4 + [with_flag(off)] * 4 + [with_flag(on)] * 4
-    grabber = FakeGrabber(frames)
+    grabber = grabber_class(frames)
     eng._load_templates()
     for frame in range(len(frames)):
         grabber.i = frame
@@ -129,6 +154,8 @@ def test_engine_screen_detection_end_to_end(tmp_path):
 
     assert eng.nation == "germany"
     assert [p.name for p in eng.audio.played] == ["nachladen.wav", "nachladen.wav"]
+    if grabber_class is PartsGrabber:  # une seule photo par image, une zone par modèle
+        assert [len(c) for c in grabber.calls] == [2 if f % 4 == 0 else 1 for f in range(len(frames))]
 
 
 def test_engine_gate_blocks_outside_battle(tmp_path):
@@ -474,7 +501,7 @@ def test_pad_with_unreadable_file_and_without_audio(tmp_path):
     wav = cfg.pads_path / "ok.wav"
     _write_wav(wav, rate=48000)
     ok = cfg.add_pad("Ok", "pads/ok.wav")
-    assert eng.play_pad(ok["id"]) is False  # ni micro virtuel ni casque
+    assert eng.play_pad(ok["id"]) is False  # ni faux micro ni casque
     assert _drain(eng)[-1][1] == "Bouton « Ok » : le son n'est pas parti (ni faux micro ni casque)."
     eng.audio.cable = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
     assert eng.play_pad(ok["id"]) is True and eng.audio.cable.busy
@@ -654,7 +681,8 @@ class FakePTT:
         self.held = None
         self.calls: list[tuple] = []
 
-    def hold(self, name, duration):
+    def hold(self, name, duration, *, replace=False):
+        assert replace  # le moteur donne toujours la fin de tout ce qui joue
         self.held = name
         self.calls.append(("hold", name, round(duration, 2)))
 
@@ -862,6 +890,49 @@ def test_restart_audio_does_not_say_fixed_when_the_fake_mic_is_still_missing(tmp
     logs = [text for kind, text in _drain(eng) if kind == "log"]
     assert logs == ["Son relancé, mais le faux micro est toujours introuvable."]
     audio.stop()
+
+
+def test_a_stopped_mic_is_named_in_plain_words(tmp_path):
+    """« mic » n'est pas une sortie : jamais « le son ne sort plus vers mic »."""
+    import types
+
+    cfg, eng, now = _engine2(tmp_path)
+    dead: list[str] = []
+    eng.audio = types.SimpleNamespace(dead_outputs=lambda: list(dead))
+    dead[:] = ["mic"]
+    assert eng.check_outputs() == ["mic"]
+    events = _drain(eng)
+    assert events == [("audio_problem", ["mic"]), ("log", engine_mod.MIC_STOPPED)]
+    assert "Ton micro" in engine_mod.MIC_STOPPED and "relance le son" in engine_mod.MIC_STOPPED
+    dead[:] = ["monitor", "mic"]
+    eng.check_outputs()
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert len(logs) == 2 and "vers ton casque (" in logs[0] and logs[1] == engine_mod.MIC_STOPPED
+    assert not [text for text in logs if "mic " in text or "mic)" in text]
+    assert engine_mod.OUTPUT_LABELS["mic"] == "ton micro"
+    assert "micro virtuel" not in engine_mod.NO_OUTPUT and "faux micro" in engine_mod.NO_OUTPUT
+
+
+def test_restart_audio_says_what_is_still_broken(tmp_path):
+    """« Son relancé. » seulement si tout marche ; sinon ce qui reste en panne (micro, casque)."""
+    import types
+
+    from wt_soundboard import audio as audio_mod
+
+    cfg, eng, now = _engine2(tmp_path)
+    eng.audio = types.SimpleNamespace(start=lambda: None, error=None, cable=object(),
+                                      part_problems=[audio_mod.MIC_BLOCKED_TEXT])
+    eng.restart_audio()
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["Son relancé, mais ton micro ne s'ouvre pas" + audio_mod.MIC_BLOCKED_TEXT[24:]]
+    eng.audio.part_problems = [audio_mod.MIC_BLOCKED_TEXT, audio_mod.MONITOR_MISSING_TEXT]
+    eng.restart_audio()
+    (log_line,) = [text for kind, text in _drain(eng) if kind == "log"]
+    assert log_line.startswith("Son relancé, mais ton micro") and log_line.endswith(
+        audio_mod.MONITOR_MISSING_TEXT)
+    eng.audio.part_problems = []
+    eng.restart_audio()
+    assert [text for kind, text in _drain(eng) if kind == "log"] == ["Son relancé."]
 
 
 # ------------------------------------------------------------------ API du jeu, bataille
@@ -1185,14 +1256,50 @@ def test_push_to_talk_is_held_until_the_longest_sound_ends(tmp_path):
     assert eng.ptt.calls[-1] == ("hold", "v", 0.65)
 
 
+def test_a_cut_sound_no_longer_keeps_the_real_push_to_talk_key_down(tmp_path, monkeypatch):
+    """Un bouton coupe une musique de 30 s (« un son à la fois ») : la vraie touche pour parler
+    est relâchée à la fin du son court, pas 30 s plus tard (micro ouvert pour rien)."""
+    import types
+
+    from wt_soundboard import inputs as inputs_mod
+
+    pressed: list[tuple] = []
+    controller = types.SimpleNamespace(press=lambda k: pressed.append(("down", k)),
+                                       release=lambda k: pressed.append(("up", k)))
+    monkeypatch.setattr(inputs_mod, "keyboard", types.SimpleNamespace(
+        Key=types.SimpleNamespace(), KeyCode=types.SimpleNamespace(from_char=lambda c: c),
+        Controller=lambda: controller))
+    monkeypatch.setattr(inputs_mod, "mouse", types.SimpleNamespace(Button=type("B", (), {})))
+    monkeypatch.setattr(inputs_mod, "WINDOWS", False)
+    cfg, eng, now = _engine2(tmp_path, ptt_key="v", one_at_a_time=True)
+    eng.ptt = inputs_mod.PushToTalk()
+    eng.ptt.player_holds = lambda name: False
+    eng.ptt.key_is_down = lambda key: None
+    _write_wav(cfg.pads_path / "long.wav")
+    pad = cfg.add_pad("Musique", "pads/long.wav")
+    try:
+        eng.audio.duration = 30.0
+        assert eng.play_pad(pad["id"])
+        now[0] = 101.0
+        eng.audio.duration = 0.2
+        assert eng.play_pad(pad["id"])  # coupe la musique
+        assert eng.ptt.held and pressed == [("down", "v")]
+        deadline = time.monotonic() + 3
+        while eng.ptt.held and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not eng.ptt.held and pressed == [("down", "v"), ("up", "v")]
+    finally:
+        eng.ptt.shutdown()
+
+
 def test_auto_starts_with_the_last_sure_nation(tmp_path):
     cfg = Config(tmp_path / "config.json")
     cfg["sounds_dir"] = str(tmp_path / "sounds")
     assert cfg["nation_mode"] == "auto"
     eng = Engine(cfg)
-    assert eng.nation is None and cfg.get("last_nation") is None  # jamais « usa » par défaut
+    assert eng.nation is None and cfg.get("last_nation") == ""  # jamais « usa » par défaut
     eng.set_nation("germany", "écran")  # pas sûr : pas gardé
-    assert cfg["last_nation"] is None
+    assert cfg["last_nation"] == ""
     eng.set_nation("japan", engine_mod.API_SOURCE)
     assert cfg["last_nation"] == "japan"
     eng.set_nation("ussr", "manuel")
@@ -1203,8 +1310,12 @@ def test_auto_starts_with_the_last_sure_nation(tmp_path):
     assert (again.nation, again.nation_source) == ("ussr", engine_mod.LAST_TIME)
     cfg["nation_mode"], cfg["manual_nation"] = "manual", "italy"
     assert Engine(cfg).nation == "italy"
-    cfg["nation_mode"], cfg["last_nation"] = "auto", "atlantide"
-    assert Engine(cfg).nation is None
+    cfg["nation_mode"] = "auto"
+    for nothing in ("atlantide", "", None):  # inconnue, vide (défaut), ou None : aucune nation
+        cfg["last_nation"] = nothing
+        assert Engine(cfg).nation is None
+    del cfg.data["last_nation"]  # clé absente (réglages remis à zéro) : posée vide, pas None
+    assert Engine(cfg).nation is None and cfg["last_nation"] == ""
 
 
 def test_geforce_now_without_game_api_is_noticed(tmp_path, monkeypatch):
@@ -1312,3 +1423,195 @@ def test_ready_works_for_a_tank_that_reloads_faster_than_the_cooldown(tmp_path):
     assert eng.cooldown() == 2.0
     cfg.data.update({"ready_delay": 0.5, "cooldown": 5.0})
     assert eng.cooldown() == engine_mod.READY_MIN_COOLDOWN
+
+
+# ------------------------------------------------------------------ taille et numéro de l'écran
+def _wait_until(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return cond()
+
+
+def _run_loop(eng, until):
+    """Fait tourner la boucle du moteur (sans son ni API) jusqu'à ``until()``."""
+    thread = threading.Thread(target=eng._run, daemon=True)
+    thread.start()
+    try:
+        return _wait_until(until)
+    finally:
+        eng._stop.set()
+        thread.join(5)
+
+
+def test_engine_follows_a_screen_that_changes_size(tmp_path, monkeypatch):
+    """Le jeu passe en plein écran à une autre taille : la photo est reprise à la bonne taille."""
+    cfg, eng = _engine(tmp_path)
+    made: list[tuple[int, int]] = []
+    size = [(1920, 1080)]
+
+    class SizedGrabber:
+        def __init__(self, index):
+            self.size = size[0]
+            self.requested_index = self.used_index = index
+            made.append(self.size)
+
+        def grab_parts(self, boxes):
+            return [np.zeros((h, w, 3), np.uint8) for x, y, w, h in boxes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(engine_mod, "OUTPUT_CHECK", 0.05)
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", SizedGrabber)
+    monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: size[0])
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
+    thread = threading.Thread(target=eng._run, daemon=True)
+    thread.start()
+    try:
+        assert _wait_until(lambda: len(made) == 1)
+        time.sleep(0.2)
+        assert made == [(1920, 1080)]  # même taille : rien à refaire
+        for step, new in enumerate([(1280, 720), (1920, 1080), (1280, 720)], start=2):
+            size[0] = new  # le jeu en plein écran, le bureau (alt-tab), encore le jeu
+            assert _wait_until(lambda: len(made) == step)
+        time.sleep(0.2)
+    finally:
+        eng._stop.set()
+        thread.join(5)
+    assert made == [(1920, 1080), (1280, 720), (1920, 1080), (1280, 720)]
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["La taille de ton écran a changé (1920×1080 → 1280×720) : "
+                    "la détection s'adapte."]  # une fois, pas à chaque alt-tab
+    # taille illisible (écran en plein changement) : on ne touche à rien
+    monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: None)
+    grabber = SizedGrabber(1)
+    assert eng._screen_size_changed(grabber) is False
+
+
+def test_engine_says_once_that_the_chosen_screen_is_missing(tmp_path, monkeypatch):
+    import types
+
+    cfg, eng = _engine(tmp_path)
+    cfg["monitor_index"] = 2  # deuxième écran, débranché
+    made = []
+
+    class FallbackGrabber:
+        size = (600, 400)
+
+        def __init__(self, index):
+            self.requested_index, self.used_index = index, 1
+            made.append(index)
+
+        def grab_parts(self, boxes):
+            return [np.zeros((h, w, 3), np.uint8) for x, y, w, h in boxes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", FallbackGrabber)
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
+    assert _run_loop(eng, lambda: len(made) == 1)
+    eng._stop.clear()
+    assert _run_loop(eng, lambda: len(made) == 2)  # relancé : pas redit
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["L'écran n° 2 est introuvable (débranché ?) : je regarde l'écran principal."]
+    eng._say_missing_screen(types.SimpleNamespace(requested_index=1, used_index=1))  # trouvé
+    eng._say_missing_screen(types.SimpleNamespace(requested_index=0, used_index=1))  # « tous »
+    eng._say_missing_screen(FakeGrabber([]))  # faux grabber sans numéro : rien
+    assert _drain(eng) == []
+
+
+def test_engine_looks_again_at_the_chosen_screen_once_plugged_back(tmp_path, monkeypatch):
+    """Écran n° 2 débranché au lancement, puis rebranché : le moteur revient dessus tout seul,
+    même s'il a la même taille que l'écran principal."""
+    cfg, eng = _engine(tmp_path)
+    cfg["monitor_index"] = 2
+    screens = [1]  # nombre d'écrans branchés
+    made = []
+
+    class Grabber:
+        size = (1920, 1080)  # les deux écrans ont la même taille
+
+        def __init__(self, index):
+            self.requested_index = index
+            self.used_index = index if index <= screens[0] else 1
+            made.append(self.used_index)
+
+        def grab_parts(self, boxes):
+            return [np.zeros((h, w, 3), np.uint8) for x, y, w, h in boxes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(engine_mod, "OUTPUT_CHECK", 0.05)
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", Grabber)
+    monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: (1920, 1080))
+    monkeypatch.setattr(engine_mod.screen, "monitor_count", lambda: screens[0])
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
+    thread = threading.Thread(target=eng._run, daemon=True)
+    thread.start()
+    try:
+        assert _wait_until(lambda: made == [1])
+        time.sleep(0.2)
+        assert made == [1]  # toujours absent : on ne refait rien
+        screens[0] = 2  # rebranché
+        assert _wait_until(lambda: made == [1, 2])
+        time.sleep(0.2)
+        assert made == [1, 2]
+    finally:
+        eng._stop.set()
+        thread.join(5)
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["L'écran n° 2 est introuvable (débranché ?) : je regarde l'écran principal.",
+                    "L'écran n° 2 est revenu : je le regarde de nouveau."]
+
+    # compté mais encore impossible à prendre (écran en train de s'allumer) : on réessaie
+    # sans rien redire au journal
+    screens[0] = 1
+    eng._screens_said.clear()
+    monkeypatch.setattr(engine_mod.screen, "monitor_count", lambda: 2)
+    made.clear()
+    eng._stop.clear()
+    assert _run_loop(eng, lambda: len(made) >= 3)
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["L'écran n° 2 est introuvable (débranché ?) : je regarde l'écran principal."]
+
+
+def test_choosing_another_screen_is_not_told_as_a_size_change(tmp_path, monkeypatch):
+    """Le joueur choisit l'écran n° 2 (plus petit) dans les réglages : le moteur le prend, sans
+    dire au journal que « la taille de ton écran a changé »."""
+    cfg, eng = _engine(tmp_path)
+    sizes = {1: (1920, 1080), 2: (1280, 1024)}
+    made = []
+
+    class Grabber:
+        def __init__(self, index):
+            self.size = sizes[index]
+            self.requested_index = self.used_index = index
+            made.append(index)
+
+        def grab_parts(self, boxes):
+            return [np.zeros((h, w, 3), np.uint8) for x, y, w, h in boxes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(engine_mod, "OUTPUT_CHECK", 0.05)
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", Grabber)
+    monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: sizes[index])
+    monkeypatch.setattr(engine_mod.screen, "monitor_count", lambda: 2)
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
+    thread = threading.Thread(target=eng._run, daemon=True)
+    thread.start()
+    try:
+        assert _wait_until(lambda: made == [1])
+        time.sleep(0.2)
+        cfg["monitor_index"] = 2
+        assert _wait_until(lambda: made == [1, 2])
+        time.sleep(0.2)
+        assert made == [1, 2]
+    finally:
+        eng._stop.set()
+        thread.join(5)
+    assert [text for kind, text in _drain(eng) if kind == "log"] == []

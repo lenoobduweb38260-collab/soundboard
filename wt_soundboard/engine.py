@@ -90,7 +90,10 @@ PTT_EARLY = 0.3  # son coupé plus tôt que ça avant sa fin : on relâche la to
 SCAN_RETRY = 2.0  # après une erreur de détection à l'écran, on attend avant de réessayer
 NO_OUTPUT = "Le son n'est pas parti : ni le faux micro ni ton casque ne marchent."
 OUTPUT_CHECK = 2.0  # secondes entre deux vérifications des sorties audio
-OUTPUT_LABELS = {"cable": "le faux micro", "monitor": "ton casque", "preview": "ton casque (écoute)"}
+OUTPUT_LABELS = {"cable": "le faux micro", "monitor": "ton casque", "preview": "ton casque (écoute)",
+                 "mic": "ton micro"}
+MIC_STOPPED = ("Ton micro s'est arrêté (débranché ?) : ta voix ne passe plus. "
+               "Rebranche-le puis relance le son.")
 HOTKEY_NAMES = ("capture", "play", "toggle", "next_nation", "save_capture", "stop")
 NOT_IN_FRONT = "le jeu n'est pas au premier plan"  # mêmes mots que gamestate.mouse_battle_state
 IN_PLANE = "en avion ou en hélicoptère"
@@ -129,7 +132,7 @@ class Engine:
     « next_nation » : déjà faits par le moteur, l'interface peut le faire entendre dans le
     casque), ``("no_sound", {"event", "nation"})`` (un tir sans aucun son à jouer),
     ``("sound_error", {"path", "message"})``,
-    ``("audio_problem", ["cable" | "monitor" | "preview", …])`` (liste vide = c'est reparti),
+    ``("audio_problem", ["cable" | "monitor" | "preview" | "mic", …])`` (liste vide = c'est reparti),
     ``("live_problem", {"what": "radio" | "music", "message": str})`` (effet radio ou musique
     de fond coupés après un problème ; le son et la voix continuent).
     """
@@ -144,8 +147,8 @@ class Engine:
         self.ptt = PushToTalk()
         self.nation: str | None = cfg["manual_nation"] if cfg["nation_mode"] == "manual" else None
         self.nation_source = "manuel" if self.nation else ""
-        if "last_nation" not in cfg:  # posée ici, avant tout fil (nouvelle clé de réglage)
-            cfg["last_nation"] = None
+        if "last_nation" not in cfg:  # posée ici, avant tout fil (réglages remis à zéro…)
+            cfg["last_nation"] = ""  # comme config.DEFAULTS : "" (ou None, ou inconnue) = aucune
         if self.nation is None and cfg.get("last_nation") in NATIONS:
             # Auto : en attendant que le jeu la donne, la dernière nation sûre (jamais « usa »
             # par défaut). Sans elle, avec des sons rangés par nation, aucun son ne partirait.
@@ -191,6 +194,8 @@ class Engine:
         self._lock = threading.Lock()
         self.last_capture: np.ndarray | None = None
         self.last_capture_size: tuple[int, int] | None = None
+        self._sizes_said: set[tuple[int, int]] = set()  # tailles d'écran déjà dites au journal
+        self._screens_said: set[int] = set()  # écrans introuvables déjà dits au journal
 
     # ------------------------------------------------------------ cycle de vie
     def start(self) -> None:
@@ -236,7 +241,13 @@ class Engine:
         elif getattr(self.audio, "cable", None) is None:
             self.post("log", "Son relancé, mais le faux micro est toujours introuvable.")
         else:
-            self.post("log", "Son relancé.")
+            problems = getattr(self.audio, "part_problems", None)  # micro ou casque restés en panne
+            problems = [str(p).strip() for p in problems or () if str(p).strip()]
+            if problems:
+                first = problems[0][:1].lower() + problems[0][1:]
+                self.post("log", "Son relancé, mais " + " ".join([first] + problems[1:]))
+            else:
+                self.post("log", "Son relancé.")
 
     def check_outputs(self) -> list[str]:
         """Sorties audio arrêtées toutes seules (casque débranché…) ; prévient une fois.
@@ -251,10 +262,13 @@ class Engine:
         if dead != self._dead_outputs:
             self._dead_outputs = dead
             self.post("audio_problem", list(dead))
-            if dead:
-                names = " et ".join(dict.fromkeys(OUTPUT_LABELS.get(d, d) for d in dead))
+            outputs = [d for d in dead if d != "mic"]  # le micro n'est pas une sortie : à part
+            if outputs:
+                names = " et ".join(dict.fromkeys(OUTPUT_LABELS.get(d, d) for d in outputs))
                 self.post("log", f"Le son ne sort plus vers {names} (appareil débranché ?). "
                                  "Rebranche-le puis relance le son.")
+            if "mic" in dead:
+                self.post("log", MIC_STOPPED)
         return dead
 
     def _audio_event(self, kind: str, payload: Any) -> None:
@@ -611,7 +625,9 @@ class Engine:
         else:
             self._playing = (event, end)
         if self.cfg["ptt_key"] and duration > 0:
-            self.ptt.hold(self.cfg["ptt_key"], end - now + 0.15)
+            # ``end`` est la fin de tout ce qui joue : un son long que le moteur vient de couper
+            # (« un son à la fois », le tir qui coupe « canon prêt ») ne tient plus la touche
+            self.ptt.hold(self.cfg["ptt_key"], end - now + 0.15, replace=True)
         self.stats["total"] += 1
         self.stats[event] = self.stats.get(event, 0) + 1
         self.last_played = LastPlayed(path, nation, event, time.time())
@@ -768,6 +784,7 @@ class Engine:
         next_grab = 0.0
         next_scan = 0.0
         next_outputs = 0.0
+        next_size = 0.0
         grab_error = ""
         scan_error = ""
         frame = 0
@@ -777,6 +794,15 @@ class Engine:
             try:
                 if self._templates_dirty:
                     self._load_templates()
+                # (écran changé dans les réglages : recréé juste en dessous, sans parler de taille)
+                if (grabber is not None and monitor_idx == self.cfg["monitor_index"]
+                        and t0 >= next_size):
+                    next_size = t0 + OUTPUT_CHECK
+                    if self._screen_size_changed(grabber):
+                        try:
+                            grabber.close()  # recréé juste en dessous, à la nouvelle taille
+                        finally:
+                            grabber = None
                 if (grabber is None or monitor_idx != self.cfg["monitor_index"]) and t0 >= next_grab:
                     if grabber is not None:
                         grabber.close()
@@ -785,6 +811,11 @@ class Engine:
                         grabber = screen.ScreenGrabber(int(self.cfg["monitor_index"]))
                         monitor_idx = self.cfg["monitor_index"]
                         grab_error = ""
+                        next_size = t0 + OUTPUT_CHECK
+                        self._say_missing_screen(grabber)
+                        size = getattr(grabber, "size", None)
+                        if size:  # (aller-retour vers cette taille : pas redit)
+                            self._sizes_said.add(tuple(size))
                     except Exception as exc:
                         next_grab = t0 + 2
                         if str(exc) != grab_error:  # on ne répète pas le même message
@@ -849,6 +880,61 @@ class Engine:
                 grabber.close()
             except Exception:  # pragma: no cover
                 pass
+
+    def _screen_size_changed(self, grabber: screen.ScreenGrabber) -> bool:
+        """Le jeu a changé la taille de l'écran (plein écran à une autre résolution que le
+        bureau) : la photo garde l'ancienne taille, il faut un nouveau grabber. Les modèles
+        d'image sont remis à l'échelle tout seuls (``LoadedTemplate.for_size``). Dit une fois
+        par nouvelle taille ; rien si la taille ne se lit pas.
+
+        Aussi vrai quand l'écran choisi, introuvable au départ, est rebranché : le grabber
+        regardait l'écran principal à sa place.
+        """
+        if self._screen_is_back(grabber):
+            return True
+        try:
+            now = screen.current_size(int(self.cfg["monitor_index"]))
+            old = tuple(grabber.size)
+        except Exception:  # noqa: BLE001 - écran en plein changement, faux grabber
+            return False
+        if not now or tuple(now) == old:
+            return False
+        if tuple(now) not in self._sizes_said:
+            self._sizes_said.add(tuple(now))
+            self.post("log", f"La taille de ton écran a changé ({old[0]}×{old[1]} → "
+                             f"{now[0]}×{now[1]}) : la détection s'adapte.")
+        return True
+
+    def _screen_is_back(self, grabber: screen.ScreenGrabber) -> bool:
+        """L'écran choisi manquait (le grabber a pris l'écran principal) et il est revenu : il
+        faut un nouveau grabber. Le journal le dit une fois le nouveau grabber sur cet écran."""
+        wanted = getattr(grabber, "requested_index", None)
+        used = getattr(grabber, "used_index", wanted)
+        if not isinstance(wanted, int) or wanted < 1 or used == wanted:
+            return False
+        try:
+            if screen.monitor_count() < wanted:
+                return False
+        except Exception:  # noqa: BLE001 - écran en plein changement : on verra au tour suivant
+            return False
+        return True
+
+    def _say_missing_screen(self, grabber: screen.ScreenGrabber) -> None:
+        """L'écran choisi dans les réglages n'existe pas (débranché) : le grabber a pris
+        l'écran principal. On le dit une fois par écran, et aussi quand il revient."""
+        wanted = getattr(grabber, "requested_index", None)
+        used = getattr(grabber, "used_index", wanted)
+        if not isinstance(wanted, int) or wanted < 1:
+            return
+        if used == wanted:
+            if wanted in self._screens_said:  # il manquait : rebranché
+                self._screens_said.discard(wanted)  # s'il repart, on le redira
+                self.post("log", f"L'écran n° {wanted} est revenu : je le regarde de nouveau.")
+            return
+        if wanted not in self._screens_said:
+            self._screens_said.add(wanted)
+            self.post("log", f"L'écran n° {wanted} est introuvable (débranché ?) : "
+                             "je regarde l'écran principal.")
 
     def _api_loop(self) -> None:
         """Fil « wt-api » : demande au jeu (port 8111) s'il est dans un véhicule, et lequel.
@@ -923,15 +1009,18 @@ class Engine:
         active = [t for t in templates if t.spec["kind"] != "nation" or check_nations]
         if not active:
             return None
-        boxes = {id(t): screen.search_box(t.spec["region"], size) for t in active}
-        union = screen.union_box(list(boxes.values()))
-        image = grabber.grab(union)
-        ux, uy = union[0], union[1]
+        boxes = [screen.search_box(t.spec["region"], size) for t in active]
+        grab_parts = getattr(grabber, "grab_parts", None)
+        if callable(grab_parts):  # une seule photo, mais seules les zones sont copiées
+            parts = grab_parts(boxes)
+        else:  # ancienne façon (faux grabbers des essais) : la zone qui les englobe, découpée
+            union = screen.union_box(boxes)
+            image = grabber.grab(union)
+            ux, uy = union[0], union[1]
+            parts = [image[y - uy:y - uy + h, x - ux:x - ux + w] for x, y, w, h in boxes]
 
-        for t in active:
-            x, y, w, h = boxes[id(t)]
-            crop = image[y - uy:y - uy + h, x - ux:x - ux + w]
-            t.score = screen.match_score(crop, t.for_size(size))
+        for t, part in zip(active, parts):
+            t.score = screen.match_score(part, t.for_size(size))
 
         # condition « en bataille »
         gates = [t for t in active if t.spec["kind"] == "gate"]
