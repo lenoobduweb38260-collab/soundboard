@@ -508,7 +508,9 @@ def test_volumes_and_switches(app, page, monkeypatch):
     assert restarts == [1, 1]
 
 
-def test_talk_key_refuses_a_key_already_used(app, page):
+def test_talk_key_refuses_a_key_already_used(app, page, monkeypatch):
+    if hasattr(widgets, "can_press"):  # sous Linux, l'appli ne sait pas appuyer sur les
+        monkeypatch.setattr(widgets, "can_press", lambda _name: True)  # boutons latéraux
     open_tab(app, page, "audio")
     assert page.ptt_picker.mouse and page.ptt_picker.exclusive
     assert page.ptt_picker.choose("f8") is False  # F8 = « Jouer un son »
@@ -519,6 +521,21 @@ def test_talk_key_refuses_a_key_already_used(app, page):
     app.toasts.clear()
     assert page.key_pickers["play"].choose("mouse_x1") is False
     assert app.cfg["hotkeys"]["play"] == "f8" and has_toast(app, "ta touche pour parler", "error")
+
+
+def test_talk_key_the_app_cannot_press_is_refused(app, page, monkeypatch):
+    """Une touche pour parler que l'appli ne sait pas appuyer : refusée dès le choix, avec un
+    message, au lieu de ne rien faire en partie sans prévenir."""
+    if not hasattr(widgets, "can_press"):
+        pytest.skip("le choix de touche ne sait pas encore refuser une touche (composants)")
+    open_tab(app, page, "audio")
+    monkeypatch.setattr(widgets, "can_press", lambda name: name != "num5")
+    assert page.ptt_picker.choose("num5") is False
+    assert app.cfg["ptt_key"] == "" and has_toast(app, "ne sait pas appuyer", "error")
+    assert page.ptt_picker.choose("mouse_x1") is True and app.cfg["ptt_key"] == "mouse_x1"
+    # seule la touche pour parler est concernée : la touche de tir n'est jamais appuyée par l'appli
+    open_tab(app, page, "trigger")
+    assert page.fire_picker.choose("num5") is True and app.cfg["fire_key"] == "num5"
 
 
 # ---------------------------------------------------------------- Déclenchement
