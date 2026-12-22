@@ -717,17 +717,18 @@ def test_trigger_tab_settings(app, page, monkeypatch):
     assert "Si le son ne part jamais en bataille, décoche cette case." in all_text(frame)
     page.battle_check.invoke()
     assert app.cfg["battle_detect"] == "off" and "même dans le hangar" in page.battle_dot.text
-    # décoché, le son part aussi hors du jeu (Discord, navigateur) si le moteur ne regarde pas
-    # si le jeu est devant ; sinon seulement quand le jeu est devant : la phrase dit lequel
-    monkeypatch.setattr(engine_mod, "NOT_IN_FRONT", "le jeu n'est pas au premier plan",
-                        raising=False)
-    page._show_battle()
+    # décoché, le moteur regarde quand même si le jeu est devant : la phrase le dit
     assert page.battle_dot.text == ("Décoché : le son part à chaque tir, même dans le hangar, "
                                     "mais seulement quand le jeu est devant (pas dans Discord "
                                     "ni dans ton navigateur).")
-    monkeypatch.delattr(engine_mod, "NOT_IN_FRONT")
+    # décoché, mais le jeu dit « en avion » : pas de son de char, et la page le dit
+    app.engine.battle_reason = engine_mod.IN_PLANE
     page._show_battle()
-    assert "Discord" in page.battle_dot.text and "navigateur" in page.battle_dot.text
+    assert page.battle_dot.kind == "pause"
+    assert page.battle_dot.text == "En ce moment : pas de son, tu es en avion ou en hélicoptère."
+    app.engine.battle_reason = "vérification désactivée"
+    page._show_battle()
+    assert page.battle_dot.kind == "off" and "même dans le hangar" in page.battle_dot.text
     page.battle_check.invoke()
     assert app.cfg["battle_detect"] == "auto"
     app.engine.in_battle, app.engine.battle_reason = False, "souris visible (hangar / menu)"

@@ -49,25 +49,18 @@ RELOAD_MODES: dict[str, str] = {
 BATTLE_REASONS: dict[str, str] = {
     "API du jeu": "c'est le jeu qui le dit",
     "modèle « en bataille »": "d'après ton modèle d'image",
-    "le jeu n'est pas au premier plan": "le jeu n'est pas la fenêtre active",
+    engine_mod.NOT_IN_FRONT: "le jeu n'est pas la fenêtre active",
     "souris visible (hangar / menu)": "la souris est visible, comme dans le hangar ou un menu",
     "souris cachée (en bataille)": "la souris est cachée, comme quand tu vises",
     "non vérifié": "elle ne peut pas le vérifier sur ce PC",
-    "en avion ou en hélicoptère": "tu es en avion ou en hélicoptère",
+    engine_mod.IN_PLANE: "tu es en avion ou en hélicoptère",
 }
 
-# « Jouer seulement en bataille » décoché
+# « Jouer seulement en bataille » décoché (le moteur garde quand même « le jeu est devant »)
 BATTLE_OFF_TEXT = ("Décoché : le son part à chaque tir, même dans le hangar, mais seulement "
                    "quand le jeu est devant (pas dans Discord ni dans ton navigateur).")
-# moteur plus ancien, qui ne regarde pas si le jeu est devant quand la case est décochée
-BATTLE_OFF_EVERYWHERE_TEXT = ("Décoché : le son part à chaque clic, même dans le hangar, dans "
-                              "Discord ou dans ton navigateur.")
-
-
-def battle_off_text() -> str:
-    """Ce que fait la case « Jouer seulement en bataille » décochée, avec le moteur présent."""
-    # le moteur qui garde « le jeu est devant » quand la case est décochée a NOT_IN_FRONT
-    return BATTLE_OFF_TEXT if hasattr(engine_mod, "NOT_IN_FRONT") else BATTLE_OFF_EVERYWHERE_TEXT
+# décoché, mais le jeu dit « en avion » : le moteur ne joue pas de son de char
+BATTLE_OFF_PLANE_TEXT = "En ce moment : pas de son, tu es en avion ou en hélicoptère."
 
 UI_SCALES: list[tuple[float, str]] = [
     (0.9, "Petite (90 %)"),
@@ -962,7 +955,10 @@ class SettingsPage(Page):
         """Sous la case : ce que l'appli croit en ce moment (pour comprendre un son qui ne part pas)."""
         app = self.app
         if app.cfg.get("battle_detect", "auto") == "off":
-            kind, text = "off", battle_off_text()
+            if getattr(app.engine, "battle_reason", "") == engine_mod.IN_PLANE:
+                kind, text = "pause", BATTLE_OFF_PLANE_TEXT
+            else:
+                kind, text = "off", BATTLE_OFF_TEXT
         else:
             reason = BATTLE_REASONS.get(str(getattr(app.engine, "battle_reason", "") or ""), "")
             if getattr(app.engine, "in_battle", True):
