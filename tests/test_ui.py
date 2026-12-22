@@ -2849,6 +2849,29 @@ def test_read_only_text_says_what_helps(tmp_path, monkeypatch):
     assert "Déplace" not in profile and "Redémarre le PC" in profile
 
 
+def test_window_icon_comes_from_the_exe(monkeypatch, tmp_path):
+    """Pas la plume de Tk : dans l'exe, l'icône rangée dans l'exe (toutes les fenêtres en
+    héritent) ; depuis le code source, assets/icon.ico s'il existe."""
+    calls: list = []
+
+    class Root:
+        def iconbitmap(self, default=None):
+            calls.append(default)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "WTSoundboard.exe"))
+    app_mod.set_window_icon(Root())
+    assert calls == [str(tmp_path / "WTSoundboard.exe")]
+    monkeypatch.setattr(sys, "frozen", False)
+    icon = ROOT / "assets" / "icon.ico"
+    app_mod.set_window_icon(Root())
+    assert calls[1:] == ([str(icon)] if icon.is_file() else [])
+    monkeypatch.setattr(sys, "platform", "linux")
+    app_mod.set_window_icon(Root())  # hors de Windows : rien
+    assert len(calls) == (2 if icon.is_file() else 1)
+
+
 def test_folder_problem_on_a_writable_folder(tmp_path):
     assert app_mod.folder_problem(tmp_path) == ""
     assert list(tmp_path.iterdir()) == []  # l'essai d'écriture ne laisse rien
