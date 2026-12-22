@@ -1129,7 +1129,7 @@ def test_help_texts_answer_the_known_problems(app):
     assert "En bataille : non" not in never and "Dernier tir entendu" in never
     assert any("antivirus" in question for question in answers)
     trust = " ".join(help_mod.TRUST)
-    for needle in ("n'en garde aucun", "seule touche", "GitHub", "ne modifie pas", "effacer"):
+    for needle in ("n'en garde aucun", "seule touche", "GitHub", "ne touche pas au jeu", "effacer"):
         assert needle in trust, needle
     texts: list[str] = []
 

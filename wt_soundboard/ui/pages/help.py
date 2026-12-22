@@ -77,8 +77,8 @@ TRUST: list[str] = [
     "seule touche qu'elle envoie.",
     "Sur Internet, elle ne va que sur GitHub : pour les voix toutes prêtes et les mises à "
     "jour. Tu peux couper les deux dans Réglages.",
-    "Elle lit ce que War Thunder donne lui-même sur ce PC. Elle ne lit pas et ne modifie pas "
-    "le jeu. Elle ne prend une photo de l'écran que si tu le demandes (modèle d'image, "
+    "Elle lit seulement ce que War Thunder donne lui-même sur ce PC : elle ne touche pas au "
+    "jeu. Elle ne prend une photo de l'écran que si tu le demandes (modèle d'image, "
     "artillerie), et ne l'envoie nulle part.",
     "Tes sons et tes réglages sont dans le dossier de l'appli (bouton « Ouvrir le dossier de "
     "l'appli », en bas). Pour tout effacer, supprime ce dossier.",
