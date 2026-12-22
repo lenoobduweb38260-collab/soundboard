@@ -1,5 +1,5 @@
-"""Essais des images (détection à l'écran, screen.py), des dessins lissés (ui/draw.py) et des
-fenêtres « Enregistrer ma voix » et « Nouveau modèle d'image » (ui/dialogs/record.py, region.py)."""
+"""Essais des images (détection à l'écran, screen.py), des dessins lissés (ui/draw.py) et de la
+fenêtre « Enregistrer ma voix » (ui/dialogs/record.py)."""
 import ctypes
 import math
 import time
