@@ -1188,9 +1188,20 @@ def test_help_texts_answer_the_known_problems(app):
     assert "Paramètres du son → Entrée" in gfn and "réglages de son de Windows" not in gfn
     # (la nation peut quand même se lire à l'écran : ne pas dire « jamais »)
     assert "« Détection à l'écran »" in gfn
+    # administrateur et antivirus : le même texte que le LISEZ-MOI
+    readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(
+        encoding="utf-8").replace("**", "").split())
     admin = answers["Les touches F8, F9… ne marchent pas pendant que je joue."]
-    assert admin.startswith("Seulement si War Thunder est lui-même lancé en administrateur")
-    assert "autre compte" in admin
+    assert admin.startswith("Ça arrive quand le jeu est lancé en administrateur. Dans ce cas "
+                            "seulement : ferme l'appli")
+    assert "autre compte" in admin and "ne le fais pas" in admin
+    assert admin.replace("« ", "").replace(" »", "") in readme
+    virus = answers["Mon antivirus dit que l'appli est un virus."]
+    assert virus.startswith("C'est une fausse alerte fréquente pour les programmes non signés "
+                            "comme celui-ci.")
+    assert "Historique de protection. Choisis le fichier, puis Actions → Restaurer." in virus
+    # avec GeForce Now, l'appli ne voit pas l'avion : la pause (F9) évite les sons de char
+    assert "en avion, mets-la en pause (F9)" in gfn
     never = answers["Le son ne part jamais quand je tire."]
     assert "En bataille : non" not in never and "Dernier tir entendu" in never
     assert any("antivirus" in question for question in answers)

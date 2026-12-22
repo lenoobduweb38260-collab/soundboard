@@ -55,19 +55,23 @@ PROBLEMS: list[tuple[str, str]] = [
      "Il faut Windows 11, et l'application (Spotify…) doit être lancée et jouer. La page "
      "« Ma voix » dit ce qui manque. Sous Windows 10, elle donne une autre solution."),
     ("Les touches F8, F9… ne marchent pas pendant que je joue.",
-     "Seulement si War Thunder est lui-même lancé en administrateur : ferme l'appli, puis "
-     "relance-la avec un clic droit → « Exécuter en tant qu'administrateur ». Si Windows te "
-     "demande le mot de passe d'un autre compte (celui d'un parent), arrête : l'appli "
-     "s'ouvrirait sans tes sons ni tes réglages."),
+     # (le même texte que le LISEZ-MOI)
+     "Ça arrive quand le jeu est lancé en administrateur. Dans ce cas seulement : ferme "
+     "l'appli, puis relance-la avec un clic droit → « Exécuter en tant qu'administrateur ». Si "
+     "Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : "
+     "l'appli s'ouvrirait sans tes sons ni tes réglages."),
     ("Je joue avec GeForce Now.",
      f"Tout marche pareil. Dans Windows, choisis « CABLE Output » comme micro : "
      f"{SOUND_SETTINGS} → Entrée. Puis choisis ta nation sur l'Accueil : l'appli ne peut pas "
      "la deviner toute seule (sauf si tu règles l'onglet « Détection à l'écran », dans "
-     "Réglages)."),
+     "Réglages). Elle ne voit pas non plus quand tu es en avion : en avion, mets-la en pause "
+     "(F9), et remets-la quand tu reviens dans ton char."),
     ("Mon antivirus dit que l'appli est un virus.",
-     "C'est une fausse alerte courante pour les petits programmes gratuits qui ne sont pas "
-     "« signés ». Ouvre Sécurité Windows → Protection contre les virus et menaces → Historique "
-     "de protection, choisis « Restaurer », puis relance l'appli."),
+     # (le même texte que le LISEZ-MOI)
+     "C'est une fausse alerte fréquente pour les programmes non signés comme celui-ci. Si tu "
+     "l'as bien téléchargée depuis la page GitHub de l'appli : ouvre Sécurité Windows → "
+     "Protection contre les virus et menaces → Historique de protection. Choisis le fichier, "
+     "puis Actions → Restaurer. Relance-la ensuite."),
 ]
 
 # Ce que l'appli fait sur le PC, en clair (pour le joueur, un parent ou un antivirus)
