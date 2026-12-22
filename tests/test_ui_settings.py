@@ -34,6 +34,7 @@ import numpy as np  # noqa: E402
 
 from wt_soundboard import audio as audio_mod  # noqa: E402
 from wt_soundboard import config as config_mod  # noqa: E402
+from wt_soundboard import engine as engine_mod  # noqa: E402
 from wt_soundboard import screen, sync, updater  # noqa: E402
 from wt_soundboard.ui import app as app_mod  # noqa: E402
 from wt_soundboard.ui import theme, widgets  # noqa: E402
@@ -539,7 +540,7 @@ def test_talk_key_the_app_cannot_press_is_refused(app, page, monkeypatch):
 
 
 # ---------------------------------------------------------------- Déclenchement
-def test_trigger_tab_settings(app, page):
+def test_trigger_tab_settings(app, page, monkeypatch):
     frame = open_tab(app, page, "trigger")
     shown = all_text(frame)
     for label in ("Touche de tir", "Délai après le tir", "Temps minimum entre deux sons",
@@ -577,13 +578,27 @@ def test_trigger_tab_settings(app, page):
     assert app.cfg["chance"] == 0.5
     # « Jouer seulement en bataille »
     assert app.cfg["battle_detect"] == "auto" and page.battle_var.get() is True
+    assert "Si le son ne part jamais en bataille, décoche cette case." in all_text(frame)
     page.battle_check.invoke()
     assert app.cfg["battle_detect"] == "off" and "même dans le hangar" in page.battle_dot.text
+    # décoché, le son part aussi hors du jeu (Discord, navigateur) si le moteur ne regarde pas
+    # si le jeu est devant ; sinon seulement quand le jeu est devant : la phrase dit lequel
+    monkeypatch.setattr(engine_mod, "NOT_IN_FRONT", "le jeu n'est pas au premier plan",
+                        raising=False)
+    page._show_battle()
+    assert page.battle_dot.text == ("Décoché : le son part à chaque tir dès que le jeu est "
+                                    "devant, même dans le hangar.")
+    monkeypatch.delattr(engine_mod, "NOT_IN_FRONT")
+    page._show_battle()
+    assert "Discord" in page.battle_dot.text and "navigateur" in page.battle_dot.text
     page.battle_check.invoke()
     assert app.cfg["battle_detect"] == "auto"
     app.engine.in_battle, app.engine.battle_reason = False, "souris visible (hangar / menu)"
     page._show_battle()
     assert "ne te croit pas en bataille (la souris est visible" in page.battle_dot.text
+    app.engine.battle_reason = "en avion ou en hélicoptère"  # le jeu le dit (moteur récent)
+    page._show_battle()
+    assert "ne te croit pas en bataille (tu es en avion ou en hélicoptère)." in page.battle_dot.text
 
 
 def test_ready_sound_advice(app, page):
