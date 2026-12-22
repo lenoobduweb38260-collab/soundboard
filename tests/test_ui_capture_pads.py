@@ -515,7 +515,7 @@ def test_keep_during_a_lasting_failure_tells_the_reason(app, cap, toasts):
     texts = toasts.texts("warn")
     assert texts and all(t.startswith("Rien n'est gardé : Impossible de capturer le son du PC.")
                          for t in texts)
-    assert not toasts.has("pas encore prête") and captures(app) == []
+    assert not toasts.has("L'écoute démarre") and captures(app) == []
     page.set_listening(False)
     idle(app)
 
@@ -834,10 +834,16 @@ def test_pads_page_empty_then_filled(app):
     assert not page.empty_card.winfo_manager() and page.grid_box.winfo_manager()
     assert [page.tiles[i].button.full_text for i in page._order] == [
         "Rire", "Hourra", "Rechargement mécanique", "Cri", "Musique"]
-    # 4 colonnes dans la fenêtre normale : le 5e bouton passe à la ligne
-    assert page._columns == 4
+    # autant de colonnes que la largeur en laisse (l'écran d'essai change d'une machine à l'autre)
+    width = page.grid_box.winfo_width()
+    expected = max(2, min(pads_mod.MAX_COLUMNS, width // px(pads_mod.TILE_MIN)))
+    assert page._columns == expected
+    # la promesse : 4 colonnes dans la fenêtre à sa taille normale (1060 de large), quand un petit
+    # écran ne l'a pas rétrécie ; le 5e bouton passe alors à la ligne
+    if app.winfo_width() >= px(1060):
+        assert page._columns == 4, (app.winfo_width(), width)
     rows = [int(page.tiles[i].grid_info()["row"]) for i in page._order]
-    assert rows == [0, 0, 0, 0, 1]
+    assert rows == [i // expected for i in range(5)]
     # (tailles en pixels « logiques » : l'écran d'essai n'est pas toujours à 100 %)
     assert page._columns_for(px(690)) == 3 and page._columns_for(px(810)) == 4
     assert page._columns_for(px(5000)) == pads_mod.MAX_COLUMNS and page._columns_for(10) == 2
@@ -888,7 +894,9 @@ def test_play_failure_and_missing_file_are_explained(app, toasts, monkeypatch):
     app.show_page("pads")
     page.tiles[pad["id"]].button.invoke()
     idle(app)
-    assert toasts.has("Le son n'est pas parti : faux micro introuvable", "error")
+    # l'explication seule, sans redire le titre du bandeau (« faux micro introuvable. Le faux micro… »)
+    assert toasts.texts("error") == ["Le son n'est pas parti. Le faux micro (VB-Cable) n'est pas "
+                                     "installé ou pas trouvé. Regarde la page Accueil."]
     # avec un faux micro et un fichier bon : pas d'accusation, le détail est au journal
     monkeypatch.setattr(app, "status", lambda: ("ok", "Prêt", ""))
     page.tiles[pad["id"]].button.invoke()
@@ -905,9 +913,8 @@ def test_play_failure_and_missing_file_are_explained(app, toasts, monkeypatch):
     toasts.clear()
     page.tiles[pad["id"]].button.invoke()
     idle(app)
-    assert toasts.texts() == ["Le son du bouton « Rire » n'est pas parti : le son s'est arrêté. "
-                              "Un appareil audio a été débranché. Rebranche-le, puis clique sur "
-                              "« Relancer le son »."]
+    assert toasts.texts() == ["Le son du bouton « Rire » n'est pas parti. Un appareil audio a "
+                              "été débranché. Rebranche-le, puis clique sur « Relancer le son »."]
     monkeypatch.setattr(app, "audio_problem", [])
     monkeypatch.setattr(app, "status", lambda: ("ok", "Prêt", ""))
     # le fichier est vraiment abîmé : on le dit, avec quoi faire
@@ -1103,13 +1110,17 @@ def test_new_pad_from_voice_and_effect(app, toasts, monkeypatch):
 
     def look(dlg):
         state["disabled"] = dlg.fx_button.instate(["disabled"])
+        state["text"] = " ".join(str(w.cget("text")) for w in _labels(dlg))
         dlg.cancel()
 
     auto_answer(look)
     page.new_button.invoke()
     assert state["disabled"] is True
+    # l'appli est un seul fichier, sans installation : on dit de la retélécharger
+    assert "Retélécharge-la." in state["text"] and "nstalle" not in state["text"]
     page.make_effect("canon")
     assert toasts.has("Les bruitages ne marchent pas sur ce PC", "warn")
+    assert toasts.has("Retélécharge-la.", "warn") and not toasts.has("nstalle")
     app.fx_ok = True
 
     def broken(effect, seed=0):

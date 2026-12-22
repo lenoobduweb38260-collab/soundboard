@@ -157,6 +157,9 @@ def test_main_texts_say_the_honest_things(app, page):
     assert "fenêtré sans bordure" in text
     assert "Hell Let Loose" in text and "rien n'a été vérifié dans le jeu" in text
     assert "elle n'appuie sur aucune touche" in text
+    # « changer de place si je suis seul » : pas fait, et on dit pourquoi (pas un oubli)
+    assert "Seul à la pièce ? L'appli ne change pas de place pour toi" in text
+    assert "le jeu peut interdire qu'un programme appuie sur les touches" in text
     assert artillery.SOURCE_SHORT.replace("\u00a0", " ")[:40] in text
     for word in ("licence", "patch", "Recoupement", "wagner"):  # le détail reste dans le code
         assert word not in text, word
@@ -553,6 +556,42 @@ def test_unusable_image_shows_a_message(app, page, monkeypatch):
     assert page.measure is None and app.state() == "normal" and app.errors == []
 
 
+def test_black_photo_says_to_use_borderless_window(app, page, monkeypatch):
+    """Jeu en plein écran : la photo peut être toute noire. Pas de grande fenêtre noire à cliquer."""
+    calls: list[int] = []
+
+    def black(monitor_index: int = 1):
+        calls.append(monitor_index)
+        return np.zeros((SCREEN[1], SCREEN[0], 4), np.uint8), (0, 0, *SCREEN)  # BGRA (mss)
+
+    monkeypatch.setattr(mapmeasure, "grab_screen", black)
+    page.map_button.invoke()
+    assert pump_until(app, lambda: shown(page.map_error))
+    assert text_of(page.map_error) == mapmeasure.BLANK_PHOTO.replace("\u00a0", " ")
+    assert "fenêtré sans bordure" in text_of(page.map_error)
+    assert page.measure is None and _measure_windows(app) == [] and len(calls) == 1
+    assert page.map_button.instate(["!disabled"]) and app.state() == "normal" and app.errors == []
+    # page cachée (raccourci en jeu) : le message arrive en bas de fenêtre
+    page._map_problem("")
+    app.show_page("home")
+    pump(app, 0.1)
+    app.engine.post("hotkey", "arty_map")
+    assert pump_until(app, lambda: any(
+        mapmeasure.BLANK_PHOTO in str(t.text) for t in app.toasts.toasts))
+    assert page.measure is None and _measure_windows(app) == []
+
+
+def test_blank_photo_is_told_apart_from_a_real_map():
+    assert mapmeasure.is_blank(np.zeros((60, 80, 3), np.uint8))
+    assert mapmeasure.is_blank(np.full((60, 80, 4), (3, 3, 3, 255), np.uint8))  # presque noire
+    assert not mapmeasure.is_blank(fake_image())  # une carte unie, mais en couleurs
+    carte = np.zeros((600, 800, 3), np.uint8)
+    carte[::50, :] = (90, 90, 90)  # des lignes de cases sur fond sombre
+    assert not mapmeasure.is_blank(carte)
+    for odd in ("pas une image", None, np.zeros((4, 4), np.float32), np.zeros((0, 0, 3), np.uint8)):
+        assert not mapmeasure.is_blank(odd)  # image inattendue : la suite s'en occupe
+
+
 def test_grab_screen_uses_screengrabber_and_closes_it(monkeypatch):
     from wt_soundboard import screen
 
@@ -945,9 +984,12 @@ def test_f4_chosen_before_is_kept(tmp_path):
 
 def test_help_text_follows_the_map_key(app, page):
     assert "appuie sur F4" in text_of(page.map_help)
+    # la photo ne marche pas avec un jeu en plein écran : la carte le dit, touche ou pas
+    assert "Le jeu doit être en « fenêtré sans bordure »" in text_of(page.map_help)
     page.map_key.set("")
     pump(app, 0.05)
     assert text_of(page.map_help) == page_mod.MAP_HELP_NO_KEY.replace("\u00a0", " ")
+    assert "Le jeu doit être en « fenêtré sans bordure »" in text_of(page.map_help)
     assert "raccourci" not in text_of(page.map_help)
     page.map_key.set("f2")
     pump(app, 0.05)

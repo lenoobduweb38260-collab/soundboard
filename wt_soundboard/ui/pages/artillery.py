@@ -31,9 +31,11 @@ TILT_HELP = ("Lis le nombre rouge dans ton viseur et tape-le tel quel. Nez du ch
              "haut : positif. Vers le bas : négatif (−12). À plat : 0.")
 HEIGHT_HELP = "Cible plus haute que toi : positif. Plus basse : négatif. Tu ne sais pas : 0."
 MAP_HELP = ("Ouvre ta carte dans le jeu, puis appuie sur {key} (ou clique sur le bouton). "
-            "L'appli prend une photo de ton écran : tu cliques sur ta pièce, puis sur la cible.")
+            "L'appli prend une photo de ton écran : tu cliques sur ta pièce, puis sur la cible. "
+            "Le jeu doit être en « fenêtré sans bordure ».")
 MAP_HELP_NO_KEY = ("Ouvre ta carte dans le jeu, puis clique sur « Mesurer sur la carte ». L'appli "
                    "prend une photo de ton écran : tu cliques sur ta pièce, puis sur la cible. "
+                   "Le jeu doit être en « fenêtré sans bordure ». "
                    "Choisis une touche ci-dessus pour le faire sans quitter le jeu.")
 MAP_DEFAULT_KEY = "f4"
 MAP_HONEST = "L'appli ne lit pas le ping toute seule : tu cliques dessus."
@@ -49,6 +51,8 @@ DISCLAIMER = ("Calcul valable pour Hell Let Loose. Les chiffres viennent de calc
 RESULT_TITLE = "Règle ton viseur sur"
 IMPOSSIBLE_TITLE = "Tir impossible"
 NO_KEYS = "Cette page ne fait que calculer : elle n'appuie sur aucune touche à ta place."
+NO_SEAT_SWITCH = ("Seul à la pièce ? L'appli ne change pas de place pour toi, car le jeu peut "
+                  "interdire qu'un programme appuie sur les touches. Change de place toi-même.")
 
 
 def gun_short_label(gun: artillery.Gun) -> str:
@@ -309,6 +313,8 @@ class ArtilleryPage(Page):
         box.pack(fill="x", pady=(0, px(8)))
         widgets.WrapLabel(box, text=DISCLAIMER, style="Muted.TLabel").pack(fill="x")
         widgets.WrapLabel(box, text=NO_KEYS, style="Muted.TLabel").pack(fill="x", pady=(px(2), 0))
+        widgets.WrapLabel(box, text=NO_SEAT_SWITCH, style="Muted.TLabel").pack(
+            fill="x", pady=(px(2), 0))
         # (le détail : licences, versions du jeu… est dans artillery.SOURCES et le README)
         widgets.WrapLabel(box, text=artillery.SOURCE_SHORT, style="Small.TLabel").pack(
             fill="x", pady=(px(8), 0))
@@ -603,8 +609,11 @@ class ArtilleryPage(Page):
             monitor = int(self.app.cfg.get("monitor_index", 1) or 1)
         except (TypeError, ValueError):
             monitor = 1
-        # (la photo ET sa mise en forme pour l'écran se font dans le fil de travail)
-        self.app.run_bg(lambda: mapmeasure.prepare(mapmeasure.grab_screen(monitor)),
+
+        def work() -> Any:  # dans le fil de travail : la photo, sa vérification, sa mise en forme
+            return mapmeasure.prepare(mapmeasure.checked(mapmeasure.grab_screen(monitor)))
+
+        self.app.run_bg(work,
                         on_done=lambda result: self._open_measure(result, force_scale),
                         on_error=self._capture_failed)
 
@@ -612,10 +621,15 @@ class ArtilleryPage(Page):
         self._capturing = False
         self.map_button.state(["!disabled"])
         self._restore_windows()
-        self.app.log(f"Artillerie : photo de l'écran impossible ({type(exc).__name__}).")
-        self._map_problem(mapmeasure.CAPTURE_FAILED)
+        if isinstance(exc, mapmeasure.BlankPhoto):  # jeu en plein écran : photo toute noire
+            self.app.log("Artillerie : la photo de l'écran est vide (jeu en plein écran ?).")
+            text = mapmeasure.BLANK_PHOTO
+        else:
+            self.app.log(f"Artillerie : photo de l'écran impossible ({type(exc).__name__}).")
+            text = mapmeasure.CAPTURE_FAILED
+        self._map_problem(text)
         if not self.visible:  # page cachée : le message de la carte ne se verrait pas
-            self.app.toast(mapmeasure.CAPTURE_FAILED, "error", 7000)
+            self.app.toast(text, "error", 7000)
 
     def _open_measure(self, result: Any, force_scale: bool) -> None:
         self._capturing = False
