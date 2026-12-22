@@ -482,6 +482,25 @@ def test_restart_sees_a_device_plugged_after_the_launch(tmp_path, monkeypatch):
     assert engine.error is None and engine.cable is not None
 
 
+def test_restart_never_reports_a_fake_breakdown(tmp_path, monkeypatch):
+    """Pendant « Relancer le son », les flux sont fermés puis pas encore lancés : la boucle du
+    moteur ne doit pas croire à une panne (« Le son s'est arrêté » pour rien)."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    seen = []
+    real_open = engine._open_monitor
+
+    def open_monitor(*args):  # le faux micro et le micro sont prêts, mais pas encore lancés
+        seen.append(engine.dead_outputs())
+        real_open(*args)
+
+    monkeypatch.setattr(engine, "_open_monitor", open_monitor)
+    engine.start()
+    assert seen == [[]] and engine.dead_outputs() == []
+    engine.cable.stream.active = False  # après la relance, une vraie panne est vue
+    assert engine.dead_outputs() == ["cable"]
+
+
 def test_default_output_of_windows_going_to_the_fake_mic_is_known(tmp_path, monkeypatch):
     """Sortie par défaut de Windows = le faux micro : le son du PC part chez les coéquipiers."""
     sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=0, default_in=2)

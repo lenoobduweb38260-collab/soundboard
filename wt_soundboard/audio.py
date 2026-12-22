@@ -823,6 +823,8 @@ class OutputMixer:
 class AudioEngine:
     """Regroupe : câble virtuel (+ micro), retour casque et écoute d'un son (aperçu)."""
 
+    _starting = False  # (re)mise en route en cours : les flux ne tournent pas encore
+
     def __init__(self, cfg, library: SoundLibrary):
         self.cfg = cfg
         self.library = library
@@ -861,19 +863,25 @@ class AudioEngine:
     def start(self) -> None:
         """Démarre le son. Une relance relit d'abord la liste des appareils : un appareil
         branché depuis le lancement de l'appli est alors trouvé."""
-        self.stop()
-        if self._started_once:
-            with self._preview_lock:  # aucune écoute ne s'ouvre pendant la relecture
-                preview, self._preview = self._preview, None
-                if preview is not None:
-                    try:
-                        preview.close()
-                    except Exception:  # pragma: no cover
-                        pass
-                refresh_devices()
-        self._started_once = True
-        with self._live_lock:
-            self._start()
+        # Pendant ce temps, les flux sont fermés ou pas encore lancés : ce n'est pas une panne
+        # (sinon « Le son s'est arrêté » s'afficherait le temps de la relance).
+        self._starting = True
+        try:
+            self.stop()
+            if self._started_once:
+                with self._preview_lock:  # aucune écoute ne s'ouvre pendant la relecture
+                    preview, self._preview = self._preview, None
+                    if preview is not None:
+                        try:
+                            preview.close()
+                        except Exception:  # pragma: no cover
+                            pass
+                    refresh_devices()
+            self._started_once = True
+            with self._live_lock:
+                self._start()
+        finally:
+            self._starting = False
         self.apply_live_settings()  # effet radio et musique : préparés dans un fil à part
 
     def _open_mic(self, devices: list[dict], latency: Any) -> None:
@@ -1049,8 +1057,10 @@ class AudioEngine:
 
         Un flux compte aussi comme arrêté s'il se dit actif mais que son rappel ne vient plus
         (appareil retiré : MME laisse parfois le flux « actif »). Liste vide = tout va bien.
-        Sinon : proposer ``Engine.restart_audio()``.
+        Sinon : proposer ``Engine.restart_audio()``. Vide pendant une (re)mise en route.
         """
+        if self._starting:
+            return []
         now = time.monotonic()
         parts = (("cable", self.cable), ("monitor", self.monitor), ("preview", self._preview))
         dead = [name for name, mixer in parts
