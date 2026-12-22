@@ -77,6 +77,44 @@ def _tk_key_name(event: tk.Event) -> str:
     return sym.lower()
 
 
+def is_typing_key(name: str | None) -> bool:
+    """Touche qui sert aussi à écrire : lettre, chiffre, signe de la rangée du haut, Espace.
+
+    Un raccourci sur une telle touche part aussi quand le joueur écrit (Discord, tchat du jeu) :
+    l'écoute du clavier ne sait pas dans quelle fenêtre il tape.
+    """
+    name = (name or "").strip().lower()
+    if name == "space":
+        return True
+    return len(name) == 1 and name.isprintable() and not name.isspace()
+
+
+def can_press(name: str | None) -> bool:
+    """L'appli sait-elle appuyer sur cette touche pour le joueur (touche pour parler) ?
+
+    Vrai aussi quand on ne peut pas le savoir ici (pas de clavier simulé) : on ne refuse une
+    touche que si on est sûr de ne pas savoir l'appuyer.
+    """
+    name = (name or "").strip()
+    if not name:
+        return True
+    try:
+        from wt_soundboard import inputs
+    except Exception:  # pragma: no cover - pynput cassé : rien à vérifier
+        return True
+    if getattr(inputs, "keyboard", None) is None:
+        return True
+    try:
+        return inputs.PushToTalk._resolve(name) is not None  # noqa: SLF001
+    except Exception:  # pragma: no cover - par prudence : ne jamais bloquer le choix
+        return True
+
+
+TYPING_WARNING = ("Attention : {key} sert aussi à écrire. Le son partira aussi quand tu écris "
+                  "dans Discord ou le tchat du jeu. Mieux vaut F1 à F12 ou le pavé numérique.")
+CANNOT_PRESS = "L'appli ne sait pas appuyer sur la touche {key} pour toi. Choisis-en une autre."
+
+
 def fr(text: str) -> str:
     """Espaces insécables du français : « mot », « mot : », « mot ! » ne se coupent plus en fin de ligne."""
     text = str(text).replace("« ", "«\u00a0").replace(" »", "\u00a0»")
@@ -494,9 +532,10 @@ class VuMeter(tk.Canvas):
         self._hold = self.create_rectangle(0, 0, 0, 0, width=0)
         self._trough = self.create_rectangle(0, 0, 0, 0, width=0)
         self.tag_lower(self._trough)
-        self.bind("<Configure>", lambda _e: self._draw(), add="+")
+        self._painted: tuple | None = None  # ce qui est dessiné (pixels, couleur) : rien à refaire
+        self.bind("<Configure>", lambda _e: self._draw(force=True), add="+")
         self.bind("<<ThemeChanged>>", self._restyle, add="+")
-        self._draw()
+        self._draw(force=True)
 
     def _bg(self) -> str:
         return theme.colors.get({"Band": "band", "Side": "sidebar", "Toast": "toast_bg"}.get(
@@ -504,7 +543,7 @@ class VuMeter(tk.Canvas):
 
     def _restyle(self, _event: tk.Event | None = None) -> None:
         self.configure(background=self._bg())
-        self._draw()
+        self._draw(force=True)
 
     @classmethod
     def scale(cls, level: float) -> float:
@@ -531,19 +570,25 @@ class VuMeter(tk.Canvas):
             self.level = shown
             self._draw()
 
-    def _draw(self) -> None:
+    def _draw(self, force: bool = False) -> None:
+        """Redessine, seulement si un pixel ou une couleur change (``force`` : toujours)."""
         w, h = max(1, self.winfo_width()), max(1, self.winfo_height())
         if w <= 1:
             w, h = int(self.cget("width")), int(self.cget("height"))
+        zone = "ok" if self.level < 0.8 else ("warn" if self.level < 0.94 else "error")
+        bar = round(w * self.level)
+        hold = round(w * self._peak) if self._peak > 0.02 and self._peak > self.level + 0.02 else None
+        state = (w, h, zone, bar, hold)
+        if state == self._painted and not force:
+            return  # la barre n'a pas bougé d'un pixel : Tk n'a rien à redessiner
+        self._painted = state
         c = theme.colors
         self.coords(self._trough, 0, 0, w, h)
         self.itemconfigure(self._trough, fill=c["vu_bg"])
-        color = c["ok"] if self.level < 0.8 else (c["warn"] if self.level < 0.94 else c["error"])
-        self.coords(self._bar, 0, 0, round(w * self.level), h)
-        self.itemconfigure(self._bar, fill=color)
-        if self._peak > 0.02 and self._peak > self.level + 0.02:
-            x = round(w * self._peak)
-            self.coords(self._hold, x - max(1, px(2)), 0, x, h)
+        self.coords(self._bar, 0, 0, bar, h)
+        self.itemconfigure(self._bar, fill=c[zone])
+        if hold is not None:
+            self.coords(self._hold, hold - max(1, px(2)), 0, hold, h)
             self.itemconfigure(self._hold, fill=c["muted"])
         else:
             self.coords(self._hold, 0, 0, 0, 0)
@@ -1197,7 +1242,9 @@ class NationPicker(ttk.Frame):
     (``include_common``, « Toutes les nations »). ``flag`` : taille des drapeaux en pixels.
     ``columns`` : nombre MAXIMUM de colonnes ; s'il y a moins de place (carte en demi-largeur),
     la grille se replie toute seule sur plus de rangées, aucun drapeau n'est coupé.
-    ``show_names=False`` : drapeaux seuls (le nom apparaît en info-bulle), pour une barre compacte.
+    ``show_names=False`` : drapeaux seuls (le nom apparaît en info-bulle), pour une barre compacte ;
+    seule la tuile « Toutes » garde son mot sous le drapeau (« Toutes · 3 » avec un nombre), car
+    son drapeau n'est celui d'aucun pays.
     """
 
     def __init__(self, parent: tk.Misc, *, value: str = "auto",
@@ -1231,6 +1278,8 @@ class NationPicker(ttk.Frame):
             if not show_names:
                 Tooltip(tile, "Toutes les nations (sons de secours)" if key == "common" else label)
             self.tiles[key] = tile
+        if "common" in self.tiles and not show_names:
+            self.tiles["common"].set_badge(self._badge("common", ""))
         self._widths = self._measure_tiles()
         self._paint()
         self._reflow(self.max_columns)
@@ -1330,9 +1379,14 @@ class NationPicker(ttk.Frame):
             self._value = key
             self._paint()
 
+    def _badge(self, key: str, text: str) -> str:
+        if key == "common" and not self._show_names:
+            return f"Toutes · {text}" if text else "Toutes"
+        return text
+
     def set_badges(self, badges: dict[str, str]) -> None:
         for key, tile in self.tiles.items():
-            tile.set_badge(str(badges.get(key, "")))
+            tile.set_badge(self._badge(key, str(badges.get(key, ""))))
         self._remeasure()
 
     def set_label(self, key: str, text: str) -> None:
@@ -1432,6 +1486,10 @@ class KeyPicker(ttk.Frame):
     pour le clic gauche il faut cliquer sur le texte « … clique ici », un clic ailleurs annule.
     ``compact=True`` : un seul bouton qui porte le nom de la touche, et ✕ (pour les grilles
     serrées ; le clic gauche ne peut pas y être choisi). ``width`` : place du texte, en lettres.
+    ``allow_clear=False`` : pas de ✕, la touche ne peut pas être enlevée (touche de tir).
+    ``must_press=True`` (touche pour parler) : refuse une touche que l'appli ne sait pas
+    appuyer pour le joueur. ``warn_typing=True`` (raccourci qui joue un son, bouton de
+    soundboard) : prévient quand la touche sert aussi à écrire (lettre, chiffre, Espace).
     Échap, ou un clic sur « Annuler », arrête l'attente sans rien changer.
     Dans une carte étroite, les boutons restent entiers : c'est le texte qui se raccourcit.
     """
@@ -1442,12 +1500,15 @@ class KeyPicker(ttk.Frame):
     def __init__(self, parent: tk.Misc, app: Any, variable: tk.StringVar, *,
                  on_change: Callable[[str], None] | None = None, exclusive: bool = False,
                  allow_clear: bool = True, mouse: bool = False, compact: bool = False,
-                 width: int | None = None):
+                 width: int | None = None, must_press: bool = False, warn_typing: bool = False):
         super().__init__(parent)
         self.app = app
         self.variable = variable
         self.on_change = on_change
         self.exclusive = exclusive
+        self.allow_clear = allow_clear
+        self.must_press = must_press
+        self.warn_typing = warn_typing
         self.mouse = mouse
         self.compact = compact
         self.listening = False
@@ -1659,7 +1720,8 @@ class KeyPicker(ttk.Frame):
 
     def clear(self) -> None:
         self._stop_listening()
-        self.choose("")
+        if self.allow_clear:
+            self.choose("")
 
     def choose(self, name: str) -> bool:
         """Applique une touche (comme si le joueur venait de l'appuyer). Faux si refusée."""
@@ -1670,6 +1732,9 @@ class KeyPicker(ttk.Frame):
         if name == old:
             return True
         app = self.app
+        if name and self.must_press and not can_press(name):
+            app.toast(CANNOT_PRESS.format(key=key_label(name)), "error", 6000)
+            return False
         users: list[tuple[str, str]] = []
         if name and hasattr(app, "key_users"):
             users = list(app.key_users(name))
@@ -1680,6 +1745,8 @@ class KeyPicker(ttk.Frame):
                           "error", 6000)
                 return False
             app.toast(f"Attention : {key_label(name)} sert aussi pour {names}.", "warn", 6000)
+        if self.warn_typing and is_typing_key(name):
+            app.toast(TYPING_WARNING.format(key=key_label(name)), "warn", 9000)
         self.variable.set(name)
         if hasattr(app, "rebind_inputs"):
             app.rebind_inputs()
@@ -1746,13 +1813,8 @@ class Dialog(tk.Toplevel):
         """Affiche la fenêtre, centrée sur l'appli."""
         Dialog.current = self
         self.update_idletasks()
-        top = self._parent_top
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
         try:
-            x = top.winfo_rootx() + (top.winfo_width() - w) // 2
-            y = top.winfo_rooty() + (top.winfo_height() - h) // 3
-            x = max(0, min(x, self.winfo_screenwidth() - w))
-            y = max(0, min(y, self.winfo_screenheight() - h))
+            x, y = self._place()
             self.geometry(f"+{x}+{y}")
         except tk.TclError:
             pass
@@ -1772,6 +1834,23 @@ class Dialog(tk.Toplevel):
         if Dialog.auto is not None:
             auto = Dialog.auto
             self.after(30, lambda: auto(self) if not self.closed else None)
+
+    def _place(self) -> tuple[int, int]:
+        """Coin haut-gauche du cadre : centrée sur l'appli, mais toujours entière à l'écran.
+
+        Le bas de la fenêtre (ses boutons) ne doit jamais passer sous la barre des tâches : on
+        compte la zone de travail de Windows ET la barre de titre, que ``winfo_reqheight`` ne
+        compte pas.
+        """
+        top = self._parent_top
+        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        x = top.winfo_rootx() + (top.winfo_width() - w) // 2
+        y = top.winfo_rooty() + (top.winfo_height() - h) // 3
+        left, upper, right, bottom = work_area(top)
+        extra_w, extra_h = frame_extra(self)
+        x = max(left, min(x, right - w - extra_w))
+        y = max(upper, min(y, bottom - h - extra_h))
+        return x, y
 
     def wait(self) -> Any:
         """Affiche la fenêtre et attend sa fermeture ; renvoie ``result``."""
@@ -1806,6 +1885,90 @@ class Dialog(tk.Toplevel):
 
     def cancel(self) -> None:
         self.close(None)
+
+
+# ---------------------------------------------------------------- place sur l'écran
+_USER32: Any = None
+
+
+def _user32() -> Any:
+    """user32 de Windows, avec ses propres types d'arguments (sans toucher à ``ctypes.windll``)."""
+    global _USER32
+    if _USER32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        lib = ctypes.WinDLL("user32")
+        lib.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        lib.MonitorFromWindow.restype = wintypes.HMONITOR
+        lib.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        lib.GetMonitorInfoW.restype = wintypes.BOOL
+        lib.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                                              wintypes.UINT]
+        lib.SystemParametersInfoW.restype = wintypes.BOOL
+        lib.GetSystemMetrics.argtypes = [ctypes.c_int]
+        lib.GetSystemMetrics.restype = ctypes.c_int
+        _USER32 = lib
+    return _USER32
+
+
+def _windows_work_area(widget: tk.Misc) -> tuple[int, int, int, int] | None:
+    import ctypes
+    from ctypes import wintypes
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    try:
+        lib = _user32()
+        rect = None
+        monitor = lib.MonitorFromWindow(int(widget.winfo_id()), 2)  # 2 : l'écran le plus proche
+        if monitor:
+            info = MonitorInfo()
+            info.cbSize = ctypes.sizeof(MonitorInfo)
+            if lib.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                rect = info.rcWork
+        if rect is None:  # repli : la zone de travail de l'écran principal
+            rect = wintypes.RECT()
+            if not lib.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                return None
+        area = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:  # noqa: BLE001 - y compris ctypes.ArgumentError : la fenêtre doit s'ouvrir
+        return None
+    return area if area[2] > area[0] and area[3] > area[1] else None
+
+
+def work_area(widget: tk.Misc) -> tuple[int, int, int, int]:
+    """Partie de l'écran où une fenêtre se voit en entier : ``(gauche, haut, droite, bas)``.
+
+    Sous Windows : l'écran où se trouve ``widget``, sans la barre des tâches. Ailleurs (ou si
+    Windows ne répond pas) : l'écran entier, moins une barre des tâches probable en bas.
+    """
+    if sys.platform == "win32":
+        area = _windows_work_area(widget)
+        if area is not None:
+            return area
+    width, height = widget.winfo_screenwidth(), widget.winfo_screenheight()
+    return 0, 0, width, max(1, height - px(48))
+
+
+def frame_extra(widget: tk.Misc) -> tuple[int, int]:
+    """Place prise par le cadre de la fenêtre autour du contenu : ``(largeur, hauteur)``.
+
+    Sous Windows : bords + barre de titre (les valeurs suivent déjà l'échelle de l'écran).
+    """
+    if sys.platform == "win32":
+        try:
+            metric = _user32().GetSystemMetrics
+            padded = metric(92)  # SM_CXPADDEDBORDER
+            width = 2 * (metric(32) + padded)  # SM_CXFRAME
+            height = metric(4) + 2 * (metric(33) + padded)  # SM_CYCAPTION, SM_CYFRAME
+            if height > 0:
+                return max(0, width), height
+        except Exception:  # noqa: BLE001 - par prudence : une valeur par défaut suffit
+            pass
+    return 0, px(32)
 
 
 def theme_window(window: tk.Misc) -> None:
