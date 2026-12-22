@@ -79,6 +79,10 @@ UI_SCALES: list[tuple[float, str]] = [
 HOTKEY_ORDER = ("play", "toggle", "stop", "next_nation", "save_capture")
 HOTKEY_LAST = ("capture",)
 
+# sous le raccourci « Nation suivante » (engine.cycle_nation passe la nation en choix à la main)
+NEXT_NATION_HINT = ("Ta nation est alors choisie à la main : l'appli ne la reconnaît plus toute "
+                    "seule. Pour revenir, clique sur « Auto » dans l'Accueil.")
+
 CAPTURE_WAIT = 5  # secondes de « Photo dans 5 s »
 CAPTURE_TIMEOUT_MS = 2500  # sans réponse du moteur après ce temps : on dit que ça n'a pas marché
 CHECK_TIMEOUT_MS = 30000
@@ -1121,6 +1125,9 @@ class SettingsPage(Page):
                 picker = widgets.KeyPicker(cell, app, app.var(f"hotkeys.{name}", default=""),
                                            on_change=lambda _n: self._keys_changed())
                 picker.pack(fill="x")
+                if name == "next_nation":  # en jeu, sans voir la fenêtre : le joueur doit le savoir
+                    WrapLabel(cell, text=NEXT_NATION_HINT, style="Small.TLabel").pack(
+                        fill="x", pady=(px(3), 0))
                 note = WrapLabel(cell, text="", style="Warn.TLabel")
                 self.key_pickers[name] = picker
                 self._key_notes[name] = note

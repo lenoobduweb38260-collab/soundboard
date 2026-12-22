@@ -752,6 +752,9 @@ def test_keys_tab_lists_every_shortcut(app, page):
     for label in ("Jouer un son", "Pause / reprise", "Couper tous les sons", "Nation suivante",
                   "Garder le son du jeu", "Raccourci d'essai", "Sans nom"):
         assert label in shown, label
+    # « Nation suivante » (F10) arrête la nation automatique : c'est dit sous la touche
+    assert ("Ta nation est alors choisie à la main : l'appli ne la reconnaît plus toute seule. "
+            "Pour revenir, clique sur « Auto » dans l'Accueil.") in shown
     assert not any(picker.mouse for picker in page.key_pickers.values())  # clavier seulement
     assert not page.keys_warning.winfo_manager()
     # changer une touche
