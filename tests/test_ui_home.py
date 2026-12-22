@@ -1236,6 +1236,16 @@ def test_help_texts_answer_the_known_problems(app):
     blob = " ".join(texts)
     assert "fenêtré sans bordure »." in blob  # aussi pour « Mesurer sur la carte »
     assert "Ce que l'appli fait sur ton PC" in blob
+    assert "en avion, mets-la en pause (F9)" in blob
+    # la touche de pause dite dans la réponse GeForce Now est celle que le joueur a réglée
+    help_page = app.pages["help"]
+    app.cfg["hotkeys"] = {**app.cfg["hotkeys"], "toggle": "f6"}
+    help_page._refresh_keys()
+    texts.clear()
+    walk(help_page)
+    blob = " ".join(texts)
+    assert "en avion, mets-la en pause (F6)" in blob and "(F9)" not in blob
+    assert "pause (bouton « Pause » en haut de l'appli)" in help_mod.with_keys(gfn, {"toggle": ""})
 
 
 def no_slow_symbols(widget) -> list[str]:

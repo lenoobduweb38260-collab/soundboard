@@ -74,6 +74,16 @@ PROBLEMS: list[tuple[str, str]] = [
      "puis Actions → Restaurer. Relance-la ensuite."),
 ]
 
+PAUSE_KEY = "(F9)"  # dans une réponse : remplacé par la vraie touche de pause du joueur
+
+
+def with_keys(answer: str, hotkeys: Any) -> str:
+    """Une réponse de PROBLEMS avec la touche de pause que le joueur a vraiment réglée."""
+    key = hotkeys.get("toggle", "") if isinstance(hotkeys, dict) else ""
+    return answer.replace(PAUSE_KEY, f"({key_label(key)})" if key else
+                          "(bouton « Pause » en haut de l'appli)")
+
+
 # Ce que l'appli fait sur le PC, en clair (pour le joueur, un parent ou un antivirus)
 TRUST: list[str] = [
     "Elle regarde les touches et les clics seulement pour reconnaître tes raccourcis et ta "
@@ -233,10 +243,14 @@ class HelpPage(Page):
                          "changer dans Réglages, onglet « Raccourcis ».", muted=True, top=8)
 
         card = self.sections["problems"] = self.card("Ça ne marche pas ?")
+        self._answers: list[tuple[WrapLabel, str]] = []  # (texte, réponse) : touches à jour
         for i, (question, answer) in enumerate(PROBLEMS):
             ttk.Label(card.body, text=question, style="Strong.TLabel").pack(
                 anchor="w", pady=(px(12) if i else 0, 0))
-            WrapLabel(card.body, text=answer, style="Muted.TLabel").pack(fill="x", pady=(px(2), 0))
+            label = WrapLabel(card.body, text=answer, style="Muted.TLabel")
+            label.pack(fill="x", pady=(px(2), 0))
+            if PAUSE_KEY in answer:
+                self._answers.append((label, answer))
 
         card = self.sections["trust"] = self.card("Ce que l'appli fait sur ton PC")
         self._bullets(card, TRUST)
@@ -288,6 +302,8 @@ class HelpPage(Page):
             text="L'appli peut écouter ce que joue ton PC. Quand ton équipage dit une réplique "
                  f"qui te plaît, {press} : les dernières secondes sont gardées. Tu les coupes, "
                  "puis tu les ranges avec tes sons. Ça marche aussi avec GeForce Now.")
+        for label, answer in self._answers:
+            label.configure(text=with_keys(answer, hotkeys))
         for name, what in KEYS:
             key = hotkeys.get(name, "") if isinstance(hotkeys, dict) else ""
             row = ttk.Frame(self._keys_box)
