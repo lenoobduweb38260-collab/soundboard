@@ -2189,6 +2189,64 @@ def test_no_keyboard_and_mouse_is_said_plainly(tmp_path, monkeypatch):
         application.close()
 
 
+def test_window_cross_offers_to_reduce_when_the_fake_mic_is_in_use(tmp_path, monkeypatch):
+    """La croix : fermer coupe la voix du joueur chez ses coéquipiers. Elle propose « Réduire » ;
+    fermer la question ne fait rien ; « Quitter quand même » ferme vraiment."""
+    application = make_app(tmp_path)
+    try:
+        settle(application)
+        cross = lambda: application.tk.call(application.protocol("WM_DELETE_WINDOW"))  # noqa: E731
+        fake_audio_ok(application, monkeypatch)
+        texts: list = []
+
+        def answer_with(result):
+            def answer(dialog) -> None:
+                texts.append(" ".join(str(w.cget("text")) for w in dialog.body.winfo_children()))
+                dialog.close(result)
+            return answer
+
+        reduced: list = []
+        monkeypatch.setattr(application, "iconify", lambda: reduced.append(1))  # (Xvfb : pas de
+        auto_answer(answer_with("reduce"))  # gestionnaire de fenêtres pour la réduire vraiment)
+        cross()
+        pump(application, 0.2)
+        assert not application.closing and reduced == [1]
+        assert "n'entendent plus ta voix" in texts[0]
+        auto_answer(answer_with(None))  # question fermée (Échap, croix) : rien
+        cross()
+        pump(application, 0.1)
+        assert not application.closing and reduced == [1]
+        auto_answer(answer_with("quit"))
+        cross()
+        assert application.closing and application._closed
+    finally:
+        widgets.Dialog.auto = None
+        application.close()
+
+
+def test_window_cross_closes_at_once_without_a_fake_mic(tmp_path):
+    application = make_app(tmp_path)
+    settle(application)
+    widgets.Dialog.auto = lambda dialog: pytest.fail("question posée")
+    try:
+        assert getattr(application.engine.audio, "cable", None) is None  # pas de carte son ici
+        application.tk.call(application.protocol("WM_DELETE_WINDOW"))
+        assert application._closed
+    finally:
+        widgets.Dialog.auto = None
+
+
+def test_pc_shutdown_saves_settings_right_away(app):
+    """Arrêt du PC : Windows termine le programme sans passer par close() ; ce qui attendait
+    d'être enregistré (0,4 s de délai) l'est tout de suite."""
+    app.var("cooldown", tk.DoubleVar).set(8.5)
+    assert json.loads((app.base / "config.json").read_text("utf-8")).get("cooldown") != 8.5 \
+        if (app.base / "config.json").exists() else True
+    app.tk.call(app.protocol("WM_SAVE_YOURSELF"))
+    assert json.loads((app.base / "config.json").read_text("utf-8"))["cooldown"] == 8.5
+    assert not app.closing  # Windows peut encore annuler l'arrêt
+
+
 def test_main_sets_up_the_log_and_closes_cleanly(tmp_path, monkeypatch):
     monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
     monkeypatch.setenv("WT_SOUNDBOARD_OFFLINE", "1")

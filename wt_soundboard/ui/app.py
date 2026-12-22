@@ -49,7 +49,7 @@ from wt_soundboard.ui import flags, theme
 from wt_soundboard.ui import pages as pages_pkg
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
-from wt_soundboard.ui.widgets import (StatusDot, ToastHost, Tooltip, VuMeter, confirm,
+from wt_soundboard.ui.widgets import (Dialog, StatusDot, ToastHost, Tooltip, VuMeter, confirm,
                                       install_wheel, key_label, show_message, theme_window)
 
 log = logging.getLogger(__name__)
@@ -91,6 +91,9 @@ TOGGLE_LOGS = {"Soundboard ACTIVÉE": "on", "Soundboard en pause": "pause"}
 # pynput absent ou cassé : ni raccourcis ni touche de tir
 NO_INPUTS_TEXT = ("L'appli ne voit pas ta souris ni ton clavier : aucun son ne partira quand tu "
                   "tires. Relance l'appli ; si ça continue, réinstalle-la.")
+CLOSE_TITLE = "Fermer l'appli ?"
+CLOSE_TEXT = ("Si tu fermes l'appli, tes coéquipiers n'entendent plus ta voix ni les sons.\n\n"
+              "Tu peux la réduire à la place : elle continue, en bas dans la barre des tâches.")
 PTT_LEFT_DOWN_TEXT = ("Ta touche pour parler était restée appuyée (l'appli s'était mal fermée) : "
                       "je l'ai relâchée.")
 LISTEN_AGAIN_TEXT = "L'écoute du clavier et de la souris s'était arrêtée : je l'ai relancée."
@@ -447,7 +450,12 @@ class App(tk.Tk):
         self.show_page("home")
         self._refresh_band(force=True)
 
-        self.protocol("WM_DELETE_WINDOW", self.close)
+        # la croix demande d'abord (fermer coupe ta voix chez tes coéquipiers) ; close() reste la
+        # vraie sortie
+        self.protocol("WM_DELETE_WINDOW", self.ask_close)
+        # arrêt du PC ou fin de session : Windows prévient (WM_QUERYENDSESSION), puis termine le
+        # programme sans passer par close() : on enregistre tout de suite ce qui ne l'est pas
+        self.protocol("WM_SAVE_YOURSELF", self._session_ending)
         self._poll_job = self.after(POLL_MS, self._poll)
         mark("affichage")
         close_splash()
@@ -1823,6 +1831,51 @@ class App(tk.Tk):
         self._emit("config", "theme")
 
     # ================================================================ fermeture
+    def ask_close(self) -> None:
+        """La croix de la fenêtre. Si le faux micro est ouvert, fermer coupe ta voix et les sons
+        chez tes coéquipiers : on propose de réduire la fenêtre à la place."""
+        if self._closing:
+            return
+        if getattr(self.engine.audio, "cable", None) is None:
+            self.close()  # rien ne passe par l'appli : on ferme sans question
+            return
+        dlg = Dialog(self, CLOSE_TITLE)
+        ttk.Label(dlg.body, text=CLOSE_TEXT, wraplength=px(420), justify="left").pack(anchor="w")
+        dlg.add_button("Réduire", lambda: dlg.close("reduce"), style="Accent.TButton")
+        dlg.add_button("Quitter quand même", lambda: dlg.close("quit"))
+        dlg.bind("<Return>", lambda _e: dlg.close("reduce"), add="+")
+        dlg.ok_button = dlg.buttons.winfo_children()[0]  # type: ignore[attr-defined]
+        choice = dlg.wait()
+        if self._closing:
+            return
+        if choice == "quit":
+            self.close()
+        elif choice == "reduce":
+            try:
+                self.iconify()
+            except tk.TclError:
+                pass
+
+    def _session_ending(self) -> None:
+        """Arrêt du PC ou fin de session : tout ce qui attend d'être enregistré l'est tout de
+        suite. L'appli ne se ferme pas (Windows peut encore annuler l'arrêt)."""
+        if self._closing:
+            return
+        self.save_now()
+        page = self.pages.get("sounds") if hasattr(self, "pages") else None
+        save_volumes = getattr(page, "save_volumes", None)
+        if callable(save_volumes):
+            try:
+                save_volumes()
+            except Exception:  # noqa: BLE001
+                log.exception("Volumes non enregistrés à l'arrêt du PC")
+        log.info("Windows s'arrête ou ferme la session : réglages enregistrés")
+        for handler in logging.getLogger().handlers + logging.getLogger("wt_soundboard").handlers:
+            try:
+                handler.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
     def close(self) -> None:
         """Ferme proprement : pages prévenues, config sauvée, fils arrêtés."""
         if self._closing:
