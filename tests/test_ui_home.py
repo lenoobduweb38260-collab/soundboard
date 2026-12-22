@@ -326,6 +326,16 @@ def test_nation_battle_and_headline_texts():
     assert "véhicule" in home.battle_line(False, "API du jeu")[1]
     assert home.battle_line(True, "vérification désactivée", "off")[1] == "En bataille : pas vérifié"
     assert home.battle_line(True, "non vérifié")[0] == "info"
+    # case décochée : le son ne part que si le jeu est devant (plus « partout »)
+    for in_battle, reason in ((True, "vérification désactivée"), (False, engine_mod.NOT_IN_FRONT)):
+        kind, title, detail = home.battle_line(in_battle, reason, "off")
+        assert (kind, title) == ("info", "En bataille : pas vérifié")
+        assert detail.startswith("Le son part à chaque tir dès que le jeu est devant")
+        assert "partout" not in detail
+    # en avion ou en hélicoptère : aucun son, même case décochée (raison du moteur)
+    for detect in ("auto", "off"):
+        kind, title, detail = home.battle_line(False, engine_mod.IN_PLANE, detect)
+        assert (kind, title) == ("off", "En bataille : non (tu es en avion ou en hélicoptère)")
 
     ok = home.Step("ok", "")
     assert home.headline([ok, ok, ok], False).startswith("Tout est prêt.")
@@ -995,7 +1005,12 @@ def test_battle_pause_and_counter_follow_the_engine(app, page, monkeypatch):
     # « Jouer seulement en bataille » décoché
     app.cfg["battle_detect"] = "off"
     assert wait_for(app, lambda: text_of(page.battle_dot._label) == "En bataille : pas vérifié", 3)
-    assert "partout" in text_of(page.battle_detail)
+    assert "dès que le jeu est devant" in text_of(page.battle_detail)
+    assert "partout" not in text_of(page.battle_detail)
+    # le jeu dit « en avion » : pas de son, même case décochée
+    engine.in_battle, engine.battle_reason = False, engine_mod.IN_PLANE
+    assert wait_for(app, lambda: text_of(page.battle_dot._label) == (
+        "En bataille : non (tu es en avion ou en hélicoptère)"), 3)
 
 
 def test_test_button_says_why_the_headset_is_silent():

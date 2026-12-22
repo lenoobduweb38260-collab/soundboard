@@ -237,13 +237,24 @@ def nation_step(mode: str, nation: str | None, counts: Counts, next_key: str = "
 
 
 def battle_line(in_battle: bool, reason: str, detect: str = "auto") -> tuple[str, str, str]:
-    """(pastille, titre, précision) de la ligne « En bataille : oui / non »."""
+    """(pastille, titre, précision) de la ligne « En bataille : oui / non ».
+
+    ``reason`` : ``engine.battle_reason``. Le moteur ne fait partir aucun son quand le jeu n'est
+    pas devant (``engine.NOT_IN_FRONT``), ni en avion (``engine.IN_PLANE``), même si « Jouer
+    seulement en bataille » est décoché.
+    """
     reason = (reason or "").lower()
-    everywhere = "Les sons partent partout, même au hangar."
+    if "avion" in reason:  # (même case décochée : pas de son de char en avion)
+        return ("off", "En bataille : non (tu es en avion ou en hélicoptère)",
+                "Pas de son de char en avion : les sons attendent ton char.")
     if detect == "off" or "désactivée" in reason:
-        return "info", "En bataille : pas vérifié", everywhere + " C'est ton réglage."
+        # (quand il regarde l'appli, le jeu n'est jamais devant : pas de « non » ici)
+        return ("info", "En bataille : pas vérifié",
+                "Le son part à chaque tir dès que le jeu est devant, même au hangar. C'est ton "
+                "réglage.")
     if "non vérifié" in reason:
-        return "info", "En bataille : impossible à vérifier ici", everywhere
+        return "info", "En bataille : impossible à vérifier ici", (
+            "Les sons partent partout, même au hangar.")
     if in_battle:
         return "ok", "En bataille : oui", ""
     if "premier plan" in reason:
