@@ -1166,6 +1166,7 @@ def test_region_save_problem_keeps_window_open(app, page, monkeypatch):
     open_tab(app, page, "screen")
     page.new_template_button.invoke()
     assert has_toast(app, "n'a pas pu s'ouvrir", "error")
+    assert has_toast(app, "Reprends une photo de l'écran et réessaie.", "error")  # quoi faire
     # la fenêtre ratée ne reste pas en mémoire, même cachée
     assert not [c for c in app.winfo_children() if isinstance(c, widgets.Dialog)]
     app.engine.last_capture = None

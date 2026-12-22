@@ -1641,8 +1641,8 @@ class SettingsPage(Page):
                                                      on_saved=self._template_saved)
         except Exception:  # noqa: BLE001
             log.exception("Le sélecteur de zone ne s'ouvre pas")
-            app.toast("La fenêtre « Nouveau modèle » n'a pas pu s'ouvrir. Le détail est dans le "
-                      "journal.", "error", 6000)
+            app.toast("La fenêtre « Nouveau modèle » n'a pas pu s'ouvrir. Reprends une photo de "
+                      "l'écran et réessaie.", "error", 6000)
 
     def _template_saved(self, spec: dict) -> None:
         self._set_capture_info("off", "")
