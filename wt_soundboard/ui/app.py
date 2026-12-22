@@ -2091,7 +2091,6 @@ OLD_INSTALL_TEXT = ("J'ai trouvé tes sons et tes réglages de l'ancienne versio
 OLD_INSTALL_FAILED_TEXT = ("Je n'ai pas pu tout reprendre. Tes sons sont toujours dans {folder}.")
 _ERROR_ACCESS_DENIED = 5  # Windows : le verrou existe, mais il appartient à un autre compte
 _ERROR_ALREADY_EXISTS = 183  # Windows : le mutex nommé existe déjà
-_SYNCHRONIZE = 0x00100000
 LOCK_NAME = "Local\\WTSoundboard"  # « une seule appli » pour l'exe, quel que soit son dossier
 LOCK_WAIT = 8.0  # secondes laissées à une appli qui se ferme pour rendre le verrou
 LOCK_RETRY = 0.25
@@ -2140,7 +2139,8 @@ def single_instance(base: Path, *, kernel32: Any = None,
     - ``per_folder=False`` (l'appli du joueur) : verrou au nom fixe, quel que soit le dossier
       (nouvel exe posé ailleurs, lancé « en administrateur »…), PLUS celui du dossier, pris aussi
       pour que les anciennes versions (2.0.0, 2.0.1) voient celle-ci et inversement. ``others`` :
-      dossiers d'anciennes installations dont on regarde seulement si une appli y tourne.
+      dossiers d'anciennes installations : leur verrou est pris aussi (une ancienne version
+      ouverte dessus est vue, et l'ancien exe lancé ensuite voit celle-ci).
 
     Un verrou qui existe mais appartient à un autre compte de la même session (accès refusé)
     compte comme « déjà ouverte ».
@@ -2155,8 +2155,6 @@ def single_instance(base: Path, *, kernel32: Any = None,
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
             kernel32.CreateMutexW.restype = ctypes.c_void_p
             kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-            kernel32.OpenMutexW.restype = ctypes.c_void_p
-            kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
             kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
             last_error = ctypes.get_last_error  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 - impossible de vérifier : on démarre quand même
@@ -2194,11 +2192,15 @@ def single_instance(base: Path, *, kernel32: Any = None,
                 name = folder_lock_name(folder)
                 if name in names:
                     continue
-                handle = kernel32.OpenMutexW(_SYNCHRONIZE, False, name)
-                if handle:  # une ancienne version tourne sur ce dossier
-                    close(held + [handle])
-                    return False, None
-                if error() == _ERROR_ACCESS_DENIED:
+                # pris (pas seulement regardé) : l'ancien exe, lancé après, verra celle-ci
+                handle = kernel32.CreateMutexW(None, False, name)
+                if not handle:
+                    if error() == _ERROR_ACCESS_DENIED:
+                        close(held)
+                        return False, None
+                    continue
+                held.append(handle)
+                if error() == _ERROR_ALREADY_EXISTS:  # une ancienne version tourne sur ce dossier
                     close(held)
                     return False, None
         return True, (held or None)
@@ -2436,6 +2438,9 @@ def main() -> None:
         except Exception:  # noqa: BLE001 - recherche impossible : on démarre comme une appli neuve
             log.warning("Recherche de l'ancienne installation impossible", exc_info=True)
         others = (old,) if old is not None else ()
+    elif not env_dir:  # ancienne installation trouvée un jour : son exe ne doit pas s'ouvrir aussi
+        kept = config_mod.remembered_old_install(base)
+        others = (kept,) if kept is not None else ()
     alone, instance = single_instance(base, per_folder=per_folder, others=others)
     if not alone:
         newer = is_new_download()
@@ -2470,6 +2475,9 @@ def main() -> None:
         logsetup.disable_crash_log()
         logsetup.shutdown()
         raise SystemExit(1) from None
+    if old is not None:  # (reprise ou pas) : retenue, pour tenir aussi son verrou les fois suivantes
+        app.cfg["old_install_dir"] = str(old)
+        app.schedule_save()
     if not env_dir:  # (les essais et l'auto-test donnent leur dossier : pas de question)
         app.after(700, app.ask_first_run)
     try:

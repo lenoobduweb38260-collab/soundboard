@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -2602,7 +2603,11 @@ class _FakeApp:
     def __init__(self, base=None, **kwargs):
         self.base, self.kwargs, self._closed = base, kwargs, False
         self.later: list = []
+        self.cfg: dict = {}
         _FakeApp.made.append(self)
+
+    def schedule_save(self) -> None:
+        pass
 
     def after(self, ms, fn):
         self.later.append((ms, fn))
@@ -2675,17 +2680,6 @@ class FakeKernel32:
         self.names.add(name)
         self.count += 1
         return self.count
-
-    def OpenMutexW(self, _access, _inherit, name):  # noqa: N802
-        if name in self.other_account:
-            self.last = 5
-            return 0
-        if name in self.names:
-            self.last = 0
-            self.count += 1
-            return self.count
-        self.last = 2  # introuvable
-        return 0
 
     def CloseHandle(self, handle):  # noqa: N802
         self.closed.append(handle)
@@ -2834,8 +2828,40 @@ def test_main_offers_to_take_back_the_old_install(tmp_path, monkeypatch):
     assert (data / "sounds" / "germany" / "reload" / "ma_voix.wav").read_bytes() == b"RIFF"
     assert json.loads((data / "config.json").read_text("utf-8"))["cooldown"] == 7.0
     assert (old / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()  # copié, pas déplacé
+    assert _FakeApp.made[-1].cfg["old_install_dir"] == str(old)  # retenue pour son verrou
     app_mod.main()  # config.json est là maintenant : plus de question
     assert len(asked) == 1
+
+
+def test_old_install_found_once_keeps_its_old_exe_from_opening_too(tmp_path, monkeypatch):
+    """Les fois suivantes, l'appli tient aussi le verrou de l'ancien dossier : l'ancien exe
+    (raccourci du Bureau…) ne s'ouvre pas en même temps qu'elle."""
+    from wt_soundboard import config as config_mod
+
+    data, old = tmp_path / "donnees", tmp_path / "Bureau" / "WTSoundboard"
+    old.mkdir(parents=True)
+    data.mkdir()
+    (data / "config.json").write_text(json.dumps({"old_install_dir": str(old)}), "utf-8")
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: pytest.fail("cherché"))
+    seen: list = []
+    real_lock = app_mod.single_instance
+    monkeypatch.setattr(app_mod, "single_instance",
+                        lambda base, **k: seen.append(k) or (True, None))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert seen == [{"per_folder": False, "others": (old,)}]
+    assert config_mod.remembered_old_install(data) == old
+    shutil.rmtree(old)  # ancien dossier effacé : plus rien à tenir
+    assert config_mod.remembered_old_install(data) is None
+    # la 2.0.0 lancée après la nouvelle voit qu'une appli est ouverte
+    k = FakeKernel32()
+    assert real_lock(data, kernel32=k, last_error=lambda: k.last, per_folder=False,
+                     others=(old,))[0] is True
+    assert real_lock(old, kernel32=k, last_error=lambda: k.last) == (False, None)
 
 
 def test_main_old_install_refused_is_left_alone(tmp_path, monkeypatch):

@@ -158,6 +158,19 @@ def find_old_install(*, data: Path | None = None, frozen: bool | None = None,
     return found[0][1]
 
 
+def remembered_old_install(data: Path) -> Path | None:
+    """L'ancienne installation notée dans ``data/config.json`` (``old_install_dir``), si son
+    dossier existe encore ; sinon None. Lecture brute : appelée avant l'ouverture de l'appli."""
+    try:
+        loaded = json.loads((Path(data) / "config.json").read_text("utf-8-sig"))
+        folder = loaded.get("old_install_dir") if isinstance(loaded, dict) else None
+        if isinstance(folder, str) and folder.strip() and Path(folder).is_dir():
+            return Path(folder)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
 def copy_old_install(old: Path, data: Path) -> int:
     """Copie (jamais déplace) les réglages et les sons d'une ancienne installation.
 
@@ -259,6 +272,9 @@ DEFAULTS: dict[str, Any] = {
     "theme": "dark",  # dark | light
     "ui_scale": 1.0,
     "first_run_done": False,
+    # dossier d'une ancienne installation (2.0.0) trouvée au premier lancement : tant qu'il existe,
+    # l'appli tient aussi son verrou, pour que l'ancien exe ne s'ouvre pas en même temps
+    "old_install_dir": "",
     "check_updates": True,
     "default_pack_done": False,
     # petits sons dans le casque (jamais dans le micro) pour F9 pause / F10 nation en jeu
