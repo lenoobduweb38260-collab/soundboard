@@ -39,6 +39,7 @@ if not _has_display():
 import soundfile as sf  # noqa: E402
 
 from wt_soundboard import clips, fx  # noqa: E402
+from wt_soundboard import library as library_mod  # noqa: E402
 from wt_soundboard.library import LibraryError  # noqa: E402
 from wt_soundboard.ui import app as app_mod, theme, widgets  # noqa: E402
 from wt_soundboard.ui.dialogs import editor  # noqa: E402
@@ -52,6 +53,28 @@ def pump(app, seconds: float = 0.2) -> None:
     while time.monotonic() < end:
         app.update()
         time.sleep(0.005)
+
+
+def wait_for(app, condition, timeout: float = 5.0, what: str = "") -> None:
+    """Fait vivre l'interface jusqu'à ce que ``condition()`` soit vraie (s'arrête dès que c'est
+    vrai : pas d'attente fixe qui casse quand la machine a un passage lent)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        app.update()
+        if condition():
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"toujours pas : {what or condition}")
+
+
+class FakeClock:
+    """L'horloge de l'éditeur (``editor.time``) : avance seulement quand l'essai le dit."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
 
 
 def wait_idle(app, dlg, seconds: float = 30.0) -> None:
@@ -259,6 +282,25 @@ def test_pads_and_ready_are_preselected(app, audio):
     dlg.close()
 
 
+def test_unknown_nation_must_be_chosen_before_saving(app, audio, monkeypatch):
+    """Nation pas encore connue (Auto, GeForce Now) : rien n'est rangé dans une nation au hasard."""
+    monkeypatch.setattr(app, "current_nation", lambda: None)
+    dlg = open_editor(app, name="Feuer")
+    assert dlg.nation_var.get() == "" and dlg.destination() == ("", "reload")
+    assert "Choisis la nation de ce son" in str(dlg.store_hint.cget("text"))
+    dlg.save_button.invoke()
+    pump(app, 0.1)
+    assert not dlg.closed and "Choisis la nation de ce son" in dlg.status.text
+    assert not list(app.cfg.sounds_path.rglob("Feuer*.wav"))
+    dlg.nation_var.set("Allemagne")
+    dlg.nation_box.event_generate("<<ComboboxSelected>>")
+    pump(app, 0.05)
+    assert "Allemagne" in dlg.store_hint.cget("text")
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.closed and dlg.result == app.cfg.sounds_path / "germany" / "reload" / "Feuer.wav"
+
+
 def test_small_screen_keeps_the_buttons_visible(app, audio, monkeypatch):
     normal = open_editor(app)
     assert normal.compact is False
@@ -307,7 +349,9 @@ def test_auto_trim_says_when_nothing_to_remove(app, audio):
 
 
 # ---------------------------------------------------------------- écouter
-def test_listen_plays_selection_in_headphones_only(app, audio):
+def test_listen_plays_selection_in_headphones_only(app, audio, monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(editor, "time", clock)  # (tête de lecture : pas de course contre la montre)
     dlg = open_editor(app, voice(1.0, lead=0.5, tail=0.6))
     dlg.wave.set_selection(0.5, 1.5)
     dlg.play_button.invoke()
@@ -317,8 +361,9 @@ def test_listen_plays_selection_in_headphones_only(app, audio):
     assert sr == fx.SR and len(x) / sr == pytest.approx(1.0, abs=0.02)
     assert dlg.playing and dlg.status.kind == "ok" and "Toi seul" in dlg.status.text
     assert not disabled(dlg.stop_button) and not dlg.progress.winfo_manager()
-    pump(app, 0.25)
-    assert dlg.wave._playhead is not None and 0.5 < dlg.wave._playhead < 1.5
+    clock.now += 0.5  # la moitié de la sélection (0,5 à 1,5 s) est jouée
+    wait_for(app, lambda: dlg.wave._playhead is not None
+             and abs(dlg.wave._playhead - 1.0) < 0.01, what="la tête de lecture au milieu")
     dlg.stop_button.invoke()
     pump(app, 0.1)
     assert audio.stops >= 1 and not dlg.playing and dlg.wave._playhead is None
@@ -502,8 +547,8 @@ def test_effects_come_back_and_break_while_open(app, audio, monkeypatch):
     dlg = open_editor(app)
     assert str(dlg.effect_box.cget("state")) == "disabled"
     app.fx_ok = True  # la vérification de fond vient de finir
-    pump(app, 1.3)
-    assert str(dlg.effect_box.cget("state")) == "readonly"
+    wait_for(app, lambda: str(dlg.effect_box.cget("state")) == "readonly",
+             what="les effets de nouveau proposés")
     choose_effect(app, dlg, "Voix : Voix doublée")
     # scipy casse en plein calcul : FxError, puis fx.available() répond non
     state = {"ok": True}
@@ -1052,9 +1097,12 @@ def test_replace_a_pad_sound_keeps_its_button(app, audio):
     assert app.cfg["pads"] == [pad] and pad["file"] == "pads/Rire.wav" and pad["key"] == "num1"
 
 
-def test_replace_a_github_sound_only_disables_it(app, audio):
+def test_replace_a_github_sound_keeps_its_name(app, audio):
+    """« Remplacer » une voix toute prête : l'ancienne part à la corbeille (et ne reviendra
+    pas), la nouvelle garde le même nom (pas « Rechargez_2 »)."""
     lib = app.engine.library
     old = existing(app)
+    before = old.read_bytes()
     (app.cfg.sounds_path / ".github_sync.json").write_text(
         json.dumps({"usa/reload/Rechargez.wav": "abc"}), encoding="utf-8")
     assert lib.source_of(old) == "github"
@@ -1062,9 +1110,12 @@ def test_replace_a_github_sound_only_disables_it(app, audio):
     widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
     edited.save_button.invoke()
     wait_idle(app, edited)
-    assert edited.result == old.with_name("Rechargez_2.wav")
-    assert old.is_file() and lib.is_enabled(old) is False and lib.trash() == []
-    assert any("GitHub" in t and "désactivé" in t for t in toasts(app))
+    assert edited.result == old and old.read_bytes() != before
+    assert [p.read_bytes() for p in lib.trash()] == [before]
+    assert "usa/reload/Rechargez.wav" in library_mod.read_refused(app.cfg.sounds_path)
+    assert lib.source_of(old) == "local"  # (la version modifiée est à toi)
+    assert any("corbeille" in t for t in toasts(app))
+    assert not any("GitHub" in t or "désactivé" in t for t in toasts(app))
 
 
 def test_replace_when_old_cannot_be_removed(app, audio, monkeypatch):

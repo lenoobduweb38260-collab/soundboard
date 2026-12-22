@@ -179,7 +179,12 @@ def test_page_builds_and_lists_sounds(app, page):
     assert str(page.files_button.cget("text")) == "📁 Ajouter des fichiers…"
     assert str(page.capture_button.cget("text")) in ("🎧 Depuis le son du jeu", "🎧 Son du jeu")
     assert str(page.fx_button.cget("text")) == "➕ Bruitages"
-    assert str(page.sync_button.cget("text")) == "🔄 GitHub"
+    # récupérer les voix toutes prêtes : dit avec des mots du joueur, pas « GitHub »
+    assert str(page.sync_button.cget("text")) == "🔄 Récupérer les voix"
+    assert str(page.upload_button.cget("text")) == "Partager mes sons…"
+    # le drapeau inventé « Toutes les nations » a son nom écrit dessous
+    assert page.picker.tiles["common"].badge_label.cget("text") == "Toutes · 0"
+    assert page.picker.tiles["france"].badge_label.cget("text") == "4"  # (3 + 1 « Canon prêt »)
 
 
 def test_empty_folder_says_what_to_do(app):
@@ -191,6 +196,17 @@ def test_empty_folder_says_what_to_do(app):
     assert page.empty.winfo_manager() and not page.list_box.winfo_manager()
     assert page.empty_dot.text == "Aucun son ici pour l'instant."
     assert "Enregistre ta voix" in str(page.empty_text.cget("text"))
+    # pas d'Internet au premier lancement : la liste vide propose les voix toutes prêtes
+    assert page.empty_sync.winfo_manager() and "voix toutes prêtes" in str(page.empty_sync.cget("text"))
+    calls = []
+    app.sync_sounds = lambda *a, **k: calls.append("sync")
+    page.empty_sync.invoke()
+    assert calls == ["sync"]
+    page.on_event("sync", {"state": "start"})
+    assert page.empty_sync.instate(["disabled"])
+    page.on_event("sync", {"state": "done"})
+    assert page.empty_sync.instate(["!disabled"])
+    del app.sync_sounds
     # avec un son de secours, la page dit que l'appli joue celui-là en attendant
     app.engine.library.add_array(tone(), SR, "common", "reload", "Secours")
     app.refresh_library()
@@ -199,6 +215,17 @@ def test_empty_folder_says_what_to_do(app):
     page.tabs._clicked("ready")  # noqa: SLF001
     wait(app, lambda: loaded(page) and page.event == "ready")
     assert "éteint" in str(page.empty_text.cget("text"))
+
+
+def test_unknown_nation_shows_all_nations_not_a_random_one(app, monkeypatch):
+    """Nation pas encore connue : la page s'ouvre sur « Toutes les nations », pas sur une
+    nation que le joueur n'a pas choisie (les sons ajoutés iraient là sans qu'il le sache)."""
+    monkeypatch.setattr(app, "current_nation", lambda: None)
+    app.show_page("sounds")
+    page = app.pages["sounds"]
+    wait(app, lambda: loaded(page) and page._loaded_once, what="la page")  # noqa: SLF001
+    assert page.nation == "common" and page.picker.get() == "common"
+    assert str(page.nation_label.cget("text")) == "Toutes les nations"
 
 
 def test_nation_and_event_choice(app, page):
@@ -424,9 +451,22 @@ def test_move_to_another_nation(app, page):
     assert new.exists()
     wait(app, lambda: loaded(page) and len(shown_rows(page)) == 2)
     assert any("Allemagne · Canon prêt" in text for _, text in toasts(app))
+    assert not any("sous le nom" in text for _, text in toasts(app))
     toast_button(app, "Voir").invoke()
     wait(app, lambda: loaded(page) and [r.entry.name for r in shown_rows(page)] == ["Chargez"])
     assert (page.nation, page.event) == ("germany", "ready")
+
+
+def test_move_says_the_new_name_when_it_changes(app, page):
+    """Le nom était pris dans l'autre nation : le message dit le nom que le son a pris."""
+    app.engine.library.add_array(tone(), SR, "germany", "reload", "Chargez")
+    dlg = page.move_sound(row_named(page, "Chargez"))
+    pump(app, 0.1)
+    dlg.picker.set("germany")
+    dlg.accept()
+    assert dlg.closed and (app.cfg.sounds_path / "germany" / "reload" / "Chargez_2.wav").exists()
+    assert any("Allemagne · Rechargement, sous le nom « Chargez_2 »" in text
+               for _, text in toasts(app))
 
 
 def test_row_menu(app, page, monkeypatch):
@@ -472,24 +512,77 @@ def test_trash_error_is_shown(app, page, monkeypatch):
     assert len(shown_rows(page)) == 3
 
 
-def test_github_sound_is_only_disabled(app, page):
+def test_github_sound_goes_to_the_trash_for_good(app, page):
+    """🗑 sur une voix toute prête : elle part vraiment à la corbeille et ne reviendra pas."""
     lib = app.engine.library
     row = row_named(page, "Obus engagé")
     path = row.entry.path
-    manifest = {path.relative_to(app.cfg.sounds_path).as_posix(): "abc"}
-    (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps(manifest), encoding="utf-8")
+    rel = path.relative_to(app.cfg.sounds_path).as_posix()
+    (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps({rel: "abc"}), encoding="utf-8")
     lib.clear_cache()
     page.reload()
-    wait(app, lambda: loaded(page) and str(row.origin.cget("text")) == "GitHub")
+    wait(app, lambda: loaded(page) and str(row.origin.cget("text")) == "toute prête")
     row.trash.invoke()
-    assert path.exists() and lib.is_enabled(path) is False and lib.trash() == []
-    assert any("vient de GitHub" in text and "décoché" in text for _, text in toasts(app))
-    # (« mise à jour » veut dire ailleurs la nouvelle version de l'appli : pas ici)
-    assert any("récupères les sons de GitHub" in text for _, text in toasts(app))
-    assert not any("mise à jour" in text for _, text in toasts(app))
-    wait(app, lambda: loaded(page) and row.enabled.get() is False)
+    assert not path.exists() and len(lib.trash()) == 1 and lib.refused_count() == 1
+    assert ("info", "« Obus engagé » est dans la corbeille : il ne reviendra pas.") in toasts(app)
+    assert not any("GitHub" in text or "décoché" in text for _, text in toasts(app))
+    wait(app, lambda: loaded(page) and len(shown_rows(page)) == 2)
+    assert str(page.trash_button.cget("text")) == "🗑 Corbeille (1)"
     toast_button(app, "Annuler").invoke()
-    assert lib.is_enabled(path) is True
+    assert path.exists() and lib.trash() == [] and lib.refused_count() == 0
+    wait(app, lambda: loaded(page) and len(shown_rows(page)) == 3)
+
+
+def test_trash_emptied_by_hand_can_still_bring_back_the_voices(app, page):
+    """Corbeille vidée dans l'Explorateur : « Tout remettre » fait revenir les voix toutes
+    prêtes supprimées (elles arriveront à la prochaine récupération)."""
+    lib = app.engine.library
+    path = row_named(page, "Obus engagé").entry.path
+    rel = path.relative_to(app.cfg.sounds_path).as_posix()
+    (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps({rel: "abc"}), encoding="utf-8")
+    lib.clear_cache()
+    gone = lib.remove(path)
+    gone.unlink()  # effacé à la main
+    app.refresh_library()
+    wait(app, lambda: loaded(page) and len(shown_rows(page)) == 2 and page._refused == 1)  # noqa: SLF001
+    assert str(page.trash_button.cget("text")) == "🗑 Corbeille (vide)"
+    assert page.trash_button.instate(["!disabled"])
+    page.trash_button.invoke()
+    dlg = widgets.Dialog.current
+    pump(app, 0.1)
+    assert dlg.all_button.instate(["!disabled"]) and dlg.lines == {}
+    assert "« Tout remettre » les fera revenir" in str(dlg.empty.cget("text"))
+    app.toasts.clear()
+    dlg.restore_all()
+    wait(app, lambda: lib.refused_count() == 0, what="les refus oubliés")
+    wait(app, lambda: any("reviendront à la prochaine récupération" in text
+                          for _, text in toasts(app)), what="le message")
+    pump(app, 0.05)
+    assert dlg.all_button.instate(["disabled"])
+    dlg.close()
+
+
+def test_trash_restoring_the_last_voice_says_the_trash_is_empty(app, page):
+    """« Remettre » la seule voix toute prête supprimée : la corbeille est vide, sans phrase
+    sur des voix supprimées (il n'y en a plus)."""
+    lib = app.engine.library
+    path = row_named(page, "Obus engagé").entry.path
+    rel = path.relative_to(app.cfg.sounds_path).as_posix()
+    (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps({rel: "abc"}), encoding="utf-8")
+    lib.clear_cache()
+    lib.remove(path)
+    app.refresh_library()
+    wait(app, lambda: loaded(page) and page._refused == 1)  # noqa: SLF001
+    page.trash_button.invoke()
+    dlg = widgets.Dialog.current
+    pump(app, 0.1)
+    assert len(dlg.lines) == 1
+    dlg.restore(next(iter(dlg.lines)))
+    pump(app, 0.05)
+    assert path.exists() and lib.refused_count() == 0
+    assert str(dlg.empty.cget("text")) == "La corbeille est vide."
+    assert dlg.all_button.instate(["disabled"])
+    dlg.close()
 
 
 def test_trash_window_restores(app, page, monkeypatch):
@@ -538,11 +631,13 @@ def test_add_files_reports_each_refused_file(app, page, monkeypatch, tmp_path):
     src = tmp_path / "ailleurs"
     src.mkdir()
     good, twin = src / "Nouveau son.wav", src / "Chargez.wav"
-    sf.write(str(good), tone(), SR)
-    sf.write(str(twin), tone(), SR)
+    sf.write(str(good), tone(level=0.3), SR)
+    sf.write(str(twin), tone(level=0.2), SR)  # même nom qu'un son de la page, autre son
+    same = src / "Chargez (1).wav"  # le même son qu'un de la page, retéléchargé : pas deux fois
+    same.write_bytes((app.cfg.sounds_path / "france" / "reload" / "Chargez.wav").read_bytes())
     (src / "notes.txt").write_text("x", encoding="utf-8")
     (src / "cassé.wav").write_bytes(b"\x00" * 20)
-    chosen = [str(good), str(twin), str(src / "notes.txt"), str(src / "cassé.wav"),
+    chosen = [str(good), str(twin), str(same), str(src / "notes.txt"), str(src / "cassé.wav"),
               str(src / "absent.wav")]
     asked = []
     monkeypatch.setattr(sounds_mod, "ask_files", lambda parent: (asked.append(parent), chosen)[1])
@@ -554,8 +649,9 @@ def test_add_files_reports_each_refused_file(app, page, monkeypatch, tmp_path):
     page.files_button.invoke()
     wait(app, lambda: widgets.Dialog.current is not None, what="la fenêtre des fichiers refusés")
     dlg = widgets.Dialog.current
-    assert asked == [app] and MAIN not in threads and len(threads) == 5
-    assert len(dlg.errors) == 3
+    assert asked == [app] and MAIN not in threads and len(threads) == 6
+    assert len(dlg.errors) == 4
+    assert "« Chargez » est déjà là : je ne l'ajoute pas une deuxième fois." in dlg.errors
     assert any(e.startswith("notes.txt") and "pas un son reconnu" in e for e in dlg.errors)
     assert any(e.startswith("cassé.wav") for e in dlg.errors)
     assert any("absent.wav" in e for e in dlg.errors)
@@ -628,7 +724,8 @@ def test_effects_errors_are_shown(app, page, monkeypatch):
     app.toasts.clear()
     monkeypatch.setattr(fx, "available", lambda load=False: False)
     page.make_effect("canon")
-    assert any(kind == "warn" and "bruitages ne marchent pas" in text for kind, text in toasts(app))
+    assert any(kind == "warn" and "bruitages ne marchent pas" in text and "Retélécharge-la" in text
+               for kind, text in toasts(app))
 
 
 def test_real_effect_reaches_real_editor(app, page):

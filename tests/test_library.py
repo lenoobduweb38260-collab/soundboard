@@ -130,11 +130,35 @@ def test_add_file_copies_and_never_overwrites(tmp_path):
     assert dest == root / "germany" / "reload" / "a_2.wav"
     assert (root / "germany" / "reload" / "a.wav").read_bytes() == original  # pas écrasé
     assert dest.read_bytes() == src.read_bytes() and src.exists()  # copie, pas déplacement
-    again = lib.add_file(src, "germany", "reload")
+    other = _wav(tmp_path / "ailleurs2" / "a.wav", value=0.3)  # même nom, autre son
+    again = lib.add_file(other, "germany", "reload")
     assert again.name == "a_3.wav"
     named = lib.add_file(src, "ussr", "ready", name='Canon: "prêt" ?')
     assert named == root / "ussr" / "ready" / "Canon prêt.wav"
     assert not [p for p in root.rglob("*.part")]
+
+
+def test_add_file_twice_the_same_sound_is_refused(tmp_path):
+    """Le même fichier ajouté deux fois dans un dossier y serait joué deux fois plus souvent."""
+    root, lib = _tree(tmp_path)
+    src = _wav(tmp_path / "ailleurs" / "gap.wav", value=0.25)
+    first = lib.add_file(src, "germany", "reload")
+    copy = _wav(tmp_path / "téléchargements" / "gap (1).wav", value=0.25)  # même son, autre nom
+    for again in (src, copy):
+        with pytest.raises(LibraryError, match="« gap » est déjà là : je ne l'ajoute pas"):
+            lib.add_file(again, "germany", "reload")
+    assert [e.name for e in lib.entries("germany", "reload")] == ["a", "b", "gap"]
+    gap2 = lib.add_file(_wav(tmp_path / "v2" / "gap.wav", value=0.3), "germany", "reload")
+    assert gap2.name == "gap_2.wav"  # même nom, autre son : ajouté
+    with pytest.raises(LibraryError, match="« gap_2 » est déjà là"):
+        lib.add_file(tmp_path / "v2" / "gap.wav", "germany", "reload")
+    assert lib.add_file(src, "usa", "reload").name == "gap.wav"  # ailleurs : permis
+    other = tmp_path / "ailleurs" / "boum.wav"  # le même son sous un tout autre nom : un choix
+    other.write_bytes(src.read_bytes())
+    assert lib.add_file(other, "germany", "reload").name == "boum.wav"
+    # deux boutons peuvent jouer le même son (rien n'y est tiré au sort)
+    assert [lib.add_file(src, "pads", "").name for _ in range(2)] == ["gap.wav", "gap_2.wav"]
+    assert first.exists() and not [p for p in root.rglob("*.part")]
 
 
 def test_add_file_keeps_format_and_lowercases_extension(tmp_path):
@@ -361,6 +385,23 @@ def test_symlink_pointing_outside_is_refused(tmp_path):
 
 
 # ------------------------------------------------------------------ activer / volume
+def test_counts_both_gives_the_two_counts_in_one_pass(tmp_path, monkeypatch):
+    """L'interface recompte toutes les 4 s : un seul passage dans les dossiers pour les deux."""
+    root, lib = _tree(tmp_path)
+    lib.set_enabled(root / "germany" / "reload" / "a.wav", False)
+    (root / "germany" / "reload" / "cassé.wav").write_bytes(b"pas un son")
+    _wav(root / "pads" / "klaxon.wav")
+    expected = (lib.counts(), lib.counts(enabled_only=True))
+    assert expected[0]["germany"] == {"ready": 1, "reload": 3}
+    assert expected[1]["germany"] == {"ready": 1, "reload": 1}
+    visits = []
+    real = SoundLibrary._audio_files
+    monkeypatch.setattr(SoundLibrary, "_audio_files",
+                        staticmethod(lambda folder: (visits.append(folder), real(folder))[1]))
+    assert lib.counts_both() == expected
+    assert len(visits) == len(set(visits)) == 3  # germany/reload, germany/ready, common/reload
+
+
 def test_disabled_sounds_are_never_picked(tmp_path):
     root, lib = _tree(tmp_path)
     a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
@@ -472,6 +513,94 @@ def test_cache_stays_bounded(tmp_path, monkeypatch):
     assert lib.load(root / "germany" / "reload" / "a.wav", 22050, 2).shape == (2205, 2)
 
 
+def test_cache_counts_the_copy_at_the_set_volume(tmp_path, monkeypatch):
+    """Un son à un volume réglé est gardé deux fois (tel quel + au volume) : les deux comptent."""
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    assert 96 * 2**20 <= library.CACHE_BYTES <= 128 * 2**20  # (au lieu de 256 Mo)
+    monkeypatch.setattr(library, "CACHE_BYTES", 40_000)
+    lib.set_volume(a, 0.5)
+    lib.load(b, 22050, 2)  # 17 640 octets
+    lib.load(a, 22050, 2)  # 2 x 17 640 octets
+    assert list(lib._cache) == [(str(a), 22050, 2)]
+
+
+def test_resample_matches_linear_interpolation_in_small_blocks(monkeypatch):
+    rng = np.random.default_rng(3)
+    monkeypatch.setattr(library, "RESAMPLE_BLOCK", 7)  # beaucoup de tranches
+    for n, src, dst, ch in ((1000, 44100, 48000, 2), (999, 48000, 22050, 1), (2, 8000, 48000, 1),
+                            (1, 8000, 48000, 2), (50, 48000, 1000, 1)):
+        data = rng.standard_normal((n, ch)).astype(np.float32)
+        n_out = max(1, int(round(n * dst / src)))
+        ref = np.stack([np.interp(np.linspace(0, n - 1, n_out), np.arange(n), data[:, c])
+                        for c in range(ch)], axis=1)
+        out = library.resample(data, src, dst)
+        assert out.dtype == np.float32 and out.shape == (n_out, ch)
+        assert np.allclose(out, ref, atol=1e-5)
+
+
+def test_long_sound_is_prepared_without_a_huge_memory_peak(tmp_path):
+    """Un son long à préparer pour le faux micro : plus de grosse copie en float64."""
+    import tracemalloc
+
+    path = tmp_path / "sounds" / "pads" / "long.wav"
+    path.parent.mkdir(parents=True)
+    sf.write(str(path), np.zeros((48000 * 20, 2), np.float32), 48000, subtype="PCM_16")
+    lib = SoundLibrary(tmp_path / "sounds")
+    lib.set_volume(path, 0.8)
+    tracemalloc.start()
+    try:
+        out = lib.load(path, 44100, 2)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert out.shape == (44100 * 20, 2)
+    # lu (7,7 Mo) + son prêt (7,1 Mo) + copie au volume (7,1 Mo) : avant, plus de 40 Mo
+    assert peak < 3.3 * out.nbytes, peak
+
+
+@pytest.mark.parametrize("channels,rate,heavy", [(16, 48000, True), (2, 384000, True),
+                                                 (6, 48000, False), (8, 192000, False)])
+def test_sound_too_heavy_once_opened_is_refused(tmp_path, channels, rate, heavy):
+    """Un petit fichier peut cacher un son énorme (64 pistes, 384 kHz…) : il est refusé avant
+    d'être ouvert, au lieu de prendre des Go de mémoire en pleine bataille."""
+    root, lib = _tree(tmp_path)
+    path = root / "germany" / "reload" / "gros.wav"
+    sf.write(str(path), np.zeros((rate // 20, channels), np.float32), rate)
+    if heavy:
+        assert lib.check(path) == library.TOO_HEAVY
+        with pytest.raises(LibraryError, match="trop lourd"):
+            lib.load(path, 48000, 2)
+        assert {lib.pick("germany", "reload").name for _ in range(10)} == {"a.wav", "b.wav"}
+        with pytest.raises(LibraryError, match="trop lourd"):
+            lib.add_file(path, "usa", "reload")
+    else:
+        assert lib.check(path) == "" and lib.load(path, 48000, 2).shape[1] == 2
+
+
+def test_sound_with_too_many_samples_is_refused(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    monkeypatch.setattr(library, "MAX_SAMPLES", 2204)  # (a.wav : 2 205 échantillons)
+    assert lib.check(root / "germany" / "reload" / "a.wav") == library.TOO_HEAVY
+
+
+def test_out_of_memory_while_loading_marks_the_sound_and_skips_it(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    real_read = library.sf.read
+
+    def no_memory(path, *args, **kwargs):
+        if str(path) == str(a):
+            raise MemoryError("Unable to allocate 3.56 GiB")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(library.sf, "read", no_memory)
+    with pytest.raises(LibraryError, match="trop lourd"):
+        lib.load(a, 48000, 2)
+    assert lib.problems() == {a: library.TOO_HEAVY}
+    assert {lib.pick("germany", "reload").name for _ in range(10)} == {"b.wav"}
+
+
 # ------------------------------------------------------------------ fichier illisible
 def test_unreadable_file_is_ignored_and_reported(tmp_path):
     root, lib = _tree(tmp_path)
@@ -528,18 +657,65 @@ def _github(root, *rels):
     (root / ".github_sync.json").write_text(json.dumps({r: "sha" for r in rels}), encoding="utf-8")
 
 
-def test_github_sounds_are_disabled_instead_of_removed(tmp_path):
+def test_github_sound_goes_to_the_trash_and_is_refused(tmp_path):
+    """🗑 sur une voix de GitHub : vraie corbeille, et la synchro ne la remettra pas."""
     root, lib = _tree(tmp_path)
     a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
     _github(root, "germany/reload/a.wav")
     assert lib.source_of(a) == "github" and lib.source_of(b) == "local"
     assert [e.source for e in lib.entries("germany", "reload")] == ["github", "local"]
+    lib.set_volume(a, 1.3)
     result = lib.remove(a)
-    assert result == a and a.exists() and lib.trash() == []  # resté en place, sinon retéléchargé
-    assert not lib.is_enabled(a)
+    assert result == root / ".corbeille" / "germany" / "reload" / "a.wav" and not a.exists()
+    assert lib.trash() == [result] and [e.name for e in lib.entries("germany", "reload")] == ["b"]
+    assert library.read_refused(root) == {"germany/reload/a.wav": "sha"} and lib.refused_count() == 1
     assert {lib.pick("germany", "reload").name for _ in range(10)} == {"b.wav"}
-    assert lib.restore(a) == a and lib.is_enabled(a)  # « récupérer » = réactiver
-    assert lib.remove(b).parent.parent.parent.name == ".corbeille"  # un son local part à la corbeille
+    back = lib.restore(result)  # « Remettre » : à sa place, de nouveau suivi par la synchro
+    assert back == a and lib.volume_of(a) == 1.3 and lib.source_of(a) == "github"
+    assert library.read_refused(root) == {} and not (root / library.REFUSED_FILE).exists()
+    assert lib.remove(b).parent.parent.parent.name == ".corbeille"  # un son local : pas de refus
+    assert library.read_refused(root) == {}
+
+
+def test_github_sound_restored_beside_another_stays_refused(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    _github(root, "germany/reload/a.wav")
+    gone = lib.remove(a)
+    _wav(a, value=0.1)  # un autre son a pris la place entre-temps
+    back = lib.restore(gone)
+    assert back.name == "a_2.wav" and "germany/reload/a.wav" in library.read_refused(root)
+    # la voix est revenue (sous le nom « a_2 ») : plus rien de supprimé, mais « a » reste refusé
+    assert lib.refused_count() == 0 and lib.forget_refused() == 0  # « tout remettre »
+    assert "germany/reload/a.wav" in library.read_refused(root)
+
+
+def test_refused_list_damaged_or_missing_never_crashes(tmp_path):
+    root, lib = _tree(tmp_path)
+    assert library.read_refused(root) == {} and lib.refused_count() == 0
+    for content in ("pas du json", "[1, 2]", '{"sounds": [1]}', '{"sounds": {"a.wav": 3}}',
+                    "[" * 100_000):
+        (root / library.REFUSED_FILE).write_text(content, encoding="utf-8")
+        assert library.read_refused(root) == {}
+    library.update_refused(root, add={"usa/reload/x.wav": "s1"})
+    assert library.read_refused(root) == {"usa/reload/x.wav": "s1"}  # le fichier abîmé est remplacé
+    assert not list(root.glob("*.tmp"))
+
+
+def test_missing_github_sound_keeps_its_settings_at_load(tmp_path):
+    """Voix décochée effacée à la main : la synchro la remet, elle doit rester décochée."""
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    _github(root, "germany/reload/a.wav")
+    lib.set_enabled(a, False)
+    lib.set_enabled(b, False)
+    a.unlink()
+    b.unlink()
+    again = SoundLibrary(root)
+    assert again._meta == {"germany/reload/a.wav": {"enabled": False}}  # (b : son à toi, oublié)
+    _wav(a)
+    _wav(b)
+    assert not again.is_enabled(a) and again.is_enabled(b)
 
 
 def test_github_manifest_changes_are_noticed(tmp_path):
@@ -554,20 +730,54 @@ def test_github_manifest_changes_are_noticed(tmp_path):
     assert lib.source_of(a) == "local"
 
 
-def test_github_sound_rename_and_move_make_a_local_copy(tmp_path):
+def test_github_sound_rename_and_move_refuse_the_old_name(tmp_path):
+    """Renommer / ranger ailleurs une voix de GitHub : un seul fichier, l'ancien nom est refusé
+    (sinon la synchro le remettrait et la voix existerait en double)."""
     root, lib = _tree(tmp_path)
     a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
     _github(root, "germany/reload/a.wav", "germany/reload/b.wav")
+    before = a.read_bytes()
     lib.set_volume(a, 1.4)
     new = lib.rename(a, "Feuer")
-    assert a.exists() and new.exists() and new.read_bytes() == a.read_bytes()
-    assert not lib.is_enabled(a)  # l'original reste (sinon retéléchargé) mais ne joue plus
+    assert not a.exists() and new.read_bytes() == before
     entry = lib.entry(new)
     assert (entry.source, entry.enabled, entry.volume) == ("local", True, 1.4)
     moved = lib.move(b, "usa", "reload")
-    assert b.exists() and moved == root / "usa" / "reload" / "b.wav" and not lib.is_enabled(b)
-    assert {lib.pick("germany", "reload").name for _ in range(10)} == {"Feuer.wav"}
+    assert not b.exists() and moved == root / "usa" / "reload" / "b.wav"
+    assert lib.entry(moved).source == "local" and lib.entry(moved).enabled
+    assert sorted(library.read_refused(root)) == ["germany/reload/a.wav", "germany/reload/b.wav"]
+    assert [e.name for e in lib.entries("germany", "reload")] == ["Feuer"]
     assert not [p for p in root.rglob("*.part")]
+    # pas « supprimées » : la corbeille n'en parle pas, et « Tout remettre » ne les fait pas
+    # revenir (elles existeraient en double, sous l'ancien et le nouveau nom)
+    assert lib.refused_count() == 0 and lib.forget_refused() == 0
+    assert sorted(library.read_refused(root)) == ["germany/reload/a.wav", "germany/reload/b.wav"]
+
+
+def test_forget_refused_keeps_the_voices_renamed_by_the_player(tmp_path):
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    _github(root, "germany/reload/a.wav", "germany/reload/b.wav")
+    lib.rename(a, "Feuer")
+    lib.remove(b).unlink()  # (fichier de la corbeille effacé à la main : seul le refus reste)
+    assert lib.refused_count() == 1
+    assert lib.forget_refused() == 1 and lib.refused_count() == 0
+    assert library.read_refused(root) == {"germany/reload/a.wav": "sha"}
+    assert library.read_deleted(root) == {}
+
+
+def test_a_sound_of_yours_at_a_refused_place_is_yours(tmp_path):
+    """Une voix refusée, puis un son à toi posé au même endroit (« Remplacer » dans l'éditeur) :
+    c'est un son à toi, pas une voix toute prête."""
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    _github(root, "germany/reload/a.wav")
+    lib.remove(a)
+    _wav(a, value=0.3)
+    assert lib.source_of(a) == "local" and lib.entry(a).source == "local"
+    gone = lib.remove(a)  # à la corbeille comme un son à toi ; la voix reste refusée
+    assert gone.parent.parent.parent.name == ".corbeille"
+    assert library.read_refused(root) == {"germany/reload/a.wav": "sha"}
 
 
 def test_real_sync_then_library_sees_github_sources(tmp_path):
@@ -593,9 +803,9 @@ def test_real_sync_then_library_sees_github_sources(tmp_path):
     assert lib.entry(a).source == "github" and lib.entry(mine).source == "local"
     lib.remove(a)
     stats = sync.sync_sounds("me/sb", root, fetch=fake_fetch)
-    assert stats["downloaded"] == 0 and a.exists()
-    assert lib.pick("usa", "reload") == mine  # le son GitHub « supprimé » ne revient pas
-    assert (root / "library.json").exists() and mine.exists()  # la synchro n'y touche pas
+    assert stats["downloaded"] == 0 and stats["refused"] == 1 and not a.exists()
+    assert lib.pick("usa", "reload") == mine  # le son GitHub supprimé ne revient pas
+    assert (root / library.REFUSED_FILE).exists() and mine.exists()  # la synchro n'y touche pas
 
 
 # ------------------------------------------------------------------ pads
@@ -678,7 +888,7 @@ def test_names_differing_only_by_case_never_collide(tmp_path):
     root, lib = _tree(tmp_path)
     x = np.zeros(1000, np.float32)
     assert lib.add_array(x, 22050, "germany", "reload", "A").name == "A_2.wav"  # a.wav existe
-    src = _wav(tmp_path / "B.WAV")
+    src = _wav(tmp_path / "B.WAV", value=0.3)  # (un autre son que ceux du dossier)
     assert lib.add_file(src, "germany", "reload").name == "B_2.wav"
     assert unique_path(root / "germany" / "reload", "A_2").name == "A_3.wav"
 
@@ -691,7 +901,7 @@ def test_a_name_typed_with_its_extension_is_not_doubled(tmp_path):
     x = np.zeros(1000, np.float32)
     assert lib.add_array(x, 22050, "germany", "reload", "tir.wav").name == "tir.wav"
     assert lib.add_array(x, 22050, "germany", "reload", "cri.mp3").name == "cri.wav"
-    assert lib.add_file(_wav(tmp_path / "src.wav"), "germany", "reload", "obus.flac").name == "obus.wav"
+    assert lib.add_file(_wav(tmp_path / "src.wav", value=0.3), "germany", "reload", "obus.flac").name == "obus.wav"
     assert lib.add_array(x, 22050, "germany", "reload", "v1.2").name == "v1.2.wav"  # pas une extension de son
     assert lib.add_array(x, 22050, "germany", "reload", ".wav").name == "wav.wav"  # jamais de nom vide
     with pytest.raises(LibraryError):
@@ -825,18 +1035,40 @@ def test_remove_succeeds_even_if_settings_cannot_be_saved(tmp_path, monkeypatch)
     assert lib.is_enabled(c) and lib.volume_of(c) == 1.0 and lib.entry(c).enabled
 
 
-def test_github_rename_does_not_leave_two_active_copies_when_settings_fail(tmp_path, monkeypatch):
+def test_github_sound_does_not_move_when_its_refusal_cannot_be_saved(tmp_path, monkeypatch):
+    """Sans refus enregistré, la synchro remettrait la voix : alors rien ne bouge."""
     root, lib = _tree(tmp_path)
     a = root / "germany" / "reload" / "a.wav"
     _github(root, "germany/reload/a.wav")
 
-    def full_disk(self):
+    def full_disk(*args, **kwargs):
         raise LibraryError("Impossible d'enregistrer le réglage (disque plein).")
 
-    monkeypatch.setattr(SoundLibrary, "_save_meta", full_disk)
+    monkeypatch.setattr(library, "update_refused", full_disk)
+    for action in (lambda: lib.rename(a, "copie"), lambda: lib.move(a, "usa", "reload"),
+                   lambda: lib.remove(a)):
+        with pytest.raises(LibraryError) as err:
+            action()
+        assert str(err.value).count("Impossible") == 1, str(err.value)
+        assert a.exists() and lib.is_enabled(a) and lib.trash() == []
+    assert not (a.parent / "copie.wav").exists() and not (root / "usa" / "reload" / "a.wav").exists()
+
+
+def test_github_sound_refusal_is_undone_when_the_move_fails(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    _github(root, "germany/reload/a.wav")
+    real_rename = type(a).rename
+
+    def locked(self, target):
+        if self == a:
+            raise PermissionError(13, "Fichier ouvert ailleurs")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(type(a), "rename", locked)
     with pytest.raises(LibraryError):
-        lib.rename(a, "copie")
-    assert a.exists() and lib.is_enabled(a) and not (a.parent / "copie.wav").exists()
+        lib.remove(a)
+    assert a.exists() and library.read_refused(root) == {}
 
 
 @pytest.mark.parametrize("x", [np.zeros((100, 0), np.float32), [[0.1, 0.2], [0.3]], "son", None,

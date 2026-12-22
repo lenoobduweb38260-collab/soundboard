@@ -8,6 +8,7 @@ import urllib.parse
 import numpy as np
 import pytest
 
+from wt_soundboard import library as library_mod
 from wt_soundboard import sync
 from wt_soundboard.library import SoundLibrary
 
@@ -178,7 +179,7 @@ def test_disabled_github_sound_stays_disabled_after_sync(tmp_path):
     lib = SoundLibrary(dest)
     a = dest / "usa" / "reload" / "a.wav"
     assert lib.source_of(a) == "github"
-    assert lib.remove(a) == a and not lib.is_enabled(a)  # « supprimé » = désactivé
+    lib.set_enabled(a, False)  # case « Actif » décochée
     lib.set_volume(dest / "usa" / "reload" / "b.wav", 1.5)
     # synchro sans changement, puis avec une nouvelle version du son désactivé
     remote.sync(dest)
@@ -191,6 +192,126 @@ def test_disabled_github_sound_stays_disabled_after_sync(tmp_path):
         assert library.files("usa", "reload") == [dest / "usa" / "reload" / "b.wav"]
         assert library.source_of(a) == "github"
     assert lib.pick("usa", "reload").name == "b.wav"
+    # effacée à la main appli fermée : au lancement suivant, la synchro la remet… décochée
+    a.unlink()
+    lib = SoundLibrary(dest)
+    assert remote.sync(dest)["downloaded"] == 1 and a.exists()
+    assert not lib.is_enabled(a) and not SoundLibrary(dest).is_enabled(a)
+    assert lib.files("usa", "reload") == [dest / "usa" / "reload" / "b.wav"]
+
+
+def test_github_sound_put_in_the_trash_never_comes_back(tmp_path):
+    """🗑 sur une voix de GitHub : elle ne revient pas, ni mise à jour, ni sans library.json,
+    ni renommée sur le dépôt. « Remettre » la rend à la synchro."""
+    dest = tmp_path / "sounds"
+    voice = _wav(value=0.2)
+    remote = Remote({"usa/reload/voix_1.wav": voice, "usa/reload/voix_2.wav": _wav(value=0.3),
+                     "france/reload/voix_1.wav": voice})  # la même voix, ailleurs
+    remote.sync(dest)
+    lib = SoundLibrary(dest)
+    a = dest / "usa" / "reload" / "voix_1.wav"
+    gone = lib.remove(a)
+    assert not a.exists() and lib.trash() == [gone]
+    stats = remote.sync(dest)
+    assert stats["refused"] == 1 and stats["downloaded"] == 0 and stats["failed"] == 0
+    assert not a.exists() and (dest / "france" / "reload" / "voix_1.wav").exists()
+    remote.files["usa/reload/voix_1.wav"] = _wav(value=0.4)  # nouvelle version sur GitHub
+    assert remote.sync(dest)["downloaded"] == 0 and not a.exists()
+    (dest / "library.json").write_text("abîmé", encoding="utf-8")  # réglages perdus
+    lib = SoundLibrary(dest)
+    assert remote.sync(dest)["downloaded"] == 0 and not a.exists()
+    # le dépôt renomme ses voix (même contenu, même dossier) : la voix refusée ne revient pas
+    remote.files["usa/reload/voix_1.wav"] = voice
+    remote.sync(dest)
+    remote.files = {"usa/reload/voix_01.wav": voice, "usa/reload/voix_02.wav": _wav(value=0.3),
+                    "france/reload/voix_1.wav": voice}
+    stats = remote.sync(dest)
+    assert stats["refused"] == 1 and stats["downloaded"] == 1
+    names = sorted(p.name for p in (dest / "usa" / "reload").iterdir())
+    assert names == ["voix_02.wav"]
+    assert "usa/reload/voix_01.wav" in library_mod.read_refused(dest)
+    assert lib.files("usa", "reload") == [dest / "usa" / "reload" / "voix_02.wav"]
+    # « Remettre » : la voix revient à sa place, et la synchro la suit de nouveau
+    back = lib.restore(gone)
+    assert back == a and "usa/reload/voix_1.wav" not in library_mod.read_refused(dest)
+    stats = remote.sync(dest)  # (son nom n'est plus sur le dépôt : c'est un son à toi, gardé)
+    assert a.exists() and stats["removed"] == 0 and lib.source_of(a) == "local"
+    # « Tout remettre » oublie les refus : la voix renommée arrive à la récupération suivante
+    assert lib.forget_refused() == 1
+    stats = remote.sync(dest)
+    assert stats["downloaded"] == 1 and (dest / "usa" / "reload" / "voix_01.wav").exists()
+    assert _trash(dest) == []
+
+
+def test_voice_renamed_by_the_player_never_comes_back_twice(tmp_path):
+    """Le joueur renomme une voix (« voix_1 » -> « Allez ») : l'ancien nom ne revient pas, même
+    si le dépôt renomme la voix, et même après « Tout remettre » (sinon elle serait en double)."""
+    dest = tmp_path / "sounds"
+    voice = _wav(value=0.2)
+    remote = Remote({"usa/reload/voix_1.wav": voice})
+    remote.sync(dest)
+    lib = SoundLibrary(dest)
+    mine = lib.rename(dest / "usa" / "reload" / "voix_1.wav", "Allez")
+    assert remote.sync(dest)["downloaded"] == 0
+    remote.files = {"usa/reload/voix_01.wav": voice}  # le dépôt renomme sa voix
+    stats = remote.sync(dest)
+    assert stats["downloaded"] == 0 and stats["refused"] == 1
+    assert lib.refused_count() == 0 and lib.forget_refused() == 0  # (« Tout remettre »)
+    assert remote.sync(dest)["downloaded"] == 0
+    assert sorted(p.name for p in (dest / "usa" / "reload").iterdir()) == [mine.name]
+
+
+def test_sound_trashed_during_the_download_is_not_put_back(tmp_path):
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/a.wav": b"V1"})
+    remote.sync(dest)
+    lib = SoundLibrary(dest)
+    a = dest / "usa" / "reload" / "a.wav"
+    remote.files["usa/reload/a.wav"] = b"V2"
+
+    def fetch(url):
+        if url.endswith("/sounds/usa/reload/a.wav"):
+            lib.remove(a)  # le joueur clique 🗑 pendant le téléchargement
+        return remote.fetch(url)
+
+    stats = sync.sync_sounds("me/sb", dest, fetch=fetch)
+    assert stats["refused"] == 1 and stats["downloaded"] == 0 and not a.exists()
+    assert [p.read_bytes() for p in lib.trash()] == [b"V1"]
+
+
+def test_new_voice_trashed_before_the_end_of_its_first_download_is_refused(tmp_path):
+    """Premier lancement : une voix arrive, le joueur clique 🗑 dessus avant la fin de la
+    récupération (elle n'était pas encore notée « de GitHub ») : elle ne revient pas."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/a.wav": b"A", "usa/reload/b.wav": b"B"})
+    lib = SoundLibrary(dest)
+    a = dest / "usa" / "reload" / "a.wav"
+
+    def fetch(url):
+        if url.endswith("/sounds/usa/reload/b.wav"):
+            lib.remove(a)  # « a » vient d'arriver : 🗑
+        return remote.fetch(url)
+
+    assert sync.sync_sounds("me/sb", dest, fetch=fetch)["downloaded"] == 2
+    assert "usa/reload/a.wav" in library_mod.read_refused(dest) and lib.refused_count() == 1
+    stats = remote.sync(dest)
+    assert stats["downloaded"] == 0 and stats["refused"] == 1 and not a.exists()
+    assert len(lib.trash()) == 1
+    # le même cas quand le réseau coupe juste après
+    remote.files["usa/reload/c.wav"] = b"C"
+    remote.files["usa/reload/d.wav"] = b"D"
+    c = dest / "usa" / "reload" / "c.wav"
+
+    def cut(url):
+        if url.endswith("/sounds/usa/reload/d.wav"):
+            lib.remove(c)
+            raise urllib.error.URLError("réseau coupé")
+        return remote.fetch(url)
+
+    with pytest.raises(OSError):
+        sync.sync_sounds("me/sb", dest, fetch=cut)
+    assert "usa/reload/c.wav" in library_mod.read_refused(dest)
+    assert remote.sync(dest)["downloaded"] == 1 and not c.exists()
 
 
 def test_sound_the_player_recorded_and_restored_from_trash_survives(tmp_path):
@@ -237,6 +358,58 @@ def test_network_error_in_the_middle_leaves_everything_in_place(tmp_path):
         sync.sync_sounds("me/sb", dest, fetch=flaky)
     assert mine.read_bytes() == b"MA VOIX" and _trash(dest) == []
     assert not list(dest.rglob("*.part"))
+    assert SoundLibrary(dest).source_of(mine) == "local"  # (pas noté comme venu de GitHub)
+
+
+def test_network_cut_notes_the_sounds_that_already_arrived(tmp_path):
+    """Coupure en route : les voix déjà arrivées restent « de GitHub » ; 🗑 sur l'une d'elles
+    la refuse, et elle ne revient pas à la récupération suivante."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/old.wav": b"OLD", "usa/reload/gone.wav": b"GONE"})
+    remote.sync(dest)
+    remote.files = {"usa/reload/old.wav": b"OLD",
+                    **{f"usa/reload/v{i}.wav": b"V%d" % i for i in range(5)}}  # gone.wav retiré
+    calls = {"n": 0}
+
+    def flaky(url):
+        if "raw.githubusercontent" in url:
+            calls["n"] += 1
+            if calls["n"] > 3:
+                raise urllib.error.URLError("réseau coupé")
+        return remote.fetch(url)
+
+    with pytest.raises(OSError):
+        sync.sync_sounds("me/sb", dest, fetch=flaky)
+    manifest = json.loads((dest / sync.MANIFEST).read_text(encoding="utf-8"))
+    arrived = sorted(p.name for p in (dest / "usa" / "reload").glob("v*.wav"))
+    assert arrived == ["v0.wav", "v1.wav", "v2.wav"]
+    assert sorted(manifest) == ["usa/reload/gone.wav", "usa/reload/old.wav",
+                                "usa/reload/v0.wav", "usa/reload/v1.wav", "usa/reload/v2.wav"]
+    lib = SoundLibrary(dest)
+    v1 = dest / "usa" / "reload" / "v1.wav"
+    assert lib.source_of(v1) == "github"
+    lib.remove(v1)
+    stats = remote.sync(dest)
+    assert stats["refused"] == 1 and stats["downloaded"] == 2 and stats["removed"] == 1
+    assert not v1.exists() and not (dest / "usa" / "reload" / "gone.wav").exists()
+    assert len(lib.trash()) == 1 and not list(dest.rglob("*.part"))
+
+
+def test_manifest_write_failure_after_a_cut_does_not_hide_the_network_error(tmp_path, monkeypatch):
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/a.wav": b"A"})
+
+    def down(url):
+        if "raw.githubusercontent" in url:
+            raise urllib.error.URLError("réseau coupé")
+        return remote.fetch(url)
+
+    def no_disk(*args, **kwargs):
+        raise OSError("disque plein")
+
+    monkeypatch.setattr(sync, "_write_manifest", no_disk)
+    with pytest.raises(urllib.error.URLError):
+        sync.sync_sounds("me/sb", dest, fetch=down)
 
 
 # ====================================================================== reprise après relecture
@@ -427,6 +600,51 @@ def test_case_only_rename_on_github_does_not_delete_the_sound(tmp_path):
     assert remote.sync(dest)["removed"] == 1 and not (dest / "usa" / "reload" / "b.wav").exists()
 
 
+def test_names_differing_only_by_case_on_github_make_a_single_sound(tmp_path):
+    """« Voix.wav » et « voix.wav » sur le dépôt : un seul fichier sous Windows. Un seul est
+    gardé : pas de fausse alerte « ta version est dans la corbeille »."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/Voix.wav": b"A", "usa/reload/voix.wav": b"B",
+                     "usa/reload/autre.wav": b"C"})
+    said: list[str] = []
+    stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, progress=said.append)
+    assert stats["downloaded"] == 2 and stats["trashed"] == 0 and stats["total"] == 2
+    assert _trash(dest) == [] and sum("même nom" in line for line in said) == 1
+    stats = remote.sync(dest)
+    assert stats["unchanged"] == 2 and stats["trashed"] == 0 and stats["kept"] == 0
+    assert _trash(dest) == []
+
+
+def test_nation_folder_in_capitals_on_github_goes_to_the_app_folder(tmp_path):
+    """« USA/ » sur le dépôt : rangé dans « usa/ », noté comme venu de GitHub (donc 🗑 le
+    refuse au lieu de le laisser revenir à chaque lancement)."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"USA/reload/tir.wav": b"T", "usa/reload/b.wav": b"B"})
+    remote.sync(dest)
+    tir = dest / "usa" / "reload" / "tir.wav"
+    assert tir.read_bytes() == b"T"
+    assert any(url.endswith("/main/sounds/USA/reload/tir.wav") for url in remote.calls)
+    manifest = json.loads((dest / sync.MANIFEST).read_text(encoding="utf-8"))
+    assert sorted(manifest) == ["usa/reload/b.wav", "usa/reload/tir.wav"]
+    lib = SoundLibrary(dest)
+    assert lib.source_of(tir) == "github"
+    lib.remove(tir)
+    for _ in range(2):
+        assert remote.sync(dest)["downloaded"] == 0 and not tir.exists()
+    assert len(lib.trash()) == 1
+
+
+def test_progress_speaks_to_the_player(tmp_path):
+    """Pendant la récupération : « Récupération des voix : 1 sur 2 (Suède) », pas de chemin."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"sweden/reload/voix_1.mp3": b"S", "common/ready/x.wav": b"C"})
+    said: list[str] = []
+    sync.sync_sounds("me/sb", dest, fetch=remote.fetch, progress=said.append)
+    assert "Récupération des voix : 2 sur 2 (Suède)" in said
+    assert "Récupération des voix : 1 sur 2 (Toutes les nations)" in said
+    assert not [line for line in said if "/" in line or ".mp3" in line or ".wav" in line]
+
+
 def test_settings_follow_a_personal_sound_into_the_trash(tmp_path):
     dest = tmp_path / "sounds"
     lib = SoundLibrary(dest)
@@ -493,7 +711,7 @@ def test_github_sync(tmp_path):
     calls.clear()
     stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
     assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2, "kept": 0,
-                     "trashed": 0, "failed": 0}
+                     "trashed": 0, "failed": 0, "refused": 0}
     assert not any("raw.githubusercontent" in c for c in calls)
 
     # un son modifié et un supprimé sur GitHub ; un son perso local est conservé

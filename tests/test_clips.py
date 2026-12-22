@@ -34,6 +34,15 @@ def test_import_is_light():
 
 
 # ------------------------------------------------------------------ lecture / écriture
+def test_missing_sound_library_message_speaks_to_the_player(monkeypatch):
+    """Il manque un morceau de l'exe : une phrase simple, sans nom de bibliothèque."""
+    monkeypatch.setitem(sys.modules, "soundfile", None)  # « import soundfile » échoue
+    with pytest.raises(clips.ClipError) as e:
+        clips._soundfile()
+    text = str(e.value)
+    assert "retélécharge" in text and "soundfile" not in text and "nstalle" not in text
+
+
 def test_save_load_roundtrip_wav_pcm16(tmp_path):
     x = tone(0.5)
     out = clips.save_clip(tmp_path / "sous" / "dossier" / "voix.wav", x, SR)

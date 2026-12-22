@@ -714,6 +714,8 @@ def test_without_scipy_fails_cleanly(monkeypatch, voice, tmp_path):
         with pytest.raises(fx.FxError) as e:
             call()
         assert "ne marchent pas" in str(e.value) and "scipy" not in str(e.value)
+        # l'appli ne s'installe pas : on la retélécharge (même mot partout)
+        assert "Retélécharge" in str(e.value) and "nstalle" not in str(e.value)
     assert not (tmp_path / "p").exists()
 
 
@@ -778,7 +780,7 @@ def test_available_states(monkeypatch):
     assert fx.available() is False
     with pytest.raises(fx.FxError) as e:
         fx.generate("canon")
-    assert "ne se charge pas" in str(e.value)
+    assert "ne se charge pas" in str(e.value) and "Retélécharge l'appli" in str(e.value)
     monkeypatch.undo()
     assert fx.available() is True
 

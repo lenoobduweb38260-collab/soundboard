@@ -4,14 +4,17 @@ Rien n'est jamais supprimé pour de bon : « supprimer » déplace le son dans
 ``sounds/.corbeille/`` (récupérable avec ``restore``). Les réglages par son (activé,
 volume) sont rangés dans ``sounds/library.json`` (clé = chemin relatif, avec des « / »).
 
-Sons venus de GitHub (listés dans ``sounds/.github_sync.json``) : la synchro les
-retéléchargerait s'ils disparaissaient. Donc ``remove`` les DÉSACTIVE (et renvoie le
-chemin inchangé), ``rename`` / ``move`` en font une copie locale et désactivent l'original.
+Sons venus de GitHub (listés dans ``sounds/.github_sync.json``) : ``remove`` les met à la
+corbeille comme les autres ET note leur chemin dans ``sounds/.github_refus.json`` (les
+« refusés ») : la synchro ne les retélécharge plus, même si ``library.json`` est perdu ou si
+le dépôt les renomme. ``rename`` / ``move`` déplacent le fichier et refusent l'ancien chemin.
+``restore`` (et ``forget_refused``) les rendent à la synchro.
 """
 
 from __future__ import annotations
 
 import collections
+import filecmp
 import json
 import logging
 import math
@@ -45,9 +48,18 @@ AUDIO_EXTS = {".wav", ".ogg", ".flac", ".mp3", ".aiff", ".aif"}
 TRASH = ".corbeille"
 META_FILE = "library.json"
 GITHUB_MANIFEST = ".github_sync.json"  # écrit par sync.py
+REFUSED_FILE = ".github_refus.json"  # sons GitHub que le joueur a supprimés (lu par sync.py)
 VOLUME_MAX = 2.0
 MAX_SECONDS = 300.0  # au-delà, ce n'est plus un son de soundboard (et ça remplirait la mémoire)
-CACHE_BYTES = 256 * 1024 * 1024
+# un fichier minuscule peut cacher un son énorme une fois ouvert (OGG à 64 pistes, FLAC à 384 kHz…)
+MAX_CHANNELS = 8  # 7.1 au plus
+MAX_RATE = 192_000
+MAX_SAMPLES = 64 * 1024 * 1024  # échantillons ouverts d'un coup (256 Mo) : 5.1 à 96 kHz ≈ 110 s
+TOO_HEAVY = "Son trop lourd : il prendrait trop de mémoire."
+# sons décodés gardés en mémoire (les deux copies comptent : telle quelle et au volume réglé) ;
+# assez pour les sons du tir et du « canon prêt » d'une nation, sans trop prendre au jeu
+CACHE_BYTES = 128 * 1024 * 1024
+RESAMPLE_BLOCK = 1 << 16  # échantillons calculés à la fois (pas de grosse copie d'un coup)
 READ_TRIES = 3  # un fichier de réglages verrouillé un instant (antivirus…) : on réessaie
 READ_WAIT = 0.1
 
@@ -79,15 +91,26 @@ class SoundEntry:
 
 # ---------------------------------------------------------------- utilitaires audio
 def resample(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Rééchantillonnage linéaire (suffisant pour des voix)."""
+    """Rééchantillonnage linéaire (suffisant pour des voix).
+
+    Calculé par tranches, en float32 : un long son ne demande pas une grosse copie en plus.
+    """
     if src_rate == dst_rate or len(data) == 0:
         return data.astype(np.float32, copy=False)
-    n_out = max(1, int(round(len(data) * dst_rate / src_rate)))
-    x_old = np.arange(len(data), dtype=np.float64)
-    x_new = np.linspace(0, len(data) - 1, n_out)
+    n_in = len(data)
+    n_out = max(1, int(round(n_in * dst_rate / src_rate)))
     out = np.empty((n_out, data.shape[1]), dtype=np.float32)
-    for c in range(data.shape[1]):
-        out[:, c] = np.interp(x_new, x_old, data[:, c])
+    if n_in == 1 or n_out == 1:
+        out[:] = data[0]
+        return out
+    step = (n_in - 1) / (n_out - 1)  # (mêmes positions que np.linspace(0, n_in - 1, n_out))
+    for start in range(0, n_out, RESAMPLE_BLOCK):
+        stop = min(n_out, start + RESAMPLE_BLOCK)
+        x = np.arange(start, stop, dtype=np.float64) * step
+        i = np.minimum(x.astype(np.intp), n_in - 2)
+        frac = np.clip(x - i, 0.0, 1.0).astype(np.float32)[:, None]
+        a = data[i]
+        out[start:stop] = a + (data[i + 1] - a) * frac
     return out
 
 
@@ -242,6 +265,85 @@ def _stamp(path: Path) -> tuple[int, int]:
     return st.st_mtime_ns, st.st_size
 
 
+# ---------------------------------------------------------------- sons GitHub refusés
+_REFUSED_LOCK = threading.Lock()  # la bibliothèque (fil de l'interface) et la synchro (fil de fond)
+
+
+def _read_refused_file(root: Path) -> tuple[dict[str, str], set[str]]:
+    """({chemin : empreinte} des refusés, chemins refusés parce que la voix a été renommée ou
+    rangée ailleurs par le joueur). Fichier absent, abîmé ou illisible : rien (jamais de plantage)."""
+    try:
+        raw = read_json(Path(root) / REFUSED_FILE)
+        sounds = raw.get("sounds") if isinstance(raw, dict) else None
+        moved = raw.get("moved") if isinstance(raw, dict) else None
+    except (OSError, ValueError, AttributeError):
+        return {}, set()
+    if not isinstance(sounds, dict):
+        return {}, set()
+    refused = {k: v for k, v in sounds.items() if isinstance(k, str) and isinstance(v, str)}
+    kept = {k for k in moved if isinstance(k, str) and k in refused} if isinstance(moved, list) else set()
+    return refused, kept
+
+
+def read_refused(root: Path) -> dict[str, str]:
+    """Sons GitHub refusés par le joueur : {chemin relatif : empreinte Git du son}.
+
+    (Supprimés, ou renommés / rangés ailleurs : leur ancien chemin ne doit pas revenir.)
+    Fichier absent, abîmé ou illisible : rien de refusé (jamais de plantage).
+    """
+    return _read_refused_file(root)[0]
+
+
+def read_deleted(root: Path) -> dict[str, str]:
+    """Les refusés que le joueur a vraiment supprimés (pas ceux qu'il a renommés ou rangés
+    ailleurs : ils existent encore sous un autre nom). « Tout remettre » les fait revenir."""
+    refused, moved = _read_refused_file(root)
+    return {k: v for k, v in refused.items() if k not in moved}
+
+
+def update_refused(root: Path, add: dict[str, str] | None = None,
+                   drop: Any = (), clear: bool = False, moved: bool = False) -> dict[str, str]:
+    """Ajoute / retire des sons refusés (écriture atomique). Lève ``LibraryError`` si le
+    fichier ne peut pas être écrit : alors rien n'a changé.
+
+    ``moved`` : les sons ajoutés existent encore sous un autre nom (renommés, rangés ailleurs).
+    ``clear`` oublie les sons supprimés, PAS ceux-là (sinon ils reviendraient en double).
+    """
+    root = Path(root)
+    add = dict(add or {})
+    with _REFUSED_LOCK:
+        before, before_moved = _read_refused_file(root)
+        refused = {k: v for k, v in before.items() if k in before_moved} if clear else dict(before)
+        refused.update(add)
+        kept = set(before_moved) | set(add) if moved else set(before_moved) - set(add)
+        for rel in drop:
+            refused.pop(rel, None)
+        kept &= set(refused)
+        if refused == before and kept == before_moved:
+            return refused
+        path = root / REFUSED_FILE
+        tmp = path.with_name(f"{REFUSED_FILE}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            if refused:
+                data: dict[str, Any] = {"version": 1,
+                                        "sounds": {k: refused[k] for k in sorted(refused)}}
+                if kept:
+                    data["moved"] = sorted(kept)
+                tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+                replace_retrying(tmp, path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise LibraryError(f"Impossible d'enregistrer le réglage ({exc.strerror or exc}).") from exc
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return refused
+
+
 # ---------------------------------------------------------------- bibliothèque
 class SoundLibrary:
     """Sons rangés en ``sons/<nation>/<événement>/*.wav`` (+ ``common`` en secours)."""
@@ -255,7 +357,7 @@ class SoundLibrary:
         self._broken: dict[str, tuple[tuple[int, int], str]] = {}
         self._reported: set[str] = set()
         self._meta: dict[str, dict[str, Any]] = {}
-        self._github: set[str] = set()
+        self._github: dict[str, str] = {}
         self._github_stamp: tuple[int, int] | None = None
         self.meta_error: str | None = None
         self._meta_unread = False  # library.json existe mais n'a pas pu être lu
@@ -350,6 +452,7 @@ class SoundLibrary:
             except OSError:
                 self._meta_unread = True  # il sera mis de côté avant la première écriture
             return
+        github = self._github_files()
         for rel, item in sounds.items():
             if not isinstance(rel, str) or not isinstance(item, dict):
                 continue
@@ -357,8 +460,10 @@ class SoundLibrary:
             if rel.startswith("/") or ".." in parts or "" in parts or "\\" in rel:
                 continue  # clé qui ne désigne pas un fichier du dossier de sons
             try:
-                if not (self._root / rel).is_file():
-                    continue  # son disparu : un futur son du même nom ne doit pas en hériter
+                # son disparu : un futur son du même nom ne doit pas en hériter. Sauf un son de
+                # GitHub (effacé à la main) : la synchro va le remettre, il doit rester décoché
+                if not (self._root / rel).is_file() and rel not in github:
+                    continue
             except (OSError, ValueError):
                 continue
             clean: dict[str, Any] = {}
@@ -434,21 +539,65 @@ class SoundLibrary:
             except LibraryError as exc:
                 log.warning("Réglages du son non enregistrés (%s) : %s", rel, exc)
 
-    def _github_files(self) -> set[str]:
-        path = self._root / GITHUB_MANIFEST
+    def _github_files(self) -> dict[str, str]:
+        """{chemin relatif : empreinte Git} des sons gérés par la synchro GitHub.
+
+        Sans les refusés : la synchro n'y touche plus (un son à toi posé à cet endroit, par
+        exemple la version modifiée d'une voix « remplacée » dans l'éditeur, est à toi).
+        """
+        path, refused_path = self._root / GITHUB_MANIFEST, self._root / REFUSED_FILE
         try:
-            stamp = _stamp(path)
+            stamp: Any = _stamp(path)
         except OSError:
-            self._github, self._github_stamp = set(), None
+            self._github, self._github_stamp = {}, None
             return self._github
+        try:
+            stamp = (stamp, _stamp(refused_path))
+        except OSError:
+            stamp = (stamp, None)
         if stamp != self._github_stamp:
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-                self._github = {k for k in raw if isinstance(k, str)} if isinstance(raw, dict) else set()
+                github = ({k: v for k, v in raw.items() if isinstance(k, str)}
+                          if isinstance(raw, dict) else {})
             except (OSError, ValueError, RecursionError):
-                self._github = set()
+                github = {}
+            refused = read_refused(self._root) if stamp[1] is not None else {}
+            self._github = {k: v for k, v in github.items() if k not in refused}
             self._github_stamp = stamp
         return self._github
+
+    def _refuse(self, rel: str, moved: bool = False) -> bool:
+        """Note un son GitHub comme refusé AVANT de le déplacer (``LibraryError`` sinon : rien
+        n'a bougé). Faux si ce n'est pas un son de GitHub. ``moved`` : renommé / rangé
+        ailleurs (il existe encore : « Tout remettre » ne doit pas le faire revenir en double)."""
+        sha = self._github_files().get(rel)
+        if sha is None:
+            return False
+        update_refused(self._root, add={rel: str(sha)}, moved=moved)
+        return True
+
+    def _unrefuse(self, rel: str) -> None:
+        try:
+            update_refused(self._root, drop=[rel])
+        except LibraryError as exc:
+            log.warning("Son GitHub encore refusé (%s) : %s", rel, exc)
+
+    def refused_count(self) -> int:
+        """Nombre de sons GitHub que le joueur a supprimés (la synchro ne les remet pas).
+
+        Sans ceux qu'il a renommés ou rangés ailleurs : ils sont encore là, sous un autre nom.
+        """
+        return len(read_deleted(self._root))
+
+    def forget_refused(self) -> int:
+        """Oublie les sons supprimés : la prochaine récupération remet ces voix. Renvoie leur
+        nombre. (Les voix renommées ou rangées ailleurs restent refusées à leur ancien nom.)"""
+        with self._lock:
+            n = len(read_deleted(self._root))
+            if n:
+                update_refused(self._root, clear=True)
+            return n
 
     def is_enabled(self, path: Path | str) -> bool:
         with self._lock:
@@ -516,6 +665,9 @@ class SoundLibrary:
                     error = "Fichier vide."
                 elif duration > MAX_SECONDS:
                     error = f"Son trop long (plus de {int(MAX_SECONDS // 60)} minutes)."
+                elif (info.channels > MAX_CHANNELS or info.samplerate > MAX_RATE
+                      or info.frames * info.channels > MAX_SAMPLES):
+                    error = TOO_HEAVY
             except Exception:  # soundfile lève des erreurs variées selon le format
                 error = "Fichier illisible (abîmé ou format non reconnu)."
         with self._lock:
@@ -596,6 +748,26 @@ class SoundLibrary:
                 out.setdefault(nation_dir.name, {})[ev_dir.name] = n
         return out
 
+    def counts_both(self) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
+        """(``counts()``, ``counts(enabled_only=True)``) en UN seul passage dans les dossiers.
+
+        Pour l'interface, qui recompte toutes les quelques secondes : un passage au lieu de deux.
+        """
+        every: dict[str, dict[str, int]] = {}
+        ready: dict[str, dict[str, int]] = {}
+        for nation_dir in self._subdirs(self._root):
+            if nation_dir.name == PADS:
+                continue
+            for ev_dir in self._subdirs(nation_dir):
+                files = self._audio_files(ev_dir)
+                with self._lock:
+                    n = sum(1 for p in files
+                            if self._meta.get(p.relative_to(self._root).as_posix(), {}).get("enabled", True)
+                            and not self._probe(p)[1])
+                every.setdefault(nation_dir.name, {})[ev_dir.name] = len(files)
+                ready.setdefault(nation_dir.name, {})[ev_dir.name] = n
+        return every, ready
+
     def _entry(self, path: Path, nation: str, event: str) -> SoundEntry:
         rel = path.relative_to(self._root).as_posix()
         meta = self._meta.get(rel, {})
@@ -674,22 +846,38 @@ class SoundLibrary:
             raise LibraryError(f"{path.name} : {error}")
         try:
             data, src_rate = sf.read(str(path), dtype="float32", always_2d=True)
+            if not np.isfinite(data).all():
+                np.nan_to_num(data, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
+            if data.shape[1] > channels:  # d'abord moins de pistes, puis la fréquence
+                base = resample(fit_channels(data, channels), src_rate, rate)
+            else:  # (l'inverse : la copie en plus de pistes se fait sur le son final)
+                base = fit_channels(resample(data, src_rate, rate), channels)
+            del data
+            base = np.ascontiguousarray(base)
+            item = {"stamp": stamp, "base": base, "volume": volume,
+                    "out": self._scaled(base, volume)}
+        except MemoryError as exc:  # pas assez de mémoire : ce son ne sera plus tiré au sort
+            with self._lock:
+                self._broken[str(path)] = (stamp, TOO_HEAVY)
+            raise LibraryError(f"{path.name} : {TOO_HEAVY[0].lower()}{TOO_HEAVY[1:]}") from exc
         except Exception as exc:
             with self._lock:
                 self._broken[str(path)] = (stamp, "Fichier illisible (abîmé ou format non reconnu).")
             raise LibraryError(f"{path.name} : fichier illisible (abîmé ou format non reconnu).") from exc
-        if not np.isfinite(data).all():
-            data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
-        base = np.ascontiguousarray(resample(fit_channels(data, channels), src_rate, rate))
-        item = {"stamp": stamp, "base": base, "volume": volume, "out": self._scaled(base, volume)}
         with self._lock:
             self._cache[key] = item
             self._cache.move_to_end(key)
-            total = sum(i["base"].nbytes for i in self._cache.values())
+            total = sum(self._bytes(i) for i in self._cache.values())
             while total > CACHE_BYTES and len(self._cache) > 1:
                 _, old = self._cache.popitem(last=False)
-                total -= old["base"].nbytes
+                total -= self._bytes(old)
         return item["out"]
+
+    @staticmethod
+    def _bytes(item: dict[str, Any]) -> int:
+        """Mémoire prise par un son du cache : la copie au volume réglé compte aussi."""
+        base, out = item["base"], item["out"]
+        return base.nbytes + (0 if out is base else out.nbytes)
 
     @staticmethod
     def _scaled(base: np.ndarray, volume: float) -> np.ndarray:
@@ -708,7 +896,13 @@ class SoundLibrary:
 
     # ------------------------------------------------------------ ajouter
     def add_file(self, src: Path, nation: str, event: str, name: str | None = None) -> Path:
-        """Copie un fichier son dans la bibliothèque (jamais d'écrasement : nom, nom_2…)."""
+        """Copie un fichier son dans la bibliothèque (jamais d'écrasement : nom, nom_2…).
+
+        Le même fichier ajouté une deuxième fois dans le dossier d'une nation (même son, même
+        nom aux numéros près : « gap », « gap_2 », « gap (1) ») est refusé, il serait tiré au
+        sort deux fois plus souvent : ``LibraryError``. (Les boutons, eux, peuvent jouer le même
+        son : pas de contrôle pour ``pads``.)
+        """
         src = Path(src)
         if not src.is_file():
             raise LibraryError(f"Fichier introuvable : {src.name}")
@@ -724,6 +918,9 @@ class SoundLibrary:
             raise LibraryError(f"{src.name} : {error}")
         folder = self._folder(nation, event)
         stem = safe_stem(strip_audio_ext(name) if name else src.stem)
+        twin = None if nation == PADS else self._same_file_in(folder, src, stem)
+        if twin is not None:
+            raise LibraryError(f"« {twin.stem} » est déjà là : je ne l'ajoute pas une deuxième fois.")
         with self._lock:
             try:
                 folder.mkdir(parents=True, exist_ok=True)
@@ -738,6 +935,27 @@ class SoundLibrary:
                 raise LibraryError(f"Impossible de copier {src.name} ({exc.strerror or exc}).") from exc
             self._fresh_meta(dest.relative_to(self._root).as_posix())
         return dest
+
+    def _same_file_in(self, folder: Path, src: Path, stem: str) -> Path | None:
+        """Un son du dossier déjà ajouté depuis ``src`` : même nom aux numéros près (« gap »,
+        « gap_2 », « gap (1) ») et mêmes octets. (Un son identique sous un tout autre nom est
+        un choix du joueur : il reste permis.)"""
+        def base(name: str) -> str:
+            return re.sub(r"(_\d{1,4}| \(\d{1,4}\))$", "", name).strip().casefold()
+
+        wanted = base(stem)
+        try:
+            size = src.stat().st_size
+        except OSError:
+            return None
+        for path in self._audio_files(folder):
+            try:
+                if (base(path.stem) == wanted and path.stat().st_size == size
+                        and filecmp.cmp(src, path, shallow=False)):
+                    return path
+            except OSError:
+                continue
+        return None
 
     def add_array(self, x: np.ndarray, sr: int, nation: str, event: str, name: str) -> Path:
         """Enregistre un son (tableau numpy) en wav dans la bibliothèque."""
@@ -769,21 +987,25 @@ class SoundLibrary:
     def remove(self, path: Path | str) -> Path:
         """« Supprime » un son : il part dans ``sounds/.corbeille/`` (récupérable).
 
-        Renvoie son nouveau chemin dans la corbeille. Exception : un son venu de GitHub
-        est seulement DÉSACTIVÉ (sinon la synchro le retéléchargerait) ; le chemin renvoyé
-        est alors le chemin d'origine, inchangé (voir aussi ``source_of``).
+        Renvoie son nouveau chemin dans la corbeille. Un son venu de GitHub y part aussi, et
+        son chemin est noté dans les refusés : la synchro ne le remet pas.
         """
         with self._lock:
             full, rel = self._sound_rel(path)
-            if rel in self._github_files():
-                self._set_meta(rel, enabled=False)
-                return full
+            try:
+                refused = self._refuse(rel)
+            except LibraryError as exc:
+                why = str(exc)
+                raise LibraryError(f"Impossible de mettre {full.name} à la corbeille : "
+                                   f"{why[:1].lower()}{why[1:]}") from exc
             target_dir = (self.trash_dir / rel).parent
             try:
                 target_dir.mkdir(parents=True, exist_ok=True)
                 dest = unique_path(target_dir, full.stem, full.suffix)
                 full.rename(dest)
             except OSError as exc:
+                if refused:
+                    self._unrefuse(rel)
                 raise LibraryError(
                     f"Impossible de mettre {full.name} à la corbeille ({exc.strerror or exc}).") from exc
             self._forget(full)
@@ -802,7 +1024,8 @@ class SoundLibrary:
     def restore(self, path: Path | str) -> Path:
         """Remet un son de la corbeille à sa place (nom_2 si la place est prise).
 
-        Pour un son GitHub « supprimé » (donc désactivé) : le réactive.
+        Un son GitHub remis à sa place n'est plus refusé : la synchro s'en occupe de nouveau.
+        Pour un son GitHub désactivé hors de la corbeille (anciennes versions) : le réactive.
         """
         with self._lock:
             full, rel = self._sound_rel(path, in_trash=None)
@@ -820,7 +1043,18 @@ class SoundLibrary:
             except OSError as exc:
                 raise LibraryError(f"Impossible de récupérer {full.name} ({exc.strerror or exc}).") from exc
             self._forget(full)
-            self._move_meta(rel, dest.relative_to(self._root).as_posix())
+            new_rel = dest.relative_to(self._root).as_posix()
+            self._move_meta(rel, new_rel)
+            place = "/".join(parts[1:])
+            if new_rel == place:  # revenu à sa place exacte
+                self._unrefuse(new_rel)
+            elif place in (deleted := read_deleted(self._root)):
+                # revenu à côté (la place était prise) : la voix existe de nouveau, sous un autre
+                # nom ; son ancien nom reste refusé, même après « Tout remettre »
+                try:
+                    update_refused(self._root, add={place: deleted[place]}, moved=True)
+                except LibraryError as exc:
+                    log.warning("Son GitHub refusé non mis à jour (%s) : %s", place, exc)
             return dest
 
     def moved_to_trash(self, old: Path | str, new: Path | str) -> None:
@@ -842,7 +1076,7 @@ class SoundLibrary:
     def rename(self, path: Path | str, new_name: str) -> Path:
         """Renomme un son (l'extension est gardée). ``NameTaken`` si le nom est déjà pris.
 
-        Son venu de GitHub : copie locale sous le nouveau nom, l'original est désactivé.
+        Son venu de GitHub : il devient un son à toi, l'ancien chemin est refusé.
         """
         with self._lock:
             full, rel = self._sound_rel(path)
@@ -864,7 +1098,7 @@ class SoundLibrary:
     def move(self, path: Path | str, nation: str, event: str) -> Path:
         """Range un son dans une autre nation / un autre événement (nom_2 si le nom est pris).
 
-        Son venu de GitHub : copie locale à la nouvelle place, l'original est désactivé.
+        Son venu de GitHub : il devient un son à toi, l'ancien chemin est refusé.
         """
         with self._lock:
             full, rel = self._sound_rel(path)
@@ -879,36 +1113,17 @@ class SoundLibrary:
 
     def _relocate(self, full: Path, rel: str, dest: Path) -> Path:
         new_rel = dest.relative_to(self._root).as_posix()
-        github = rel in self._github_files()
+        # un son GitHub est d'abord refusé à son ancien chemin, sinon la synchro le
+        # remettrait : il existerait en double (si ce n'est pas possible, rien ne bouge)
+        refused = self._refuse(rel, moved=True)
         try:
-            if github:
-                tmp = dest.parent / f".{uuid.uuid4().hex[:8]}.part"
-                try:
-                    shutil.copyfile(full, tmp)
-                    tmp.replace(dest)
-                finally:
-                    tmp.unlink(missing_ok=True)
-            else:
-                full.rename(dest)
+            full.rename(dest)
         except OSError as exc:
+            if refused:
+                self._unrefuse(rel)
             raise LibraryError(f"Impossible de déplacer {full.name} ({exc.strerror or exc}).") from exc
-        if github:
-            volume = self._meta.get(rel, {}).get("volume", 1.0)
-            try:
-                self._set_meta(rel, enabled=False)
-            except LibraryError:  # sinon le son existerait en double, tous deux actifs
-                dest.unlink(missing_ok=True)
-                raise
-            self._meta.pop(new_rel, None)  # restes d'un ancien son du même nom
-            if volume != 1.0:
-                self._meta[new_rel] = {"volume": volume}
-            try:
-                self._save_meta()
-            except LibraryError as exc:
-                log.warning("Réglages du son non enregistrés (%s) : %s", new_rel, exc)
-        else:
-            self._forget(full)
-            self._move_meta(rel, new_rel)
+        self._forget(full)
+        self._move_meta(rel, new_rel)
         return dest
 
     def _forget(self, path: Path) -> None:

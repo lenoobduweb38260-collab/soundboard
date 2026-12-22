@@ -24,10 +24,12 @@ from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
 
 EVENT_LABELS = widgets.EVENT_LABELS
+SYNC_TEXT = "🔄 Récupérer les voix"  # (la page Aide et l'Accueil disent le même nom)
+GITHUB_ORIGIN = "toute prête"  # colonne « Origine » d'une voix récupérée sur Internet
 COMMON_LABEL = "Toutes les nations"
 
 # colonnes de la liste (pixels logiques) : case, [nom], durée, origine, volume, boutons
-COL_CHECK, COL_DURATION, COL_ORIGIN, COL_VOLUME, COL_ACTIONS = 40, 58, 58, 152, 132
+COL_CHECK, COL_DURATION, COL_ORIGIN, COL_VOLUME, COL_ACTIONS = 40, 58, 88, 152, 132
 CAPTURE_LONG, CAPTURE_SHORT = "🎧 Depuis le son du jeu", "🎧 Son du jeu"
 FIRST_ROWS = 16  # lignes créées tout de suite (celles qu'on voit)
 ROWS_PER_PASS = 5  # puis par petits paquets, l'écran se redessine entre deux : rien ne se fige
@@ -68,6 +70,20 @@ def place_label(nation: str, event: str = "") -> str:
     name = COMMON_LABEL if nation == COMMON else NATIONS.get(nation, "Boutons" if nation == "pads"
                                                                else nation)
     return f"{name} · {EVENT_LABELS.get(event, event)}" if event else name
+
+
+def _refused_count(lib: Any) -> int:
+    """Voix toutes prêtes supprimées par le joueur (0 si la bibliothèque ne le sait pas)."""
+    count = getattr(lib, "refused_count", None)
+    try:
+        return int(count()) if callable(count) else 0
+    except Exception:  # noqa: BLE001 - ce n'est qu'un compteur affiché
+        return 0
+
+
+def _forget_refused(lib: Any) -> int:
+    forget = getattr(lib, "forget_refused", None)
+    return int(forget()) if callable(forget) else 0
 
 
 def duration_text(seconds: float) -> str:
@@ -180,7 +196,7 @@ class _Row:
             self.duration.configure(text="" if broken else duration_text(entry.duration))
         if old is None or old.source != entry.source or bool(old.error) != broken:
             self.origin.configure(text="" if broken else
-                                  "GitHub" if entry.source == "github" else "à toi")
+                                  GITHUB_ORIGIN if entry.source == "github" else "à toi")
         if old is None or bool(old.error) != broken:
             # un fichier illisible : son nom et la raison prennent aussi la place de la durée
             # et de l'origine (qu'il n'a pas)
@@ -252,7 +268,7 @@ class SoundsPage(Page):
     # ================================================================ construction
     def build(self) -> None:
         app = self.app
-        self.nation: str = app.current_nation()
+        self.nation: str = self._app_nation()
         self.event: str = "reload"
         self.entries: list[SoundEntry] = []
         self.rows: list[_Row] = []
@@ -269,20 +285,22 @@ class SoundsPage(Page):
         self._ticks = 0
         self._counts: dict[str, dict[str, int]] = {}
         self._trash_count = 0
+        self._refused = 0  # voix toutes prêtes supprimées (« Tout remettre » les fait revenir)
         self._menu_row: _Row | None = None
         self._opening = False  # un son est lu (ou un bruitage fabriqué) pour l'éditeur
         self._flag: Any = None
 
         # --- GitHub (à droite du titre)
-        self.upload_button = ttk.Button(self.header_actions, text="Déposer des sons sur GitHub",
+        self.upload_button = ttk.Button(self.header_actions, text="Partager mes sons…",
                                         style="Link.TButton", command=self.open_upload)
         self.upload_button.pack(side="left", padx=(0, px(14)))
         widgets.Tooltip(self.upload_button,
                         "Ouvre la page GitHub où déposer tes sons pour les partager "
                         "(il faut y être connecté).")
-        self.sync_button = ttk.Button(self.header_actions, text="🔄 GitHub", command=self.sync_github)
+        self.sync_button = ttk.Button(self.header_actions, text=SYNC_TEXT, command=self.sync_github)
         self.sync_button.pack(side="left")
-        widgets.Tooltip(self.sync_button, "Récupérer les sons partagés sur GitHub")
+        widgets.Tooltip(self.sync_button, "Récupérer les voix toutes prêtes, depuis Internet "
+                                          "(c'est gratuit)")
 
         # --- nation
         self.picker = widgets.NationPicker(self.body, value=self.nation, command=self._pick_nation,
@@ -371,6 +389,10 @@ class SoundsPage(Page):
         self.empty_dot.pack(anchor="w", pady=(px(18), px(6)))
         self.empty_text = widgets.WrapLabel(self.empty, text="", style="Muted.TLabel")
         self.empty_text.pack(fill="x")
+        # (pas d'Internet au 1er lancement, récupération coupée : les voix toutes prêtes)
+        self.empty_sync = ttk.Button(self.empty, text=SYNC_TEXT + " toutes prêtes",
+                                     command=self.sync_github)
+        self.empty_sync.pack(anchor="w", pady=(px(10), 0))
         self._empty_shown = False
 
         # --- menu d'une ligne
@@ -395,7 +417,7 @@ class SoundsPage(Page):
     # ================================================================ rendez-vous du socle
     def on_show(self) -> None:
         if not self._picked:
-            nation = self.app.current_nation()
+            nation = self._app_nation()
             if nation != self.nation:
                 self.nation = nation
                 self.picker.set(nation)
@@ -403,6 +425,12 @@ class SoundsPage(Page):
         self._set_sync_state(self.app.syncing)
         self._ticks = 0
         self.reload()
+
+    def _app_nation(self) -> str:
+        """La nation de l'appli ; inconnue (Auto, rien vu dans le jeu) : « Toutes les nations »,
+        jamais une nation choisie au hasard (le titre dit où vont les sons ajoutés)."""
+        nation = self.app.current_nation()
+        return nation if nation in NATIONS else COMMON
 
     def on_hide(self) -> None:
         self.stop_listening()
@@ -446,7 +474,8 @@ class SoundsPage(Page):
         nation, event, lib = self.nation, self.event, self.app.engine.library
 
         def work() -> tuple:
-            return nation, event, lib.entries(nation, event), lib.counts(), len(lib.trash())
+            return (nation, event, lib.entries(nation, event), lib.counts(), len(lib.trash()),
+                    _refused_count(lib))
 
         self.app.run_bg(work, self._loaded, self._load_failed)
 
@@ -457,7 +486,7 @@ class SoundsPage(Page):
 
     def _loaded(self, result: tuple) -> None:
         self._loading = False
-        nation, event, entries, counts, trash = result
+        nation, event, entries, counts, trash, refused = result
         if (nation, event) != (self.nation, self.event):
             self.reload()
             return
@@ -465,8 +494,8 @@ class SoundsPage(Page):
         changed = entries != self.entries or not self._loaded_once
         self._loaded_once = True
         self.entries = entries
-        if counts != self._counts or trash != self._trash_count:
-            self._counts, self._trash_count = counts, trash
+        if counts != self._counts or (trash, refused) != (self._trash_count, self._refused):
+            self._counts, self._trash_count, self._refused = counts, trash, refused
             self._show_counts()
         if changed:
             self._fill()
@@ -574,12 +603,15 @@ class SoundsPage(Page):
     def _show_counts(self) -> None:
         mine = self._counts.get(self.nation, {})
         self.tabs.set_counts({key: int(mine.get(key, 0)) for key in EVENT_LABELS})
-        # (un nombre sous chaque drapeau, même zéro : la rangée garde toujours la même hauteur)
-        self.picker.set_badges({nation: str(sum(self._counts.get(nation, {}).values()))
-                                for nation in (*NATIONS, COMMON)})
+        # (un nombre sous chaque drapeau, même zéro : la rangée garde toujours la même hauteur ;
+        # le drapeau « Toutes les nations » est inventé : son nom est écrit dessous)
+        badges = {nation: str(sum(self._counts.get(nation, {}).values()))
+                  for nation in (*NATIONS, COMMON)}
+        badges[COMMON] = f"Toutes · {badges[COMMON]}"
+        self.picker.set_badges(badges)
         n = self._trash_count
         self.trash_button.configure(text=f"🗑 Corbeille ({n})" if n else "🗑 Corbeille (vide)")
-        self.trash_button.state(["!disabled"] if n else ["disabled"])
+        self.trash_button.state(["!disabled"] if n or self._refused else ["disabled"])
 
     def _show_info(self) -> None:
         """La phrase sous les boutons : ce que l'appli fera avec ces sons."""
@@ -846,7 +878,7 @@ class SoundsPage(Page):
             action(row)
 
     def remove_sound(self, row: _Row) -> None:
-        """Corbeille (récupérable). Un son de GitHub est seulement désactivé."""
+        """Corbeille (récupérable). Un son de GitHub y part aussi, et ne revient pas tout seul."""
         entry = row.take()
         if entry is None:
             return
@@ -874,14 +906,14 @@ class SoundsPage(Page):
 
         # la liste suit tout de suite (sans attendre la relecture du dossier) : un 2e clic
         # arrive sur une ligne qui montre déjà le bon son, et ``take`` l'ignore
-        if dest == entry.path:
+        if dest == entry.path:  # (bibliothèque qui n'a fait que le décocher)
             self.entries = [dataclasses.replace(e, enabled=False) if e.path == entry.path else e
                             for e in self.entries]
-            text = (f"« {entry.name} » vient de GitHub : je l'ai seulement décoché. Supprimé, il "
-                    "reviendrait la prochaine fois que tu récupères les sons de GitHub.")
+            text = f"« {entry.name} » est décoché."
         else:
             self.entries = [e for e in self.entries if e.path != entry.path]
-            text = f"« {entry.name} » est dans la corbeille."
+            text = (f"« {entry.name} » est dans la corbeille : il ne reviendra pas."
+                    if entry.source == "github" else f"« {entry.name} » est dans la corbeille.")
         self._fill()
         self._show_info()
         self.app.toast(text, "info", UNDO_MS, action=("Annuler", undo))
@@ -910,11 +942,7 @@ class SoundsPage(Page):
         new = moved[-1]
         if new != entry.path:
             self._after_move(entry.path, new)
-            if entry.source == "github":
-                self.app.toast(f"« {entry.name} » vient de GitHub : j'en ai fait une copie à toi, "
-                               f"« {new.stem} », et j'ai décoché l'original.", "info", 7000)
-            else:
-                self.app.toast(f"Renommé : « {new.stem} ».", "ok")
+            self.app.toast(f"Renommé : « {new.stem} ».", "ok")
         self.app.refresh_library()
         self.reload(focus=new)
 
@@ -949,8 +977,9 @@ class SoundsPage(Page):
                 return
             dlg.close(new)
             self._after_move(entry.path, new)
-            self.app.toast(f"« {entry.name} » est maintenant dans {place_label(nation, event)}.",
-                           "ok", 7000,
+            renamed = f", sous le nom « {new.stem} »" if new.stem != entry.name else ""
+            self.app.toast(f"« {entry.name} » est maintenant dans {place_label(nation, event)}"
+                           f"{renamed}.", "ok", 7000,
                            action=("Voir", lambda: self.show_folder(nation, event, focus=new)))
             self.app.refresh_library()
 
@@ -975,7 +1004,9 @@ class SoundsPage(Page):
         """Fenêtre « Corbeille » : écouter et remettre à leur place les sons supprimés.
 
         La corbeille ne fait que grossir (rien n'est jamais effacé) : ses lignes sont créées par
-        petits paquets, et « Tout remettre » travaille dans un fil de fond.
+        petits paquets, et « Tout remettre » travaille dans un fil de fond. « Tout remettre »
+        rend aussi les voix toutes prêtes supprimées dont le fichier n'est plus dans la
+        corbeille (effacé à la main) : elles reviendront à la prochaine récupération.
         """
         app, lib = self.app, self.app.engine.library
         dlg = widgets.Dialog(self, "Corbeille")
@@ -990,6 +1021,7 @@ class SoundsPage(Page):
         lines: dict[Path, ttk.Frame] = {}
         pending: list[Path] = list(reversed(lib.trash()))  # (lignes pas encore créées, à l'envers)
         busy = [False]  # « Tout remettre » est en route
+        refused = [_refused_count(lib)]  # voix toutes prêtes supprimées (la synchro ne les remet pas)
 
         def where(path: Path) -> str:
             try:
@@ -1001,6 +1033,10 @@ class SoundsPage(Page):
         def refresh_empty() -> None:
             if not lines and not pending and not empty.winfo_manager():
                 empty.pack(anchor="w", pady=px(8))
+            if not lines and not pending:
+                empty.configure(text="La corbeille est vide." if not refused[0] else
+                                "La corbeille est vide. Tu as supprimé des voix toutes prêtes : "
+                                "« Tout remettre » les fera revenir.")
             hidden = len(pending) if len(lines) >= MAX_TRASH_LINES else 0
             if hidden:
                 more.configure(text=f"… et {hidden} autre{'s' if hidden > 1 else ''} "
@@ -1010,7 +1046,8 @@ class SoundsPage(Page):
                     more.pack(fill="x", pady=(px(6), 0))
             elif more.winfo_manager():
                 more.pack_forget()
-            all_button.state(["disabled"] if busy[0] or not (lines or pending) else ["!disabled"])
+            all_button.state(["disabled"] if busy[0] or not (lines or pending or refused[0])
+                             else ["!disabled"])
 
         def drop_line(path: Path, timers: bool = True) -> None:
             line = lines.pop(path, None)
@@ -1031,6 +1068,7 @@ class SoundsPage(Page):
                 return None
             drop_line(path)
             if not quiet:
+                refused[0] = _refused_count(lib)  # (une voix toute prête n'est plus supprimée)
                 app.toast(f"« {back.stem} » est revenu dans {where(path) or 'tes sons'}.", "ok")
                 app.refresh_library()
                 if pending and len(lines) < MAX_TRASH_LINES:
@@ -1042,12 +1080,12 @@ class SoundsPage(Page):
             if busy[0]:
                 return
             paths = [*lines, *reversed(pending)]
-            if not paths:
+            if not paths and not refused[0]:
                 return
             busy[0] = True
             refresh_empty()
 
-            def work() -> tuple[list[Path], list[str]]:
+            def work() -> tuple[list[Path], list[str], int]:
                 back: list[Path] = []
                 errors: list[str] = []
                 for path in paths:
@@ -1057,11 +1095,18 @@ class SoundsPage(Page):
                         errors.append(str(exc))
                     else:
                         back.append(path)
-                return back, errors
+                forgotten = 0
+                if not errors:  # tout est remis : les voix effacées de la corbeille reviendront
+                    try:
+                        forgotten = _forget_refused(lib)
+                    except LibraryError as exc:
+                        errors.append(str(exc))
+                return back, errors, forgotten
 
-            def done(result: tuple[list[Path], list[str]]) -> None:
+            def done(result: tuple[list[Path], list[str], int]) -> None:
                 busy[0] = False
-                back, errors = result
+                back, errors, forgotten = result
+                refused[0] = _refused_count(lib)
                 if not dlg.closed:
                     widgets.cancel_timers(zone.inner)  # (une fois pour toutes les lignes)
                     for path in back:
@@ -1071,6 +1116,9 @@ class SoundsPage(Page):
                 if n:
                     app.toast("1 son est revenu à sa place." if n == 1 else
                               f"{n} sons sont revenus à leur place.", "ok")
+                if forgotten:
+                    app.toast("Les voix toutes prêtes que tu avais supprimées reviendront à la "
+                              "prochaine récupération.", "ok", 6000)
                 if errors:
                     more = f" (et {len(errors) - 1} autre(s))" if len(errors) > 1 else ""
                     app.toast(errors[0] + more, "error", 7000)
@@ -1130,7 +1178,7 @@ class SoundsPage(Page):
         dlg.add_button("📁 Ouvrir le dossier", lambda: app.open_folder(lib.trash_dir), side="left")
         dlg.lines, dlg.pending = lines, pending  # type: ignore[attr-defined]
         dlg.restore, dlg.restore_all = restore, restore_all  # type: ignore[attr-defined]
-        dlg.all_button = all_button  # type: ignore[attr-defined]
+        dlg.all_button, dlg.empty = all_button, empty  # type: ignore[attr-defined]
         dlg.on_closed = lambda _result: app.engine.audio.stop_preview()
         add_lines(TRASH_FIRST_LINES)
         dlg.show()
@@ -1216,7 +1264,7 @@ class SoundsPage(Page):
         """Fabrique un bruitage (dans un fil de travail) puis l'ouvre dans l'éditeur."""
         if not fx.available() or self.app.fx_ok is False:
             self.app.toast("Les bruitages ne marchent pas sur ce PC : il manque un morceau de "
-                           "l'appli. Réinstalle-la.", "warn", 7000)
+                           "l'appli. Retélécharge-la.", "warn", 7000)
             return
         if self._opening:  # un bruitage ou un son est déjà en train de s'ouvrir
             return
@@ -1245,8 +1293,9 @@ class SoundsPage(Page):
         self.app.sync_sounds()
 
     def _set_sync_state(self, running: bool) -> None:
-        self.sync_button.state(["disabled"] if running else ["!disabled"])
-        self.sync_button.configure(text="🔄 GitHub…" if running else "🔄 GitHub")
+        for button in (self.sync_button, self.empty_sync):
+            button.state(["disabled"] if running else ["!disabled"])
+        self.sync_button.configure(text=SYNC_TEXT + "…" if running else SYNC_TEXT)
 
     def open_upload(self) -> None:
         """Ouvre la page GitHub où déposer des sons pour la nation et l'événement affichés."""
@@ -1261,7 +1310,7 @@ class SoundsPage(Page):
         def done(opened: bool) -> None:
             if opened:
                 self.app.toast(f"J'ouvre GitHub dans ton navigateur, dossier {place}. Dépose tes "
-                               "sons sur la page, valide, puis reviens cliquer sur « 🔄 GitHub ».",
+                               f"sons sur la page, valide, puis reviens cliquer sur « {SYNC_TEXT} ».",
                                "info", 9000)
             else:
                 failed(None)
