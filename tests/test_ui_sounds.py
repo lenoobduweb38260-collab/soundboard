@@ -219,8 +219,11 @@ def test_empty_folder_says_what_to_do(app):
 
 def test_unknown_nation_shows_all_nations_not_a_random_one(app, monkeypatch):
     """Nation pas encore connue : la page s'ouvre sur « Toutes les nations », pas sur une
-    nation que le joueur n'a pas choisie (les sons ajoutés iraient là sans qu'il le sache)."""
-    monkeypatch.setattr(app, "current_nation", lambda: None)
+    nation que le joueur n'a pas choisie (les sons ajoutés iraient là sans qu'il le sache) :
+    ni « États-Unis » (la valeur de départ), ni une nation choisie à la main un jour."""
+    app.cfg["nation_mode"], app.cfg["manual_nation"], app.cfg["last_nation"] = "auto", "italy", ""
+    monkeypatch.setattr(app.engine, "nation", None)
+    assert app.known_nation() is None and app.current_nation() == "italy"
     app.show_page("sounds")
     page = app.pages["sounds"]
     wait(app, lambda: loaded(page) and page._loaded_once, what="la page")  # noqa: SLF001
@@ -1214,6 +1217,27 @@ def test_recorder_mic_choice(app, mic):
     again.cancel()
 
 
+def test_recorder_without_sure_nation_lets_the_editor_ask(app, mic, monkeypatch):
+    """Auto, rien vu dans le jeu, aucun drapeau cliqué : « Enregistrer ma voix » ne range pas
+    la voix dans une nation au hasard (ni « États-Unis », ni une nation choisie à la main un
+    jour) : la fenêtre le dit, et l'éditeur reçoit nation=None pour la faire choisir."""
+    app.cfg["nation_mode"], app.cfg["manual_nation"], app.cfg["last_nation"] = "auto", "italy", ""
+    monkeypatch.setattr(app.engine, "nation", None)
+    assert app.known_nation() is None and app.current_nation() == "italy"
+    opened = {}
+    monkeypatch.setattr(app, "open_editor", lambda x, sr, **kw: opened.update(kw, x=x))
+    dlg = record.open_recorder(app)
+    wait(app, lambda: dlg.state in ("idle", "nomic") and not dlg._monitor_busy)  # noqa: SLF001
+    assert dlg.nation is None and dlg._flag is None  # noqa: SLF001 - pas de drapeau au hasard
+    labels = [str(w.cget("text")) for w in dlg.body.winfo_children()[2].winfo_children()]
+    assert "Rechargement · nation à choisir dans l'éditeur" in labels, labels
+    dlg.toggle()
+    wait(app, lambda: dlg.state == "rec")
+    dlg.toggle()
+    wait(app, lambda: "x" in opened, what="l'éditeur")
+    assert opened["nation"] is None and opened["name"] == record.DEFAULT_NAME
+
+
 def test_recorder_close_while_recording_releases_mic(app, mic):
     dlg = open_dialog(app)
     dlg.toggle()
@@ -1375,6 +1399,7 @@ def test_place_text_and_small_helpers():
     assert record.place_text("france", "ready") == "France · Canon prêt"
     assert record.place_text("common", "reload") == "Toutes les nations · Rechargement"
     assert record.place_text("pads", "") == "Boutons"
+    assert record.place_text(None, "reload") == "Rechargement · nation à choisir dans l'éditeur"
     assert sounds_mod.place_label("usa", "reload") == "États-Unis · Rechargement"
     assert sounds_mod.duration_text(1.44) == "1,4 s" and sounds_mod.duration_text(0) == "—"
     assert sounds_mod.duration_text(65.2) == "1 min 05"

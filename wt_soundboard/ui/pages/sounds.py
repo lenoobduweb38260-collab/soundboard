@@ -428,8 +428,10 @@ class SoundsPage(Page):
 
     def _app_nation(self) -> str:
         """La nation de l'appli ; inconnue (Auto, rien vu dans le jeu) : « Toutes les nations »,
-        jamais une nation choisie au hasard (le titre dit où vont les sons ajoutés)."""
-        nation = self.app.current_nation()
+        jamais une nation choisie au hasard (le titre dit où vont les sons ajoutés).
+        (``app.known_nation`` : ``current_nation`` rend « usa » quand rien n'est sûr.)"""
+        known = getattr(self.app, "known_nation", None)
+        nation = known() if callable(known) else self.app.current_nation()
         return nation if nation in NATIONS else COMMON
 
     def on_hide(self) -> None:
