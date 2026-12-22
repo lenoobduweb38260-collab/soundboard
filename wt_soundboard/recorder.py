@@ -87,7 +87,7 @@ def _run_with_timeout(fn: Callable[[], None], timeout: float, what: str) -> bool
 
 
 # ---------------------------------------------------------------- micro
-_MIC_MISSING = "Il manque le composant audio (sounddevice) : réinstalle l'appli."
+_MIC_MISSING = "Il manque un morceau de l'appli pour le micro : retélécharge-la."
 _MIC_OPEN = ("Impossible d'ouvrir ton micro. Vérifie qu'il est branché et que Windows "
              "autorise les applis à utiliser le micro.")
 _MIC_LOST = "Le micro s'est arrêté tout seul (débranché ?). Rebranche-le puis recommence."
@@ -333,8 +333,7 @@ class MicRecorder:
 # ---------------------------------------------------------------- son du PC
 _LB_SUFFIX = " [Loopback]"
 _LB_NOT_WINDOWS = "La capture du son du PC ne marche que sous Windows."
-_LB_MISSING = ("Il manque le composant de capture du son du PC (PyAudioWPatch) : "
-               "réinstalle l'appli.")
+_LB_MISSING = "Il manque un morceau de l'appli pour écouter le son du PC : retélécharge-la."
 _LB_NO_DEVICE = ("Aucune sortie audio à capturer. Vérifie qu'un casque ou des haut-parleurs "
                  "sont branchés.")
 _LB_OPEN = ("Impossible de capturer le son du PC. Vérifie que ton casque ou tes haut-parleurs "

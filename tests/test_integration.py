@@ -581,12 +581,13 @@ def test_radio_status_says_why_the_effect_does_nothing(tmp_path, monkeypatch):
     status = engine.radio_status()
     assert set(status) == {"available", "reason", "enabled", "active", "talking", "error", "status"}
     assert status["available"] and status["enabled"] and not status["active"]
-    assert "micro n'est pas envoyé dans le faux micro" in status["reason"]
+    assert "Ta voix n'est pas envoyée dans le faux micro" in status["reason"]
+    assert "« Envoyer ma voix dans le faux micro »" in status["reason"]  # le vrai nom de la case
     assert engine.cable.radio is None and engine._radio is None  # rien de créé pour rien
     cfg["mic_passthrough"] = True  # coché, mais pas de micro trouvé
     assert "Je ne trouve pas ton micro" in engine.radio_status()["reason"]
     engine.cable = None
-    assert "faux micro n'est pas branché" in engine.radio_status()["reason"]
+    assert "Faux micro introuvable" in engine.radio_status()["reason"]
     cfg["radio_enabled"] = False
     status = engine.radio_status()
     assert status == {"available": True, "reason": "", "enabled": False, "active": False,
@@ -770,8 +771,10 @@ def test_capture_mic_errors_are_clear_and_french(tmp_path, monkeypatch):
         engine.capture_mic(1)  # le micro virtuel n'est pas un micro
     monkeypatch.setattr(audio_mod, "sd", FakeSD([HEADSET, MIC], default_out=0, default_in=1))
     cfg["mic_device"] = "Micro disparu [MME]"
-    with pytest.raises(LiveError, match="introuvable"):
+    with pytest.raises(LiveError, match="introuvable") as info:
         engine.capture_mic(1)
+    assert str(info.value).startswith("« Micro disparu » est introuvable") and "[MME]" not in str(info.value)
+    assert str(info.value).endswith("Réglages.")  # affiché tel quel : la phrase finit par un point
     cfg["mic_device"] = ""
     sd = FakeSD([HEADSET, MIC], default_out=0, default_in=1)
     sd.InputStream = lambda **kw: (_ for _ in ()).throw(RuntimeError("PaErrorCode -9999"))

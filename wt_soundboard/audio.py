@@ -59,9 +59,9 @@ CALLBACK_FAILS = 50  # rappels de suite en erreur (silence) : la sortie est comp
 CAPTURE_MIN, CAPTURE_MAX = 0.2, 30.0  # secondes pour « M'écouter »
 
 RADIO_PROBLEM = ("L'effet radio a eu un problème : il est coupé, ta voix passe normalement. "
-                 "Décoche puis recoche l'effet pour le relancer.")
+                 "Éteins puis rallume l'effet radio pour réessayer.")
 MUSIC_PROBLEM = ("La musique de fond a eu un problème : elle est coupée, ta voix passe "
-                 "normalement. Décoche puis recoche la musique pour la relancer.")
+                 "normalement. Éteins puis rallume la musique pour réessayer.")
 
 
 class LiveError(RuntimeError):
@@ -113,7 +113,9 @@ def find_device(label: str, kind: str) -> int | None:
     for i, info in enumerate(devices):
         if info[key] > 0 and name in info["name"].lower():
             return i
-    raise ValueError(f"Appareil audio introuvable : {label} (débranché ?)")
+    # Sans point final : l'interface l'écrit après « Le son ne marche pas : ».
+    raise ValueError(f"« {label.rsplit(' [', 1)[0].strip()} » est introuvable (débranché ?) : "
+                     f"rebranche-le, ou choisis « Automatique » dans Réglages")
 
 
 _CABLE_IN = re.compile(r"\bcable\b.*\bin(put)?\b")  # « CABLE In 16ch », « CABLE-A Input »…
@@ -311,6 +313,10 @@ MIC_BLOCKED_TEXT = ("Ton micro ne s'ouvre pas : les sons partent, mais pas ta vo
                     "Clique ensuite sur « Relancer le son ».")
 MONITOR_MISSING_TEXT = ("Ton casque ne s'ouvre pas : tes coéquipiers entendent les sons, mais pas "
                         "toi. Rebranche-le, puis clique sur « Relancer le son ».")
+# Le faux micro lui-même refuse de démarrer (erreur du pilote). Sans point final : l'interface
+# l'écrit après « Le son ne marche pas : ».
+CABLE_BLOCKED_TEXT = ("le faux micro ne s'ouvre pas. Clique sur « Relancer le son ». Si ça "
+                      "continue, redémarre le PC")
 
 
 class MicSource:
@@ -740,7 +746,7 @@ class AudioEngine:
         if mic_idx is None:
             return
         if is_virtual_cable(devices[mic_idx]["name"]):
-            raise ValueError("« Mon micro » est réglé sur le faux micro lui-même : choisis ton "
+            raise ValueError("« Ton micro » est réglé sur le faux micro lui-même : choisis ton "
                              "vrai micro dans Réglages, onglet « Audio » (sinon écho).")
         self.mic = MicSource(mic_idx, self.cable.samplerate, latency=latency)
         self.mic_name = devices[mic_idx]["name"]
@@ -818,17 +824,32 @@ class AudioEngine:
                 # mise en route charge un gros composant de calcul (une demi-seconde) ; faite
                 # pendant que le son tourne, elle retarderait le rappel audio (voix hachée).
                 self._reconcile_radio(self._live_plan())
-            for part in (self.mic, self.cable, self.monitor):
-                if part is not None:
-                    part.start()
+            # le faux micro d'abord : lui seul est indispensable
+            if self.cable is not None:
+                self.cable.start()
+            self._start_part("mic", MIC_BLOCKED_TEXT)
+            self._start_part("monitor", MONITOR_MISSING_TEXT)
         except ValueError as exc:  # nos propres messages, déjà en français simple
             log.exception("Erreur audio")
             self.error = str(exc)
             self._teardown()
-        except Exception as exc:
+        except Exception:  # le détail technique reste dans le journal (ci-dessus)
             log.exception("Erreur audio")
-            self.error = f"le son ne démarre pas, vérifie tes appareils audio ({exc})"
+            self.error = CABLE_BLOCKED_TEXT
             self._teardown()
+
+    def _start_part(self, name: str, problem: str) -> None:
+        """Démarre le micro ou le casque ; s'il refuse, il est refermé et signalé, le faux micro
+        continue (les sons partent)."""
+        part = getattr(self, name)
+        if part is None:
+            return
+        try:
+            part.start()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s : démarrage impossible : %s", name, exc, exc_info=True)
+            self._close_part(name)
+            self.part_problems.append(problem)
 
     def stop(self) -> None:
         with self._live_lock:
@@ -1339,19 +1360,19 @@ class AudioEngine:
         reason = ""
         if not self._radio_avail:
             reason = ("L'effet radio ne marche pas sur ce PC : il manque un morceau de "
-                      "l'appli. Réinstalle-la.")
+                      "l'appli. Retélécharge-la.")
         elif enabled and error:
             reason = error
         elif enabled and cable is None:
-            reason = ("Le faux micro n'est pas branché : l'effet radio n'a rien à traiter. "
-                      "Vérifie le faux micro sur l'Accueil.")
+            reason = ("Faux micro introuvable : l'effet radio ne peut pas partir. Regarde "
+                      "l'étape 1 de l'Accueil.")
         elif enabled and cable.mic is None:
             if self.cfg.get("mic_passthrough"):
-                reason = ("Je ne trouve pas ton micro : l'effet radio n'a rien à traiter. "
-                          "Vérifie ton micro sur l'Accueil.")
+                reason = ("Je ne trouve pas ton micro : pas de voix à transformer. Branche-le, "
+                          "puis regarde l'Accueil.")
             else:
-                reason = ("Ton micro n'est pas envoyé dans le faux micro : l'effet radio n'a "
-                          "rien à traiter. Active l'envoi de ton micro dans les réglages audio.")
+                reason = ("Ta voix n'est pas envoyée dans le faux micro. Dans Réglages, onglet "
+                          "« Audio », allume « Envoyer ma voix dans le faux micro ».")
         if reason:
             status = reason
         elif not enabled:
@@ -1391,8 +1412,8 @@ class AudioEngine:
         elif not app:
             status = "Aucune application n'est choisie pour la musique."
         elif cable is None:
-            status = error = ("Le faux micro n'est pas branché : la musique n'a nulle part où "
-                              "aller. Vérifie le faux micro sur l'Accueil.")
+            status = error = ("Faux micro introuvable : la musique ne peut pas partir. Regarde "
+                              "l'étape 1 de l'Accueil.")
         elif source is None:
             status = "La musique se prépare…"
         else:
@@ -1458,8 +1479,8 @@ class AudioEngine:
                 raise LiveError("Je ne trouve pas de micro sur ce PC. Branche un micro, "
                                 "puis réessaie.")
             if is_virtual_cable(devices[idx]["name"]):
-                raise LiveError("« Mon micro » est réglé sur le micro virtuel lui-même : "
-                                "choisis ton vrai micro.")
+                raise LiveError("« Ton micro » est réglé sur le faux micro lui-même : "
+                                "choisis ton vrai micro dans Réglages.")
             rate = int(sd.query_devices(idx, "input")["default_samplerate"])
             mic = MicSource(idx, rate, max_latency=seconds + 2.0, latency=cfg["audio_latency"])
             mic.start()
@@ -1470,8 +1491,8 @@ class AudioEngine:
             voice = mic.read(min(want, mic._count))
         except LiveError:
             raise
-        except ValueError as exc:  # « Appareil audio introuvable… » : déjà en français
-            raise LiveError(str(exc)) from exc
+        except ValueError as exc:  # « … est introuvable » : déjà en français, sans point final
+            raise LiveError(str(exc).rstrip(".") + ".") from exc
         except Exception as exc:
             log.exception("Écoute du micro impossible")
             raise LiveError("Impossible d'ouvrir ton micro. Vérifie qu'il est branché et que "

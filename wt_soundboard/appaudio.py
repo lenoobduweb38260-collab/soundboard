@@ -1089,8 +1089,9 @@ class AppAudioSource:
                         error = self._scan(stop, psutil, proctap, captures, state)
                     except Exception as exc:
                         log.exception("surveillance de %s", self.exe)
-                        error = (f"Problème pendant la recherche de {self.name} "
-                                 f"({type(exc).__name__}).")
+                        # le détail reste dans le journal (ci-dessus) ; la boucle réessaie
+                        error = (f"Je n'arrive pas à trouver {self.name} pour l'instant. "
+                                 "Je réessaie tout seul.")
                     self._publish(captures, error, state)
                     next_scan = time.monotonic() + self.scan_interval
                 elif captures and self.scan_interval > _GUARD_INTERVAL:

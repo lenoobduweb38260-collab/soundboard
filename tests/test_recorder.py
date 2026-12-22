@@ -359,7 +359,7 @@ def test_mic_without_sounddevice(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", None)  # import impossible
     rec = MicRecorder()
     rec.start()
-    assert not rec.recording and "sounddevice" in rec.error
+    assert not rec.recording and rec.error == recorder._MIC_MISSING and "sounddevice" not in rec.error
     assert len(rec.stop()[0]) == 0
 
 
@@ -882,7 +882,7 @@ def test_available_reasons(monkeypatch):
     assert ok is False and "Windows" in why
     monkeypatch.setattr(recorder, "_platform", lambda: "win32")
     ok, why = LoopbackCapture.available()
-    assert ok is False and "PyAudioWPatch" in why and "réinstalle" in why
+    assert ok is False and "retélécharge" in why and "PyAudioWPatch" not in why
     install(monkeypatch, FakeWorld())
     assert LoopbackCapture.available() == (True, "")
 
@@ -1318,7 +1318,7 @@ def test_loopback_without_library(monkeypatch):
     monkeypatch.setattr(recorder, "_platform", lambda: "win32")
     cap = LoopbackCapture()
     cap.start()
-    assert not cap.running and "PyAudioWPatch" in cap.error
+    assert not cap.running and cap.error == recorder._LB_MISSING and "PyAudioWPatch" not in cap.error
     cap.stop()
 
 
@@ -1328,7 +1328,7 @@ def test_loopback_start_outside_windows_gives_the_same_reason_as_available(monke
     cap = LoopbackCapture()
     cap.start()
     assert not cap.running and cap.error == LoopbackCapture.available()[1]
-    assert "Windows" in cap.error and "réinstalle" not in cap.error
+    assert "Windows" in cap.error and "retélécharge" not in cap.error
     cap.stop()
 
 

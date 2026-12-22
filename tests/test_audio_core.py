@@ -281,15 +281,22 @@ def test_preview_fails_politely(tmp_path, monkeypatch):
 def test_audio_start_error_messages_are_french(tmp_path, monkeypatch):
     sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, fail_output={0})
     cfg, engine = _audio(tmp_path, monkeypatch, sd)
-    assert engine.error.startswith("le son ne démarre pas") and engine.cable is None
+    # le faux micro refuse de s'ouvrir : une phrase simple, sans l'anglais de PortAudio
+    assert engine.error == audio_mod.CABLE_BLOCKED_TEXT and engine.cable is None
+    assert "PaErrorCode" not in engine.error and "Relancer le son" in engine.error
     sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2)
     cfg, engine = _audio(tmp_path, monkeypatch, sd, mic_device="CABLE Output (VB-Audio Virtual Cable) [MME]")
     # micro mal choisi : dit clairement, mais le faux micro reste ouvert (les sons partent)
     assert engine.error is None and engine.cable is not None and engine.mic is None
     assert any("choisis ton vrai micro" in p for p in engine.part_problems)
+    # le réglage s'appelle « Ton micro » dans Réglages ; « lui-même » sert à l'Accueil
+    assert engine.part_problems[0].startswith("« Ton micro » est réglé sur le faux micro lui-même")
+    for text in (audio_mod.RADIO_PROBLEM, audio_mod.MUSIC_PROBLEM):  # ce sont des interrupteurs
+        assert "Éteins puis rallume" in text and "coche" not in text
     engine.stop()
     cfg, engine = _audio(tmp_path, monkeypatch, sd, output_device="Débranché [MME]")
-    assert engine.error.startswith("Appareil audio introuvable")
+    assert engine.error.startswith("« Débranché » est introuvable") and "[MME]" not in engine.error
+    assert "Automatique" in engine.error and not engine.error.endswith(".")  # l'interface le met
     engine.stop()
     cfg, engine = _audio(tmp_path, monkeypatch, sd)  # réglages normaux
     assert engine.error is None and engine.mic_name == MIC[0] and engine.monitor_name == HEADSET[0]
@@ -309,6 +316,46 @@ def test_missing_mic_or_headset_keeps_the_fake_mic_open(tmp_path, monkeypatch):
     assert engine.mic is not None and "casque" in engine.part_problems[0]
     open_kinds = sorted(s.kind for s in sd.streams if not s.closed)
     assert open_kinds.count("output") >= 1 and "input" in open_kinds
+
+
+class _RefusingSD(FakeSD):
+    """Le micro ou le casque s'ouvre, mais refuse de démarrer."""
+
+    def __init__(self, *args, refuse=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refuse = set(refuse)
+
+    def _stream(self, kind, kw):
+        stream = (FakeSD.OutputStream if kind == "output" else FakeSD.InputStream)(self, **kw)
+        if kw.get("device") in self.refuse:
+            def start():
+                raise RuntimeError("Error starting stream: Unanticipated host error [PaErrorCode -9999]")
+            stream.start = start
+        return stream
+
+    def OutputStream(self, **kw):  # noqa: N802
+        return self._stream("output", kw)
+
+    def InputStream(self, **kw):  # noqa: N802
+        return self._stream("input", kw)
+
+
+def test_mic_or_headset_that_refuses_to_start_keeps_the_fake_mic(tmp_path, monkeypatch):
+    sd = _RefusingSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, refuse={2})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.error is None and engine.cable is not None and engine.cable.stream.active
+    assert engine.mic is None and engine.cable.mic is None and engine.mic_name == ""
+    assert engine.part_problems == [audio_mod.MIC_BLOCKED_TEXT]
+    assert engine.monitor is not None and engine.monitor.stream.active
+    sd = _RefusingSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, refuse={1})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.error is None and engine.cable.stream.active and engine.mic is not None
+    assert engine.monitor is None and engine.part_problems == [audio_mod.MONITOR_MISSING_TEXT]
+    # le faux micro lui-même refuse : tout est refermé, avec une phrase simple
+    sd = _RefusingSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, refuse={0})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.error == audio_mod.CABLE_BLOCKED_TEXT and engine.cable is None
+    assert all(s.closed for s in sd.streams)
 
 
 def test_levels_for_vu_meters(tmp_path):
