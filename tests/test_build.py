@@ -1,0 +1,178 @@
+"""Fabrication et vérification de l'exe : icône, version, travaux de la CI, bureau de la machine
+d'essai. Rien de lourd ici (ni Tk, ni son) : ce fichier tourne partout."""
+from __future__ import annotations
+
+import ctypes
+import importlib.util
+import json
+import struct
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "build.yml"
+
+
+def _load_tool(name: str):
+    path = ROOT / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"outil_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _png_pixels(data: bytes) -> tuple[int, list[list[tuple[int, ...]]]]:
+    """Lit un PNG RGBA 8 bits sans filtre (celui de make_icon)."""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, idat, size = 8, b"", 0
+    while pos < len(data):
+        (length,), kind = struct.unpack(">I", data[pos:pos + 4]), data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            size, height, depth, color = struct.unpack(">IIBB", body[:10])
+            assert (height, depth, color) == (size, 8, 6)
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + length
+    raw = zlib.decompress(idat)
+    rows, stride = [], 1 + 4 * size
+    for y in range(size):
+        line = raw[y * stride:(y + 1) * stride]
+        assert line[0] == 0
+        rows.append([tuple(line[1 + 4 * x:5 + 4 * x]) for x in range(size)])
+    return size, rows
+
+
+def _ico_images(data: bytes) -> dict[int, bytes]:
+    reserved, kind, count = struct.unpack("<HHH", data[:6])
+    assert (reserved, kind) == (0, 1)
+    images = {}
+    for i in range(count):
+        w, h, _colors, _res, planes, bits, length, offset = struct.unpack(
+            "<BBBBHHII", data[6 + 16 * i:22 + 16 * i])
+        assert w == h and (planes, bits) == (1, 32)
+        images[w or 256] = data[offset:offset + length]
+    return images
+
+
+# ---------------------------------------------------------------- travaux de la CI
+def test_ci_matrix_runs_every_test_file_once():
+    tool = _load_tool("run_tests")
+    entries = tool.entries()
+    files = sorted(p.name for p in (ROOT / "tests").glob("test_*.py"))
+    main = [e for e in entries if not e["ecran"]]
+    seen = [Path(f).name for e in main for f in e["fichiers"]]
+    assert sorted(seen) == files and len(seen) == len(set(seen))
+    for entry in main:  # un fichier qui ouvre l'appli a sa machine à lui
+        names = [Path(f).name for f in entry["fichiers"]]
+        assert len(names) == 1 or not any(tool.opens_windows(n) for n in names)
+    quick = [e for e in main if e["entree"] == tool.NO_WINDOW_ENTRY]
+    assert len(quick) == 1 and len(quick[0]["fichiers"]) >= 10
+    # 20 machines à la fois pour tout le dépôt : en laisser pour les essais à la main
+    assert len(entries) <= 14
+    matrix = json.loads(json.dumps(tool.matrix()))
+    assert [m["entree"] for m in matrix["include"]] == [e["entree"] for e in entries]
+    assert all(m["entree"].isascii() for m in matrix["include"])
+    big = [e for e in entries if e["ecran"]]
+    assert big and big[0]["ecran"] == "1920x1080"
+    assert all((ROOT / f).is_file() for e in big for f in e["fichiers"])
+
+
+def test_ci_matrix_groups_new_quick_files(tmp_path):
+    tool = _load_tool("run_tests")
+    for name in ("test_ui_neuf.py", "test_selftest.py", "test_a.py", "test_b.py"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    names = {e["entree"]: e["fichiers"] for e in tool.entries(tmp_path)}
+    assert names["test_ui_neuf.py"] == ["tests/test_ui_neuf.py"]
+    assert names["test_selftest.py"] == ["tests/test_selftest.py"]
+    assert names[tool.NO_WINDOW_ENTRY] == ["tests/test_a.py", "tests/test_b.py"]
+
+
+def test_ci_workflow_uses_short_timeouts_and_a_read_only_token():
+    text = WORKFLOW.read_text("utf-8")
+    assert "--timeout 180" not in text and "--timeout 60" in text
+    assert "tools/run_tests.py --matrice" in text and "--relance" in text
+    yaml = pytest.importorskip("yaml")
+    flow = yaml.safe_load(text)
+    assert flow["permissions"] == {"contents": "read"}
+    jobs = flow["jobs"]
+    for name, job in jobs.items():
+        writes = (job.get("permissions") or {}).get("contents") == "write"
+        assert writes == (name == "build"), name  # seule la publication écrit
+        for step in job["steps"]:
+            if str(step.get("uses", "")).startswith("actions/checkout"):
+                assert step.get("with", {}).get("persist-credentials") is False, name
+    assert "matrix.ecran" in json.dumps(jobs["tests"]["steps"])
+
+
+def test_run_tests_retries_only_what_failed(tmp_path, monkeypatch):
+    """Un fichier raté une fois est relancé seul ; dedans, seuls les essais ratés (--lf)."""
+    tool = _load_tool("run_tests")
+    mark = tmp_path / "deja_rate"
+    good = tmp_path / "test_bon.py"
+    good.write_text(f"from pathlib import Path\ndef test_ok():\n"
+                    f"    Path(r'{tmp_path}', 'bon.log').open('a').write('x')\n", encoding="utf-8")
+    flaky = tmp_path / "test_capricieux.py"
+    flaky.write_text(
+        "from pathlib import Path\n"
+        f"MARK = Path(r'{mark}')\n"
+        f"def test_toujours_bon():\n    Path(r'{tmp_path}', 'voisin.log').open('a').write('x')\n"
+        "def test_une_fois():\n"
+        "    first = not MARK.exists()\n    MARK.touch()\n    assert not first\n",
+        encoding="utf-8")
+    summary = tmp_path / "resume.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert tool.main([str(good), str(flaky), "--relance"]) == 0
+    assert (tmp_path / "bon.log").read_text() == "x"  # le fichier qui passe : une seule fois
+    assert (tmp_path / "voisin.log").read_text() == "x"  # l'essai qui passait : pas rejoué
+    assert "`test_capricieux.py` : passé au deuxième essai" in summary.read_text("utf-8")
+    # sans --relance, un échec reste un échec ; et un échec qui revient aussi
+    mark.unlink()
+    assert tool.main([str(flaky)]) == 1
+    always = tmp_path / "test_toujours.py"
+    always.write_text("def test_ko():\n    assert False\n", encoding="utf-8")
+    assert tool.main([str(always), "--relance", "--", "-p", "no:cacheprovider"]) == 1
+    assert "`test_toujours.py` : encore en échec" in summary.read_text("utf-8")
+
+
+def test_run_tests_runs_a_ci_entry(monkeypatch, capsys):
+    tool = _load_tool("run_tests")
+    calls = []
+    monkeypatch.setattr(tool, "run", lambda files, extra, retry=False: calls.append(
+        (files, extra, retry)) or 0)
+    assert tool.main(["--entree", "accueil 1920x1080", "--relance", "--", "--timeout", "60"]) == 0
+    files, extra, retry = calls[0]
+    assert [f.name for f in files] == ["test_ui_home.py"] and retry
+    assert extra == ["--timeout", "60", "-k", "fits_the_default_window"]
+    assert tool.main(["--entree", "n'existe pas"]) == 2
+    assert tool.main(["--matrice"]) == 0
+    assert json.loads(capsys.readouterr().out.strip())["include"]
+
+
+def test_ci_listing_works_with_plain_python():
+    """Le travail « liste » lance run_tests.py avec le Python d'Ubuntu, sans rien installer."""
+    done = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "run_tests.py"), "--matrice"],
+                          capture_output=True, text=True, cwd=ROOT, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert len(json.loads(done.stdout)["include"]) >= 3
+
+
+# ---------------------------------------------------------------- essais à la main (win_run)
+def test_win_run_counts_the_checks_in_progress():
+    tool = _load_tool("win_run")
+    asked = []
+
+    def fetch(path):
+        asked.append(path)
+        return {"total_count": 2} if "in_progress" in path else {"total_count": 1}
+
+    assert tool.busy_builds("moi/projet", fetch) == 3
+    assert all("workflows/build.yml/runs" in p for p in asked)
+    assert tool.busy_builds("moi/projet", lambda _p: {}) == 0  # GitHub ne répond pas
+    assert tool.busy_builds("moi/projet", lambda _p: {"total_count": "?"}) == 0
+    assert "20 machines" in tool.BUSY_TEXT.format(n=3)

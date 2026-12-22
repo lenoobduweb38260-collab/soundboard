@@ -32,6 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = "windows-essai.yml"
+BUILD_WORKFLOW = "build.yml"  # vérification de chaque envoi (essais puis exe)
 DEFAULT_REF = "medal_dev/loving-gates-wka0yr"  # branche principale du dépôt
 LIMIT = 60000  # GitHub refuse plus de 65 535 caractères pour l'ensemble des champs
 
@@ -78,6 +79,32 @@ def gh_json(path: str) -> dict:
     raise SystemExit(f"GitHub ne répond pas pour {path} : {done.stderr.strip()[:500]}")
 
 
+def _gh_once(path: str) -> dict:
+    """Une seule question à GitHub, sans attendre en cas d'échec ({} si pas de réponse)."""
+    done = subprocess.run(["gh", "api", path], capture_output=True, text=True, cwd=ROOT)
+    try:
+        return json.loads(done.stdout) if done.returncode == 0 else {}
+    except ValueError:
+        return {}
+
+
+def busy_builds(repo: str, fetch=_gh_once) -> int:
+    """Vérifications « Build Windows » (build.yml) en cours ou en attente de machine."""
+    total = 0
+    for status in ("in_progress", "queued"):
+        listing = fetch(f"repos/{repo}/actions/workflows/{BUILD_WORKFLOW}/runs?status={status}")
+        try:
+            total += int(listing.get("total_count", 0) or 0)
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return total
+
+
+BUSY_TEXT = ("[win_run] attention : {n} vérification(s) « Build Windows » en cours. GitHub ne "
+             "donne que 20 machines à la fois à tout le dépôt : chaque essai en prend une et "
+             "retarde la publication. Évite d'en lancer beaucoup en même temps.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("script")
@@ -117,6 +144,9 @@ def main() -> int:
     if size > LIMIT:
         raise SystemExit(f"trop gros pour GitHub ({size} caractères, limite {LIMIT}) : envoie "
                          "d'abord les modifications sur la branche, ou raccourcis le script")
+    busy = busy_builds(repo)
+    if busy:
+        print(BUSY_TEXT.format(n=busy), file=sys.stderr, flush=True)
     body = json.dumps({"ref": ref, "inputs": inputs})
     for attempt in range(4):  # GitHub répond parfois « introuvable » juste après un envoi
         done = subprocess.run(["gh", "api", "-X", "POST",
