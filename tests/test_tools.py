@@ -783,6 +783,48 @@ def test_check_limite_d_api_ou_erreur_http(build, code):
     assert updater.check(REPO, fetch=Fetch(http_error(code, "rate limit exceeded"))) is None
 
 
+def _http_error_with(code: int, msg: str, headers: dict) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://api.github.com/x", code, msg, headers, None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("error, attendu", [
+    (urllib.error.URLError("pas de réseau"), "pas d'internet"),
+    (TimeoutError("trop long"), "pas d'internet"),
+    (ConnectionResetError("coupé"), "pas d'internet"),
+    (http.client.RemoteDisconnected("fermé"), "pas d'internet"),
+    (_http_error_with(403, "Forbidden", {"X-RateLimit-Remaining": "0"}), "trop de demandes"),
+    (http_error(403, "rate limit exceeded"), "trop de demandes"),
+    (http_error(429), "trop de demandes"),
+    (_http_error_with(403, "Forbidden", {"X-RateLimit-Remaining": "41"}), "refuse"),
+    (http_error(404), "pas en ligne pour l'instant"),
+    (http_error(500), "souci"),
+    (http_error(418), "418"),
+    (RuntimeError("n'importe quoi"), "Réessaie plus tard"),
+])
+def test_check_dit_pourquoi_il_n_a_pas_pu_verifier(build, error, attendu):
+    """La cause est dite au joueur (updater.last_error) : pas toujours « pas d'internet ? »."""
+    build(OLD)
+    assert updater.check(REPO, fetch=Fetch(error)) is None
+    assert attendu in updater.last_error
+    if attendu != "pas d'internet":
+        assert "internet" not in updater.last_error.lower()
+    assert updater.check(REPO, fetch=Fetch(release(NEW))) is not None
+    assert updater.last_error == ""  # elle a répondu : plus rien à dire
+
+
+@pytest.mark.parametrize("body, attendu", [
+    (b"<html>Connecte-toi au wifi de l'hotel</html>", "Wi-Fi public"),
+    (b"", "Wi-Fi public"),
+    (b"\xff\xfe\x00", "Wi-Fi public"),
+    (b"[]", "réponse inattendue"),
+    (b'{"message": "API rate limit exceeded"}', "réponse inattendue"),
+])
+def test_check_reponse_qui_n_est_pas_celle_de_github(build, body, attendu):
+    build(OLD)
+    assert updater.check(REPO, fetch=Fetch(body)) is None
+    assert attendu in updater.last_error and "internet" not in updater.last_error.lower()
+
+
 def test_check_corps_de_la_limite_d_api(build):
     build(OLD)
     body = json.dumps({"message": "API rate limit exceeded for 1.2.3.4.",

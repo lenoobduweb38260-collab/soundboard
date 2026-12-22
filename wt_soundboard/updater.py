@@ -59,6 +59,13 @@ _SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _busy = threading.Lock()  # un seul téléchargement à la fois
 
+# Pourquoi la dernière vérification n'a pas répondu (phrase pour le joueur ; vide si elle a
+# répondu). ``check`` garde sa promesse « None = je ne sais pas » ; l'interface montre ceci.
+last_error: str = ""
+
+NO_INTERNET = "Impossible de joindre GitHub (pas d'internet ?). Réessaie plus tard."
+TOO_MANY = "GitHub reçoit trop de demandes pour l'instant. Réessaie dans une heure."
+
 
 class UpdateError(Exception):
     """Téléchargement raté ; le message est une phrase en français à montrer telle quelle."""
@@ -143,12 +150,62 @@ def check(repo: Any = None, fetch: Callable[[str], bytes] | None = None,
     if isinstance(repo, str) and repo.strip().lower() != UPDATE_REPO.lower():
         log.info("Mise à jour : le dépôt « %s » est ignoré, elle vient toujours de %s",
                  repo.strip()[:100], UPDATE_REPO)
+    global last_error
     try:
-        return _check(UPDATE_REPO, fetch, timeout)
+        info = _check(UPDATE_REPO, fetch, timeout)
     except Exception as exc:
         log.info("Vérification de mise à jour impossible : %s: %s",
                  exc.__class__.__name__, exc)
+        last_error = _check_problem(exc)
         return None
+    last_error = ""
+    return info
+
+
+def network_problem(exc: BaseException) -> str:
+    """Phrase simple pour une demande à GitHub qui n'a pas abouti (le détail va au journal).
+
+    Ne parle d'Internet que quand c'est vraiment la connexion : la limite de GitHub, un
+    Wi-Fi d'hôtel qui demande de se connecter ou un serveur en panne ont leur phrase.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 429 or (exc.code == 403 and _rate_limited(exc)):
+            return TOO_MANY
+        if exc.code == 403:
+            return "GitHub refuse de répondre pour l'instant. Réessaie plus tard."
+        if exc.code == 404:
+            return "Cette page n'existe pas (ou plus) sur GitHub."
+        if exc.code >= 500:
+            return "GitHub a un souci en ce moment. Réessaie plus tard."
+        return f"GitHub a répondu par une erreur ({exc.code}). Réessaie plus tard."
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        # une page web à la place de la réponse : souvent un Wi-Fi public pas encore connecté
+        return ("La réponse reçue ne vient pas de GitHub. Si tu es sur un Wi-Fi public "
+                "(hôtel, gare…), connecte-toi d'abord dans ton navigateur.")
+    if isinstance(exc, ValueError):
+        return "GitHub a envoyé une réponse inattendue. Réessaie plus tard."
+    if isinstance(exc, (OSError, http.client.HTTPException)):  # coupure, délai, nom introuvable…
+        return NO_INTERNET
+    return "Ça n'a pas marché pour l'instant. Réessaie plus tard."
+
+
+def _rate_limited(exc: urllib.error.HTTPError) -> bool:
+    """Un 403 de GitHub n'est la limite de demandes que si le compteur restant est à 0."""
+    try:
+        remaining = exc.headers.get("X-RateLimit-Remaining") if exc.headers else None
+    except Exception:
+        remaining = None
+    if remaining is not None:
+        return str(remaining).strip() == "0"
+    return "rate limit" in str(getattr(exc, "msg", "") or exc).lower()
+
+
+def _check_problem(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+        # le dépôt est fixe : sans page « latest », une publication est en cours
+        return ("La dernière version n'est pas en ligne pour l'instant. "
+                "Réessaie dans quelques minutes.")
+    return network_problem(exc)
 
 
 def _check(repo: str, fetch: Callable[[str], bytes] | None, timeout: float) -> UpdateInfo:
@@ -476,7 +533,7 @@ def _explain(exc: BaseException, dest: Path) -> str:
         return f"Impossible d'enregistrer la nouvelle version dans « {dest.parent} »."
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code in (403, 429):
-            return "GitHub reçoit trop de demandes pour l'instant. Réessaie dans une heure."
+            return TOO_MANY
         if exc.code == 404:
             return ("La nouvelle version n'est pas encore en ligne. "
                     "Réessaie dans quelques minutes.")
