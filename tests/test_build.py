@@ -91,6 +91,15 @@ def test_both_exe_recipes_give_the_icon_and_the_version():
     assert "write_build_info.py --version-seule" in (ROOT / "build_exe.bat").read_text("utf-8")
 
 
+def test_batch_files_have_windows_line_ends():
+    """Un .bat avec des fins de ligne Linux, des accents et « chcp 65001 » est mal lu par
+    cmd.exe (mesuré sur la machine Windows : « '001' is not recognized… », rien n'est
+    fabriqué) ; « Download ZIP » de GitHub garde les fins de ligne telles quelles."""
+    for name in ("build_exe.bat", "lancer.bat"):
+        data = (ROOT / name).read_bytes()
+        assert data.count(b"\n") == data.count(b"\r\n") > 0, name
+
+
 # ---------------------------------------------------------------- nom et version de l'exe
 class _Node:
     def __init__(self, *args, **kwargs):
