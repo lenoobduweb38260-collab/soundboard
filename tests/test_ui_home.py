@@ -35,6 +35,7 @@ if not _has_display():
 
 import wt_soundboard.audio as audio_mod  # noqa: E402
 from wt_soundboard import fx  # noqa: E402
+from wt_soundboard import engine as engine_mod  # noqa: E402
 from wt_soundboard.engine import LastPlayed  # noqa: E402
 from wt_soundboard.nations import NATIONS  # noqa: E402
 from wt_soundboard.ui import app as app_mod  # noqa: E402
@@ -319,10 +320,10 @@ def test_nation_step_says_last_nation_and_geforce_now():
     counts = home.Counts
     # Auto, le jeu n'a encore rien dit, le moteur garde la dernière nation sûre : pas « trouvée »
     step = home.nation_step("auto", "germany", counts(own=2, ready=2, total=2), "",
-                            "dernière nation")
+                            engine_mod.LAST_TIME)
     assert (step.kind, step.mode) == ("info", "last") and "Trouvée" not in step.text
     assert "Allemagne (ta dernière nation)" in step.text and "clique sur ton drapeau" in step.text
-    assert home.nation_step("auto", "germany", counts(), "", "API du jeu").mode == "found"
+    assert home.nation_step("auto", "germany", counts(), "", engine_mod.API_SOURCE).mode == "found"
     # GeForce Now vu devant, le jeu ne répond jamais : un avertissement, même avec des sons
     # « Toutes les nations » (avant : une simple information)
     step = home.nation_step("auto", None, counts(common=2, ready=5, total=5), cloud=True)
@@ -345,6 +346,10 @@ def test_refused_shot_text():
     assert home.refusal_text((now - 3600, "pause"), None, now) == ""  # trop vieux
     for broken in (None, (), ("x", "y"), (now, ""), "texte", (float("nan"), "pause")):
         assert home.refusal_text(broken, None, now) == ""
+    # la vraie valeur du moteur (Refusal) et ses vraies raisons
+    why = engine_mod.REFUSAL_WHY[engine_mod.NOT_IN_FRONT]
+    assert home.refusal_text(engine_mod.Refusal(now - 30, why), None, now) == (
+        f"Dernier tir entendu à {stamp} : pas de son, {why}.")
 
 
 def test_session_and_trigger_texts():
@@ -1059,6 +1064,24 @@ def test_last_refused_shot_is_shown_on_the_play_card(app, page, monkeypatch):
     page.test_button.invoke()
     assert wait_for(app, lambda: not page.refusal_label.winfo_manager(), 10)
     app.stop_sounds()
+
+
+def test_geforce_now_seen_asks_for_the_flag(app, page, monkeypatch):
+    """Le moteur a vu GeForce Now devant et le jeu ne répond jamais (engine.gfn_without_api) :
+    l'étape 3 demande de cliquer sur le drapeau, même avec des sons « Toutes les nations »."""
+    soundcard(app, monkeypatch)
+    add_sound(app, "common")
+    engine = app.engine
+    assert engine.nation is None and page.steps["nation"].mode == "unknown"
+    monkeypatch.setattr(engine, "gfn_seen", True)
+    monkeypatch.setattr(engine, "api_ever_answered", False)
+    monkeypatch.setattr(engine, "_api_since", time.monotonic() - engine_mod.GFN_SILENT - 1)
+    assert engine.gfn_without_api is True
+    page.refresh()
+    pump(app, 0.1)
+    assert (page.steps["nation"].kind, page.steps["nation"].mode) == ("warn", "cloud")
+    assert text_of(page.nation_text).startswith("Tu joues avec GeForce Now")
+    assert "étape 3 : choisis ton drapeau" in text_of(page.subtitle_label)
 
 
 def test_fetch_voices_button_when_there_is_no_sound(app, page, monkeypatch):

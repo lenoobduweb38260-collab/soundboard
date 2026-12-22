@@ -201,9 +201,10 @@ def nation_step(mode: str, nation: str | None, counts: Counts, next_key: str = "
     """Étape 3 : la nation (Auto ou choisie à la main).
 
     ``source`` : d'où vient la nation (``engine.nation_source``). En Auto, tant que le jeu n'a
-    rien dit, le moteur peut garder la dernière nation sûre (source qui contient « dernière ») :
-    on le dit, ce n'est pas une nation « trouvée ». ``cloud`` : l'appli a vu GeForce Now devant
-    et le jeu ne lui a jamais répondu (``engine.cloud_gaming``) : elle ne trouvera pas la nation.
+    rien dit, le moteur peut garder la dernière nation sûre (``engine.LAST_TIME``, « la dernière
+    fois ») : on le dit, ce n'est pas une nation « trouvée ». ``cloud`` : l'appli a vu GeForce
+    Now devant et le jeu ne lui a jamais répondu (``engine.gfn_without_api``) : elle ne
+    trouvera pas la nation.
     """
     if mode == "manual" and nation:
         key = f" (ou appuie sur {key_label(next_key)})" if next_key else ""
@@ -692,6 +693,13 @@ class HomePage(Page):
         except Exception:  # noqa: BLE001 - son en cours de redémarrage
             return False
 
+    def _cloud(self) -> bool:
+        """GeForce Now vu devant, et le jeu ne répond jamais : la nation ne viendra pas seule."""
+        try:
+            return getattr(self.app.engine, "gfn_without_api", False) is True
+        except Exception:  # noqa: BLE001 - simple indication
+            return False
+
     def _snapshot(self) -> tuple:
         """Tout ce dont l'affichage dépend (peu coûteux : comparé à chaque tour)."""
         app = self.app
@@ -710,7 +718,7 @@ class HomePage(Page):
             tuple(app.audio_problem),
             engine.nation, app.nation_mode(), cfg.get("manual_nation"),
             str(getattr(engine, "nation_source", "") or ""),
-            getattr(engine, "cloud_gaming", False) is True,
+            self._cloud(),
             bool(engine.in_battle), str(getattr(engine, "battle_reason", "")),
             str(cfg.get("battle_detect", "auto")), bool(cfg.get("enabled", True)),
             int(engine.stats.get("total", 0)), engine.last_played,
@@ -745,7 +753,7 @@ class HomePage(Page):
         sounds = sounds_step(counts, nation)
         where = nation_step(app.nation_mode(), nation, counts, str(hotkeys.get("next_nation", "")),
                             str(getattr(engine, "nation_source", "") or ""),
-                            getattr(engine, "cloud_gaming", False) is True)
+                            self._cloud())
         self.steps = {"mic": mic, "sounds": sounds, "nation": where}
         self.set_subtitle(headline([mic, sounds, where], paused))
 
