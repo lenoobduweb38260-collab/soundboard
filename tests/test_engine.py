@@ -1059,3 +1059,35 @@ def test_foreground_title_never_asks_our_own_window(monkeypatch):
     assert gamestate.is_game_title("War Thunder - In battle")
     assert not gamestate.is_game_title("Hell Let Loose on GeForce NOW")
     assert gamestate.is_gfn_title("GeForce NOW") and not gamestate.is_gfn_title("War Thunder")
+
+
+def test_a_shot_without_sound_says_why_at_most_every_20_seconds(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, cooldown=5.0)
+    eng.in_battle, eng.battle_reason = False, "souris visible (hangar / menu)"
+    now[0] = 100.0
+    eng.on_fire()
+    eng.battle_reason = "le jeu n'est pas au premier plan"  # le joueur est déjà revenu dans l'appli
+    eng.poll_timers()
+    assert eng.audio.played == []
+    why = "la souris était visible, l'appli t'a cru au hangar ou dans un menu"
+    assert _drain(eng) == [("log", f"Tir entendu, mais pas de son : {why}.")]
+    assert eng.last_refusal.why == why and eng.last_refusal.time <= time.time()
+    _shoot(eng, now, 110.0)  # encore un : noté, mais pas redit dans le journal
+    assert _drain(eng) == [] and eng.last_refusal.why == REFUSAL_WHY_NOT_IN_FRONT
+    cfg["enabled"] = False  # en pause (F9)
+    _shoot(eng, now, 120.5)
+    assert _drain(eng) == [("log", "Tir entendu, mais pas de son : tu avais mis les sons "
+                                   "automatiques en pause (appuie sur F9 pour les remettre).")]
+    # le délai entre deux sons, un essai, un raccourci : voulus, rien à dire
+    cfg["enabled"] = True
+    eng.in_battle = True
+    _shoot(eng, now, 200.0)
+    _shoot(eng, now, 201.0)
+    assert eng.trigger("reload", force=True, source="test")
+    eng.in_battle = False
+    assert not eng.trigger("reload", source="raccourci")
+    assert [e for e in _drain(eng) if e[0] == "log"] == []
+    assert eng.audio.names() == ["r.wav", "r.wav"]
+
+
+REFUSAL_WHY_NOT_IN_FRONT = "le jeu n'était pas la fenêtre active"

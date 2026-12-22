@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import queue
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -75,6 +76,13 @@ class LastPlayed(NamedTuple):
     time: float  # heure (time.time())
 
 
+class Refusal(NamedTuple):
+    """Le dernier tir entendu qui n'a pas fait de son, et pourquoi (en mots simples)."""
+
+    time: float  # heure (time.time())
+    why: str  # « le jeu n'était pas la fenêtre active »…
+
+
 READY_PATIENCE = 2.0  # « canon prêt » attend au plus ce temps qu'un autre son se termine
 PTT_EARLY = 0.3  # son coupé plus tôt que ça avant sa fin : on relâche la touche push-to-talk
 SCAN_RETRY = 2.0  # après une erreur de détection à l'écran, on attend avant de réessayer
@@ -84,6 +92,17 @@ OUTPUT_LABELS = {"cable": "le micro virtuel", "monitor": "ton casque", "preview"
 HOTKEY_NAMES = ("capture", "play", "toggle", "next_nation", "save_capture", "stop")
 NOT_IN_FRONT = "le jeu n'est pas au premier plan"  # mêmes mots que gamestate.mouse_battle_state
 IN_PLANE = "en avion ou en hélicoptère"
+REAL_SHOTS = ("touche de tir", "écran")  # sources d'un vrai tir (pas un essai ni un raccourci)
+REFUSAL_LOG_EVERY = 20.0  # au plus une ligne de journal « tir sans son » par 20 s
+# raison donnée par _update_battle -> ce qu'on dit au joueur après un tir sans son
+REFUSAL_WHY = {
+    NOT_IN_FRONT: "le jeu n'était pas la fenêtre active",
+    "souris visible (hangar / menu)": "la souris était visible, l'appli t'a cru au hangar "
+                                      "ou dans un menu",
+    "API du jeu": "le jeu disait que tu n'étais pas dans un véhicule",
+    "modèle « en bataille »": "ton image « en bataille » n'était pas à l'écran",
+    IN_PLANE: "tu étais en avion ou en hélicoptère",
+}
 # API du jeu (port 8111), interrogée dans son propre fil pour ne jamais retarder le son du tir
 API_EVERY = 1.5  # secondes entre deux questions
 API_SLOW_EVERY = 10.0  # … quand le jeu n'a pas répondu API_FAILS_BEFORE_SLOW fois de suite
@@ -123,6 +142,9 @@ class Engine:
         self.clock: Callable[[], float] = time.monotonic  # remplaçable dans les tests
         self._pending_fire: float | None = None
         self._shot_time: float | None = None
+        self._shot_state: tuple[bool, str] | None = None  # (en bataille ?, raison) au moment du clic
+        self.last_refusal: Refusal | None = None  # dernier vrai tir sans son (pause, pas en bataille)
+        self._refusal_said = float("-inf")  # heure (clock) de la dernière ligne de journal à ce sujet
         self._last_play = 0.0
         self._ready_at: float | None = None  # heure prévue du son « canon prêt »
         self._ready_deadline = 0.0
@@ -228,6 +250,7 @@ class Engine:
             with self._timer_lock:
                 if self._pending_fire is None:  # des clics rapprochés ne repoussent pas le son
                     self._shot_time = now
+                    self._shot_state = (bool(self.in_battle), str(self.battle_reason))
                     self._pending_fire = now + float(self.cfg["fire_delay"])
 
     def on_hotkey(self, name: str) -> None:
@@ -338,17 +361,22 @@ class Engine:
         self.post("log", "Soundboard ACTIVÉE" if self.cfg["enabled"] else "Soundboard en pause")
 
     def trigger(self, event: str = "reload", *, force: bool = False, source: str = "",
-                shot_time: float | None = None) -> bool:
+                shot_time: float | None = None,
+                shot_state: tuple[bool, str] | None = None) -> bool:
         """Joue un son de la nation actuelle pour ``event``. Renvoie True si joué.
 
         Un rechargement accepté (hors ``force``) lance aussi le compte « canon prêt »,
-        à partir de ``shot_time`` (l'heure du tir) si elle est donnée.
+        à partir de ``shot_time`` (l'heure du tir) si elle est donnée. Un vrai tir refusé
+        (pause, pas en bataille) est noté dans ``last_refusal``, avec la raison vue au moment
+        du clic (``shot_state``) : quand le joueur regarde l'appli, le jeu n'est plus devant.
         """
         cfg = self.cfg
         with self._play_lock:
             now = self.clock()
             if not force:
                 if not cfg["enabled"] or not self.in_battle:
+                    if source in REAL_SHOTS:
+                        self._refused(shot_state)
                     return False
                 if now - self._last_play < float(cfg["cooldown"]):
                     return False
@@ -379,6 +407,25 @@ class Engine:
                 return False
             self._played(path, event, duration, source, self.nation)
             return True
+
+    def _refused(self, shot_state: tuple[bool, str] | None) -> None:
+        """Un vrai tir n'a pas fait de son : on le note, et on le dit au plus toutes les 20 s."""
+        if not self.cfg["enabled"]:
+            key = self.cfg["hotkeys"].get("toggle") if isinstance(self.cfg["hotkeys"], dict) else ""
+            key = key.strip().lower() if isinstance(key, str) else ""
+            why = "tu avais mis les sons automatiques en pause"
+            if re.fullmatch(r"f\d{1,2}", key):
+                why += f" (appuie sur {key.upper()} pour les remettre)"
+        else:
+            reason = self.battle_reason
+            if shot_state is not None and not shot_state[0]:  # ce qui était vrai au clic
+                reason = shot_state[1]
+            why = REFUSAL_WHY.get(reason, "l'appli ne te croyait pas en bataille")
+        self.last_refusal = Refusal(time.time(), why)
+        now = self.clock()
+        if now - self._refusal_said >= REFUSAL_LOG_EVERY:
+            self._refusal_said = now
+            self.post("log", f"Tir entendu, mais pas de son : {why}.")
 
     def _started(self, duration: float, always: bool = False) -> bool:
         """Faux si aucune sortie n'a pris le son (dit une seule fois, pas à chaque tir)."""
@@ -447,11 +494,11 @@ class Engine:
         now = self.clock() if now is None else now
         with self._timer_lock:
             fire = self._pending_fire is not None and now >= self._pending_fire
-            shot = self._shot_time
+            shot, state = self._shot_time, self._shot_state
             if fire:
                 self._pending_fire = None
         if fire:
-            self.trigger("reload", source="touche de tir", shot_time=shot)
+            self.trigger("reload", source="touche de tir", shot_time=shot, shot_state=state)
         with self._timer_lock:
             due = self._ready_at is not None and now >= self._ready_at
         if due:
