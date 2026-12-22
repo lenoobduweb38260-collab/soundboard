@@ -2282,6 +2282,25 @@ def single_instance(base: Path, *, kernel32: Any = None,
         return True, None
 
 
+def release_instance(handles: Any, *, kernel32: Any = None) -> None:
+    """Rend le verrou « une seule appli » pris par ``single_instance`` (poignées de mutex).
+    Sans effet sur ``None``. Ne lève jamais d'erreur."""
+    if not handles:
+        return
+    try:
+        if kernel32 is None:
+            if not sys.platform.startswith("win"):
+                return
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        for handle in list(handles):
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - Windows les rend de toute façon à la sortie
+        log.debug("Verrou « une seule appli » non rendu", exc_info=True)
+
+
 def show_existing_window(*, user32: Any = None) -> bool | None:
     """Windows : remet devant la fenêtre de l'appli déjà ouverte (réduite : restaurée).
 
@@ -2556,6 +2575,7 @@ def main() -> None:
             pass
         logsetup.disable_crash_log()
         logsetup.shutdown()
+        release_instance(instance)
         raise SystemExit(1) from None
     if old is not None:  # (reprise ou pas) : retenue, pour tenir aussi son verrou les fois suivantes
         app.cfg["old_install_dir"] = str(old)
@@ -2572,7 +2592,9 @@ def main() -> None:
                 log.exception("Fermeture")
         logsetup.disable_crash_log()
         logsetup.shutdown()
-        del instance  # (les poignées du verrou sont gardées jusqu'ici ; Windows les rend à la sortie)
+        # le verrou est rendu tout de suite : une nouvelle version relancée par la mise à jour
+        # (ou l'appli rouverte aussitôt) n'attend pas la toute fin du programme
+        release_instance(instance)
 
 
 if __name__ == "__main__":

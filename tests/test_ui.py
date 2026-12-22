@@ -2883,6 +2883,24 @@ class FakeKernel32:
         self.closed.append(handle)
 
 
+def test_main_gives_the_lock_back_when_it_ends(tmp_path, monkeypatch):
+    """Fin de l'appli : le verrou « une seule appli » est rendu tout de suite (la nouvelle
+    version relancée par la mise à jour, ou un second main() dans le même programme, le
+    retrouve libre)."""
+    monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
+    k = FakeKernel32()
+    monkeypatch.setattr(app_mod, "single_instance",
+                        lambda base, **kw: (True, [k.CreateMutexW(None, False, "verrou")]))
+    real_release = app_mod.release_instance
+    monkeypatch.setattr(app_mod, "release_instance",
+                        lambda handles: real_release(handles, kernel32=k))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert len(_FakeApp.made) == 1 and k.closed == [101]
+    app_mod.release_instance(None)  # rien à rendre : sans effet
+
+
 def test_single_instance_per_folder(tmp_path):
     k = FakeKernel32()
     one, two = tmp_path / "a", tmp_path / "b"
