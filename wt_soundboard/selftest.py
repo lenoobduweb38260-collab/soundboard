@@ -5,6 +5,8 @@ Démarre l'appli dans un dossier temporaire (sans Internet, sans écoute du clav
 page, ouvre et ferme chaque fenêtre, applique un effet à un son de synthèse, écrit et relit un son,
 calcule un tir d'artillerie, interroge les états audio (sans exiger de carte son), essaie
 d'importer chaque bibliothèque optionnelle et prend une capture d'écran de chaque page.
+Avant l'appli, chaque fonction est essayée avec ses vraies pièces : lecture d'un mp3, effet radio
+en direct, écoute du clavier et de la souris (quelques instants, rien n'est gardé).
 
 Tout est écrit dans ``DOSSIER`` : ``selftest.json`` (réécrit après chaque étape : un arrêt brutal
 laisse quand même ce qui a été fait), ``wt_soundboard.log`` et les images ``page_<clé>.png``.
@@ -39,13 +41,16 @@ DEFAULT_TIMEOUT = 300.0
 SR = 44100
 
 # Bibliothèques : (nom à importer, obligatoire ?). Les obligatoires sont dans requirements.txt
-# pour cette plateforme : leur absence dans l'exe est un défaut de fabrication.
+# pour cette plateforme : leur absence dans l'exe est un défaut de fabrication. Pour pynput, ce
+# sont ses parties clavier et souris qui comptent (« pynput » seul se charge même quand elles
+# manquent, et alors la touche de tir ne marche plus).
 COMMON_LIBS: list[tuple[str, bool]] = [
     ("numpy", True), ("soundfile", True), ("sounddevice", True), ("mss", True),
-    ("PIL.Image", True), ("pynput", True), ("sv_ttk", True), ("scipy.signal", True),
+    ("PIL.Image", True), ("pynput.keyboard", True), ("pynput.mouse", True), ("sv_ttk", True),
+    ("scipy.signal", True),
 ]
-WINDOWS_LIBS: list[str] = ["pyaudiowpatch", "proctap", "proctap._native", "pycaw.utils",
-                           "comtypes", "psutil"]
+WINDOWS_LIBS: list[str] = ["pynput.keyboard._win32", "pynput.mouse._win32", "pyaudiowpatch",
+                           "proctap", "proctap._native", "pycaw.utils", "comtypes", "psutil"]
 
 
 def _is_windows() -> bool:
@@ -279,6 +284,57 @@ class SelfTest:
                     raise RuntimeError("résultat d'effet invalide")
             info["samples"] = [int(len(y)), int(len(z))]
 
+    def functions(self) -> None:
+        """Chaque fonction de l'appli avec ses vraies pièces (celles que l'exe doit contenir)."""
+        import numpy as np
+
+        with self.step("lecture d'un son mp3") as info:
+            # (les sons récupérés sur GitHub sont des mp3 : il faut le décodeur dans l'exe)
+            import soundfile
+
+            from wt_soundboard import clips
+
+            folder = Path(tempfile.mkdtemp(prefix="wt_soundboard_mp3_"))
+            try:
+                path = folder / "essai.mp3"
+                soundfile.write(str(path), synth_voice(1.0, seed=5), SR, format="MP3")
+                y, sr = clips.load_clip(path)
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+            if sr != SR or not 0.9 * SR <= len(y) <= 1.2 * SR or float(np.max(np.abs(y))) < 0.05:
+                raise RuntimeError(f"mp3 mal relu ({len(y)} points à {sr} Hz)")
+            info["samples"] = int(len(y))
+
+        with self.step("effet radio en direct") as info:
+            from wt_soundboard import livefx
+
+            radio = livefx.RadioVoice(48000)
+            voice = np.resize(synth_voice(0.5, seed=6), 48000 // 100 * 30)
+            blocks = [radio.process(block) for block in voice.reshape(30, -1)]  # blocs de 10 ms
+            if not all(b.shape == (480,) and np.all(np.isfinite(b)) for b in blocks):
+                raise RuntimeError("bloc de son invalide après l'effet radio")
+            info["blocks"] = len(blocks)
+
+        # la touche de tir passe par ces crochets : sous Windows, c'est obligatoire
+        with self.step("écoute du clavier et de la souris", required=_is_windows()) as info:
+            from pynput import keyboard, mouse
+
+            listeners = [keyboard.Listener(on_press=lambda key: None),
+                         mouse.Listener(on_click=lambda *args: None)]
+            try:
+                for listener in listeners:
+                    listener.start()
+                for listener in listeners:
+                    listener.wait()
+                    if not listener.running:
+                        raise RuntimeError(f"{type(listener).__module__} ne démarre pas")
+            finally:
+                for listener in listeners:
+                    listener.stop()
+                for listener in listeners:
+                    listener.join(5)
+            info["backends"] = [type(listener).__module__ for listener in listeners]
+
     def artillery(self) -> None:
         from wt_soundboard import artillery
 
@@ -484,6 +540,7 @@ class SelfTest:
             self.environment()
             self.libraries()
             self.effects()
+            self.functions()
             self.artillery()
             if self.start_app():
                 self.sound_library()

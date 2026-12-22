@@ -54,9 +54,51 @@ def test_library_plan_depends_on_platform(monkeypatch):
     monkeypatch.setattr(selftest, "_is_windows", lambda: False)
     plan = dict(selftest.library_plan())
     assert plan["sv_ttk"] and plan["scipy.signal"] and not plan["pyaudiowpatch"]
+    # la touche de tir a besoin des parties clavier et souris de pynput, pas de « pynput » seul
+    assert plan["pynput.keyboard"] and plan["pynput.mouse"] and "pynput" not in plan
+    assert not plan["pynput.keyboard._win32"]
     monkeypatch.setattr(selftest, "_is_windows", lambda: True)
     plan = dict(selftest.library_plan())
     assert plan["pyaudiowpatch"] and plan["proctap"] and plan["pycaw.utils"]
+    assert plan["pynput.keyboard._win32"] and plan["pynput.mouse._win32"]
+
+
+def _functions_report(tmp_path, monkeypatch) -> dict:
+    """Seulement les étapes « sans fenêtre » de l'auto-test (pas l'appli)."""
+    monkeypatch.setattr(selftest.SelfTest, "start_app", lambda self: False)
+    code = selftest.main(["--selftest", str(tmp_path)])
+    report = json.loads((tmp_path / "selftest.json").read_text("utf-8"))
+    return {"code": code, "report": report, "steps": {s["name"]: s for s in report["steps"]}}
+
+
+def test_each_function_is_tried_with_its_real_parts(tmp_path, monkeypatch):
+    """Lecture d'un mp3 (les sons de GitHub), effet radio en direct, écoute du clavier et de la
+    souris : un exe auquel il manquerait une pièce serait arrêté avant d'arriver chez le joueur."""
+    pytest.importorskip("soundfile")
+    pytest.importorskip("scipy")
+    got = _functions_report(tmp_path, monkeypatch)
+    steps = got["steps"]
+    assert steps["lecture d'un son mp3"]["ok"] and steps["lecture d'un son mp3"]["required"]
+    assert steps["effet radio en direct"]["ok"] and steps["effet radio en direct"]["required"]
+    listen = steps["écoute du clavier et de la souris"]
+    assert listen["required"] is selftest._is_windows()  # noqa: SLF001 - obligatoire sous Windows
+    if listen["ok"]:
+        assert all(name.startswith(("pynput.keyboard.", "pynput.mouse.")) for name in listen["backends"])
+    if sys.platform == "win32":
+        assert listen["ok"] and listen["backends"] == ["pynput.keyboard._win32", "pynput.mouse._win32"]
+
+
+def test_a_missing_mp3_reader_gives_exit_code_1(tmp_path, monkeypatch):
+    from wt_soundboard import clips
+
+    def broken(path):
+        raise clips.ClipError("Impossible de lire « essai.mp3 »")
+
+    monkeypatch.setattr(clips, "load_clip", broken)
+    got = _functions_report(tmp_path, monkeypatch)
+    assert got["code"] == 1
+    assert "lecture d'un son mp3" in got["report"]["failed_required"]
+    assert not got["steps"]["lecture d'un son mp3"]["ok"]
 
 
 @pytest.mark.skipif(not _has_display(), reason="pas d'écran")
@@ -80,7 +122,8 @@ def test_selftest_runs_the_whole_app(tmp_path):
     for window in ("enregistrer ma voix", "éditeur de son", "nouveau modèle d'image",
                    "mesure sur la carte", "mini-fenêtre"):
         assert f"fenêtre {window}" in names and f"fermeture {window}" in names
-    for step in ("effet sonore sur un son de synthèse", "écrire et relire un son",
+    for step in ("effet sonore sur un son de synthèse", "lecture d'un son mp3", "effet radio en direct",
+                 "écoute du clavier et de la souris", "écrire et relire un son",
                  "calcul d'artillerie", "états audio (sans exiger de carte son)",
                  "bibliothèques obligatoires", "fermeture de l'appli"):
         assert step in names
