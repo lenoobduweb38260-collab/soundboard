@@ -2,7 +2,8 @@
 
 1. Faux micro · 2. Tes sons · 3. Ta nation · 4. En jeu. Chaque carte a une pastille d'état et une
 phrase ; la phrase sous le titre de la page dit ce qu'il reste à faire, et le bouton à cliquer en
-premier est mis en couleur. À la taille normale de la fenêtre tout tient sans défiler.
+premier est mis en couleur. À la taille normale de la fenêtre (1060 × 720), le lien du journal
+d'activité se voit sans défiler, même sous Windows (essai test_whole_checklist_fits_the_default_window).
 
 Les phrases sont calculées par de petites fonctions sans interface (``mic_step``, ``sounds_step``,
 ``nation_step``, ``battle_line``…) : elles s'essaient sans écran.
@@ -17,6 +18,7 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any, NamedTuple
 
+from wt_soundboard import audio as audio_mod
 from wt_soundboard.nations import COMMON, NATIONS, nation_label
 from wt_soundboard.ui import theme, widgets
 from wt_soundboard.ui.pages.base import Page
@@ -28,15 +30,29 @@ log = logging.getLogger(__name__)
 # page officielle de VB-Cable (la même adresse que dans l'ancienne interface)
 VBCABLE_URL = "https://vb-audio.com/Cable/"
 VBCABLE_SHORT = "vb-audio.com/Cable"
-CABLE_HINT = ("Choisis « CABLE Output » comme micro dans War Thunder ou Discord (avec GeForce "
-              "Now : dans le son de Windows).")
+# Chemins de Windows : le même geste partout (Accueil, Aide, fenêtre d'installation), et le
+# même que le LISEZ-MOI. Il marche sous Windows 10 et 11. (À faire relire sur un Windows en
+# français : la machine d'essai est en anglais.)
+SOUND_SETTINGS = "clic droit sur le haut-parleur, en bas à droite → Paramètres du son"
+CABLE_HINT = ("Choisis « CABLE Output » comme micro dans War Thunder ou Discord. Avec GeForce "
+              f"Now : {SOUND_SETTINGS} → Entrée.")
+# Sur l'Accueil, CABLE_HINT (4 lignes dans la carte étroite) laisse la place à ce lien d'une
+# ligne, sinon le lien du journal passe sous le bas de la fenêtre (mesuré sous Windows). Il
+# ouvre l'Aide sur « La première fois », où tout est dit ; sa bulle d'aide donne CABLE_HINT.
+# Avant l'installation de VB-Cable, rien : la fenêtre « Installer le faux micro » le dit.
+CABLE_LINK_TEXT = "Où choisir « CABLE Output » ?"
+RESTART_TEXT = "🔄 Relancer le son"  # le même nom (et symbole) que dans le bandeau et Réglages
+VOICES_TEXT = "⟳ Récupérer les voix"  # (⟳ et pas un emoji : voir le bouton « Enregistrer »)
+LOG_BUTTON = "Voir le journal"  # bouton des messages qui renvoient au journal d'activité
 RECOUNT_EVERY = 4.0  # secondes entre deux comptages des sons (lecture de dossiers)
 LOG_LINES = 400  # lignes gardées dans le journal affiché
 PACK_BUSY_TEXT = "Je fabrique les bruitages… Ça prend quelques secondes."
 TEST_TEXT = "▶ Tester un son"
 STOP_TEXT = "⏹ Couper le son"
 SETTINGS_TEXT = "⚙ Réglages du son"
-RETRY_TIMEOUT_MS = 30_000  # « Réessayer » regrisé au plus ce temps si la relance ne répond pas
+RETRY_TIMEOUT_MS = 30_000  # « Relancer le son » grisé au plus ce temps si la relance ne répond pas
+CARD_GAP = 10  # espace entre deux cartes de l'Accueil (14 ailleurs) : la page tient sans défiler
+REFUSAL_FRESH = 15 * 60.0  # un tir refusé plus vieux que ça n'est plus montré (secondes)
 RESTARTED_TEXT = "Le son est relancé."  # message du socle après une relance réussie
 NO_CARD = "carte son introuvable"  # erreur du moteur quand le module de son manque
 
@@ -74,10 +90,17 @@ def plural(n: int, word: str = "son") -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-def count_sounds(library: Any, nation: str | None) -> Counts:
-    """Compte les sons de la bibliothèque (lit les dossiers : pas à chaque tour de boucle)."""
-    ready = library.counts(enabled_only=True)
-    every = library.counts()
+def count_sounds(library: Any, nation: str | None, ready: dict | None = None,
+                 every: dict | None = None) -> Counts:
+    """Compte les sons de la bibliothèque (lit les dossiers : pas à chaque tour de boucle).
+
+    ``ready`` / ``every`` : comptes déjà faits (``library.counts(enabled_only=True)`` et
+    ``library.counts()``) ; la bibliothèque n'est alors pas relue.
+    """
+    if ready is None:
+        ready = library.counts(enabled_only=True)
+    if every is None:
+        every = library.counts()
     return Counts(
         own=int(ready.get(nation, {}).get("reload", 0)) if nation else 0,
         common=int(ready.get(COMMON, {}).get("reload", 0)),
@@ -101,7 +124,10 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
         if chosen:
             return Step("error", f"Le faux micro choisi dans Réglages est introuvable ({chosen}).",
                         "retrouve le faux micro", "missing")
-        return Step("error", "Il n'est pas installé sur ce PC, ou pas trouvé.",
+        # (la liste des appareils n'est lue qu'au lancement de l'appli : un faux micro installé
+        # après n'est vu qu'en relançant l'appli, et l'installation demande de redémarrer le PC)
+        return Step("error", "Il n'est pas installé sur ce PC, ou pas trouvé. Si tu viens de "
+                             "l'installer, redémarre le PC.",
                     "installe le faux micro", "missing")
     if audio_problem:
         return Step("warn", "Un appareil de son s'est arrêté (débranché ?). Rebranche-le, puis "
@@ -109,14 +135,22 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
     problems = getattr(audio, "part_problems", None)
     if isinstance(problems, list) and problems:  # micro ou casque qui ne s'ouvre pas
         text = " ".join(str(p) for p in problems)
-        if "lui-même" in text:  # « Mon micro » réglé sur le faux micro : à corriger dans Réglages
+        if "lui-même" in text:  # « Ton micro » réglé sur le faux micro : à corriger dans Réglages
             return Step("error", text, "corrige le réglage du son", "error")
         return Step("warn", text, "relance le son", "stopped")
+    if getattr(audio, "default_is_cable", False) is True:
+        # tout le son du PC part dans le micro (et le joueur n'entend plus rien)
+        return Step("warn", "Windows envoie tout le son de ton PC dans le faux micro : tes "
+                            "coéquipiers entendent ton jeu, et toi tu n'entends rien. Choisis ton "
+                            f"casque comme sortie de Windows : {SOUND_SETTINGS} → Sortie.",
+                    "choisis ton casque dans Windows", "default_cable")
     if getattr(audio, "mic", None) is not None:
         return Step("ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")
     if cfg.get("mic_passthrough", True):
+        # micro débranché puis rebranché : la relance suffit ; micro jamais vu depuis le
+        # lancement de l'appli : il faut la relancer (la liste des appareils est lue une fois)
         return Step("warn", "Les sons passent, mais pas ta voix : ton micro n'est pas trouvé. "
-                            "Branche-le et réessaie, ou choisis-le dans Réglages.",
+                            "Branche-le, puis clique sur « Relancer le son », ou relance l'appli.",
                     "fais passer ta voix", "novoice")
     return Step("ok", "Prêt : les sons passent par le faux micro. Ta voix n'y est pas renvoyée "
                       "(c'est ton réglage).", "", "ok")
@@ -126,23 +160,26 @@ def sounds_step(counts: Counts, nation: str | None) -> Step:
     """Étape 2 : y a-t-il un son à jouer pour la nation en cours ?"""
     name = nation_label(nation) if nation else ""
     if counts.total == 0:
-        return Step("error", "Tu n'as encore aucun son. Enregistre ta voix, ou ajoute des "
-                             "bruitages de char tout faits.", "ajoute des sons", "none")
+        return Step("error", "Tu n'as encore aucun son. Récupère les voix toutes prêtes, "
+                             "enregistre la tienne, ou ajoute des bruitages de char.",
+                    "ajoute des sons", "none")
     if counts.ready == 0:
         return Step("warn", f"Tu as {plural(counts.total)}, mais aucun n'est prêt pour le "
                             "rechargement (désactivé, illisible, ou rangé ailleurs). Regarde "
                             "dans « Mes sons ».", "ajoute des sons", "none")
+    # (« France : 2 sons » plutôt que « 2 sons pour France » : pas d'article à accorder)
     if nation and counts.own:
-        return Step("ok", f"{plural(counts.own)} pour {name}. Un des sons part à chaque tir."
-                    if counts.own > 1 else f"1 son pour {name}. Il part à chaque tir.", "", "ok")
+        return Step("ok", f"{name} : {plural(counts.own)}. Un des sons part à chaque tir."
+                    if counts.own > 1 else f"{name} : 1 son. Il part à chaque tir.", "", "ok")
     if nation and counts.common:
         mine = ("ton son" if counts.common == 1 else f"tes {plural(counts.common)}")
-        return Step("ok", f"Pas de son spécial pour {name} : l'appli joue {mine} « toutes "
-                          "nations ».", "", "ok")
+        return Step("ok", f"{name} : aucun son. L'appli joue {mine} de « Toutes les nations ».",
+                    "", "ok")
     if nation:
-        return Step("warn", f"Aucun son pour {name} (tu en as {counts.ready} pour d'autres "
-                            "nations). Enregistre ta voix, ou ajoute des bruitages.",
-                    "ajoute des sons pour ta nation", "nation")
+        others = ("le tien est rangé dans une autre nation" if counts.ready == 1
+                  else "les tiens sont rangés dans d'autres nations")
+        return Step("warn", f"{name} : aucun son ({others}). Enregistre ta voix, ou ajoute des "
+                            "bruitages.", "ajoute des sons pour ta nation", "nation")
     if counts.common:
         extra = counts.ready - counts.common
         more = (f" Tes {plural(extra, 'autre')} sons sont rangés par nation : choisis ton drapeau "
@@ -150,20 +187,37 @@ def sounds_step(counts: Counts, nation: str | None) -> Step:
             " Ton autre son est rangé par nation : choisis ton drapeau pour l'entendre."
             if extra == 1 else "")
         return Step("ok", f"{plural(counts.common)} pour toutes les nations.{more}", "", "ok")
+    if counts.ready == 1:
+        return Step("warn", "Ton son est rangé dans une nation, et l'appli ne connaît pas encore "
+                            "la tienne. Choisis ton drapeau, juste en dessous.", "", "unknown")
     return Step("warn", f"Tu as {plural(counts.ready)}, mais ils sont rangés par nation et "
                         "l'appli ne connaît pas encore la tienne. Choisis ton drapeau, juste "
                         "en dessous.", "", "unknown")
 
 
-def nation_step(mode: str, nation: str | None, counts: Counts, next_key: str = "") -> Step:
-    """Étape 3 : la nation (Auto ou choisie à la main)."""
+def nation_step(mode: str, nation: str | None, counts: Counts, next_key: str = "",
+                source: str = "", cloud: bool = False) -> Step:
+    """Étape 3 : la nation (Auto ou choisie à la main).
+
+    ``source`` : d'où vient la nation (``engine.nation_source``). En Auto, tant que le jeu n'a
+    rien dit, le moteur peut garder la dernière nation sûre (source qui contient « dernière ») :
+    on le dit, ce n'est pas une nation « trouvée ». ``cloud`` : l'appli a vu GeForce Now devant
+    et le jeu ne lui a jamais répondu (``engine.cloud_gaming``) : elle ne trouvera pas la nation.
+    """
     if mode == "manual" and nation:
         key = f" (ou appuie sur {key_label(next_key)})" if next_key else ""
         return Step("ok", f"Choisie par toi : {nation_label(nation)}. Si tu changes de nation "
                           f"en jeu, change de drapeau ici{key}.", "", "manual")
+    if nation and "dernière" in (source or "").lower():
+        return Step("info", f"Auto : pas encore trouvée. En attendant, l'appli joue tes sons de "
+                            f"{nation_label(nation)} (ta dernière nation). Si ce n'est pas la "
+                            "bonne, clique sur ton drapeau.", "", "last")
     if nation:
         return Step("ok", f"Trouvée toute seule : {nation_label(nation)}. Pour la choisir "
                           "toi-même, clique sur un drapeau.", "", "found")
+    if cloud:
+        return Step("warn", "Tu joues avec GeForce Now : l'appli ne peut pas voir ta nation. "
+                            "Clique sur ton drapeau.", "choisis ton drapeau", "cloud")
     text = ("Auto : l'appli trouve ta nation toute seule si le jeu est sur ce PC. Avec GeForce "
             "Now, clique sur ton drapeau.")
     if counts.ready and not counts.common:  # des sons, mais aucun jouable sans connaître la nation
@@ -196,14 +250,20 @@ def trigger_text(cfg: Any) -> str:
     """Comment un son part, en une phrase (sous le titre de la carte « En jeu »)."""
     hotkeys = cfg.get("hotkeys", {})
     hotkeys = hotkeys if isinstance(hotkeys, dict) else {}
-    fire = key_label(cfg.get("fire_key", ""))
+    key = str(cfg.get("fire_key", "") or "").strip()
+    fire = key_label(key)
     mode = cfg.get("reload_mode", "fire_key")
     if mode == "screen":
         how = "Un son part quand l'appli voit le rechargement à l'écran."
     elif mode == "both":
-        how = f"Un son part quand tu tires ({fire}), ou quand l'appli voit le rechargement à l'écran."
-    else:
+        how = (f"Un son part quand tu tires ({fire}), ou quand l'appli voit le rechargement à "
+               "l'écran." if key else "Un son part quand l'appli voit le rechargement à "
+                                      "l'écran (aucune touche de tir choisie).")
+    elif key:
         how = f"Un son part tout seul quand tu tires ({fire})."
+    else:  # sans touche de tir, rien ne part quand il tire : ne pas promettre le contraire
+        how = ("Aucune touche de tir : aucun son ne part quand tu tires. Choisis-la dans "
+               "Réglages, onglet « Déclenchement ».")
     keys = [f"{key_label(hotkeys[name])} : {what}"
             for name, what in (("play", "jouer un son"), ("toggle", "pause"))
             if hotkeys.get(name)]
@@ -236,6 +296,58 @@ def session_text(last: Any, total: int) -> str:
         return "Aucun son joué depuis le lancement."
     count = f"{plural(total)} joué{'s' if total > 1 else ''} depuis le lancement."
     return f"{last_text(last)} {count}" if last is not None else count
+
+
+def refusal_text(refusal: Any, last: Any = None, now: float | None = None) -> str:
+    """« Dernier tir entendu à 21:03:12 : pas de son, … » d'après ``engine.last_refusal``.
+
+    ``engine.last_refusal`` vaut ``(heure, raison)`` : l'heure (``time.time()``) du dernier VRAI
+    tir refusé (pas en bataille, en pause…) et la raison lue au moment du clic, en quelques mots
+    qui se lisent après « pas de son, » (« le jeu n'était pas au premier plan »). Rien à dire si
+    un son est parti depuis, ou si le refus est vieux : la ligne « En bataille » dit l'état du
+    moment, celle-ci dit ce qui s'est passé pendant qu'il jouait.
+    """
+    try:
+        when, reason = refusal
+        when = float(when)
+        reason = str(reason or "").strip().rstrip(".").strip()
+    except (TypeError, ValueError):
+        return ""
+    if not reason or when != when:  # (NaN)
+        return ""
+    now = time.time() if now is None else now
+    if now - when > REFUSAL_FRESH:
+        return ""
+    try:
+        if last is not None and float(getattr(last, "time", 0.0)) >= when:
+            return ""  # un son est parti depuis (en jeu ou par « Tester »)
+    except (TypeError, ValueError):
+        pass
+    if reason[:1].isupper() and not reason[1:2].isupper():  # « Le jeu… » -> « le jeu… »
+        reason = reason[0].lower() + reason[1:]
+    try:
+        stamp = time.strftime("%H:%M:%S", time.localtime(when))
+    except (ValueError, OverflowError, OSError):
+        return ""
+    return f"Dernier tir entendu à {stamp} : pas de son, {reason}."
+
+
+def monitor_reason(audio: Any, cfg: Any) -> str:
+    """Pourquoi le joueur ne s'entend pas dans son casque, alors que le faux micro marche.
+
+    Se lit après « Tu ne l'entends pas toi-même : ». À partager avec le bouton « Tester » de
+    Réglages (même question, même réponse).
+    """
+    if not cfg.get("monitor_enabled", True):
+        return "« M'entendre dans le casque » est éteint dans Réglages, onglet « Audio »."
+    problems = getattr(audio, "part_problems", None)
+    missing = getattr(audio_mod, "MONITOR_MISSING_TEXT", None)
+    if isinstance(problems, list) and missing and missing in problems:
+        return "ton casque ne s'ouvre pas. Rebranche-le, puis clique sur « Relancer le son »."
+    if getattr(audio, "default_is_cable", False) is True:
+        return ("Windows envoie le son de ton PC dans le faux micro. Choisis ton casque comme "
+                f"sortie de Windows : {SOUND_SETTINGS} → Sortie.")
+    return "ton casque n'est pas trouvé. Regarde Réglages, onglet « Audio »."
 
 
 def headline(steps: list[Step], paused: bool) -> str:
@@ -323,6 +435,7 @@ class HomePage(Page):
         self._counts = Counts()
         self._counted_at = 0.0
         self._count_stale = True
+        self._stale_since = 0.0  # un comptage du socle plus vieux que ça ne sert plus
         self._shown: tuple = ()
         self._pack_busy = False
         self._test_busy = False
@@ -350,20 +463,23 @@ class HomePage(Page):
 
         # --- 1. faux micro
         card = self.mic_card = self.card("1. Faux micro", parent=left)
-        card.pack_configure(fill="both", expand=True)
+        card.pack_configure(fill="both", expand=True, pady=(0, px(CARD_GAP)))
         self.audio_settings_button = ttk.Button(card.actions, text="Réglages du son  →",
                                                 style="Link.TButton",
                                                 command=lambda: self._go("settings", "audio"))
         self.audio_settings_button.pack(side="left")
         self.mic_text = WrapLabel(card.body, text="")
         self.mic_text.pack(fill="x")
-        self.mic_hint = WrapLabel(card.body, text=CABLE_HINT, style="Muted.TLabel")
-        self.mic_hint.pack(fill="x", pady=(px(4), 0))
+        self.cable_link = ttk.Button(card.body, text=CABLE_LINK_TEXT + "  →",
+                                     style="Link.TButton", command=self.explain_cable)
+        widgets.Tooltip(self.cable_link, CABLE_HINT)
         self.mic_buttons = Flow(card.body)
         self.install_button = ttk.Button(self.mic_buttons, text="Installer VB-Cable",
                                          command=self.install_vbcable)
-        self.retry_button = ttk.Button(self.mic_buttons, text="🔄 Réessayer",
+        self.retry_button = ttk.Button(self.mic_buttons, text=RESTART_TEXT,
                                        command=self.retry_audio)
+        self.windows_sound_button = ttk.Button(self.mic_buttons, text="Ouvrir le son de Windows",
+                                               command=self.open_windows_sound)
         self.settings_button = ttk.Button(self.mic_buttons, text=SETTINGS_TEXT,
                                           command=lambda: self._go("settings", "audio"))
         widgets.Tooltip(self.settings_button, "Ouvre Réglages, onglet Audio : choisis le faux "
@@ -371,27 +487,38 @@ class HomePage(Page):
         widgets.Tooltip(self.install_button, "Le faux micro est un petit programme gratuit. "
                                              "Je t'explique comment l'installer.")
         widgets.Tooltip(self.retry_button, "Cherche à nouveau le faux micro et relance le son.")
+        widgets.Tooltip(self.windows_sound_button, "Ouvre les réglages du son de Windows : "
+                                                   "choisis ton casque dans « Sortie ».")
 
         # --- 2. sons
         card = self.sounds_card = self.card("2. Tes sons", parent=right)
-        card.pack_configure(fill="both", expand=True)
+        card.pack_configure(fill="both", expand=True, pady=(0, px(CARD_GAP)))
         self.sounds_link = ttk.Button(card.actions, text="Voir mes sons  →",
                                       style="Link.TButton", command=lambda: self._go("sounds"))
         self.sounds_link.pack(side="left")
+        # pas encore de son : à la place du lien (rien à voir), les voix toutes prêtes. En haut
+        # de la carte : un troisième gros bouton passerait à la ligne et grandirait la carte.
+        self.voices_button = ttk.Button(card.actions, text=VOICES_TEXT, style="Link.TButton",
+                                        command=self.fetch_voices)
         self.sounds_text = WrapLabel(card.body, text="")
         self.sounds_text.pack(fill="x")
         self.sound_buttons = Flow(card.body)
         self.sound_buttons.pack(fill="x", pady=(px(10), 0))
-        self.record_button = ttk.Button(self.sound_buttons, text="🎙 Enregistrer ma voix",
+        # (symboles du plan de base d'Unicode : un emoji comme 🎙 fait parcourir à Tk toutes
+        # les polices du PC au premier affichage, ce qui ralentit le lancement)
+        self.record_button = ttk.Button(self.sound_buttons, text="● Enregistrer ma voix",
                                         command=self.record_voice)
         self.pack_button = ttk.Button(self.sound_buttons, text="➕ Ajouter des bruitages",
                                       command=self.add_default_pack)
         self.sound_buttons.show(self.record_button, self.pack_button)
+        widgets.Tooltip(self.voices_button, "Télécharge les voix toutes prêtes de l'appli "
+                                            "(gratuit, il faut Internet).")
         widgets.Tooltip(self.record_button, "Tu parles dans ton micro, l'appli garde ta phrase.")
         widgets.Tooltip(self.pack_button, lambda: self._pack_tip())
 
         # --- 3. nation : les drapeaux sur une seule ligne si la place le permet, sinon sur deux
         card = self.nation_card = self.card("3. Ta nation")
+        card.pack_configure(pady=(0, px(CARD_GAP)))
         self.nation_text = WrapLabel(card.body, text="")
         self.nation_text.pack(fill="x")
         value = self._picker_value()
@@ -405,6 +532,11 @@ class HomePage(Page):
 
         # --- 4. en jeu
         card = self.play_card = self.card("4. En jeu", subtitle=trigger_text(app.cfg))
+        card.pack_configure(pady=(0, px(CARD_GAP)))
+        self.trouble_link = ttk.Button(card.actions, text="Ça ne marche pas ?  →",
+                                       style="Link.TButton",
+                                       command=lambda: self._open_help("problems"))
+        self.trouble_link.pack(side="left")
         # un seul bouton : « Tester un son », qui devient « Couper le son » pendant qu'un son joue
         self.test_button = ttk.Button(card.body, text=TEST_TEXT, width=15, command=self.test_or_stop)
         self.test_button.pack(side="right", padx=(px(16), 0))
@@ -421,6 +553,8 @@ class HomePage(Page):
         self.battle_detail.pack(side="left", fill="x", expand=True, padx=(px(10), 0))
         self.last_label = WrapLabel(info, text=session_text(None, 0))  # dernier son + compteur
         self.last_label.pack(fill="x", pady=(px(6), 0))
+        # dernier vrai tir sans son, et pourquoi (montré seulement s'il y en a un, récent)
+        self.refusal_label = WrapLabel(info, text="", style="Warn.TLabel")
 
         # --- journal d'activité (replié au départ)
         row = self.log_row = ttk.Frame(self.body)
@@ -459,6 +593,8 @@ class HomePage(Page):
 
     def on_tick(self) -> None:
         recount = self._count_stale or time.monotonic() - self._counted_at > RECOUNT_EVERY
+        if recount and not self._count_stale and self._minimized():
+            recount = False  # fenêtre réduite : personne ne regarde, on ne relit pas les dossiers
         self.refresh(recount=recount)
 
     def on_event(self, kind: str, payload: Any) -> None:
@@ -470,7 +606,7 @@ class HomePage(Page):
             if self.visible:
                 self.refresh()
         elif kind in ("library", "nation"):
-            self._count_stale = True
+            self._mark_stale()
             if self.visible:
                 self.refresh(recount=True)
         elif kind == "audio":
@@ -479,7 +615,7 @@ class HomePage(Page):
             if self._retry_asked:
                 self._end_retry()
                 self._after_retry()
-        elif kind in ("config", "fx", "audio_problem", "played"):
+        elif kind in ("config", "fx", "audio_problem", "played", "sync"):
             if self.visible:
                 self.refresh()
 
@@ -502,11 +638,43 @@ class HomePage(Page):
             self.picker = wanted
             wanted.pack(fill="x", pady=(px(8), 0))
 
+    def _mark_stale(self) -> None:
+        """Les sons ont changé : recompter. Le socle a recompté juste AVANT de prévenir les pages
+        (même appel, dans le fil de l'interface) : son comptage reste bon s'il date de là."""
+        self._count_stale = True
+        self._stale_since = time.monotonic() - 0.25
+
+    def _minimized(self) -> bool:
+        try:
+            return str(self.app.state()) == "iconic"
+        except tk.TclError:
+            return False
+
+    def _shared_counts(self) -> tuple[dict, dict] | None:
+        """Le comptage du socle, s'il est récent : ``app.sound_counts`` = (heure, prêts, tous).
+
+        Le socle compte déjà les sons toutes les 4 s (bandeau) et juste avant de prévenir les
+        pages d'un changement (« library », « nation ») : le relire évite de parcourir tous les
+        dossiers de sons une deuxième fois dans le fil de l'interface.
+        """
+        shared = getattr(self.app, "sound_counts", None)
+        try:
+            at, ready, every = shared  # type: ignore[misc]
+            fresh = (float(at) >= self._stale_since
+                     and time.monotonic() - float(at) <= RECOUNT_EVERY)
+        except (TypeError, ValueError):
+            return None
+        if fresh and isinstance(ready, dict) and isinstance(every, dict):
+            return ready, every
+        return None
+
     def _recount(self) -> None:
         self._counted_at = time.monotonic()
         self._count_stale = False
         try:
-            self._counts = count_sounds(self.app.engine.library, self.app.engine.nation)
+            shared = self._shared_counts()
+            self._counts = (count_sounds(None, self.app.engine.nation, *shared) if shared
+                            else count_sounds(self.app.engine.library, self.app.engine.nation))
         except Exception:  # noqa: BLE001 - dossier illisible un instant : on garde l'ancien compte
             log.debug("Comptage des sons impossible", exc_info=True)
 
@@ -534,17 +702,25 @@ class HomePage(Page):
         audio = engine.audio
         hotkeys = cfg.get("hotkeys", {})
         hotkeys = hotkeys if isinstance(hotkeys, dict) else {}
+        problems = getattr(audio, "part_problems", None)
+        refusal = getattr(engine, "last_refusal", None)
         return (
             str(getattr(audio, "error", None) or ""), getattr(audio, "cable", None) is not None,
             getattr(audio, "mic", None) is not None, getattr(audio, "monitor", None) is not None,
+            tuple(problems) if isinstance(problems, list) else (),
+            getattr(audio, "default_is_cable", False) is True,
             bool(cfg.get("mic_passthrough", True)), str(cfg.get("output_device", "")),
             tuple(app.audio_problem),
             engine.nation, app.nation_mode(), cfg.get("manual_nation"),
+            str(getattr(engine, "nation_source", "") or ""),
+            getattr(engine, "cloud_gaming", False) is True,
             bool(engine.in_battle), str(getattr(engine, "battle_reason", "")),
             str(cfg.get("battle_detect", "auto")), bool(cfg.get("enabled", True)),
             int(engine.stats.get("total", 0)), engine.last_played,
+            refusal if isinstance(refusal, tuple) else None, int(time.time() // 60),
             cfg.get("reload_mode"), cfg.get("fire_key"),
             tuple(hotkeys.get(name, "") for name in ("play", "toggle", "next_nation")),
+            bool(getattr(app, "syncing", False)), bool(str(cfg.get("github_repo", "")).strip()),
             self._counts, self._fx_ok(), self._pack_busy, self._test_busy, self._playing(),
             self._retry_asked, theme.name)
 
@@ -570,23 +746,31 @@ class HomePage(Page):
 
         mic = mic_step(audio, cfg, app.audio_problem)
         sounds = sounds_step(counts, nation)
-        where = nation_step(app.nation_mode(), nation, counts, str(hotkeys.get("next_nation", "")))
+        where = nation_step(app.nation_mode(), nation, counts, str(hotkeys.get("next_nation", "")),
+                            str(getattr(engine, "nation_source", "") or ""),
+                            getattr(engine, "cloud_gaming", False) is True)
         self.steps = {"mic": mic, "sounds": sounds, "nation": where}
         self.set_subtitle(headline([mic, sounds, where], paused))
 
         # --- 1. faux micro
         self.mic_card.set_status(mic.kind)
         self.mic_text.configure(text=mic.text)
+        # le faux micro est là : où le choisir dans le jeu (pas avant : il faut l'installer)
+        if getattr(audio, "cable", None) is not None:
+            if not self.cable_link.winfo_manager():
+                self.cable_link.pack(anchor="w", pady=(px(2), 0), after=self.mic_text)
+        elif self.cable_link.winfo_manager():
+            self.cable_link.pack_forget()
         # (grisé pendant une relance : deux relances en même temps laisseraient des sons ouverts)
-        self.retry_button.configure(text="🔄 Relancer le son" if mic.mode == "stopped"
-                                    else "🔄 Réessayer",
-                                    state="disabled" if self._retry_asked else "normal")
+        self.retry_button.configure(state="disabled" if self._retry_asked else "normal")
         if mic.mode == "missing":
             self.mic_buttons.show(self.install_button, self.retry_button)
         elif mic.mode == "error":
             self.mic_buttons.show(self.settings_button, self.retry_button)
         elif mic.mode in ("nocard", "stopped", "novoice"):
             self.mic_buttons.show(self.retry_button)
+        elif mic.mode == "default_cable":
+            self.mic_buttons.show(self.windows_sound_button)
         else:
             self.mic_buttons.show()
         # le lien « Réglages du son » ferait doublon avec le gros bouton
@@ -606,6 +790,18 @@ class HomePage(Page):
         self.sounds_text.configure(text=PACK_BUSY_TEXT if self._pack_busy else sounds.text)
         fx_ok = self._fx_ok()
         self.pack_button.configure(state="disabled" if self._pack_busy or not fx_ok else "normal")
+        # pas encore de son : les voix toutes prêtes d'abord (s'il y a une adresse où les prendre)
+        voices = (sounds.mode == "none" and counts.total == 0
+                  and bool(str(cfg.get("github_repo", "")).strip()))
+        syncing = bool(getattr(app, "syncing", False))
+        self.voices_button.configure(state="disabled" if syncing else "normal",
+                                     text=VOICES_TEXT + "…" if syncing else VOICES_TEXT)
+        shown_link, hidden_link = ((self.voices_button, self.sounds_link) if voices
+                                   else (self.sounds_link, self.voices_button))
+        if hidden_link.winfo_manager():
+            hidden_link.pack_forget()
+        if not shown_link.winfo_manager():
+            shown_link.pack(side="left")
 
         # --- 3. nation
         self.nation_card.set_status(where.kind)
@@ -626,14 +822,20 @@ class HomePage(Page):
                                     "de test marche quand même." if paused else trigger_text(cfg))
         self.last_label.configure(
             text=session_text(engine.last_played, int(engine.stats.get("total", 0))))
+        refused = refusal_text(getattr(engine, "last_refusal", None), engine.last_played)
+        self.refusal_label.configure(text=refused)
+        if refused and not self.refusal_label.winfo_manager():
+            self.refusal_label.pack(fill="x", pady=(px(4), 0), after=self.last_label)
+        elif not refused and self.refusal_label.winfo_manager():
+            self.refusal_label.pack_forget()
         playing = self._playing()
         self.test_button.configure(text=STOP_TEXT if playing else TEST_TEXT,
                                    state="disabled" if self._test_busy else "normal")
 
         # --- le bouton à cliquer en premier est en couleur
         if mic.todo:
-            first = {"missing": self.install_button, "error": self.settings_button}.get(
-                mic.mode, self.retry_button)
+            first = {"missing": self.install_button, "error": self.settings_button,
+                     "default_cable": self.windows_sound_button}.get(mic.mode, self.retry_button)
         elif sounds.todo:
             first = self.pack_button if fx_ok else self.record_button
         elif where.todo:
@@ -641,7 +843,8 @@ class HomePage(Page):
         else:
             first = None if playing else self.test_button
         for button in (self.install_button, self.retry_button, self.settings_button,
-                       self.record_button, self.pack_button, self.test_button):
+                       self.windows_sound_button, self.record_button, self.pack_button,
+                       self.test_button):
             style = "Accent.TButton" if button is first else "TButton"
             if str(button.cget("style")) != style:
                 button.configure(style=style)
@@ -650,7 +853,29 @@ class HomePage(Page):
     def _fail(self, what: str, exc: BaseException) -> None:
         """Une action a planté : trace au journal, phrase en français à l'écran."""
         log.error("Accueil : %s", what, exc_info=exc)
-        self.app.toast(self.app.error_text(exc), "error", 6000)
+        self.app.toast(self.app.error_text(exc), "error", 6000, action=(LOG_BUTTON, self.show_log))
+
+    def _open_help(self, section: str) -> None:
+        """Ouvre l'Aide sur une de ses cartes (« first », « problems »…)."""
+        try:
+            self.app.show_page("help")
+            target = self.app.page("help")
+            if hasattr(target, "show_section"):
+                target.show_section(section)
+        except Exception as exc:  # noqa: BLE001
+            self._fail("ouverture de l'Aide", exc)
+
+    def show_log(self) -> None:
+        """Bouton « Voir le journal » des messages : l'Accueil, journal ouvert, tout en bas."""
+        try:
+            if self.app.current_page != self.key:
+                self.app.show_page(self.key)
+            if not self._log_open:
+                self.toggle_log()  # (il descend tout seul jusqu'au journal)
+            elif self.scroller is not None:
+                self.after_idle(self._show_log_card)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Accueil : ouverture du journal", exc_info=exc)
 
     def _go(self, page: str, tab: str = "") -> None:
         """Ouvre une page (et, pour Réglages, l'onglet voulu)."""
@@ -731,6 +956,38 @@ class HomePage(Page):
                           if copied else f"Tape cette adresse dedans : {VBCABLE_SHORT}"),
                        "warn", 0)
 
+    def explain_cable(self) -> None:
+        """Lien « Où choisir « CABLE Output » ? » : l'Aide, carte « La première fois »."""
+        self._open_help("first")
+
+    def open_windows_sound(self) -> None:
+        """Ouvre les réglages du son de Windows (sortie par défaut), hors du fil principal."""
+        def work() -> bool:
+            import os
+
+            starter = getattr(os, "startfile", None)
+            if starter is None:  # pas Windows
+                return False
+            starter("ms-settings:sound")
+            return True
+
+        def done(opened: bool) -> None:
+            if not opened:
+                self._windows_sound_failed()
+
+        def failed(exc: BaseException) -> None:
+            log.warning("Réglages du son de Windows impossibles à ouvrir", exc_info=exc)
+            self._windows_sound_failed()
+
+        try:
+            self.app.run_bg(work, done, failed)
+        except Exception as exc:  # noqa: BLE001
+            self._fail("ouverture du son de Windows", exc)
+
+    def _windows_sound_failed(self) -> None:
+        self.app.toast("Je n'arrive pas à ouvrir le son de Windows. Fais-le à la main : "
+                       f"{SOUND_SETTINGS} → Sortie, puis choisis ton casque.", "warn", 0)
+
     def retry_audio(self) -> None:
         """Cherche à nouveau le faux micro : relance le son (en arrière-plan, par le socle).
 
@@ -792,6 +1049,14 @@ class HomePage(Page):
         return ("Fabrique des bruits de char sans voix (culasse, canon…), rangés pour toutes "
                 "les nations.")
 
+    def fetch_voices(self) -> None:
+        """Bouton « Récupérer les voix » : les voix toutes prêtes, par le socle (en arrière-plan)."""
+        try:
+            self.app.sync_sounds()
+            self.refresh(force=True)
+        except Exception as exc:  # noqa: BLE001
+            self._fail("récupération des voix", exc)
+
     def record_voice(self) -> None:
         try:
             self.app.open_recorder(nation=self._target_folder(), event="reload")
@@ -823,7 +1088,7 @@ class HomePage(Page):
                 reload_made, ready_made = result
                 app.cfg["default_pack_done"] = True
                 app.schedule_save()
-                self._count_stale = True
+                self._mark_stale()
                 app.refresh_library()
                 self.refresh(force=True, recount=True)
                 if reload_made + ready_made == 0:
@@ -848,7 +1113,7 @@ class HomePage(Page):
             def failed(exc: BaseException) -> None:
                 self._pack_busy = False
                 log.warning("Bruitages non fabriqués", exc_info=exc)
-                self._count_stale = True
+                self._mark_stale()
                 app.refresh_library()  # une partie des fichiers a pu être écrite
                 self.refresh(force=True, recount=True)
                 message = app.error_text(exc)
@@ -867,7 +1132,7 @@ class HomePage(Page):
     def pick_nation(self, key: str) -> None:
         try:
             self.app.set_nation(key)
-            self._count_stale = True
+            self._mark_stale()
             self.refresh(force=True, recount=True)
         except Exception as exc:  # noqa: BLE001
             self._fail("choix de la nation", exc)
@@ -919,6 +1184,9 @@ class HomePage(Page):
                 why = "Ni le faux micro ni ton casque ne marchent. Regarde l'étape 1."
             else:
                 why = "La raison est dans le journal d'activité, en bas de cette page."
+                app.toast(f"Le son n'est pas parti. {why}", "error", 7000,
+                          action=(LOG_BUTTON, self.show_log))
+                return
             app.toast(f"Le son n'est pas parti. {why}", "error", 7000)
             return
         last = app.engine.last_played
@@ -935,7 +1203,7 @@ class HomePage(Page):
             app.toast(f"{what} Il part dans le faux micro, et tu l'entends dans ton casque.", "ok")
         elif cable:
             app.toast(f"{what} Il part dans le faux micro. Tu ne l'entends pas toi-même : "
-                      "« M'entendre dans le casque » est décoché dans Réglages.", "ok", 6000)
+                      f"{monitor_reason(audio, app.cfg)}", "ok", 8000)
         else:
             app.toast(f"{what} Tu l'entends dans ton casque, mais tes coéquipiers ne "
                       "l'entendront pas tant que le faux micro manque (étape 1).", "warn", 7000)
@@ -1047,7 +1315,6 @@ class HomePage(Page):
             self._fail("copie du journal", exc)
 
 
-__all__ = ["HomePage", "Step", "Counts", "Flow", "VBCABLE_URL", "mic_step", "sounds_step",
-           "nation_step", "battle_line", "trigger_text", "last_text", "session_text", "headline",
-           "count_sounds",
-           "plural"]
+__all__ = ["HomePage", "Step", "Counts", "Flow", "VBCABLE_URL", "CABLE_HINT", "mic_step",
+           "sounds_step", "nation_step", "battle_line", "trigger_text", "last_text",
+           "session_text", "refusal_text", "monitor_reason", "headline", "count_sounds", "plural"]
