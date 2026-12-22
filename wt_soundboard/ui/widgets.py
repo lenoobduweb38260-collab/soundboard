@@ -1746,13 +1746,8 @@ class Dialog(tk.Toplevel):
         """Affiche la fenêtre, centrée sur l'appli."""
         Dialog.current = self
         self.update_idletasks()
-        top = self._parent_top
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
         try:
-            x = top.winfo_rootx() + (top.winfo_width() - w) // 2
-            y = top.winfo_rooty() + (top.winfo_height() - h) // 3
-            x = max(0, min(x, self.winfo_screenwidth() - w))
-            y = max(0, min(y, self.winfo_screenheight() - h))
+            x, y = self._place()
             self.geometry(f"+{x}+{y}")
         except tk.TclError:
             pass
@@ -1772,6 +1767,23 @@ class Dialog(tk.Toplevel):
         if Dialog.auto is not None:
             auto = Dialog.auto
             self.after(30, lambda: auto(self) if not self.closed else None)
+
+    def _place(self) -> tuple[int, int]:
+        """Coin haut-gauche du cadre : centrée sur l'appli, mais toujours entière à l'écran.
+
+        Le bas de la fenêtre (ses boutons) ne doit jamais passer sous la barre des tâches : on
+        compte la zone de travail de Windows ET la barre de titre, que ``winfo_reqheight`` ne
+        compte pas.
+        """
+        top = self._parent_top
+        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        x = top.winfo_rootx() + (top.winfo_width() - w) // 2
+        y = top.winfo_rooty() + (top.winfo_height() - h) // 3
+        left, upper, right, bottom = work_area(top)
+        extra_w, extra_h = frame_extra(self)
+        x = max(left, min(x, right - w - extra_w))
+        y = max(upper, min(y, bottom - h - extra_h))
+        return x, y
 
     def wait(self) -> Any:
         """Affiche la fenêtre et attend sa fermeture ; renvoie ``result``."""
@@ -1806,6 +1818,90 @@ class Dialog(tk.Toplevel):
 
     def cancel(self) -> None:
         self.close(None)
+
+
+# ---------------------------------------------------------------- place sur l'écran
+_USER32: Any = None
+
+
+def _user32() -> Any:
+    """user32 de Windows, avec ses propres types d'arguments (sans toucher à ``ctypes.windll``)."""
+    global _USER32
+    if _USER32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        lib = ctypes.WinDLL("user32")
+        lib.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        lib.MonitorFromWindow.restype = wintypes.HMONITOR
+        lib.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        lib.GetMonitorInfoW.restype = wintypes.BOOL
+        lib.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                                              wintypes.UINT]
+        lib.SystemParametersInfoW.restype = wintypes.BOOL
+        lib.GetSystemMetrics.argtypes = [ctypes.c_int]
+        lib.GetSystemMetrics.restype = ctypes.c_int
+        _USER32 = lib
+    return _USER32
+
+
+def _windows_work_area(widget: tk.Misc) -> tuple[int, int, int, int] | None:
+    import ctypes
+    from ctypes import wintypes
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    try:
+        lib = _user32()
+        rect = None
+        monitor = lib.MonitorFromWindow(int(widget.winfo_id()), 2)  # 2 : l'écran le plus proche
+        if monitor:
+            info = MonitorInfo()
+            info.cbSize = ctypes.sizeof(MonitorInfo)
+            if lib.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                rect = info.rcWork
+        if rect is None:  # repli : la zone de travail de l'écran principal
+            rect = wintypes.RECT()
+            if not lib.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                return None
+        area = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except (OSError, AttributeError, ValueError, tk.TclError):
+        return None
+    return area if area[2] > area[0] and area[3] > area[1] else None
+
+
+def work_area(widget: tk.Misc) -> tuple[int, int, int, int]:
+    """Partie de l'écran où une fenêtre se voit en entier : ``(gauche, haut, droite, bas)``.
+
+    Sous Windows : l'écran où se trouve ``widget``, sans la barre des tâches. Ailleurs (ou si
+    Windows ne répond pas) : l'écran entier, moins une barre des tâches probable en bas.
+    """
+    if sys.platform == "win32":
+        area = _windows_work_area(widget)
+        if area is not None:
+            return area
+    width, height = widget.winfo_screenwidth(), widget.winfo_screenheight()
+    return 0, 0, width, max(1, height - px(48))
+
+
+def frame_extra(widget: tk.Misc) -> tuple[int, int]:
+    """Place prise par le cadre de la fenêtre autour du contenu : ``(largeur, hauteur)``.
+
+    Sous Windows : bords + barre de titre (les valeurs suivent déjà l'échelle de l'écran).
+    """
+    if sys.platform == "win32":
+        try:
+            metric = _user32().GetSystemMetrics
+            padded = metric(92)  # SM_CXPADDEDBORDER
+            width = 2 * (metric(32) + padded)  # SM_CXFRAME
+            height = metric(4) + 2 * (metric(33) + padded)  # SM_CYCAPTION, SM_CYFRAME
+            if height > 0:
+                return max(0, width), height
+        except (OSError, AttributeError):
+            pass
+    return 0, px(32)
 
 
 def theme_window(window: tk.Misc) -> None:
