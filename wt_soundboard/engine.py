@@ -86,12 +86,13 @@ class Refusal(NamedTuple):
 READY_PATIENCE = 2.0  # « canon prêt » attend au plus ce temps qu'un autre son se termine
 PTT_EARLY = 0.3  # son coupé plus tôt que ça avant sa fin : on relâche la touche push-to-talk
 SCAN_RETRY = 2.0  # après une erreur de détection à l'écran, on attend avant de réessayer
-NO_OUTPUT = "Le son n'est pas parti : pas de micro virtuel ni de casque qui marche."
+NO_OUTPUT = "Le son n'est pas parti : ni le faux micro ni ton casque ne marchent."
 OUTPUT_CHECK = 2.0  # secondes entre deux vérifications des sorties audio
-OUTPUT_LABELS = {"cable": "le micro virtuel", "monitor": "ton casque", "preview": "ton casque (écoute)"}
+OUTPUT_LABELS = {"cable": "le faux micro", "monitor": "ton casque", "preview": "ton casque (écoute)"}
 HOTKEY_NAMES = ("capture", "play", "toggle", "next_nation", "save_capture", "stop")
 NOT_IN_FRONT = "le jeu n'est pas au premier plan"  # mêmes mots que gamestate.mouse_battle_state
 IN_PLANE = "en avion ou en hélicoptère"
+INTERNAL_ERROR = "Un souci interne est arrivé ; l'appli continue."  # détail dans le fichier journal
 REAL_SHOTS = ("touche de tir", "écran")  # sources d'un vrai tir (pas un essai ni un raccourci)
 REFUSAL_LOG_EVERY = 20.0  # au plus une ligne de journal « tir sans son » par 20 s
 # raison donnée par _update_battle -> ce qu'on dit au joueur après un tir sans son
@@ -107,7 +108,7 @@ REFUSAL_WHY = {
 API_EVERY = 1.5  # secondes entre deux questions
 API_SLOW_EVERY = 10.0  # … quand le jeu n'a pas répondu API_FAILS_BEFORE_SLOW fois de suite
 API_FAILS_BEFORE_SLOW = 3
-API_SOURCE = "API du jeu"  # source de la nation quand c'est le jeu qui la donne
+API_SOURCE = "lue dans le jeu"  # source de la nation quand c'est le jeu qui la donne
 LAST_TIME = "la dernière fois"  # source de la nation reprise du lancement d'avant
 CONFIRMED_SOURCES = ("manuel", API_SOURCE)  # nations sûres, gardées dans « last_nation »
 # Sons du tir et « canon prêt » de la nation décodés à l'avance, dans un fil : le premier tir
@@ -449,7 +450,8 @@ class Engine:
     def toggle(self) -> None:
         self.cfg["enabled"] = not self.cfg["enabled"]
         self.post("config", None)
-        self.post("log", "Soundboard ACTIVÉE" if self.cfg["enabled"] else "Soundboard en pause")
+        self.post("log", "Sons automatiques : repris" if self.cfg["enabled"]
+                  else "Sons automatiques : en pause (les boutons marchent)")
 
     def trigger(self, event: str = "reload", *, force: bool = False, source: str = "",
                 shot_time: float | None = None,
@@ -484,9 +486,7 @@ class Engine:
             try:
                 path, duration = self._play_pick(event)
                 if path is None and not force:
-                    self.post("log", f"Aucun son pour {nation_label(self.nation)} / "
-                                     f"{event_label(event)} "
-                                     f"(dossier sounds/{self.nation or 'common'}/{event})")
+                    self.post("log", self._no_sound_text(event))
                     self._last_play = now
                     return False
                 if path is None:
@@ -499,6 +499,13 @@ class Engine:
                 return False
             self._played(path, event, duration, source, self.nation)
             return True
+
+    def _no_sound_text(self, event: str) -> str:
+        what = event_label(event).split(" (")[0]
+        if not self.nation:
+            return ("Tir sans son : l'appli ne connaît pas encore ta nation, et tu n'as pas de "
+                    f"son « {what} » pour toutes les nations. Choisis ton drapeau.")
+        return f"Tir sans son : rien dans « {nation_label(self.nation)} · {what} »."
 
     def _refused(self, shot_state: tuple[bool, str] | None) -> None:
         """Un vrai tir n'a pas fait de son : on le note, et on le dit au plus toutes les 20 s."""
@@ -685,8 +692,8 @@ class Engine:
                     self._report_problems()
                 if duration <= 0:
                     self._no_output_said = True
-                    self.post("log", f"Bouton « {label} » : le son n'est pas démarré "
-                                     "(pas de micro virtuel ni de casque).")
+                    self.post("log", f"Bouton « {label} » : le son n'est pas parti "
+                                     "(ni faux micro ni casque).")
                     return False
                 self._no_output_said = False
                 self._played(path, "pad", duration, "bouton", None, pad=pad["id"], label=label)
@@ -776,13 +783,13 @@ class Engine:
                         if str(exc) != scan_error:  # on ne répète pas le même message
                             scan_error = str(exc)
                             log.exception("Erreur de détection à l'écran")
-                            self.post("log", f"La détection à l'écran ne marche pas ({exc}). "
+                            self.post("log", "La détection à l'écran ne marche pas. "
                                              "Le son du tir continue de marcher.")
                 self._update_battle(gate)
                 frame += 1
             except Exception as exc:  # on ne laisse jamais mourir le thread
                 log.exception("Erreur moteur")
-                self.post("log", f"Erreur : {exc}")
+                self.post("log", INTERNAL_ERROR)
                 self._stop.wait(1)
             try:  # sons du tir et « canon prêt » : quoi qu'il soit arrivé au-dessus
                 if t0 >= next_outputs:
@@ -794,7 +801,7 @@ class Engine:
                 self.poll_timers()
             except Exception as exc:
                 log.exception("Erreur moteur (minuteries)")
-                self.post("log", f"Erreur : {exc}")
+                self.post("log", INTERNAL_ERROR)
             fps = max(1.0, float(self.cfg["scan_fps"]))
             self._stop.wait(max(0.0, 1.0 / fps - (time.monotonic() - t0)))
         if grabber is not None:

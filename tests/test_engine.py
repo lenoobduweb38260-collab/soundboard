@@ -475,7 +475,7 @@ def test_pad_with_unreadable_file_and_without_audio(tmp_path):
     _write_wav(wav, rate=48000)
     ok = cfg.add_pad("Ok", "pads/ok.wav")
     assert eng.play_pad(ok["id"]) is False  # ni micro virtuel ni casque
-    assert "le son n'est pas démarré" in _drain(eng)[-1][1]
+    assert _drain(eng)[-1][1] == "Bouton « Ok » : le son n'est pas parti (ni faux micro ni casque)."
     eng.audio.cable = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
     assert eng.play_pad(ok["id"]) is True and eng.audio.cable.busy
     bad = cfg.pads_path / "casse.wav"
@@ -561,7 +561,7 @@ def test_unreadable_reload_sound_is_skipped_and_reported_once(tmp_path, monkeypa
     (folder / "r.wav").unlink()
     now[0] = 200.0
     assert eng.trigger("reload") is False
-    assert any(kind == "log" and "Aucun son" in p for kind, p in _drain(eng))
+    assert ("log", "Tir sans son : rien dans « Royaume-Uni · Rechargement ».") in _drain(eng)
 
 
 def test_fire_key_works_even_when_screen_capture_fails(tmp_path, monkeypatch):
@@ -737,8 +737,25 @@ def test_missing_sound_message_uses_the_event_label(tmp_path):
     cfg, eng, now = _engine2(tmp_path)
     (tmp_path / "sounds" / "uk" / "reload" / "r.wav").unlink()
     assert eng.trigger("reload") is False
+    assert _drain(eng)[-1] == ("log", "Tir sans son : rien dans « Royaume-Uni · Rechargement ».")
+    eng.nation = None  # nation pas encore connue et aucun son « toutes nations »
+    now[0] += 10
+    assert eng.trigger("reload") is False
     message = _drain(eng)[-1][1]
-    assert "Rechargement" in message and "sounds/uk/reload" in message
+    assert "pas encore ta nation" in message and "Choisis ton drapeau" in message
+    assert "sounds/" not in message and "(" not in message  # ni chemin ni parenthèses
+
+
+def test_journal_lines_speak_plainly(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)
+    eng.toggle()
+    eng.toggle()
+    eng.set_nation("germany", engine_mod.API_SOURCE)
+    assert [p for kind, p in _drain(eng) if kind == "log"] == [
+        "Sons automatiques : en pause (les boutons marchent)", "Sons automatiques : repris",
+        "Nation : Allemagne (lue dans le jeu)"]
+    assert engine_mod.NO_OUTPUT == "Le son n'est pas parti : ni le faux micro ni ton casque ne marchent."
+    assert engine_mod.OUTPUT_LABELS["cable"] == "le faux micro"
 
 
 def test_scan_error_does_not_block_the_fire_sound(tmp_path, monkeypatch):
