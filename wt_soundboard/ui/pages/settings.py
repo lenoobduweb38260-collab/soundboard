@@ -20,6 +20,7 @@ from wt_soundboard.config import DEFAULTS
 from wt_soundboard.nations import NATIONS, nation_label
 from wt_soundboard.ui import widgets
 from wt_soundboard.ui.pages.base import Page
+from wt_soundboard.ui.pages.home import monitor_reason
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import WrapLabel, key_label
 
@@ -124,11 +125,7 @@ def whole_name(name: str, labels: list[str]) -> str:
 
 
 NOT_FAKE_MIC = " (pas un faux micro)"
-# la sortie par défaut de Windows est le faux micro (le moteur audio le dit dans default_is_cable)
-DEFAULT_IS_CABLE_TEXT = ("Windows envoie le son de ton PC dans le faux micro : tes coéquipiers "
-                         "entendent ton jeu, et toi tu n'entends rien. Dans les paramètres du son "
-                         "de Windows, choisis ton casque comme sortie, puis clique sur « Relancer "
-                         "le son ».")
+STOPPED_TEXT = "Arrêté (débranché ?). Clique sur « Relancer le son »."
 
 
 def monitor_missing_reason(audio: Any, chosen: str = "") -> str:
@@ -136,11 +133,11 @@ def monitor_missing_reason(audio: Any, chosen: str = "") -> str:
 
     ``chosen`` : le casque choisi dans la liste (vide = « Automatique »). La sortie de Windows
     n'explique un casque absent qu'en « Automatique » : c'est alors elle que l'appli prend."""
-    missing = getattr(audio_mod, "MONITOR_MISSING_TEXT", "")
-    if missing and missing in list(getattr(audio, "part_problems", None) or ()):
+    missing = audio_mod.MONITOR_MISSING_TEXT
+    if missing in list(getattr(audio, "part_problems", None) or ()):
         return missing  # le casque ne s'ouvre pas : c'est la vraie panne, même si Windows…
-    if not chosen and getattr(audio, "default_is_cable", False):
-        return str(getattr(audio_mod, "DEFAULT_IS_CABLE_TEXT", DEFAULT_IS_CABLE_TEXT))
+    if not chosen and getattr(audio, "default_is_cable", False) is True:
+        return audio_mod.DEFAULT_IS_CABLE_TEXT
     return "Aucun casque ni haut-parleur trouvé."
 
 
@@ -596,8 +593,9 @@ class SettingsPage(Page):
         self.restart_button.pack(side="left", padx=(px(8), 0))
         WrapLabel(card.body, style="Small.TLabel",
                   text="« Tester » joue un son tout de suite, même hors bataille et en pause : "
-                       "tu dois l'entendre dans ton casque. Si un appareil que tu viens de brancher n'est pas dans la liste, "
-                       "ferme puis relance l'appli.").pack(fill="x", pady=(px(8), 0))
+                       "tu dois l'entendre dans ton casque. Si un appareil que tu viens de "
+                       "brancher n'est pas dans la liste, clique sur « Relancer le son ».").pack(
+            fill="x", pady=(px(8), 0))
 
         card = self.card("Les sons", parent=tab)
         form = Form(card.body)
@@ -754,7 +752,7 @@ class SettingsPage(Page):
             if error:
                 dots["output_device"].set("off", "Pas utilisé pour l'instant.")
             elif cable and "cable" in stopped:
-                dots["output_device"].set("warn", "Arrêté (débranché ?). Clique sur « Relancer le son ».")
+                dots["output_device"].set("warn", STOPPED_TEXT)
             elif cable and cable_name and not is_fake_mic(cable_name):
                 dots["output_device"].set(
                     "warn", f"Les sons partent dans « {plain(cable_name)} », qui n'est pas un faux "
@@ -770,7 +768,7 @@ class SettingsPage(Page):
             elif error:
                 dots["monitor_device"].set("off", "Pas utilisé pour l'instant.")
             elif monitor_name and "monitor" in stopped:
-                dots["monitor_device"].set("warn", "Arrêté (débranché ?). Clique sur « Relancer le son ».")
+                dots["monitor_device"].set("warn", STOPPED_TEXT)
             elif monitor_name:
                 dots["monitor_device"].set("ok", f"Utilisé en ce moment : {monitor_name}")
             else:  # la vraie raison : sortie de Windows = faux micro, casque qui ne s'ouvre pas…
@@ -780,6 +778,8 @@ class SettingsPage(Page):
                                               "est décoché.")
             elif error:
                 dots["mic_device"].set("off", "Pas utilisé pour l'instant.")
+            elif "mic" in stopped:  # le micro ne donne plus rien : ta voix ne passe plus
+                dots["mic_device"].set("warn", STOPPED_TEXT)
             elif mic_name:
                 dots["mic_device"].set("ok", f"Utilisé en ce moment : {mic_name}")
             elif not cable:
@@ -871,12 +871,9 @@ class SettingsPage(Page):
             elif cable and monitor:
                 app.toast("Son de test parti : tu dois l'entendre dans ton casque, et tes "
                           "coéquipiers l'entendent aussi.", "ok", 5000)
-            elif cable and not app.cfg.get("monitor_enabled"):
-                app.toast("Son de test parti dans le faux micro. Tu ne l'entends pas : "
-                          "« M'entendre dans le casque » est décoché.", "ok", 6000)
-            elif cable:
-                app.toast("Son de test parti dans le faux micro. Tu ne l'entends pas : regarde "
-                          "le message sous « Ton casque ».", "ok", 6000)
+            elif cable:  # même raison que sur l'Accueil
+                app.toast("Son de test parti dans le faux micro. Tu ne l'entends pas toi-même : "
+                          f"{monitor_reason(audio, app.cfg)}", "ok", 7000)
             else:
                 app.toast("Son de test joué dans ton casque seulement : le faux micro n'est pas "
                           "trouvé, tes coéquipiers n'entendent rien.", "warn", 7000)

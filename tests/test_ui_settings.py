@@ -119,10 +119,18 @@ def fake_screen(w: int = 1920, h: int = 1080) -> np.ndarray:
     return img
 
 
+class FakeMic:
+    """Un micro ouvert qui donne du son (sans carte son)."""
+
+    def stopped(self, _now: float | None = None) -> bool:
+        return False
+
+
 def fake_outputs(app, *, cable: bool = True, monitor: bool = True) -> None:
     """Un son « qui marche » sans carte son : de vrais mixeurs, sans flux ouvert."""
     audio = app.engine.audio
     audio.error = None
+    audio.mic = FakeMic() if cable else None  # sinon le bandeau dit « Ta voix ne passe pas »
     audio.cable = audio_mod.OutputMixer(None, open_stream=False) if cable else None
     audio.monitor = audio_mod.OutputMixer(None, open_stream=False) if monitor else None
     audio.cable_name = "CABLE Input (VB-Audio Virtual Cable)" if cable else ""
@@ -131,7 +139,7 @@ def fake_outputs(app, *, cable: bool = True, monitor: bool = True) -> None:
 
 
 def drop_outputs(app) -> None:
-    app.engine.audio.cable = app.engine.audio.monitor = None
+    app.engine.audio.cable = app.engine.audio.monitor = app.engine.audio.mic = None
 
 
 def press_return(app, widget) -> None:
@@ -318,6 +326,9 @@ def test_audio_lists_devices_and_shows_what_is_missing(app, page):
     # « Tester » ne fait pas comme en bataille : il joue même hors bataille et en pause
     assert "« Tester » joue un son tout de suite, même hors bataille et en pause" in shown
     assert "comme en bataille" not in shown
+    # « Relancer le son » relit la liste des appareils : plus besoin de relancer l'appli
+    assert ("Si un appareil que tu viens de brancher n'est pas dans la liste, clique sur "
+            "« Relancer le son ».") in shown and "relance l'appli" not in shown
     for label in ("▶ Tester", "🔄 Relancer le son", "M'entendre dans le casque",
                   "Envoyer ma voix dans le faux micro", "Touche pour parler", "Volume des sons"):
         assert label in shown, label
@@ -388,6 +399,22 @@ def test_restart_button_really_restarts_and_reports_failure(app, page, monkeypat
     app.engine.audio.error = None
 
 
+def test_a_device_plugged_in_appears_after_restarting_the_sound(app, page, monkeypatch):
+    """La page dit « branche-le, puis clique sur « Relancer le son » » : après la relance, la
+    liste des appareils est relue (le son relit lui-même la liste de Windows)."""
+    open_tab(app, page, "audio")
+    assert wait_for(app, lambda: page._devices is not None)
+    box = page.device_boxes["monitor_device"]
+    usb = "Casque USB (Corsair HS80)"
+    assert usb not in list(box.cget("values"))
+    monkeypatch.setattr(audio_mod, "list_devices", lambda kind: list(
+        OUTPUTS + [usb + " [MME]"] if kind == "output" else INPUTS))
+    monkeypatch.setattr(app, "restart_audio", lambda: None)
+    page.restart_button.invoke()
+    app._emit("audio", None)  # ce que fait le socle quand la relance est finie
+    assert wait_for(app, lambda: usb in list(box.cget("values")))
+
+
 def test_restart_that_never_answers_frees_the_button(app, page, monkeypatch):
     open_tab(app, page, "audio")
     monkeypatch.setattr(settings, "RESTART_TIMEOUT_MS", 150)
@@ -436,12 +463,19 @@ def test_test_button_says_where_the_sound_went(app, page):
     app.toasts.clear()
     fake_outputs(app, monitor=False)
     page.test_button.invoke()
-    assert wait_for(app, lambda: has_toast(app, "Tu ne l'entends pas", "ok"))
-    assert has_toast(app, "regarde le message sous « Ton casque »") and not has_toast(app, "décoché")
+    # (la même raison que sur l'Accueil : home.monitor_reason)
+    assert wait_for(app, lambda: has_toast(app, "Tu ne l'entends pas toi-même :", "ok"))
+    assert has_toast(app, "ton casque n'est pas trouvé") and not has_toast(app, "éteint")
+    app.toasts.clear()
+    app.engine.audio.default_is_cable = True  # la sortie de Windows est le faux micro
+    page.test_button.invoke()
+    assert wait_for(app, lambda: has_toast(app, "Windows envoie le son de ton PC dans le faux "
+                                                "micro", "ok"))
+    app.engine.audio.default_is_cable = False
     app.toasts.clear()
     app.cfg["monitor_enabled"] = False
     page.test_button.invoke()
-    assert wait_for(app, lambda: has_toast(app, "« M'entendre dans le casque » est décoché", "ok"))
+    assert wait_for(app, lambda: has_toast(app, "« M'entendre dans le casque » est éteint", "ok"))
     app.cfg["monitor_enabled"] = True
     # 4) casque seul : prévenir que les coéquipiers n'entendent rien
     app.toasts.clear()
@@ -516,6 +550,25 @@ def test_headset_missing_gives_the_real_reason(app, page, monkeypatch):
     assert settings.monitor_missing_reason(audio, "Casque USB [MME]") == \
         "Aucun casque ni haut-parleur trouvé."
     assert settings.monitor_missing_reason(audio).startswith("Windows envoie le son de ton PC")
+
+
+def test_a_part_that_stopped_says_to_restart_the_sound(app, page, monkeypatch):
+    """Un appareil qui s'arrête en route (débranché) : sa pastille le dit, micro compris."""
+    open_tab(app, page, "audio")
+    assert wait_for(app, lambda: page._devices is not None)
+    fake_outputs(app)
+    dots = page.device_dots
+    page._show_audio_state(force=True)
+    assert dots["mic_device"].kind == "ok"
+    for part, key in (("mic", "mic_device"), ("monitor", "monitor_device"),
+                      ("cable", "output_device")):
+        monkeypatch.setattr(app, "audio_problem", [part])
+        page._show_audio_state()
+        assert dots[key].kind == "warn", part
+        assert dots[key].text == "Arrêté (débranché ?). Clique sur « Relancer le son ».", part
+    monkeypatch.setattr(app, "audio_problem", [])
+    page._show_audio_state()
+    assert dots["mic_device"].kind == "ok"
 
 
 def test_device_names_cut_by_windows_are_shown_whole(app, page):
