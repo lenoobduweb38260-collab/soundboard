@@ -376,6 +376,23 @@ def test_symlink_pointing_outside_is_refused(tmp_path):
 
 
 # ------------------------------------------------------------------ activer / volume
+def test_counts_both_gives_the_two_counts_in_one_pass(tmp_path, monkeypatch):
+    """L'interface recompte toutes les 4 s : un seul passage dans les dossiers pour les deux."""
+    root, lib = _tree(tmp_path)
+    lib.set_enabled(root / "germany" / "reload" / "a.wav", False)
+    (root / "germany" / "reload" / "cassé.wav").write_bytes(b"pas un son")
+    _wav(root / "pads" / "klaxon.wav")
+    expected = (lib.counts(), lib.counts(enabled_only=True))
+    assert expected[0]["germany"] == {"ready": 1, "reload": 3}
+    assert expected[1]["germany"] == {"ready": 1, "reload": 1}
+    visits = []
+    real = SoundLibrary._audio_files
+    monkeypatch.setattr(SoundLibrary, "_audio_files",
+                        staticmethod(lambda folder: (visits.append(folder), real(folder))[1]))
+    assert lib.counts_both() == expected
+    assert len(visits) == len(set(visits)) == 3  # germany/reload, germany/ready, common/reload
+
+
 def test_disabled_sounds_are_never_picked(tmp_path):
     root, lib = _tree(tmp_path)
     a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"

@@ -706,6 +706,26 @@ class SoundLibrary:
                 out.setdefault(nation_dir.name, {})[ev_dir.name] = n
         return out
 
+    def counts_both(self) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
+        """(``counts()``, ``counts(enabled_only=True)``) en UN seul passage dans les dossiers.
+
+        Pour l'interface, qui recompte toutes les quelques secondes : un passage au lieu de deux.
+        """
+        every: dict[str, dict[str, int]] = {}
+        ready: dict[str, dict[str, int]] = {}
+        for nation_dir in self._subdirs(self._root):
+            if nation_dir.name == PADS:
+                continue
+            for ev_dir in self._subdirs(nation_dir):
+                files = self._audio_files(ev_dir)
+                with self._lock:
+                    n = sum(1 for p in files
+                            if self._meta.get(p.relative_to(self._root).as_posix(), {}).get("enabled", True)
+                            and not self._probe(p)[1])
+                every.setdefault(nation_dir.name, {})[ev_dir.name] = len(files)
+                ready.setdefault(nation_dir.name, {})[ev_dir.name] = n
+        return every, ready
+
     def _entry(self, path: Path, nation: str, event: str) -> SoundEntry:
         rel = path.relative_to(self._root).as_posix()
         meta = self._meta.get(rel, {})
