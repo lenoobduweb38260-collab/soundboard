@@ -125,14 +125,12 @@ def _cut_from(short: str, long_: str) -> bool:
 
 def whole_name(name: str, labels: list[str]) -> str:
     """Nom entier d'un appareil pour l'afficher (Windows coupe certains noms à 31 lettres :
-    « Speakers (VB-Audio Virtual Cabl »). Cherché parmi les appareils de la liste ; le nom
-    rangé dans les réglages ne change pas."""
-    best = name
-    for label in labels:
-        other = _split_label(str(label))[0]
-        if _cut_from(name, other) and len(other) > len(best):
-            best = other
-    return best
+    « Speakers (VB-Audio Virtual Cabl »). Cherché parmi les appareils de la liste, avec la même
+    règle que ``device_choices`` : seulement s'il n'y a qu'un nom entier possible (sinon on ne
+    sait pas lequel, le nom reste tel quel). Le nom rangé dans les réglages ne change pas."""
+    longer = {other.lower(): other for other in (_split_label(str(label))[0] for label in labels)
+              if _cut_from(name, other)}
+    return next(iter(longer.values())) if len(longer) == 1 else name
 
 
 NOT_FAKE_MIC = " (pas un faux micro)"

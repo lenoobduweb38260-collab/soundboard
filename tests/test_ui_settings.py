@@ -515,6 +515,11 @@ def test_device_names_cut_by_windows_are_shown_whole(app, page):
         "Speakers (VB-Audio Virtual Cable) [Windows WASAPI]"]) == "Speakers (VB-Audio Virtual Cable)"
     assert settings.whole_name("Casque", ["Casque USB [MME]"]) == "Casque"  # nom court : tel quel
     assert settings.whole_name("", ["Casque USB [MME]"]) == ""
+    # deux noms entiers possibles : on ne sait pas lequel, le nom reste tel quel (même règle
+    # que la liste des appareils)
+    assert settings.whole_name("Speakers (VB-Audio Virtual Cabl", [
+        "Speakers (VB-Audio Virtual Cable) [Windows WASAPI]",
+        "Speakers (VB-Audio Virtual Cable 2) [Windows WASAPI]"]) == "Speakers (VB-Audio Virtual Cabl"
     open_tab(app, page, "audio")
     assert wait_for(app, lambda: page._devices is not None)
     page._devices = {
