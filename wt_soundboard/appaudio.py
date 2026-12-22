@@ -15,9 +15,10 @@ Ce qu'il faut savoir (lu dans le code de proc-tap 1.1.1, ``_native.cpp`` et ``co
   « tout le son du PC ». On le vérifie (``is_process_specific``) et on refuse : sinon le jeu
   partirait dans le micro. proc-tap 1.1.1 exige Windows 11 (numéro de version 20438 ou plus) ;
 * rien n'arrive quand l'appli ne joue rien : le tampon se vide et ``read`` rend des zéros ;
-* ouvrir une capture fige TOUT Python le temps que Windows réponde (l'extension de proc-tap ne
-  lâche pas le verrou de Python) : le rappel audio du faux micro attend aussi, la voix peut avoir
-  un petit trou. On ouvre donc le moins souvent possible : une fois quand le programme apparaît,
+* ouvrir une capture prend jusqu'à ~0,75 s la première fois, mais Python n'est figé qu'une
+  petite partie de ce temps (42 ms au plus mesuré sous Windows, 5 ms pour les ouvertures
+  suivantes) : le rappel audio du faux micro peut attendre autant, la voix peut avoir un tout
+  petit trou. On ouvre donc le moins souvent possible : une fois quand le programme apparaît,
   et jamais « pour voir » tant que Windows ne dit pas que le programme joue.
 
 Aucune méthode publique ne lève d'exception pour un problème de matériel ou de Windows : le
@@ -1182,7 +1183,7 @@ class AppAudioSource:
             if now - max(item.checked, item.stream.last_data) <= item.idle_wait:
                 continue
             # Plus rien depuis longtemps. Normal si le programme est en pause : on garde la
-            # capture (en rouvrir une fige Python un instant, donc la voix). On ne rouvre que
+            # capture (en rouvrir une peut figer Python ~40 ms, donc la voix). On ne rouvre que
             # si Windows dit qu'il joue, et de moins en moins souvent si ça ne change rien.
             heard = audio()
             if heard is not None and plan.members.get(pid, frozenset()) & heard.playing:
