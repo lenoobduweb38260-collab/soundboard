@@ -532,9 +532,10 @@ class VuMeter(tk.Canvas):
         self._hold = self.create_rectangle(0, 0, 0, 0, width=0)
         self._trough = self.create_rectangle(0, 0, 0, 0, width=0)
         self.tag_lower(self._trough)
-        self.bind("<Configure>", lambda _e: self._draw(), add="+")
+        self._painted: tuple | None = None  # ce qui est dessiné (pixels, couleur) : rien à refaire
+        self.bind("<Configure>", lambda _e: self._draw(force=True), add="+")
         self.bind("<<ThemeChanged>>", self._restyle, add="+")
-        self._draw()
+        self._draw(force=True)
 
     def _bg(self) -> str:
         return theme.colors.get({"Band": "band", "Side": "sidebar", "Toast": "toast_bg"}.get(
@@ -542,7 +543,7 @@ class VuMeter(tk.Canvas):
 
     def _restyle(self, _event: tk.Event | None = None) -> None:
         self.configure(background=self._bg())
-        self._draw()
+        self._draw(force=True)
 
     @classmethod
     def scale(cls, level: float) -> float:
@@ -569,19 +570,25 @@ class VuMeter(tk.Canvas):
             self.level = shown
             self._draw()
 
-    def _draw(self) -> None:
+    def _draw(self, force: bool = False) -> None:
+        """Redessine, seulement si un pixel ou une couleur change (``force`` : toujours)."""
         w, h = max(1, self.winfo_width()), max(1, self.winfo_height())
         if w <= 1:
             w, h = int(self.cget("width")), int(self.cget("height"))
+        zone = "ok" if self.level < 0.8 else ("warn" if self.level < 0.94 else "error")
+        bar = round(w * self.level)
+        hold = round(w * self._peak) if self._peak > 0.02 and self._peak > self.level + 0.02 else None
+        state = (w, h, zone, bar, hold)
+        if state == self._painted and not force:
+            return  # la barre n'a pas bougé d'un pixel : Tk n'a rien à redessiner
+        self._painted = state
         c = theme.colors
         self.coords(self._trough, 0, 0, w, h)
         self.itemconfigure(self._trough, fill=c["vu_bg"])
-        color = c["ok"] if self.level < 0.8 else (c["warn"] if self.level < 0.94 else c["error"])
-        self.coords(self._bar, 0, 0, round(w * self.level), h)
-        self.itemconfigure(self._bar, fill=color)
-        if self._peak > 0.02 and self._peak > self.level + 0.02:
-            x = round(w * self._peak)
-            self.coords(self._hold, x - max(1, px(2)), 0, x, h)
+        self.coords(self._bar, 0, 0, bar, h)
+        self.itemconfigure(self._bar, fill=c[zone])
+        if hold is not None:
+            self.coords(self._hold, hold - max(1, px(2)), 0, hold, h)
             self.itemconfigure(self._hold, fill=c["muted"])
         else:
             self.coords(self._hold, 0, 0, 0, 0)

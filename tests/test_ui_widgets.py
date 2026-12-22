@@ -215,3 +215,40 @@ def test_fire_key_picker_without_clear_cannot_be_emptied(app, box):
     assert usual.variable.get() == ""
     picker.destroy()
     usual.destroy()
+
+
+# ---------------------------------------------------------------- vumètre (PERFORMANCE-13)
+def test_vu_meter_redraws_only_when_the_bar_moves(app, box):
+    meter = widgets.VuMeter(box, width=110, height=8)
+    meter.pack()
+    pump(app, 0.05)
+    calls: list[tuple] = []
+    real_coords = meter.coords
+
+    def counting(*args):
+        if len(args) > 1:  # coords(objet, x0, y0, x1, y1) : un vrai changement de dessin
+            calls.append(args)
+        return real_coords(*args)
+
+    meter.coords = counting
+    meter.set(0.5)
+    assert calls  # le niveau monte : dessiné
+    width = meter.winfo_width()
+    bar = meter.coords(meter._bar)
+    assert round(bar[2]) == round(width * meter.level)
+    calls.clear()
+    # un niveau à peine différent : la barre ne bouge pas d'un pixel, rien n'est redessiné
+    level = meter.level
+    meter.set(0.5 * (1 + 1e-4))
+    assert meter.level != level
+    assert calls == []
+    # le niveau retombe : la barre bouge, elle est redessinée
+    for _ in range(3):
+        meter.set(0.0)
+    assert calls
+    assert round(meter.coords(meter._bar)[2]) == round(width * meter.level)
+    # le thème change : tout est redessiné, même sans mouvement
+    calls.clear()
+    meter.event_generate("<<ThemeChanged>>")
+    assert calls
+    meter.destroy()
