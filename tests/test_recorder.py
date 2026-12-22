@@ -240,19 +240,19 @@ def test_mic_tells_the_sound_engine_while_its_stream_is_open(sd):
     (ce qui fermerait le micro au milieu de l'enregistrement)."""
     from wt_soundboard import audio
 
-    assert audio._pa_users == 0
+    base = audio._pa_users  # un autre essai a pu laisser un enregistrement ouvert
     rec = MicRecorder(device=3)
     rec.start()
-    assert rec.recording and audio._pa_users == 1
+    assert rec.recording and audio._pa_users == base + 1
     rec.start()  # déjà en cours : rien de plus
-    assert audio._pa_users == 1
+    assert audio._pa_users == base + 1
     rec.stop()
-    assert audio._pa_users == 0
+    assert audio._pa_users == base
     rec.stop()
-    assert audio._pa_users == 0
+    assert audio._pa_users == base
     sd.fail_all = True  # le micro refuse de s'ouvrir : rien ne reste compté
     rec.start()
-    assert rec.error and audio._pa_users == 0
+    assert rec.error and audio._pa_users == base
 
 
 def test_mic_stops_alone_at_max_seconds(sd):

@@ -48,3 +48,17 @@ def test_full_name_undoes_the_31_letters_cut_of_mme():
     assert audio.full_name("Casque (Realtek(R) Audio)", devs) == "Casque (Realtek(R) Audio)"
     assert audio.full_name("CABLE Input (VB-Audio Virtual C", devs) == "CABLE Input (VB-Audio Virtual C"
     assert audio.full_name("", devs) == "" and audio.full_name(None, devs) == ""
+
+
+def test_default_device_outside_the_list_is_ignored(monkeypatch):
+    """Le micro ou la sortie par défaut de Windows a un numéro hors de la liste : on l'ignore
+    au lieu de planter (vu sous Windows avec VB-Cable installé et une liste plus courte)."""
+    import types
+    fake = types.SimpleNamespace(
+        query_hostapis=lambda index=None: [{"name": "Windows WASAPI", "default_input_device": 9,
+                                            "default_output_device": 9}],
+        default=types.SimpleNamespace(device=[9, 9]))
+    monkeypatch.setattr(audio, "sd", fake)
+    devs = [dev(0, "CABLE Output (VB-Audio Virtual ", inn=2), dev(1, "Micro (USB)", inn=1)]
+    assert audio._real_default_input(devs) is None and audio._real_default_output(devs) is None
+    assert audio.auto_mic(devs) == 1

@@ -117,8 +117,11 @@ def refresh_devices() -> bool:
         try:
             terminate()
         except Exception:
-            log.exception("Relecture des appareils audio impossible")
-            return False
+            # PortAudio déjà arrêté (une relecture d'avant n'a pas pu le relancer) : on le
+            # relance quand même, sinon plus aucun son jusqu'à la fermeture de l'appli.
+            if getattr(sd, "_initialized", 1) > 0:
+                log.exception("Relecture des appareils audio impossible")
+                return False
         for attempt in range(3):  # sans PortAudio, plus aucun son : on insiste
             try:
                 initialize()
@@ -150,8 +153,9 @@ def full_name(name: str, devices: list[dict] | None = None) -> str:
 
 
 def device_label(index: int) -> str:
-    info = sd.query_devices(index)
-    api = sd.query_hostapis(info["hostapi"])["name"]
+    with _PA_LOCK:  # jamais pendant une relecture de la liste
+        info = sd.query_devices(index)
+        api = sd.query_hostapis(info["hostapi"])["name"]
     return f"{info['name']} [{api}]"
 
 
@@ -340,10 +344,12 @@ def auto_cable(devices: list[dict]) -> int | None:
 def _real_default_input(devices: list[dict]) -> int | None:
     """Le micro par défaut de Windows (WASAPI donne le vrai nom, MME dit « Mappeur »)."""
     try:
-        for api in sd.query_hostapis():
-            if api["name"] == "Windows WASAPI" and api.get("default_input_device", -1) >= 0:
-                return api["default_input_device"]
-        default = sd.default.device[0]
+        with _PA_LOCK:  # jamais pendant une relecture de la liste
+            for api in sd.query_hostapis():
+                if api["name"] == "Windows WASAPI" and api.get("default_input_device", -1) >= 0:
+                    idx = api["default_input_device"]
+                    return idx if 0 <= idx < len(devices) else None
+            default = sd.default.device[0]
     except Exception:
         return None
     return default if default is not None and 0 <= default < len(devices) else None
@@ -352,11 +358,12 @@ def _real_default_input(devices: list[dict]) -> int | None:
 def _real_default_output(devices: list[dict]) -> int | None:
     """La sortie par défaut de Windows sous son vrai nom (pas « Mappeur de sons »)."""
     try:
-        for api in sd.query_hostapis():
-            if api["name"] == "Windows WASAPI" and api.get("default_output_device", -1) >= 0:
-                idx = api["default_output_device"]
-                return idx if 0 <= idx < len(devices) else None
-        default = sd.default.device[1]
+        with _PA_LOCK:  # jamais pendant une relecture de la liste
+            for api in sd.query_hostapis():
+                if api["name"] == "Windows WASAPI" and api.get("default_output_device", -1) >= 0:
+                    idx = api["default_output_device"]
+                    return idx if 0 <= idx < len(devices) else None
+            default = sd.default.device[1]
     except Exception:
         return None
     return default if default is not None and 0 <= default < len(devices) else None

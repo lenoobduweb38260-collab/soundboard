@@ -501,6 +501,38 @@ def test_restart_never_reports_a_fake_breakdown(tmp_path, monkeypatch):
     assert engine.dead_outputs() == ["cable"]
 
 
+class _DeadPortAudioSD(_ReloadableSD):
+    """Comme sounddevice : PortAudio refuse de redémarrer une fois, puis accepte."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._initialized = 1
+        self.refuse_init = 3  # les 3 essais d'une relance échouent
+
+    def _terminate(self):
+        if self._initialized <= 0:
+            raise RuntimeError("PortAudio not initialized [PaErrorCode -10000]")
+        super()._terminate()
+        self._initialized -= 1
+
+    def _initialize(self):
+        if self.refuse_init:
+            self.refuse_init -= 1
+            raise RuntimeError("Error initializing PortAudio")
+        super()._initialize()
+        self._initialized += 1
+
+
+def test_portaudio_that_failed_to_restart_is_restarted_next_time(tmp_path, monkeypatch):
+    """Une relance où PortAudio ne redémarre pas : la relance suivante le redémarre (sinon plus
+    aucun son jusqu'à la fermeture de l'appli)."""
+    monkeypatch.setattr(audio_mod.time, "sleep", lambda s: None)
+    sd = _DeadPortAudioSD([CABLE_IN, HEADSET], default_out=1)
+    monkeypatch.setattr(audio_mod, "sd", sd)
+    assert audio_mod.refresh_devices() is False and sd._initialized == 0
+    assert audio_mod.refresh_devices() is True and sd._initialized == 1 and sd.devices
+
+
 def test_default_output_of_windows_going_to_the_fake_mic_is_known(tmp_path, monkeypatch):
     """Sortie par défaut de Windows = le faux micro : le son du PC part chez les coéquipiers."""
     sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=0, default_in=2)
