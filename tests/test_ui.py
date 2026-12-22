@@ -318,6 +318,27 @@ def test_f9_and_f10_in_game_are_heard_in_the_headset_only(app, monkeypatch):
     pump(app, 0.2)
 
 
+def test_manual_nation_at_start_makes_no_sound(tmp_path, monkeypatch):
+    """Mode manuel : au démarrage, le moteur annonce sa nation (source « manuel », comme F10).
+    Ce n'est pas un geste du joueur : aucun petit son à chaque lancement. F10 ensuite : oui."""
+    (tmp_path / "config.json").write_text(
+        json.dumps({"nation_mode": "manual", "manual_nation": "germany"}), "utf-8")
+    fed: list = []
+    monkeypatch.setattr(app_mod.App, "_feedback",
+                        lambda self, what, nation=None: fed.append((what, nation)))
+    application = make_app(tmp_path)
+    try:
+        assert wait_for(application, lambda: application.engine.nation == "germany")
+        pump(application, 0.3)
+        assert fed == []
+        application.engine.cycle_nation()  # F10
+        assert wait_for(application, lambda: fed)
+        assert fed[0][0] == "nation" and fed[0][1] != "germany"
+    finally:
+        settle(application)
+        application.close()
+
+
 def test_shot_without_a_nation_is_said_once(app, monkeypatch):
     heard = _ear(app, monkeypatch)
     app.engine.nation = None
@@ -768,6 +789,16 @@ def test_hidden_window_only_serves_messages_then_comes_back(app, monkeypatch):
     assert ran == [1] and "pendant que c'est réduit" in [t for _, t in app.activity]
     assert "tick" not in spy.calls and counted == []
     assert app._hidden
+    # en jeu, appli réduite : l'écoute du clavier et de la souris reste surveillée
+    restarted: list = []
+    app.inputs_active = True
+    monkeypatch.setattr(app.inputs, "alive", lambda: False, raising=False)
+    monkeypatch.setattr(app.inputs, "stop", lambda: restarted.append("stop"))
+    monkeypatch.setattr(app.inputs, "start", lambda: restarted.append("start"))
+    app._inputs_checked_at = 0.0
+    pump(app, 0.6)
+    assert restarted[:2] == ["stop", "start"] and app._hidden
+    app.inputs_active = False
     app.deiconify()
     assert wait_for(app, lambda: "tick" in spy.calls, 2.0)
     assert not app._hidden and counted  # comptage refait dès le retour

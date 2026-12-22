@@ -1376,7 +1376,12 @@ class App(tk.Tk):
         self._drain_calls()  # (toasts, mini-fenêtre, erreurs du moteur : toujours servis)
         self._drain_engine()
         if hidden:
-            return  # réduite : ni vumètres, ni page, ni comptage des sons (personne ne les voit)
+            # réduite : ni vumètres, ni page, ni comptage des sons (personne ne les voit). Mais
+            # l'écoute du clavier et de la souris reste surveillée : c'est en jeu, appli réduite,
+            # qu'elle sert
+            if time.monotonic() - self._inputs_checked_at > INPUTS_CHECK_EVERY:
+                self._check_inputs()
+            return
         self._poll_count += 1
         try:
             self._update_meters()
