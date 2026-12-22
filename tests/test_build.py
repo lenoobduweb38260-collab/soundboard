@@ -103,6 +103,22 @@ def test_batch_files_have_windows_line_ends():
         assert data.count(b"\n") == data.count(b"\r\n") > 0, name
 
 
+def test_batch_files_take_python_3_12_first():
+    """L'exe publié est fait avec Python 3.12 (build.yml). Avec « py -3 », une machine qui a
+    aussi un Python plus récent le prend (3.15 sur la machine Windows de GitHub) : proc-tap
+    n'y a pas sa partie native, et l'auto-test de l'exe fait à la maison échoue (mesuré)."""
+    workflow = WORKFLOW.read_text("utf-8")
+    assert workflow.count('python-version: "3.12"') >= 2
+    for name in ("build_exe.bat", "lancer.bat"):
+        lines = (ROOT / name).read_text("utf-8").splitlines()
+        assert "where py >nul 2>nul && py -3.12 -c \"\" >nul 2>nul && set PY=py -3.12" in lines, name
+        assert "where py >nul 2>nul && set PY=py -3" in lines, name  # repli : le plus récent
+        first = lines.index("where py >nul 2>nul && set PY=py -3")
+        assert lines.index("where py >nul 2>nul && py -3.12 -c \"\" >nul 2>nul && set PY=py -3.12") > first
+        assert not any("(set PY=py -3)" in line for line in lines), name
+    bat = (ROOT / "build_exe.bat").read_text("utf-8")
+    assert "sys.version_info[:2] != (3, 12)" in bat  # un vieux .venv d'un autre Python : il le dit
+
 def _git(*args: str) -> subprocess.CompletedProcess:
     try:
         done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60)
