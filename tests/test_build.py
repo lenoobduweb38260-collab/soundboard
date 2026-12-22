@@ -176,3 +176,79 @@ def test_win_run_counts_the_checks_in_progress():
     assert tool.busy_builds("moi/projet", lambda _p: {}) == 0  # GitHub ne répond pas
     assert tool.busy_builds("moi/projet", lambda _p: {"total_count": "?"}) == 0
     assert "20 machines" in tool.BUSY_TEXT.format(n=3)
+
+
+# ---------------------------------------------------------------- bureau de la machine d'essai
+class _FakeUser32:
+    """Trois fenêtres d'autres programmes (la console de GitHub, le bureau, une fenêtre
+    cachée), une de ce programme-ci et une déjà réduite."""
+
+    def __init__(self, me: int):
+        self.windows = {
+            1: ("C:\\ProgramData\\GitHub\\HostedComputeAgent\\agent.exe", "ConsoleWindowClass",
+                99, True, False),
+            2: ("Program Manager", "Progman", 98, True, False),
+            3: ("cachée", "X", 97, False, False),
+            4: ("WT Soundboard", "TkTopLevel", me, True, False),
+            5: ("déjà réduite", "X", 96, True, True),
+            6: ("", "X", 95, True, False),
+        }
+        self.minimized: list[int] = []
+
+    def EnumWindows(self, callback, _lparam):  # noqa: N802 - nom de l'API Windows
+        for hwnd in self.windows:
+            callback(hwnd, 0)
+        return 1
+
+    def IsWindowVisible(self, hwnd):  # noqa: N802
+        return self.windows[hwnd][3]
+
+    def IsIconic(self, hwnd):  # noqa: N802
+        return self.windows[hwnd][4]
+
+    def GetWindowTextLengthW(self, hwnd):  # noqa: N802
+        return len(self.windows[hwnd][0])
+
+    def GetWindowTextW(self, hwnd, buf, _size):  # noqa: N802
+        buf.value = self.windows[hwnd][0]
+
+    def GetClassNameW(self, hwnd, buf, _size):  # noqa: N802
+        buf.value = self.windows[hwnd][1]
+
+    def GetWindowThreadProcessId(self, hwnd, ref):  # noqa: N802
+        ref._obj.value = self.windows[hwnd][2]
+
+    def ShowWindow(self, hwnd, how):  # noqa: N802
+        assert how == 6
+        self.minimized.append(hwnd)
+
+
+class _FakeKernel32:
+    def GetCurrentProcessId(self):  # noqa: N802
+        return 1234
+
+
+def _conftest():
+    spec = importlib.util.spec_from_file_location("conftest_copie", ROOT / "tests" / "conftest.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.skipif(not hasattr(ctypes, "CFUNCTYPE"), reason="ctypes sans fonctions de rappel")
+def test_ci_desktop_is_tidied_only_on_github(monkeypatch):
+    """Sur la machine d'essai de GitHub, la console de l'agent recouvre les fenêtres des
+    essais : elle est réduite. Sur le PC de quelqu'un, rien n'est touché."""
+    conftest = _conftest()
+    user32 = _FakeUser32(me=1234)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert conftest.tidy_ci_desktop(user32, _FakeKernel32()) == [] and not user32.minimized
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    assert conftest.tidy_ci_desktop(user32, _FakeKernel32()) == [] and not user32.minimized
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    titles = conftest.tidy_ci_desktop(user32, _FakeKernel32())
+    assert user32.minimized == [1]  # ni le bureau, ni nos fenêtres, ni les cachées
+    assert titles == ["C:\\ProgramData\\GitHub\\HostedComputeAgent\\agent.exe"]
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert conftest.tidy_ci_desktop(user32, _FakeKernel32()) == []

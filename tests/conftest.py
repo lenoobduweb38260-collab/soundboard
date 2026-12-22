@@ -70,12 +70,73 @@ def pytest_cmdline_main(config):
     return 0
 
 
+# fenêtres du bureau de Windows lui-même, jamais réduites
+_SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+
+def tidy_ci_desktop(user32=None, kernel32=None) -> list[str]:
+    """Machine d'essai de GitHub seulement : réduit les fenêtres des autres programmes.
+
+    La console de l'agent de GitHub y reste au premier plan, par-dessus les fenêtres des essais
+    (captures d'écran fausses, clavier pris). Ailleurs (le PC de quelqu'un) : rien n'est touché.
+    Rend les titres des fenêtres réduites.
+    """
+    if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    enum_proc = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    if user32 is None:
+        user32 = ctypes.WinDLL("user32")  # à nous : ne change pas les réglages de windll
+        user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+        for name in ("IsWindowVisible", "IsIconic", "GetWindowTextLengthW"):
+            getattr(user32, name).argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    if kernel32 is None:
+        kernel32 = ctypes.WinDLL("kernel32")
+    me = kernel32.GetCurrentProcessId()
+    found: list[tuple[int, str]] = []
+
+    def visit(hwnd, _lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            size = user32.GetWindowTextLengthW(hwnd)
+            title = ctypes.create_unicode_buffer(size + 1)
+            user32.GetWindowTextW(hwnd, title, size + 1)
+            kind = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, kind, 256)
+            owner = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if title.value and kind.value not in _SHELL_CLASSES and owner.value != me:
+                found.append((hwnd, title.value))
+        except Exception:  # noqa: BLE001 - une fenêtre qui disparaît pendant la visite
+            pass
+        return True
+
+    callback = enum_proc(visit)
+    user32.EnumWindows(callback, 0)
+    for hwnd, _title in found:
+        user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+    return [title for _hwnd, title in found]
+
+
 def pytest_sessionstart(session):
     """Sous Windows, la toute première fenêtre Tk d'un programme rate parfois (l'antivirus tient
     encore les fichiers de Tcl) : on en ouvre une ici, avec patience, avant les essais. L'appli
-    elle-même réessaie aussi (voir App._open_window)."""
+    elle-même réessaie aussi (voir App._open_window). Sur la machine d'essai de GitHub, les
+    autres fenêtres sont d'abord réduites (voir tidy_ci_desktop)."""
     if sys.platform != "win32" or os.environ.get(ONE_PROCESS_ENV) == "1":
         return
+    try:
+        tidy_ci_desktop()
+    except Exception:  # noqa: BLE001 - un bureau mal rangé ne doit pas empêcher les essais
+        pass
     try:
         import tkinter
     except ImportError:
