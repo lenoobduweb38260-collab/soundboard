@@ -461,3 +461,47 @@ def test_settings_follow_a_personal_sound_into_the_trash(tmp_path):
     remote.files["usa/reload/neuf.wav"] = _wav(value=0.5)
     stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, library=Broken())
     assert stats["trashed"] == 1 and perso.read_bytes() == remote.files["usa/reload/neuf.wav"]
+
+
+def test_github_sync(tmp_path):
+    import json as _json
+
+    from wt_soundboard import sync
+
+    remote = {"usa/reload/a.wav": b"AAAA", "germany/reload/b.ogg": b"BBBB"}
+    calls = []
+
+    def fake_fetch(url):
+        calls.append(url)
+        if url.endswith("/repos/me/sb"):
+            return _json.dumps({"default_branch": "main"}).encode()
+        if "/git/trees/" in url:
+            tree = [{"path": "sounds/" + k, "type": "blob", "sha": sync.git_blob_sha(v)}
+                    for k, v in remote.items()]
+            tree += [{"path": "sounds/usa/reload/.gitkeep", "type": "blob", "sha": "x"},
+                     {"path": "README.md", "type": "blob", "sha": "y"}]
+            return _json.dumps({"tree": tree}).encode()
+        rel = url.split("/main/sounds/", 1)[1]
+        return remote[rel]
+
+    dest = tmp_path / "sounds"
+    stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
+    assert stats["downloaded"] == 2
+    assert (dest / "usa/reload/a.wav").read_bytes() == b"AAAA"
+
+    # 2e fois : rien à télécharger
+    calls.clear()
+    stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
+    assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2, "kept": 0,
+                     "trashed": 0, "failed": 0}
+    assert not any("raw.githubusercontent" in c for c in calls)
+
+    # un son modifié et un supprimé sur GitHub ; un son perso local est conservé
+    remote["usa/reload/a.wav"] = b"NEW"
+    del remote["germany/reload/b.ogg"]
+    (dest / "usa/reload/perso.wav").write_bytes(b"mine")
+    stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
+    assert stats["downloaded"] == 1 and stats["removed"] == 1
+    assert (dest / "usa/reload/a.wav").read_bytes() == b"NEW"
+    assert not (dest / "germany/reload/b.ogg").exists()
+    assert (dest / "usa/reload/perso.wav").exists()

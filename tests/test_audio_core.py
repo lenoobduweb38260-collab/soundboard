@@ -1,0 +1,505 @@
+"""Essais du chemin audio (audio.py) : mixeur, lecture, aperçu, vumètres, choix des appareils."""
+import threading
+import types
+
+import numpy as np
+import pytest
+
+from wt_soundboard import audio as audio_mod
+from wt_soundboard.audio import AudioEngine, MicSource, OutputMixer, SoundLibrary, fit_channels, resample
+from wt_soundboard.config import Config
+
+from _aides_core import CABLE_IN, CABLE_OUT, HEADSET, MIC, FakeSD, _audio, _write_wav
+
+
+# ------------------------------------------------------------------ audio
+def test_resample_and_channels():
+    mono = np.ones((44100, 1), np.float32)
+    out = resample(mono, 44100, 48000)
+    assert abs(len(out) - 48000) <= 1
+    assert fit_channels(out, 2).shape == (len(out), 2)
+    assert fit_channels(np.ones((5, 6), np.float32), 2).shape == (5, 2)
+
+
+def test_library_pick_and_fallback(tmp_path):
+    _write_wav(tmp_path / "germany" / "reload" / "a.wav")
+    _write_wav(tmp_path / "germany" / "reload" / "b.wav")
+    _write_wav(tmp_path / "common" / "reload" / "c.wav")
+    lib = SoundLibrary(tmp_path)
+    picks = [lib.pick("germany", "reload").name for _ in range(10)]
+    assert set(picks) == {"a.wav", "b.wav"}
+    assert all(a != b for a, b in zip(picks, picks[1:]))  # jamais deux fois de suite
+    assert lib.pick("ussr", "reload").name == "c.wav"  # secours « common »
+    assert lib.pick("ussr", "kill") is None
+    data = lib.load(tmp_path / "germany" / "reload" / "a.wav", 48000, 2)
+    assert data.shape == (4800, 2)
+    assert lib.counts()["germany"]["reload"] == 2
+
+
+def test_mixer_mixes_voices_and_mic():
+    mic = MicSource.__new__(MicSource)
+    import collections
+    import threading
+    mic.target_rate = mic.rate = 48000
+    mic.max_frames = 48000
+    mic._chunks = collections.deque()
+    mic._count = 0
+    mic._lock = threading.Lock()
+    mic._phase = 0.0
+    mic.push(np.full(256, 0.1, np.float32))
+
+    mixer = OutputMixer(None, volume=1.0, mic=mic, mic_volume=1.0, samplerate=48000,
+                        channels=2, open_stream=False)
+    mixer.play(np.full((100, 2), 0.25, np.float32))
+    out = mixer.mix(128)
+    assert np.allclose(out[:100], 0.35)
+    assert np.allclose(out[100:], 0.1)
+    assert not mixer.busy
+
+
+def test_mic_resampling_keeps_rate():
+    mic = MicSource.__new__(MicSource)
+    import collections
+    import threading
+    mic.target_rate, mic.rate = 48000, 44100
+    mic.max_frames = 10 ** 9
+    mic._chunks = collections.deque()
+    mic._count = 0
+    mic._lock = threading.Lock()
+    mic._phase = 0.0
+    for _ in range(100):
+        mic.push(np.zeros(441, np.float32))
+    assert mic._count == 48000
+
+
+def test_virtual_cable_names():
+    from wt_soundboard.audio import is_virtual_cable
+    assert is_virtual_cable("CABLE Output (VB-Audio Virtual Cable)")
+    assert is_virtual_cable("VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)")
+    assert not is_virtual_cable("Microphone (Realtek(R) Audio)")
+
+
+def test_auto_device_choice(monkeypatch):
+    from wt_soundboard import audio
+
+    devs = [
+        {"index": 0, "name": "Mappeur de sons Microsoft - Input", "api": "MME", "in": 2, "out": 0},
+        {"index": 1, "name": "CABLE Output (VB-Audio Virtual C", "api": "MME", "in": 2, "out": 0},
+        {"index": 2, "name": "Microphone (Realtek(R) Audio)", "api": "MME", "in": 2, "out": 0},
+        {"index": 3, "name": "CABLE Input (VB-Audio Virtual C", "api": "MME", "in": 0, "out": 2},
+        {"index": 4, "name": "Haut-parleurs (Realtek(R) Audio)", "api": "MME", "in": 0, "out": 2},
+        {"index": 5, "name": "CABLE Input (VB-Audio Virtual Cable)", "api": "Windows WASAPI",
+         "in": 0, "out": 2},
+        {"index": 6, "name": "Microphone (Realtek(R) Audio)", "api": "Windows WASAPI", "in": 2, "out": 0},
+        {"index": 7, "name": "CABLE Output (VB-Audio Virtual Cable)", "api": "Windows WASAPI",
+         "in": 2, "out": 0},
+    ]
+    assert audio.auto_cable(devs) == 3
+
+    class FakeSD:
+        class default:
+            device = [0, 4]
+
+        def __init__(self, wasapi_default):
+            self.wasapi_default = wasapi_default
+
+        def query_hostapis(self):
+            return [{"name": "MME", "default_input_device": 0},
+                    {"name": "Windows WASAPI", "default_input_device": self.wasapi_default}]
+
+    # micro par défaut de Windows = le vrai micro
+    monkeypatch.setattr(audio, "sd", FakeSD(6))
+    assert audio.auto_mic(devs) == 2
+    # micro par défaut de Windows = le câble (cas GeForce Now) : on ne le prend pas
+    monkeypatch.setattr(audio, "sd", FakeSD(7))
+    assert audio.auto_mic(devs) == 2
+
+
+def _out_devices(sd):
+    return [s.device for s in sd.streams if s.kind == "output"]
+
+
+def _tone(seconds=0.5, rate=44100, value=0.5):
+    return np.full(int(rate * seconds), value, np.float32)
+
+
+def _bare_audio(tmp_path, cable=True, monitor=True):
+    """AudioEngine avec des mixeurs sans flux (on appelle mix() à la main)."""
+    cfg = Config(tmp_path / "config.json")
+    engine = AudioEngine(cfg, SoundLibrary(cfg.sounds_path))
+    if cable:
+        engine.cable = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    if monitor:
+        engine.monitor = OutputMixer(None, 0.5, samplerate=22050, channels=1, open_stream=False)
+    return cfg, engine
+
+
+def test_play_array_goes_to_mic_and_monitor(tmp_path):
+    cfg, engine = _bare_audio(tmp_path)
+    assert engine.play_array(_tone(0.5), 44100) == pytest.approx(0.5, abs=0.001)
+    assert engine.cable.busy and engine.monitor.busy and engine.busy
+    out = engine.cable.mix(48000)  # rééchantillonné 44,1 -> 48 kHz, mono -> stéréo
+    assert out.shape == (48000, 2)
+    assert np.allclose(out[:23990], 0.5, atol=1e-4) and not out[24010:].any()
+    mon = engine.monitor.mix(22050)  # volume du casque 0,5
+    assert mon.shape == (22050, 1) and np.allclose(mon[:11020], 0.25, atol=1e-4)
+    assert not engine.busy
+
+
+def test_play_array_options(tmp_path):
+    cfg, engine = _bare_audio(tmp_path)
+    assert engine.play_array(_tone(0.2), 44100, to_mic=False) == pytest.approx(0.2, abs=0.001)
+    assert engine.monitor.busy and not engine.cable.busy  # casque seulement
+    engine.stop_sounds()
+    assert engine.play_array(_tone(0.2), 44100, to_monitor=False, volume=0.5) > 0
+    assert engine.cable.busy and not engine.monitor.busy
+    assert np.allclose(engine.cable.mix(100), 0.25, atol=1e-4)  # volume appliqué
+    engine.stop_sounds()
+    assert not engine.busy
+    # formats variés : entiers 16 bits, stéréo, (canaux, échantillons), liste
+    stereo16 = np.full((4800, 2), 16384, np.int16)
+    assert engine.play_array(stereo16, 48000, to_monitor=False) == pytest.approx(0.1)
+    assert np.allclose(engine.cable.mix(100), 0.5, atol=1e-3)
+    engine.stop_sounds()
+    assert engine.play_array(np.zeros((2, 4800), np.float32), 48000) == pytest.approx(0.1)
+    assert engine.play_array([0.1] * 480, 48000) == pytest.approx(0.01, abs=0.001)
+    engine.stop_sounds()
+    # cas limites : vide, volume absurde, rien pour jouer
+    assert engine.play_array(np.zeros(0, np.float32), 44100) == 0.0
+    assert engine.play_array(_tone(0.1), 44100, to_mic=False, to_monitor=False) == 0.0
+    assert not engine.busy
+    engine.play_array(_tone(0.1), 48000, to_monitor=False, volume=float("nan"))
+    assert np.allclose(engine.cable.mix(10), 0.5, atol=1e-4)  # volume invalide -> normal
+    engine.play_array(np.array([np.nan, np.inf] * 100, np.float32), 48000)
+    assert np.isfinite(engine.cable.mix(4800)).all()
+    with pytest.raises(ValueError):
+        engine.play_array(_tone(0.1), 0)
+    _, silent = _bare_audio(tmp_path, cable=False, monitor=False)
+    assert silent.play_array(_tone(0.1), 44100) == 0.0 and silent.play_file(None) == 0.0
+
+
+def test_play_file_volume_and_targets(tmp_path):
+    cfg, engine = _bare_audio(tmp_path)
+    wav = tmp_path / "sounds" / "pads" / "x.wav"
+    _write_wav(wav, seconds=0.1, rate=48000, value=0.4)
+    assert engine.play_file(wav) == pytest.approx(0.1)  # comme avant
+    assert engine.cable.busy and engine.monitor.busy
+    engine.stop_sounds()
+    assert engine.play_file(wav, volume=0.5, to_monitor=False) == pytest.approx(0.1)
+    assert not engine.monitor.busy
+    assert np.allclose(engine.cable.mix(100), 0.2, atol=1e-3)
+    engine.stop_sounds()
+    assert engine.play_file(None) > 0  # bip de test
+
+
+def test_preview_never_goes_to_the_virtual_mic(tmp_path, monkeypatch):
+    """Sortie par défaut de Windows = le câble (cas GeForce Now) : l'aperçu va au casque."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=0, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.error is None and engine.cable is not None and engine.monitor is None
+    assert _out_devices(sd) == [0]  # le câble seulement, pas d'écoute permanente
+    assert engine.preview(_tone(0.5), 44100) == pytest.approx(0.5, abs=0.001)
+    assert _out_devices(sd) == [0, 1] and sd.streams[-1].active  # ouvert sur le casque
+    assert engine.preview_name == HEADSET[0] and engine.preview_error is None
+    assert engine.previewing and not engine.cable.busy and not engine.busy
+    assert not engine.cable.mix(4800).any()  # rien dans le micro virtuel
+    assert np.allclose(engine._preview.mix(100), 0.5 * cfg["preview_volume"], atol=1e-4)
+    # une nouvelle écoute remplace la précédente ; le flux est réutilisé
+    engine.preview(_tone(0.2, value=0.1), 44100)
+    assert len(engine._preview._voices) == 1 and _out_devices(sd) == [0, 1]
+    engine.stop_sounds()  # « Stop » coupe tout, aperçu compris
+    assert not engine.previewing
+    engine.preview(_tone(0.2), 44100)
+    engine.stop_sounds(preview=False)
+    assert engine.previewing
+    engine.stop()
+    assert all(s.closed for s in sd.streams) and not engine.previewing
+
+
+def test_preview_without_cable_and_with_monitor_off(tmp_path, monkeypatch):
+    sd = FakeSD([HEADSET, MIC], default_out=0, default_in=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.cable is None and engine.monitor is None  # pas de VB-Cable, « m'entendre » décoché
+    assert engine.play_array(_tone(0.2), 44100) == 0.0  # rien pour jouer « en vrai »…
+    assert engine.preview(_tone(0.2), 44100) == pytest.approx(0.2, abs=0.001)  # … mais on peut écouter
+    assert _out_devices(sd) == [0] and engine.previewing
+    # fichier de la bibliothèque : son volume propre est appliqué
+    wav = cfg.sounds_path / "usa" / "reload" / "a.wav"
+    _write_wav(wav, seconds=0.1, rate=48000, value=0.5)
+    engine.library.set_volume(wav, 0.5)
+    assert engine.preview(wav) == pytest.approx(0.1)
+    assert np.allclose(engine._preview.mix(100), 0.25 * cfg["preview_volume"], atol=1e-3)
+    assert engine.preview(str(wav)) == pytest.approx(0.1)
+
+
+def test_preview_uses_chosen_headset_and_avoids_cable_under_other_names(tmp_path, monkeypatch):
+    sd = FakeSD([("Haut-parleurs (USB)", 0, 2), HEADSET, ("VoiceMeeter Input (VB-Audio)", 0, 2),
+                 ("Mon cable perso", 0, 2), ("Mon cable perso", 0, 2)], default_out=3)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False,
+                         output_device="Mon cable perso [MME]", monitor_device="Casque (Realtek(R) Audio) [MME]")
+    assert engine.cable_name == "Mon cable perso"
+    assert engine.preview(_tone(0.1), 44100) > 0
+    assert _out_devices(sd)[-1] == 1  # le casque choisi dans les réglages
+    engine.stop()
+    # casque choisi = le câble (mauvais réglage) et sortie par défaut = le câble : on prend autre chose
+    cfg["monitor_device"] = "Mon cable perso [MME]"
+    engine.start()
+    assert engine.preview(_tone(0.1), 44100) > 0
+    assert _out_devices(sd)[-1] == 0 and engine.preview_name == "Haut-parleurs (USB)"
+
+
+def test_preview_fails_politely(tmp_path, monkeypatch):
+    # 1) seules sorties = micro virtuel : on refuse plutôt que d'envoyer le son aux coéquipiers
+    sd = FakeSD([CABLE_IN, ("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", 0, 2)], default_out=0)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.preview(_tone(0.2), 44100) == 0.0
+    assert "casque" in engine.preview_error and not engine.cable.busy and len(sd.streams) == 1
+    # 2) le casque refuse de s'ouvrir
+    sd = FakeSD([HEADSET], default_out=0, fail_output={0})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.preview(_tone(0.2), 44100) == 0.0 and "Impossible d'écouter" in engine.preview_error
+    # 3) fichier illisible / absent / tableau sans fréquence / pas un son
+    sd = FakeSD([HEADSET], default_out=0)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    bad = tmp_path / "casse.wav"
+    bad.write_bytes(b"pas un son")
+    assert engine.preview(bad) == 0.0 and "casse.wav" in engine.preview_error
+    assert engine.preview(tmp_path / "absent.wav") == 0.0 and "introuvable" in engine.preview_error
+    assert engine.preview(_tone(0.1)) == 0.0 and engine.preview_error
+    assert engine.preview(np.array(["a"]), 44100) == 0.0 and engine.preview_error
+    assert engine.preview(np.zeros(0, np.float32), 44100) == 0.0
+    assert engine.preview(_tone(0.1), 44100) > 0 and engine.preview_error is None  # et ça remarche
+    # 4) aucune carte son
+    monkeypatch.setattr(audio_mod, "sd", None)
+    engine = AudioEngine(cfg, SoundLibrary(cfg.sounds_path))
+    engine.start()
+    assert engine.error and engine.preview(_tone(0.1), 44100) == 0.0 and engine.preview_error
+    assert engine.levels() == {"mic": 0.0, "out": 0.0, "music": 0.0, "monitor": 0.0, "preview": 0.0}
+    engine.stop_sounds()  # sans rien d'ouvert : pas d'erreur
+
+
+def test_audio_start_error_messages_are_french(tmp_path, monkeypatch):
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2, fail_output={0})
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.error.startswith("le son ne démarre pas") and engine.cable is None
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, mic_device="CABLE Output (VB-Audio Virtual Cable) [MME]")
+    # micro mal choisi : dit clairement, mais le faux micro reste ouvert (les sons partent)
+    assert engine.error is None and engine.cable is not None and engine.mic is None
+    assert any("choisis ton vrai micro" in p for p in engine.part_problems)
+    engine.stop()
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, output_device="Débranché [MME]")
+    assert engine.error.startswith("Appareil audio introuvable")
+    engine.stop()
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)  # réglages normaux
+    assert engine.error is None and engine.mic_name == MIC[0] and engine.monitor_name == HEADSET[0]
+    assert sorted((s.kind, s.device) for s in sd.streams if not s.closed) == [
+        ("input", 2), ("output", 0), ("output", 1)]
+
+
+def test_missing_mic_or_headset_keeps_the_fake_mic_open(tmp_path, monkeypatch):
+    """Micro ou casque choisi absent (débranché, refusé par Windows) : les sons partent quand même."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, mic_device="Micro USB débranché [MME]")
+    assert engine.error is None and engine.cable is not None and engine.mic is None
+    assert engine.part_problems and "pas ta voix" in engine.part_problems[0]
+    assert engine.monitor is not None  # le casque, lui, marche
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_device="Casque (USB Audio) [MME]")
+    assert engine.error is None and engine.cable is not None and engine.monitor is None
+    assert engine.mic is not None and "casque" in engine.part_problems[0]
+    open_kinds = sorted(s.kind for s in sd.streams if not s.closed)
+    assert open_kinds.count("output") >= 1 and "input" in open_kinds
+
+
+def test_levels_for_vu_meters(tmp_path):
+    cfg, engine = _bare_audio(tmp_path)
+    assert engine.levels() == {"mic": 0.0, "out": 0.0, "music": 0.0, "monitor": 0.0, "preview": 0.0}
+    mic = MicSource.__new__(MicSource)
+    import collections
+    mic.target_rate = mic.rate = 48000
+    mic.max_frames = 48000
+    mic._chunks = collections.deque()
+    mic._count = 0
+    mic._lock = threading.Lock()
+    mic._phase = 0.0
+    engine.cable.mic = mic
+    mic.push(np.full(480, 0.3, np.float32))
+    engine.play_array(_tone(0.1, 48000, 0.5), 48000)
+    engine.cable.mix(480)
+    engine.monitor.mix(220)
+    levels = engine.levels()
+    assert levels["mic"] == pytest.approx(0.3, abs=0.02)
+    assert levels["out"] == pytest.approx(0.8, abs=0.03)  # son 0,5 + voix 0,3
+    assert levels["monitor"] == pytest.approx(0.25, abs=0.02) and levels["preview"] == 0.0
+    engine.play_array(_tone(0.1, 48000, 1.0), 48000, volume=4.0)
+    engine.cable.mix(480)
+    assert 0.99 < engine.levels()["out"] <= 1.0  # jamais au-dessus de 1
+    assert 0.99 < engine.cable.level <= 1.0
+    # sans câble : « out » montre le casque
+    _, mon_only = _bare_audio(tmp_path, cable=False)
+    mon_only.play_array(_tone(0.1), 22050)
+    mon_only.monitor.mix(100)
+    assert mon_only.levels()["out"] == pytest.approx(0.25, abs=0.02) and mon_only.levels()["mic"] == 0.0
+
+
+def test_meter_rises_fast_falls_slowly_and_goes_stale():
+    meter = audio_mod._Meter()
+    assert meter.value(now=10.0) == 0.0
+    meter.feed(np.array([0.1, -0.9, 0.2], np.float32), now=10.0)
+    assert meter.value(now=10.0) == pytest.approx(0.9)
+    meter.feed(np.zeros(64, np.float32), now=10.0 + audio_mod.LEVEL_RELEASE)
+    assert meter.value(now=10.0 + audio_mod.LEVEL_RELEASE) == pytest.approx(0.45)  # moitié
+    meter.feed(np.full(8, 0.6, np.float32), now=10.3)
+    assert meter.value(now=10.3) == pytest.approx(0.6)  # remonte tout de suite
+    assert 0.0 < meter.value(now=10.5) < 0.6
+    assert meter.value(now=10.3 + audio_mod.LEVEL_STALE + 0.01) == 0.0  # flux arrêté
+    meter.feed(np.array([np.nan], np.float32), now=20.0)
+    assert meter.value(now=20.0) == 1.0
+    meter.feed(np.zeros(0, np.float32), now=30.0)
+    assert meter.value(now=30.0) == 0.0
+
+
+def test_busy_counts_the_headset_alone_but_not_a_headset_that_stopped_playing(tmp_path):
+    cfg, engine = _bare_audio(tmp_path, cable=False)
+    engine.play_array(_tone(0.2), 44100)
+    assert engine.busy  # pas de câble : le casque seul compte
+    cfg, engine = _bare_audio(tmp_path)
+    t = [50.0]
+    engine.cable.clock = engine.monitor.clock = lambda: t[0]
+    assert engine.play_array(_tone(0.2), 44100) == pytest.approx(0.2, abs=0.001)
+    engine.cable.mix(48000)  # le câble joue ; le casque (débranché) ne demande plus rien
+    assert not engine.cable.busy and engine.monitor.busy and engine.busy
+    t[0] += 0.2 + audio_mod.VOICE_GRACE + 0.01  # bien après la fin du son
+    assert not engine.monitor.busy and not engine.busy
+    assert not engine.monitor.mix(100).any()  # le vieux son est jeté, pas rejoué plus tard
+    # même sans que personne ne demande « busy » : un flux qui repart ne rejoue pas un vieux son
+    engine.monitor.play(np.full((22050, 1), 0.5, np.float32))
+    t[0] += 3600
+    assert not engine.monitor.mix(100).any() and not engine.monitor._voices
+
+
+def test_stopped_stream_is_not_busy_and_refuses_new_sounds(tmp_path, monkeypatch):
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.dead_outputs() == []
+    assert engine.play_array(_tone(0.2), 44100) > 0 and engine.monitor.busy
+    engine.monitor.stream.active = False  # le casque a été débranché : son flux s'arrête
+    assert engine.dead_outputs() == ["monitor"]
+    assert not engine.monitor.busy and engine.busy  # le câble joue toujours
+    engine.cable.mix(48000)
+    assert not engine.busy
+    assert engine.monitor.play(np.zeros((10, engine.monitor.channels), np.float32)) == 0.0
+    assert engine.play_array(_tone(0.2), 44100) == pytest.approx(0.2, abs=0.001)  # câble seul
+    assert not engine.monitor._voices
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("CABLE Input (VB-Audio Virtual Cable)", True),
+    ("CABLE In 16ch (VB-Audio Virtual Cable)", True),
+    ("CABLE In 16ch (VB-Audio Virtual", True),  # nom coupé par MME
+    ("CABLE-A Input (VB-Audio Cable A)", True),
+    ("CABLE-B Input", True),
+    ("Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)", True),
+    ("VoiceMeeter VAIO3 Input (VB-Audio VoiceMeeter VAIO3)", True),
+    ("Voicemeeter In 1 (VB-Audio Voicemeeter VAIO)", True),
+    ("Casque (Realtek(R) Audio)", False),
+    ("Haut-parleurs (USB Audio Device)", False),
+    ("Speakers (Cable Matters USB Audio)", False),
+    ("Écouteurs (Galaxy Buds Stereo)", False),
+])
+def test_leads_to_mic_knows_the_virtual_cable_family(name, expected):
+    assert audio_mod.leads_to_mic(name) is expected
+
+
+def test_preview_fallback_never_picks_a_cable_twin_or_an_alias_of_the_cable(tmp_path, monkeypatch):
+    twin = ("CABLE In 16ch (VB-Audio Virtual Cable)", 0, 16)
+    mapper = ("Mappeur de sons Microsoft - Output", 0, 2)
+    # sortie par défaut de Windows = le câble : son jumeau 16 canaux et le « Mappeur » y mènent
+    sd = FakeSD([CABLE_IN, twin, mapper, MIC], default_out=0, default_in=3)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.preview(_tone(0.5), 44100) == 0.0
+    assert "casque" in engine.preview_error and _out_devices(sd) == [0]
+    # avec un vrai casque en plus (rangé après) : c'est lui, pas le Mappeur
+    sd = FakeSD([CABLE_IN, twin, mapper, MIC, HEADSET], default_out=0, default_in=3)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.preview(_tone(0.5), 44100) > 0 and engine.preview_name == HEADSET[0]
+    # sortie par défaut normale : le Mappeur reste un choix possible
+    sd = FakeSD([CABLE_IN, mapper, MIC], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.preview(_tone(0.5), 44100) > 0 and engine.preview_name == mapper[0]
+
+
+def test_preview_never_raises_on_strange_input(tmp_path, monkeypatch):
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    for x, sr in ([[0.1, 0.2], [0.3]], 44100), (_tone(0.1), 0.5), (np.zeros((100, 0), np.float32), 44100), \
+            (_tone(0.1), "44100"), (object(), 44100), (_tone(0.1), 10 ** 400):
+        assert engine.preview(x, sr) == 0.0 and engine.preview_error
+        assert not engine.previewing
+    monkeypatch.setattr(engine.library, "load", lambda *a: 1 / 0)  # erreur imprévue
+    assert engine.preview(tmp_path / "x.wav") == 0.0 and engine.preview_error == "Impossible d'écouter ce son."
+    for bad in (np.zeros((100, 0), np.float32), [[0.1, 0.2], [0.3]]):
+        with pytest.raises(audio_mod.LibraryError):
+            engine.play_array(bad, 44100)
+    assert not engine.busy
+    with pytest.raises(audio_mod.LibraryError):
+        engine.play_array(_tone(0.1), 0.5)
+
+
+def test_numpy_sample_rates_are_accepted(tmp_path, monkeypatch):
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    for sr in (np.int64(44100), np.int32(44100), np.float64(44100.0), 44100.0):
+        assert engine.play_array(_tone(0.1), sr) == pytest.approx(0.1, abs=0.001)
+        assert engine.preview(_tone(0.1), sr) == pytest.approx(0.1, abs=0.001)
+
+
+def test_a_faulty_voice_never_stops_the_audio_callback(tmp_path):
+    mixer = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    assert mixer.play(np.zeros((100, 0), np.float32)) == 0.0  # refusée à l'entrée
+    assert mixer.play(np.zeros(100, np.float32)) == 0.0
+    assert mixer.play(np.full((100, 1), 0.2, np.float32)) > 0  # mono : accepté, joué partout
+    mixer._voices.append([np.zeros((100, 3), np.float32), 0, 1.0, 1e18])  # glissée de force
+    mixer._voices.append([np.full((100, 2), 0.25, np.float32), 0, 1.0, 1e18])
+    out = np.empty((64, 2), np.float32)
+    mixer._callback(out, 64, None, None)
+    assert np.allclose(out, 0.45)  # les deux bonnes voix jouent, la fautive est jetée
+    assert len(mixer._voices) == 2
+    mixer.mic = types.SimpleNamespace(read=lambda frames: 1 / 0)  # micro qui plante
+    mixer._callback(out, 64, None, None)
+    assert not out.any()  # du silence, mais pas d'exception : le flux continue
+
+
+def test_preview_reopens_a_dead_stream(tmp_path, monkeypatch):
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=False)
+    assert engine.preview(_tone(0.2), 44100) > 0
+    first = engine._preview.stream
+    first.active = False  # casque débranché puis rebranché
+    assert engine.preview(_tone(0.2), 44100) > 0
+    assert engine._preview.stream is not first and first.closed and engine._preview.stream.active
+    assert engine.previewing and engine.preview_error is None
+
+
+def test_set_volumes_reads_the_preview_mixer_once(tmp_path):
+    """Un autre thread peut enlever l'aperçu entre deux lignes : on ne le lit qu'une fois."""
+    mixer = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+
+    class Racy(AudioEngine):
+        reads = 0
+
+        @property
+        def _preview(self):
+            Racy.reads += 1
+            return mixer if Racy.reads == 1 else None
+
+        @_preview.setter
+        def _preview(self, value):
+            pass
+
+    cfg = Config(tmp_path / "config.json")
+    engine = Racy(cfg, SoundLibrary(cfg.sounds_path))
+    Racy.reads = 0
+    cfg["preview_volume"] = 0.3
+    engine.set_volumes()
+    assert mixer.volume == 0.3
