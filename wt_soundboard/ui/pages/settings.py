@@ -7,6 +7,7 @@ dans ``ui/dialogs/region.py`` (chargé seulement quand on s'en sert).
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import time
@@ -15,6 +16,7 @@ from tkinter import ttk
 from typing import Any, Callable
 
 from wt_soundboard import audio as audio_mod
+from wt_soundboard import engine as engine_mod
 from wt_soundboard.config import DEFAULTS
 from wt_soundboard.nations import NATIONS, nation_label
 from wt_soundboard.ui import widgets
@@ -51,7 +53,21 @@ BATTLE_REASONS: dict[str, str] = {
     "souris visible (hangar / menu)": "la souris est visible, comme dans le hangar ou un menu",
     "souris cachée (en bataille)": "la souris est cachée, comme quand tu vises",
     "non vérifié": "elle ne peut pas le vérifier sur ce PC",
+    "en avion ou en hélicoptère": "tu es en avion ou en hélicoptère",
 }
+
+# « Jouer seulement en bataille » décoché
+BATTLE_OFF_TEXT = ("Décoché : le son part à chaque tir, même dans le hangar, mais seulement "
+                   "quand le jeu est devant (pas dans Discord ni dans ton navigateur).")
+# moteur plus ancien, qui ne regarde pas si le jeu est devant quand la case est décochée
+BATTLE_OFF_EVERYWHERE_TEXT = ("Décoché : le son part à chaque clic, même dans le hangar, dans "
+                              "Discord ou dans ton navigateur.")
+
+
+def battle_off_text() -> str:
+    """Ce que fait la case « Jouer seulement en bataille » décochée, avec le moteur présent."""
+    # le moteur qui garde « le jeu est devant » quand la case est décochée a NOT_IN_FRONT
+    return BATTLE_OFF_TEXT if hasattr(engine_mod, "NOT_IN_FRONT") else BATTLE_OFF_EVERYWHERE_TEXT
 
 UI_SCALES: list[tuple[float, str]] = [
     (0.9, "Petite (90 %)"),
@@ -64,11 +80,25 @@ UI_SCALES: list[tuple[float, str]] = [
 HOTKEY_ORDER = ("play", "toggle", "stop", "next_nation", "save_capture")
 HOTKEY_LAST = ("capture",)
 
-CAPTURE_WAIT = 5  # secondes de « Capturer dans 5 s »
+# sous le raccourci « Nation suivante » (engine.cycle_nation passe la nation en choix à la main)
+NEXT_NATION_HINT = ("Ta nation est alors choisie à la main : l'appli ne la reconnaît plus toute "
+                    "seule. Pour revenir, clique sur « Auto » dans l'Accueil.")
+
+CAPTURE_WAIT = 5  # secondes de « Photo dans 5 s »
 CAPTURE_TIMEOUT_MS = 2500  # sans réponse du moteur après ce temps : on dit que ça n'a pas marché
 CHECK_TIMEOUT_MS = 30000
 RESTART_DELAY_MS = 350  # plusieurs changements d'appareil de suite = une seule relance
 RESTART_TIMEOUT_MS = 12000  # la relance ne répond pas : le bouton redevient utilisable
+
+
+def _picker_options(**options: Any) -> dict[str, Any]:
+    """Options du choix de touche, sans celles que ``widgets.KeyPicker`` ne connaît pas encore.
+
+    ``must_press`` (refuser une touche que l'appli ne sait pas appuyer pour toi) arrive avec une
+    version plus récente des composants : sans elle, le choix marche comme avant.
+    """
+    known = inspect.signature(widgets.KeyPicker).parameters
+    return {name: value for name, value in options.items() if name in known}
 
 
 # ---------------------------------------------------------------- appareils audio
@@ -94,7 +124,35 @@ def _cut_from(short: str, long_: str) -> bool:
     return len(short) >= 30 and len(long_) > len(short) and long_.startswith(short)
 
 
+def whole_name(name: str, labels: list[str]) -> str:
+    """Nom entier d'un appareil pour l'afficher (Windows coupe certains noms à 31 lettres :
+    « Speakers (VB-Audio Virtual Cabl »). Cherché parmi les appareils de la liste, avec la même
+    règle que ``device_choices`` : seulement s'il n'y a qu'un nom entier possible (sinon on ne
+    sait pas lequel, le nom reste tel quel). Le nom rangé dans les réglages ne change pas."""
+    longer = {other.lower(): other for other in (_split_label(str(label))[0] for label in labels)
+              if _cut_from(name, other)}
+    return next(iter(longer.values())) if len(longer) == 1 else name
+
+
 NOT_FAKE_MIC = " (pas un faux micro)"
+# la sortie par défaut de Windows est le faux micro (le moteur audio le dit dans default_is_cable)
+DEFAULT_IS_CABLE_TEXT = ("Windows envoie le son de ton PC dans le faux micro : tes coéquipiers "
+                         "entendent ton jeu, et toi tu n'entends rien. Dans les paramètres du son "
+                         "de Windows, choisis ton casque comme sortie, puis clique sur « Relancer "
+                         "le son ».")
+
+
+def monitor_missing_reason(audio: Any, chosen: str = "") -> str:
+    """Pourquoi le casque n'est pas utilisé alors que « M'entendre dans le casque » est coché.
+
+    ``chosen`` : le casque choisi dans la liste (vide = « Automatique »). La sortie de Windows
+    n'explique un casque absent qu'en « Automatique » : c'est alors elle que l'appli prend."""
+    missing = getattr(audio_mod, "MONITOR_MISSING_TEXT", "")
+    if missing and missing in list(getattr(audio, "part_problems", None) or ()):
+        return missing  # le casque ne s'ouvre pas : c'est la vraie panne, même si Windows…
+    if not chosen and getattr(audio, "default_is_cable", False):
+        return str(getattr(audio_mod, "DEFAULT_IS_CABLE_TEXT", DEFAULT_IS_CABLE_TEXT))
+    return "Aucun casque ni haut-parleur trouvé."
 
 
 def device_choices(labels: list[str], current: str = "", *,
@@ -175,6 +233,15 @@ def format_number(value: float, decimals: int = 1) -> str:
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text.replace(".", ",") or "0"
+
+
+def ready_cooldown(ready_delay: float) -> float:
+    """« Temps minimum entre deux sons » conseillé avec « Canon prêt » : le rechargement moins
+    une petite marge, comme le moteur (qui ne garde jamais plus que ça, pour qu'un vrai tir
+    juste après « Canon prêt » ne soit pas muet). La marge absorbe aussi un son parti en retard."""
+    margin = float(getattr(engine_mod, "READY_MARGIN", 0.5))
+    lowest = float(getattr(engine_mod, "READY_MIN_COOLDOWN", 1.5))
+    return round(max(lowest, float(ready_delay) - margin), 2)
 
 
 def parse_number(text: str) -> float:
@@ -539,8 +606,8 @@ class SettingsPage(Page):
         self.restart_button = ttk.Button(row, text="🔄 Relancer le son", command=self.restart_audio)
         self.restart_button.pack(side="left", padx=(px(8), 0))
         WrapLabel(card.body, style="Small.TLabel",
-                  text="« Tester » joue un son comme en bataille : tu dois l'entendre dans ton "
-                       "casque. Si un appareil que tu viens de brancher n'est pas dans la liste, "
+                  text="« Tester » joue un son tout de suite, même hors bataille et en pause : "
+                       "tu dois l'entendre dans ton casque. Si un appareil que tu viens de brancher n'est pas dans la liste, "
                        "ferme puis relance l'appli.").pack(fill="x", pady=(px(8), 0))
 
         card = self.card("Les sons", parent=tab)
@@ -577,8 +644,10 @@ class SettingsPage(Page):
         cell = form.row("Touche pour parler",
                         "Seulement si tu parles en appuyant sur une touche (dans le jeu ou "
                         "Discord) : l'appli la tiendra appuyée pendant le son. Sinon, laisse vide.")
+        # une touche que l'appli ne sait pas appuyer pour toi est refusée dès le choix
         self.ptt_picker = widgets.KeyPicker(cell, app, app.var("ptt_key"), exclusive=True,
-                                            mouse=True, on_change=lambda _n: self._keys_changed())
+                                            mouse=True, on_change=lambda _n: self._keys_changed(),
+                                            **_picker_options(must_press=True))
         self.ptt_picker.pack(fill="x")
 
     def _refresh_audio(self) -> None:
@@ -667,13 +736,17 @@ class SettingsPage(Page):
         audio, cfg = app.engine.audio, app.cfg
         error = plain(str(getattr(audio, "error", "") or "")).strip()
         cable = getattr(audio, "cable", None) is not None
-        cable_name = str(getattr(audio, "cable_name", "") or "")
-        monitor_name = str(getattr(audio, "monitor_name", "") or "")
-        mic_name = str(getattr(audio, "mic_name", "") or "")
+        devices = self._devices or {"output": [], "input": []}
+        # noms entiers (pas « Speakers (VB-Audio Virtual Cabl ») : ceux de la liste des appareils
+        cable_name = whole_name(str(getattr(audio, "cable_name", "") or ""), devices["output"])
+        monitor_name = whole_name(str(getattr(audio, "monitor_name", "") or ""), devices["output"])
+        mic_name = whole_name(str(getattr(audio, "mic_name", "") or ""), devices["input"])
         monitor_on, mic_on = bool(cfg.get("monitor_enabled")), bool(cfg.get("mic_passthrough"))
         missing = {key: box.get().endswith(MISSING) for key, box in self.device_boxes.items()}
+        no_monitor = (monitor_missing_reason(audio, str(cfg.get("monitor_device", "") or ""))
+                      if monitor_on and not monitor_name else "")
         state = (error, cable, cable_name, monitor_name, mic_name, monitor_on, mic_on,
-                 self._restarting, tuple(app.audio_problem), tuple(missing.values()))
+                 self._restarting, tuple(app.audio_problem), tuple(missing.values()), no_monitor)
         if state == self._audio_state and not force:
             return
         self._audio_state = state
@@ -696,8 +769,8 @@ class SettingsPage(Page):
             elif cable and cable_name and not is_fake_mic(cable_name):
                 dots["output_device"].set(
                     "warn", f"Les sons partent dans « {plain(cable_name)} », qui n'est pas un faux "
-                            "micro : tes coéquipiers ne les entendent pas. Choisis « CABLE Input » "
-                            f"ou « {AUTO} » dans cette liste.")
+                            f"micro : tes coéquipiers ne les entendent pas. Choisis « {AUTO} » "
+                            "dans cette liste.")
             elif cable:
                 dots["output_device"].set("ok", f"Utilisé en ce moment : {cable_name or 'trouvé'}")
             else:
@@ -711,8 +784,8 @@ class SettingsPage(Page):
                 dots["monitor_device"].set("warn", "Arrêté (débranché ?). Clique sur « Relancer le son ».")
             elif monitor_name:
                 dots["monitor_device"].set("ok", f"Utilisé en ce moment : {monitor_name}")
-            else:
-                dots["monitor_device"].set("warn", "Aucun casque ni haut-parleur trouvé.")
+            else:  # la vraie raison : sortie de Windows = faux micro, casque qui ne s'ouvre pas…
+                dots["monitor_device"].set("warn", no_monitor)
             if not mic_on:
                 dots["mic_device"].set("off", "Éteint : « Envoyer ma voix dans le faux micro » "
                                               "est décoché.")
@@ -777,7 +850,8 @@ class SettingsPage(Page):
 
     # --- tester
     def test_sound(self) -> None:
-        """Bouton « Tester » : joue un son comme en bataille, et dit s'il est parti."""
+        """Bouton « Tester » : joue un son tout de suite (sans attendre la bataille, même en
+        pause), et dit s'il est parti."""
         if self._testing:
             return
         app = self.app
@@ -801,16 +875,19 @@ class SettingsPage(Page):
                 app.toast(f"Le son de test n'est pas parti. {plain(reason)}", "error", 7000)
             elif cable and (cable_name := str(getattr(audio, "cable_name", "") or "")) \
                     and not is_fake_mic(cable_name):
+                cable_name = whole_name(cable_name, (self._devices or {}).get("output", []))
                 app.toast(f"Son de test parti dans « {plain(cable_name)} », qui n'est pas un "
                           "faux micro : tes coéquipiers ne l'entendent pas. Dans « Faux micro », "
-                          f"choisis « CABLE Input » ou « {AUTO} ».", "warn", 8000)
+                          f"choisis « {AUTO} ».", "warn", 8000)
             elif cable and monitor:
                 app.toast("Son de test parti : tu dois l'entendre dans ton casque, et tes "
                           "coéquipiers l'entendent aussi.", "ok", 5000)
-            elif cable:
+            elif cable and not app.cfg.get("monitor_enabled"):
                 app.toast("Son de test parti dans le faux micro. Tu ne l'entends pas : "
-                          "« M'entendre dans le casque » est éteint ou ton casque n'est pas "
-                          "trouvé.", "ok", 6000)
+                          "« M'entendre dans le casque » est décoché.", "ok", 6000)
+            elif cable:
+                app.toast("Son de test parti dans le faux micro. Tu ne l'entends pas : regarde "
+                          "le message sous « Ton casque ».", "ok", 6000)
             else:
                 app.toast("Son de test joué dans ton casque seulement : le faux micro n'est pas "
                           "trouvé, tes coéquipiers n'entendent rien.", "warn", 7000)
@@ -831,7 +908,9 @@ class SettingsPage(Page):
         form.pack(fill="x")
         cell = form.row("Touche de tir", "La touche avec laquelle tu tires dans le jeu "
                                          "(d'habitude le clic gauche).")
+        # pas de ✕ : sans touche de tir, plus aucun son ne partirait quand tu tires
         self.fire_picker = widgets.KeyPicker(cell, app, app.var("fire_key"), mouse=True,
+                                             allow_clear=False,
                                              on_change=lambda _n: self._keys_changed())
         self.fire_picker.pack(fill="x")
         cell = form.row("Délai après le tir", "Le temps d'attente entre ton tir et le son.")
@@ -846,7 +925,7 @@ class SettingsPage(Page):
         cell = form.row("Chance de jouer", "100 % : un son à chaque tir. 50 % : une fois sur deux.")
         widgets.Slider(cell, app.var("chance", tk.DoubleVar), to=1.0, step=0.05).pack(fill="x")
         cell = form.wide("L'appli attend que tu sois dans une bataille. Si le son ne part jamais "
-                         "alors que tu joues, décoche cette case.")
+                         "en bataille, décoche cette case.")
         self.battle_var = tk.BooleanVar(master=self, value=True)
         self.battle_check = ttk.Checkbutton(cell, text="Jouer seulement en bataille",
                                             variable=self.battle_var, command=self._battle_changed)
@@ -897,7 +976,7 @@ class SettingsPage(Page):
         """Sous la case : ce que l'appli croit en ce moment (pour comprendre un son qui ne part pas)."""
         app = self.app
         if app.cfg.get("battle_detect", "auto") == "off":
-            kind, text = "off", "Décoché : le son part à chaque tir, même dans le hangar."
+            kind, text = "off", battle_off_text()
         else:
             reason = BATTLE_REASONS.get(str(getattr(app.engine, "battle_reason", "") or ""), "")
             if getattr(app.engine, "in_battle", True):
@@ -952,7 +1031,7 @@ class SettingsPage(Page):
             self.sounds_link.pack_forget()
         elif enabled and self._ready_missing:
             nation = app.engine.nation
-            where = f" pour {nation_label(nation)}" if nation in NATIONS else ""
+            where = f" pour la nation « {nation_label(nation)} »" if nation in NATIONS else ""
             self.ready_note.set("warn", f"Tu n'as pas encore de son « Canon prêt »{where} : rien "
                                         "ne sera joué. Ajoutes-en un dans « Mes sons », onglet "
                                         "« Canon prêt ».")
@@ -968,11 +1047,12 @@ class SettingsPage(Page):
             cooldown, delay = float(cfg.get("cooldown", 0.0)), float(cfg.get("ready_delay", 0.0))
         except (TypeError, ValueError):
             cooldown = delay = 0.0
-        if enabled and cooldown < delay:
-            wanted = format_number(delay)
+        target = ready_cooldown(delay)
+        if enabled and cooldown < target:
+            wanted = format_number(target, 2)
             self.advice_text.set("warn", f"Conseil : mets le « Temps minimum entre deux sons » à "
-                                         f"{wanted} s ou plus (il est à {format_number(cooldown)} s). "
-                                         "Sinon un tir trop tôt rejoue le son de rechargement et "
+                                         f"{wanted} s (il est à {format_number(cooldown)} s). "
+                                         "Sinon un clic pendant le rechargement rejoue le son et "
                                          "repousse « Canon prêt ».")
             self.advice_button.configure(text=f"Mettre {wanted} s")
             if not self.advice.winfo_manager():
@@ -981,14 +1061,14 @@ class SettingsPage(Page):
             self.advice.pack_forget()
 
     def _apply_advice(self) -> None:
-        """Bouton du conseil : le temps minimum entre deux sons rejoint le délai « Canon prêt »."""
+        """Bouton du conseil : le temps minimum entre deux sons suit le délai « Canon prêt »."""
         try:
-            delay = float(self.app.cfg.get("ready_delay", 0.0))
+            target = ready_cooldown(float(self.app.cfg.get("ready_delay", 0.0)))
         except (TypeError, ValueError):
             return
-        self.cooldown.set(delay)
+        self.cooldown.set(target)
         self._show_advice()
-        self.app.toast(f"Temps minimum entre deux sons : {format_number(delay)} s.", "ok")
+        self.app.toast(f"Temps minimum entre deux sons : {format_number(target, 2)} s.", "ok")
 
     # ================================================================ onglet Raccourcis
     def _build_keys(self, tab: ttk.Frame) -> None:
@@ -1058,6 +1138,9 @@ class SettingsPage(Page):
                 picker = widgets.KeyPicker(cell, app, app.var(f"hotkeys.{name}", default=""),
                                            on_change=lambda _n: self._keys_changed())
                 picker.pack(fill="x")
+                if name == "next_nation":  # en jeu, sans voir la fenêtre : le joueur doit le savoir
+                    WrapLabel(cell, text=NEXT_NATION_HINT, style="Small.TLabel").pack(
+                        fill="x", pady=(px(3), 0))
                 note = WrapLabel(cell, text="", style="Warn.TLabel")
                 self.key_pickers[name] = picker
                 self._key_notes[name] = note
@@ -1182,8 +1265,7 @@ class SettingsPage(Page):
         form = Form(card.body)
         form.pack(fill="x", pady=(px(12), 0))
         cell = form.row("Adresse du projet GitHub",
-                        "Sous la forme « nom/projet ». Elle sert aussi aux mises à jour : ne la "
-                        "change que si on te l'a demandé.")
+                        "Sous la forme « nom/projet ». Ne la change que si on te l'a demandé.")
         self.repo_var = tk.StringVar(master=self)
         self.repo_entry = ttk.Entry(cell, textvariable=self.repo_var)
         self.repo_entry.pack(fill="x")
@@ -1343,9 +1425,9 @@ class SettingsPage(Page):
             self._step_labels.append(label)
         row = ttk.Frame(card.body)
         row.pack(fill="x", pady=(px(14), 0))
-        self.capture_button = ttk.Button(row, text="Capturer l'écran", command=self.capture_now)
+        self.capture_button = ttk.Button(row, text="📷 Prendre la photo", command=self.capture_now)
         self.capture_button.pack(side="left")
-        self.capture_later_button = ttk.Button(row, text=f"Capturer dans {CAPTURE_WAIT} s",
+        self.capture_later_button = ttk.Button(row, text=f"Photo dans {CAPTURE_WAIT} s",
                                                command=self.capture_later)
         self.capture_later_button.pack(side="left", padx=px(8))
         self.new_template_button = ttk.Button(row, text="➕ Nouveau modèle…",
@@ -1396,7 +1478,7 @@ class SettingsPage(Page):
         hotkeys = app.cfg["hotkeys"] if isinstance(app.cfg["hotkeys"], dict) else {}
         key = hotkeys.get("capture", "")
         press = (f"appuie sur {key_label(key)}" if key
-                 else f"reviens ici et clique sur « Capturer dans {CAPTURE_WAIT} s », puis "
+                 else f"reviens ici et clique sur « Photo dans {CAPTURE_WAIT} s », puis "
                       "retourne vite dans le jeu")
         steps = [f"En bataille, quand l'image à reconnaître est à l'écran, {press} : l'appli "
                  "prend une photo de ton écran.",
@@ -1481,7 +1563,7 @@ class SettingsPage(Page):
         else:
             self.capture_dot.set("off", "Pas encore de photo de ton écran.")
         self.capture_later_button.configure(
-            text="Annuler" if self._capture_job is not None else f"Capturer dans {CAPTURE_WAIT} s")
+            text="Annuler" if self._capture_job is not None else f"Photo dans {CAPTURE_WAIT} s")
 
     def capture_now(self) -> None:
         """Demande au moteur une photo de l'écran, tout de suite."""
@@ -1489,7 +1571,7 @@ class SettingsPage(Page):
         self._request_capture()
 
     def capture_later(self) -> None:
-        """« Capturer dans 5 s » : le temps de revenir dans le jeu. Un second clic annule."""
+        """« Photo dans 5 s » : le temps de revenir dans le jeu. Un second clic annule."""
         if self._capture_job is not None:
             self._cancel_countdown()
             self._set_capture_info("off", "")
@@ -1566,7 +1648,7 @@ class SettingsPage(Page):
             hotkeys = app.cfg["hotkeys"] if isinstance(app.cfg["hotkeys"], dict) else {}
             key = hotkeys.get("capture", "")
             how = f"appuie sur {key_label(key)} en jeu, ou " if key else ""
-            app.toast(f"Il faut d'abord une photo de ton écran : {how}clique sur « Capturer dans "
+            app.toast(f"Il faut d'abord une photo de ton écran : {how}clique sur « Photo dans "
                       f"{CAPTURE_WAIT} s ».", "warn", 7000)
             return
         if self._region_dialog is not None and not getattr(self._region_dialog, "closed", True):
@@ -1579,8 +1661,9 @@ class SettingsPage(Page):
                                                      on_saved=self._template_saved)
         except Exception:  # noqa: BLE001
             log.exception("Le sélecteur de zone ne s'ouvre pas")
-            app.toast("La fenêtre « Nouveau modèle » n'a pas pu s'ouvrir. Le détail est dans le "
-                      "journal.", "error", 6000)
+            app.toast("La fenêtre « Nouveau modèle » n'a pas pu s'ouvrir. Reprends une photo de "
+                      "l'écran et réessaie. Si ça revient : Aide, « Copier le journal », et "
+                      "envoie-le à qui t'aide.", "error", 9000)
 
     def _template_saved(self, spec: dict) -> None:
         self._set_capture_info("off", "")

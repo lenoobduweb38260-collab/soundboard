@@ -34,6 +34,7 @@ import numpy as np  # noqa: E402
 
 from wt_soundboard import audio as audio_mod  # noqa: E402
 from wt_soundboard import config as config_mod  # noqa: E402
+from wt_soundboard import engine as engine_mod  # noqa: E402
 from wt_soundboard import screen, sync, updater  # noqa: E402
 from wt_soundboard.ui import app as app_mod  # noqa: E402
 from wt_soundboard.ui import theme, widgets  # noqa: E402
@@ -314,6 +315,9 @@ def test_audio_lists_devices_and_shows_what_is_missing(app, page):
     shown = all_text(frame)
     # pas de carte son ici : le manque est dit en clair, avec quoi faire
     assert "Introuvable. Installe le faux micro (VB-Cable)" in shown
+    # « Tester » ne fait pas comme en bataille : il joue même hors bataille et en pause
+    assert "« Tester » joue un son tout de suite, même hors bataille et en pause" in shown
+    assert "comme en bataille" not in shown
     for label in ("▶ Tester", "🔄 Relancer le son", "M'entendre dans le casque",
                   "Envoyer ma voix dans le faux micro", "Touche pour parler", "Volume des sons"):
         assert label in shown, label
@@ -428,11 +432,17 @@ def test_test_button_says_where_the_sound_went(app, page):
     assert wait_for(app, lambda: has_toast(app, "Son de test parti", "ok"))
     assert has_toast(app, "tes coéquipiers l'entendent aussi", "ok")
     assert app.engine.stats["total"] == before + 1  # un son est vraiment parti dans le mixeur
-    # 3) faux micro seul
+    # 3) faux micro seul : la raison donnée est la vraie
     app.toasts.clear()
     fake_outputs(app, monitor=False)
     page.test_button.invoke()
     assert wait_for(app, lambda: has_toast(app, "Tu ne l'entends pas", "ok"))
+    assert has_toast(app, "regarde le message sous « Ton casque »") and not has_toast(app, "décoché")
+    app.toasts.clear()
+    app.cfg["monitor_enabled"] = False
+    page.test_button.invoke()
+    assert wait_for(app, lambda: has_toast(app, "« M'entendre dans le casque » est décoché", "ok"))
+    app.cfg["monitor_enabled"] = True
     # 4) casque seul : prévenir que les coéquipiers n'entendent rien
     app.toasts.clear()
     fake_outputs(app, cable=False)
@@ -460,14 +470,89 @@ def test_headset_chosen_as_fake_mic_is_not_shown_as_fine(app, page, monkeypatch)
     dot = page.device_dots["output_device"]
     assert dot.kind == "warn" and "n'est pas un faux micro" in dot.text
     assert "Utilisé en ce moment" not in dot.text
+    # le seul conseil juste avec tous les pilotes VB-Cable : « Automatique » (le nouveau pilote
+    # n'a plus d'appareil « CABLE Input »)
+    assert "Choisis « Automatique » dans cette liste." in dot.text and "CABLE Input" not in dot.text
     page.test_button.invoke()
     assert wait_for(app, lambda: has_toast(app, "n'est pas un faux micro", "warn"))
+    assert has_toast(app, "choisis « Automatique ».", "warn") and not has_toast(app, "CABLE Input")
     assert not has_toast(app, "l'entendent aussi")
     # aucun faux micro reconnu (autre câble virtuel ?) : on ne colle pas l'étiquette partout
     app.cfg["output_device"] = ""
     page._devices = {"output": [HEADSET + " [MME]"], "input": []}
     page._fill_devices()
     assert list(box.cget("values")) == [settings.AUTO, HEADSET]
+
+
+def test_headset_missing_gives_the_real_reason(app, page, monkeypatch):
+    """« M'entendre dans le casque » coché mais pas de casque : la pastille dit pourquoi."""
+    open_tab(app, page, "audio")
+    assert wait_for(app, lambda: page._devices is not None)
+    fake_outputs(app, monitor=False)
+    audio = app.engine.audio
+    dot = page.device_dots["monitor_device"]
+    # la sortie par défaut de Windows est le faux micro : le casque est sauté exprès
+    monkeypatch.setattr(audio, "default_is_cable", True, raising=False)
+    page._show_audio_state(force=True)
+    assert dot.kind == "warn" and dot.text.startswith(
+        "Windows envoie le son de ton PC dans le faux micro : tes coéquipiers entendent ton jeu")
+    # le casque choisi ne s'ouvre pas
+    monkeypatch.setattr(audio, "default_is_cable", False, raising=False)
+    monkeypatch.setattr(audio, "part_problems", [audio_mod.MONITOR_MISSING_TEXT], raising=False)
+    page._show_audio_state()  # l'état a changé : redessiné sans forcer
+    assert dot.kind == "warn" and dot.text == audio_mod.MONITOR_MISSING_TEXT
+    # les deux à la fois : la vraie panne est le casque qui ne s'ouvre pas
+    monkeypatch.setattr(audio, "default_is_cable", True, raising=False)
+    page._show_audio_state()
+    assert dot.text == audio_mod.MONITOR_MISSING_TEXT
+    # vraiment rien de branché
+    monkeypatch.setattr(audio, "part_problems", [], raising=False)
+    monkeypatch.setattr(audio, "default_is_cable", False, raising=False)
+    page._show_audio_state()
+    assert dot.text == "Aucun casque ni haut-parleur trouvé."
+    # un casque choisi dans la liste : la sortie de Windows n'y est pour rien
+    monkeypatch.setattr(audio, "default_is_cable", True, raising=False)
+    monkeypatch.setitem(app.cfg, "monitor_device", "Casque USB [MME]")
+    assert settings.monitor_missing_reason(audio, "Casque USB [MME]") == \
+        "Aucun casque ni haut-parleur trouvé."
+    assert settings.monitor_missing_reason(audio).startswith("Windows envoie le son de ton PC")
+
+
+def test_device_names_cut_by_windows_are_shown_whole(app, page):
+    """Windows coupe certains noms à 31 lettres (« Speakers (VB-Audio Virtual Cabl ») : sous
+    chaque liste, on montre le nom entier, pris dans la liste des appareils."""
+    assert settings.whole_name("Speakers (VB-Audio Virtual Cabl", [
+        "Speakers (VB-Audio Virtual Cabl [MME]",
+        "Speakers (VB-Audio Virtual Cable) [Windows WASAPI]"]) == "Speakers (VB-Audio Virtual Cable)"
+    assert settings.whole_name("Casque", ["Casque USB [MME]"]) == "Casque"  # nom court : tel quel
+    assert settings.whole_name("", ["Casque USB [MME]"]) == ""
+    # deux noms entiers possibles : on ne sait pas lequel, le nom reste tel quel (même règle
+    # que la liste des appareils)
+    assert settings.whole_name("Speakers (VB-Audio Virtual Cabl", [
+        "Speakers (VB-Audio Virtual Cable) [Windows WASAPI]",
+        "Speakers (VB-Audio Virtual Cable 2) [Windows WASAPI]"]) == "Speakers (VB-Audio Virtual Cabl"
+    open_tab(app, page, "audio")
+    assert wait_for(app, lambda: page._devices is not None)
+    page._devices = {
+        "output": ["Speakers (VB-Audio Virtual Cabl [MME]",
+                   "Speakers (VB-Audio Virtual Cable) [Windows WASAPI]",
+                   "Casque (Logitech G Pro X Gaming [MME]",
+                   "Casque (Logitech G Pro X Gaming Headset) [Windows WASAPI]"],
+        "input": ["Microphone (Logitech G Pro X Ga [MME]",
+                  "Microphone (Logitech G Pro X Gaming Headset) [Windows WASAPI]"]}
+    fake_outputs(app)
+    audio = app.engine.audio
+    audio.cable_name = "Speakers (VB-Audio Virtual Cabl"  # nom donné par Windows (MME)
+    audio.monitor_name = "Casque (Logitech G Pro X Gaming"
+    audio.mic_name = "Microphone (Logitech G Pro X Ga"
+    page._show_audio_state(force=True)
+    dots = page.device_dots
+    assert dots["output_device"].text == "Utilisé en ce moment : Speakers (VB-Audio Virtual Cable)"
+    assert dots["monitor_device"].text == ("Utilisé en ce moment : Casque (Logitech G Pro X Gaming "
+                                           "Headset)")
+    assert dots["mic_device"].text == ("Utilisé en ce moment : Microphone (Logitech G Pro X "
+                                       "Gaming Headset)")
+    assert audio.cable_name == "Speakers (VB-Audio Virtual Cabl"  # rien d'autre ne change
 
 
 def test_test_button_survives_an_exception(app, page, monkeypatch):
@@ -508,7 +593,9 @@ def test_volumes_and_switches(app, page, monkeypatch):
     assert restarts == [1, 1]
 
 
-def test_talk_key_refuses_a_key_already_used(app, page):
+def test_talk_key_refuses_a_key_already_used(app, page, monkeypatch):
+    if hasattr(widgets, "can_press"):  # sous Linux, l'appli ne sait pas appuyer sur les
+        monkeypatch.setattr(widgets, "can_press", lambda _name: True)  # boutons latéraux
     open_tab(app, page, "audio")
     assert page.ptt_picker.mouse and page.ptt_picker.exclusive
     assert page.ptt_picker.choose("f8") is False  # F8 = « Jouer un son »
@@ -521,8 +608,23 @@ def test_talk_key_refuses_a_key_already_used(app, page):
     assert app.cfg["hotkeys"]["play"] == "f8" and has_toast(app, "ta touche pour parler", "error")
 
 
+def test_talk_key_the_app_cannot_press_is_refused(app, page, monkeypatch):
+    """Une touche pour parler que l'appli ne sait pas appuyer : refusée dès le choix, avec un
+    message, au lieu de ne rien faire en partie sans prévenir."""
+    if not hasattr(widgets, "can_press"):
+        pytest.skip("le choix de touche ne sait pas encore refuser une touche (composants)")
+    open_tab(app, page, "audio")
+    monkeypatch.setattr(widgets, "can_press", lambda name: name != "num5")
+    assert page.ptt_picker.choose("num5") is False
+    assert app.cfg["ptt_key"] == "" and has_toast(app, "ne sait pas appuyer", "error")
+    assert page.ptt_picker.choose("mouse_x1") is True and app.cfg["ptt_key"] == "mouse_x1"
+    # seule la touche pour parler est concernée : la touche de tir n'est jamais appuyée par l'appli
+    open_tab(app, page, "trigger")
+    assert page.fire_picker.choose("num5") is True and app.cfg["fire_key"] == "num5"
+
+
 # ---------------------------------------------------------------- Déclenchement
-def test_trigger_tab_settings(app, page):
+def test_trigger_tab_settings(app, page, monkeypatch):
     frame = open_tab(app, page, "trigger")
     shown = all_text(frame)
     for label in ("Touche de tir", "Délai après le tir", "Temps minimum entre deux sons",
@@ -530,6 +632,8 @@ def test_trigger_tab_settings(app, page):
                   "Secondes après le tir"):
         assert label in shown, label
     assert page.fire_picker.mouse and page.fire_picker.value_label.cget("text") == "Clic gauche"
+    # la touche de tir ne peut pas être enlevée : sans elle, plus aucun son au tir
+    assert not page.fire_picker.clear_button.winfo_manager()
     assert page.fire_picker.choose("space") and app.cfg["fire_key"] == "space"
     # délai : virgule acceptée, bornes tenues, texte illisible ignoré puis remis
     field = page.fire_delay
@@ -558,13 +662,28 @@ def test_trigger_tab_settings(app, page):
     assert app.cfg["chance"] == 0.5
     # « Jouer seulement en bataille »
     assert app.cfg["battle_detect"] == "auto" and page.battle_var.get() is True
+    assert "Si le son ne part jamais en bataille, décoche cette case." in all_text(frame)
     page.battle_check.invoke()
     assert app.cfg["battle_detect"] == "off" and "même dans le hangar" in page.battle_dot.text
+    # décoché, le son part aussi hors du jeu (Discord, navigateur) si le moteur ne regarde pas
+    # si le jeu est devant ; sinon seulement quand le jeu est devant : la phrase dit lequel
+    monkeypatch.setattr(engine_mod, "NOT_IN_FRONT", "le jeu n'est pas au premier plan",
+                        raising=False)
+    page._show_battle()
+    assert page.battle_dot.text == ("Décoché : le son part à chaque tir, même dans le hangar, "
+                                    "mais seulement quand le jeu est devant (pas dans Discord "
+                                    "ni dans ton navigateur).")
+    monkeypatch.delattr(engine_mod, "NOT_IN_FRONT")
+    page._show_battle()
+    assert "Discord" in page.battle_dot.text and "navigateur" in page.battle_dot.text
     page.battle_check.invoke()
     assert app.cfg["battle_detect"] == "auto"
     app.engine.in_battle, app.engine.battle_reason = False, "souris visible (hangar / menu)"
     page._show_battle()
     assert "ne te croit pas en bataille (la souris est visible" in page.battle_dot.text
+    app.engine.battle_reason = "en avion ou en hélicoptère"  # le jeu le dit (moteur récent)
+    page._show_battle()
+    assert "ne te croit pas en bataille (tu es en avion ou en hélicoptère)." in page.battle_dot.text
 
 
 def test_ready_sound_advice(app, page):
@@ -576,17 +695,21 @@ def test_ready_sound_advice(app, page):
     # pas de son « Canon prêt » : c'est dit, avec le chemin
     assert page.ready_note.winfo_manager() and "Tu n'as pas encore de son « Canon prêt »" in \
         page.ready_note.text
-    # conseil : temps minimum entre deux sons (5 s) plus court que le délai « Canon prêt » (6 s)
+    # même règle que le moteur : avec « Canon prêt » (6 s), le temps minimum entre deux sons
+    # vaut le rechargement moins 0,5 s. Plus court (5 s), un clic pendant le rechargement
+    # rejouerait le son ; plus long, un vrai tir juste après « Canon prêt » serait muet.
+    assert settings.ready_cooldown(6.0) == 5.5 and settings.ready_cooldown(1.0) == 1.5
     assert page.advice.winfo_manager()
-    assert "à 6 s ou plus (il est à 5 s)" in page.advice_text.text
-    assert page.advice_button.cget("text") == "Mettre 6 s"
+    assert "à 5,5 s (il est à 5 s)" in page.advice_text.text and "ou plus" not in \
+        page.advice_text.text
+    assert page.advice_button.cget("text") == "Mettre 5,5 s"
     page.ready_delay.plus.invoke()
-    assert app.cfg["ready_delay"] == 6.5 and page.advice_button.cget("text") == "Mettre 6,5 s"
+    assert app.cfg["ready_delay"] == 6.5 and page.advice_button.cget("text") == "Mettre 6 s"
     page.advice_button.invoke()
-    assert app.cfg["cooldown"] == 6.5 and page.cooldown.var.get() == "6,5"
-    assert not page.advice.winfo_manager() and has_toast(app, "6,5 s", "ok")
+    assert app.cfg["cooldown"] == 6.0 and page.cooldown.var.get() == "6"
+    assert not page.advice.winfo_manager() and has_toast(app, "6 s", "ok")
     page.cooldown.minus.invoke()  # le joueur redescend : le conseil revient
-    assert app.cfg["cooldown"] == 6.0 and page.advice.winfo_manager()
+    assert app.cfg["cooldown"] == 5.5 and page.advice.winfo_manager()
     # un son « Canon prêt » est ajouté : l'avertissement part
     app.engine.library.add_array(np.zeros(4410, np.float32) + 0.1, 44100, "common", "ready", "Prêt")
     app.refresh_library()
@@ -595,6 +718,17 @@ def test_ready_sound_advice(app, page):
     page.sounds_link.invoke() if page.sounds_link.winfo_manager() else None
     page.ready_switch.invoke()
     assert app.cfg["ready_enabled"] is False and not page.advice.winfo_manager()
+
+
+def test_ready_note_names_the_nation(app, page):
+    app.cfg["ready_enabled"] = True
+    app.sync_vars()
+    app.engine.nation = "germany"
+    open_tab(app, page, "trigger")
+    page._check_ready_sound()
+    assert page.ready_note.kind == "warn"
+    assert "Tu n'as pas encore de son « Canon prêt » pour la nation « Allemagne » : rien ne " \
+        "sera joué." in page.ready_note.text
 
 
 def test_ready_note_when_nation_not_found_yet(app, page):
@@ -639,6 +773,9 @@ def test_keys_tab_lists_every_shortcut(app, page):
     for label in ("Jouer un son", "Pause / reprise", "Couper tous les sons", "Nation suivante",
                   "Garder le son du jeu", "Raccourci d'essai", "Sans nom"):
         assert label in shown, label
+    # « Nation suivante » (F10) arrête la nation automatique : c'est dit sous la touche
+    assert ("Ta nation est alors choisie à la main : l'appli ne la reconnaît plus toute seule. "
+            "Pour revenir, clique sur « Auto » dans l'Accueil.") in shown
     assert not any(picker.mouse for picker in page.key_pickers.values())  # clavier seulement
     assert not page.keys_warning.winfo_manager()
     # changer une touche
@@ -792,9 +929,12 @@ def test_check_updates_that_fails_or_never_answers(app, page, monkeypatch):
 
 
 def test_github_address_and_sync_button(app, page, monkeypatch):
-    open_tab(app, page, "app")
+    frame = open_tab(app, page, "app")
     default = config_mod.DEFAULTS["github_repo"]
     assert page.repo_var.get() == default
+    # l'adresse ne sert qu'aux sons : les mises à jour viennent toujours du projet officiel
+    assert "Sous la forme « nom/projet ». Ne la change que si on te l'a demandé." in all_text(frame)
+    assert "mises à jour" not in all_text(page.repo_entry.master.master)
     page.repo_var.set("https://github.com/quelquun/mes-sons.git")
     press_return(app, page.repo_entry)
     assert app.cfg["github_repo"] == "quelquun/mes-sons" and page.repo_var.get() == "quelquun/mes-sons"
@@ -860,6 +1000,9 @@ def test_screen_tab_capture_buttons(app, page, monkeypatch):
     page.new_template_button.invoke()
     assert has_toast(app, "Il faut d'abord une photo de ton écran", "warn")
     assert widgets.Dialog.current is None
+    # « photo » partout : « capture » veut dire un son gardé (page « Son du jeu »)
+    assert page.capture_button.cget("text") == "📷 Prendre la photo"
+    assert "Capturer" not in all_text(frame)
     # photo tout de suite
     calls = fake_capture(app, monkeypatch)
     app.toasts.clear()
@@ -874,7 +1017,7 @@ def test_screen_tab_capture_buttons(app, page, monkeypatch):
     assert "Photo de l'écran dans 2 s" in page.capture_dot.text
     assert page.capture_later_button.cget("text") == "Annuler"
     page.capture_later_button.invoke()
-    assert page._capture_job is None and page.capture_later_button.cget("text") == "Capturer dans 2 s"
+    assert page._capture_job is None and page.capture_later_button.cget("text") == "Photo dans 2 s"
     pump(app, 0.3)
     assert calls == [1]
     # compte à rebours jusqu'au bout
@@ -1047,6 +1190,8 @@ def test_region_save_problem_keeps_window_open(app, page, monkeypatch):
     open_tab(app, page, "screen")
     page.new_template_button.invoke()
     assert has_toast(app, "n'a pas pu s'ouvrir", "error")
+    assert has_toast(app, "Reprends une photo de l'écran et réessaie.", "error")  # quoi faire
+    assert has_toast(app, "Si ça revient : Aide, « Copier le journal »", "error")  # et après
     # la fenêtre ratée ne reste pas en mémoire, même cachée
     assert not [c for c in app.winfo_children() if isinstance(c, widgets.Dialog)]
     app.engine.last_capture = None
