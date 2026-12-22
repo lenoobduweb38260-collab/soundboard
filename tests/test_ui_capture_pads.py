@@ -1446,3 +1446,35 @@ def test_new_effect_pad_through_the_real_editor(app, toasts, monkeypatch):
     assert [p["label"] for p in pads] == [label]  # un seul bouton, pas deux
     assert app.engine.pad_path(pads[0]).is_file()
     assert list(page.tiles) == [pads[0]["id"]] and not page.tiles[pads[0]["id"]].button.missing
+
+
+def test_region_nation_template_never_guesses_the_nation(app):
+    """« Reconnaître ma nation » (Réglages, photo de l'écran) : sans nation sûre, la liste est
+    vide et il faut la choisir ; ni « États-Unis » (la valeur de départ), ni une nation choisie
+    à la main un jour. Avec une nation sûre (drapeau cliqué, F10, lue dans le jeu), elle est là."""
+    from wt_soundboard.ui.dialogs import region
+
+    picture = np.full((360, 640, 3), 90, np.uint8)
+    app.cfg["nation_mode"], app.cfg["manual_nation"], app.cfg["last_nation"] = "auto", "italy", ""
+    app.engine.nation = None
+    assert app.known_nation() is None and app.current_nation() == "italy"
+    dialog = region.open_region(app, picture, (640, 360))
+    pump(app, 0.2)
+    try:
+        assert dialog.nation.get() == ""
+        dialog.kind.set("nation")
+        dialog._update_form()  # noqa: SLF001 - comme un clic sur « Reconnaître ma nation »
+        assert dialog.select(10, 10, 60, 40)
+        dialog.save()
+        assert not dialog.closed and app.cfg["templates"] == []
+        assert "Choisis une nation dans la liste." in str(dialog.info.cget("text"))
+    finally:
+        dialog.cancel()
+    app.cfg["last_nation"] = "germany"
+    dialog = region.open_region(app, picture, (640, 360))
+    pump(app, 0.2)
+    try:
+        assert dialog.nation.get() == "Allemagne"
+    finally:
+        dialog.cancel()
+    pump(app, 0.1)

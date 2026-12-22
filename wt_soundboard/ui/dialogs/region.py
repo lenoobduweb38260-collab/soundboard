@@ -252,11 +252,14 @@ class RegionDialog(Dialog):
         self.event.set(self._events.get("reload", next(iter(self._events.values()))))
         self.nation_label = ttk.Label(self.choice_box, text="Quelle nation ?")
         self.nation = ttk.Combobox(self.choice_box, state="readonly", values=list(NATIONS.values()))
+        # la nation SÛRE (``known_nation``), sinon rien : le joueur la choisit, jamais une
+        # nation au hasard (``current_nation`` rend « usa » quand rien n'est sûr)
         try:
-            current = app.current_nation()
+            known = getattr(app, "known_nation", None)
+            current = known() if callable(known) else app.current_nation()
         except Exception:  # noqa: BLE001 - faux objet d'essai, moteur en cours d'arrêt
-            current = "usa"
-        self.nation.set(NATIONS.get(current, next(iter(NATIONS.values()))))
+            current = None
+        self.nation.set(NATIONS.get(current, "") if current else "")
         for box in (self.event, self.nation):
             box.bind("<<ComboboxSelected>>", lambda _e, b=box: b.selection_clear(), add="+")
 
