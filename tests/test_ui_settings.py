@@ -863,6 +863,26 @@ def test_keys_tab_lists_every_shortcut(app, page):
     assert page.tabs.get() == "trigger"
 
 
+def test_confirmation_sounds_can_be_turned_off(app, page, monkeypatch):
+    """Les petits sons de confirmation (F9, F10, tir sans son) se coupent dans Raccourcis."""
+    frame = open_tab(app, page, "keys")
+    shown = all_text(frame)
+    assert "Petits sons de confirmation dans mon casque" in shown
+    assert "Tes coéquipiers ne l'entendent pas." in shown
+    assert app.cfg["hotkey_beeps"] is True and page.beeps_check.instate(["selected"])
+    played: list[object] = []
+    monkeypatch.setattr(app, "run_bg", lambda work, *a, **k: played.append(work))
+    monkeypatch.setattr(app, "focus_displayof", lambda: None)  # la fenêtre n'est pas devant
+    app._feedback("on")
+    assert len(played) == 1
+    page.beeps_check.invoke()
+    assert app.cfg["hotkey_beeps"] is False
+    app._feedback("on")
+    assert len(played) == 1  # coupé : plus aucun petit son
+    page.beeps_check.invoke()
+    assert app.cfg["hotkey_beeps"] is True
+
+
 def test_reset_keys(app, page):
     open_tab(app, page, "keys")
     page.key_pickers["play"].choose("k")

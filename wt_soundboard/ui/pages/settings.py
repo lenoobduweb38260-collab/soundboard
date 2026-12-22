@@ -1069,6 +1069,17 @@ class SettingsPage(Page):
         self.keys_box.pack(fill="x")
         self.keys_box.columnconfigure(0, minsize=px(215))
         self.keys_box.columnconfigure(1, weight=1)
+        beeps = ttk.Frame(card.body)
+        beeps.pack(fill="x", pady=(px(18), 0))
+        # en jeu, sans voir la fenêtre : un petit son dans le casque seulement (jamais le micro)
+        self.beeps_check = ttk.Checkbutton(
+            beeps, text="Petits sons de confirmation dans mon casque", style="Switch.TCheckbutton",
+            variable=app.var("hotkey_beeps", tk.BooleanVar))
+        self.beeps_check.pack(anchor="w")
+        WrapLabel(beeps, style="Small.TLabel",
+                  text="En jeu, un petit son confirme tes raccourcis : pause, reprise, nation "
+                       "suivante. Il te prévient aussi quand un tir ne trouve pas de son. Tes "
+                       "coéquipiers ne l'entendent pas.").pack(fill="x", pady=(px(3), 0))
         ttk.Button(card.actions, text="Remettre les touches d'origine", style="Small.TButton",
                    command=self.reset_keys).pack(side="left")
         self.key_pickers: dict[str, widgets.KeyPicker] = {}
