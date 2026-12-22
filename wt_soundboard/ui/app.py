@@ -1918,6 +1918,13 @@ class App(tk.Tk):
         if getattr(self.engine.audio, "cable", None) is None:
             self.close()  # rien ne passe par l'appli : on ferme sans question
             return
+        try:  # fermée depuis la barre des tâches alors qu'elle est réduite : sans ça, la
+            # question resterait invisible (mesuré sous Windows) et rien ne se passerait
+            if self.state() == "iconic":
+                self.deiconify()
+                self.lift()
+        except tk.TclError:
+            pass
         dlg = Dialog(self, CLOSE_TITLE)
         ttk.Label(dlg.body, text=CLOSE_TEXT, wraplength=px(420), justify="left").pack(anchor="w")
         dlg.add_button("Réduire", lambda: dlg.close("reduce"), style="Accent.TButton")

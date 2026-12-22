@@ -2344,6 +2344,16 @@ def test_window_cross_offers_to_reduce_when_the_fake_mic_is_in_use(tmp_path, mon
         cross()
         pump(application, 0.1)
         assert not application.closing and reduced == [1]
+        # fermée depuis la barre des tâches alors qu'elle est réduite : la fenêtre revient
+        # d'abord, sinon la question reste invisible (mesuré sous Windows)
+        shown: list = []
+        monkeypatch.setattr(application, "state", lambda *a: "iconic")
+        monkeypatch.setattr(application, "deiconify", lambda: shown.append(1))
+        cross()
+        pump(application, 0.1)
+        assert shown == [1] and len(texts) == 3 and not application.closing
+        monkeypatch.undo()
+        fake_audio_ok(application, monkeypatch)
         auto_answer(answer_with("quit"))
         cross()
         assert application.closing and application._closed
