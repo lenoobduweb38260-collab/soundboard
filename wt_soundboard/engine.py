@@ -107,6 +107,10 @@ REFUSAL_WHY = {
 API_EVERY = 1.5  # secondes entre deux questions
 API_SLOW_EVERY = 10.0  # … quand le jeu n'a pas répondu API_FAILS_BEFORE_SLOW fois de suite
 API_FAILS_BEFORE_SLOW = 3
+API_SOURCE = "API du jeu"  # source de la nation quand c'est le jeu qui la donne
+LAST_TIME = "la dernière fois"  # source de la nation reprise du lancement d'avant
+CONFIRMED_SOURCES = ("manuel", API_SOURCE)  # nations sûres, gardées dans « last_nation »
+GFN_SILENT = 30.0  # GeForce Now vu devant et jeu muet depuis ce temps : la nation ne viendra pas
 
 
 class Engine:
@@ -130,11 +134,19 @@ class Engine:
         self.ptt = PushToTalk()
         self.nation: str | None = cfg["manual_nation"] if cfg["nation_mode"] == "manual" else None
         self.nation_source = "manuel" if self.nation else ""
+        if "last_nation" not in cfg:  # posée ici, avant tout fil (nouvelle clé de réglage)
+            cfg["last_nation"] = None
+        if self.nation is None and cfg.get("last_nation") in NATIONS:
+            # Auto : en attendant que le jeu la donne, la dernière nation sûre (jamais « usa »
+            # par défaut). Sans elle, avec des sons rangés par nation, aucun son ne partirait.
+            self.nation, self.nation_source = cfg.get("last_nation"), LAST_TIME
         # dernière réponse de l'API du jeu, posée par le fil « wt-api » (le moteur ne fait que lire)
         self.api_status = unreachable()
         self._api_thread: threading.Thread | None = None
         self._api_wake = threading.Event()  # réveille le fil de l'API (arrêt, passage en Auto)
         self.gfn_seen = False  # une fenêtre GeForce Now a été vue au premier plan
+        self.api_ever_answered = False  # le jeu a répondu au moins une fois sur ce PC
+        self._api_since: float | None = None  # heure (monotonic) du lancement du fil de l'API
         self.in_battle = True
         self.battle_reason = ""
         self._templates: list[LoadedTemplate] = []
@@ -176,6 +188,7 @@ class Engine:
             self.post("log", f"Audio : {self.audio.error}")
         self._stop.clear()
         self._api_wake.clear()
+        self._api_since = time.monotonic()
         self._api_thread = threading.Thread(target=self._api_loop, name="wt-api", daemon=True)
         self._api_thread.start()
         self._thread = threading.Thread(target=self._run, name="wt-engine", daemon=True)
@@ -339,7 +352,18 @@ class Engine:
         inputs.set_dynamic(self.pad_actions())
         return [key for key, _ in self.key_conflicts()]
 
+    @property
+    def gfn_without_api(self) -> bool:
+        """Vrai si le joueur joue avec GeForce Now : sa fenêtre a été vue devant, et le jeu n'a
+        jamais répondu sur ce PC depuis ``GFN_SILENT`` s. En Auto, la nation ne sera alors
+        jamais trouvée toute seule : il faut le dire (« clique sur ton drapeau »)."""
+        since = self._api_since
+        return bool(self.gfn_seen and not self.api_ever_answered and since is not None
+                    and time.monotonic() - since >= GFN_SILENT)
+
     def set_nation(self, nation: str | None, source: str) -> None:
+        if nation in NATIONS and source in CONFIRMED_SOURCES and self.cfg.get("last_nation") != nation:
+            self.cfg["last_nation"] = nation  # resservira au prochain lancement, en Auto
         if nation == self.nation:
             self.nation_source = source
             return
@@ -674,7 +698,7 @@ class Engine:
                 # à savoir si on est en bataille. Elle ne choisit la nation qu'en Auto.
                 status = self.api_status
                 if mode in ("auto", "api") and status.get("nation") and status.get("army") != AIR:
-                    self.set_nation(status["nation"], "API du jeu")
+                    self.set_nation(status["nation"], API_SOURCE)
 
                 gate = None
                 if grabber is not None and t0 >= next_scan:
@@ -736,6 +760,8 @@ class Engine:
             if self._stop.is_set():
                 break
             self.api_status = status
+            if status.get("reachable"):
+                self.api_ever_answered = True
             fails = 0 if status.get("reachable") else fails + 1
             self._api_wake.wait(API_SLOW_EVERY if fails >= API_FAILS_BEFORE_SLOW else API_EVERY)
 

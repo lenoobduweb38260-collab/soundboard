@@ -953,8 +953,9 @@ def test_game_api_is_asked_less_often_when_it_never_answers(tmp_path, monkeypatc
         assert len(api.calls) == engine_mod.API_FAILS_BEFORE_SLOW  # puis on attend 30 s
         cfg["nation_mode"] = "auto"  # le joueur repasse en Auto : on redemande tout de suite
         assert _wait(lambda: len(api.calls) == engine_mod.API_FAILS_BEFORE_SLOW + 1, 2)
+        assert not eng.api_ever_answered
         api.answer = _vehicle()
-        assert _wait(lambda: eng.nation == "germany")
+        assert _wait(lambda: eng.nation == "germany") and eng.api_ever_answered
         calls = len(api.calls)
         time.sleep(0.3)
         assert len(api.calls) > calls + 3  # le jeu répond : on lui redemande souvent
@@ -1128,3 +1129,41 @@ def test_push_to_talk_is_held_until_the_longest_sound_ends(tmp_path):
     now[0] = 102.0
     assert eng.play_pad(pad["id"]) and eng._playing == ("pad", 102.5)
     assert eng.ptt.calls[-1] == ("hold", "v", 0.65)
+
+
+def test_auto_starts_with_the_last_sure_nation(tmp_path):
+    cfg = Config(tmp_path / "config.json")
+    cfg["sounds_dir"] = str(tmp_path / "sounds")
+    assert cfg["nation_mode"] == "auto"
+    eng = Engine(cfg)
+    assert eng.nation is None and cfg.get("last_nation") is None  # jamais « usa » par défaut
+    eng.set_nation("germany", "écran")  # pas sûr : pas gardé
+    assert cfg["last_nation"] is None
+    eng.set_nation("japan", engine_mod.API_SOURCE)
+    assert cfg["last_nation"] == "japan"
+    eng.set_nation("ussr", "manuel")
+    eng.set_nation(None, "manuel")
+    assert cfg["last_nation"] == "ussr"
+    cfg.save()
+    again = Engine(Config(tmp_path / "config.json"))  # lancement suivant, toujours en Auto
+    assert (again.nation, again.nation_source) == ("ussr", engine_mod.LAST_TIME)
+    cfg["nation_mode"], cfg["manual_nation"] = "manual", "italy"
+    assert Engine(cfg).nation == "italy"
+    cfg["nation_mode"], cfg["last_nation"] = "auto", "atlantide"
+    assert Engine(cfg).nation is None
+
+
+def test_geforce_now_without_game_api_is_noticed(tmp_path, monkeypatch):
+    cfg, eng = _engine(tmp_path)
+    assert not eng.gfn_without_api  # pas encore lancé
+    eng._api_since = time.monotonic() - engine_mod.GFN_SILENT - 1
+    assert not eng.gfn_without_api  # GeForce Now jamais vu devant
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: "GeForce NOW")
+    monkeypatch.setattr(engine_mod.gamestate, "cursor_visible", lambda: True)
+    eng._update_battle(None)
+    assert eng.gfn_seen and eng.gfn_without_api
+    eng._api_since = time.monotonic()
+    assert not eng.gfn_without_api  # trop tôt pour le dire
+    eng._api_since = time.monotonic() - engine_mod.GFN_SILENT - 1
+    eng.api_ever_answered = True  # le jeu a répondu : il est sur ce PC
+    assert not eng.gfn_without_api
