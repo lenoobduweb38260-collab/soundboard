@@ -278,7 +278,7 @@ def test_pads_and_ready_are_preselected(app, audio):
     assert dlg.nation_var.get() == "Toutes les nations (secours)"
     dlg.close()
     dlg = open_editor(app, nation="pays inconnu", event="truc")  # valeurs bizarres : repli propre
-    assert dlg.destination() == (app.current_nation(), "reload")
+    assert dlg.destination() == (app.known_nation() or "", "reload")
     dlg.close()
 
 
@@ -299,6 +299,24 @@ def test_unknown_nation_must_be_chosen_before_saving(app, audio, monkeypatch):
     dlg.save_button.invoke()
     wait_idle(app, dlg)
     assert dlg.closed and dlg.result == app.cfg.sounds_path / "germany" / "reload" / "Feuer.wav"
+
+
+def test_auto_mode_without_sure_nation_never_guesses_one(app, audio):
+    """Auto, rien vu dans le jeu, aucun drapeau cliqué : l'éditeur ne pré-remplit pas la nation
+    choisie à la main un jour (ni « États-Unis », la valeur de départ), il la fait choisir."""
+    app.cfg["nation_mode"], app.cfg["manual_nation"], app.cfg["last_nation"] = "auto", "italy", ""
+    app.engine.nation = None
+    assert app.known_nation() is None and app.current_nation() == "italy"
+    dlg = editor.open_editor(app, voice(), SR, name="Feuer")
+    pump(app, 0.2)
+    assert dlg.nation_var.get() == "" and dlg.destination() == ("", "reload")
+    assert "Choisis la nation de ce son" in str(dlg.store_hint.cget("text"))
+    dlg.close()
+    app.cfg["last_nation"] = "germany"  # une nation sûre (drapeau cliqué, F10, lue dans le jeu)
+    dlg = editor.open_editor(app, voice(), SR, name="Feuer")
+    pump(app, 0.2)
+    assert dlg.destination() == ("germany", "reload")
+    dlg.close()
 
 
 def test_small_screen_keeps_the_buttons_visible(app, audio, monkeypatch):
