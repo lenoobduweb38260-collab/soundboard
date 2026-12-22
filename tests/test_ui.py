@@ -2546,23 +2546,26 @@ def test_pc_shutdown_saves_settings_right_away(app):
 
 def test_start_does_not_load_the_effects_library_for_nothing(tmp_path):
     """Sans effet radio coché, scipy (58 Mo, ~1 s de calcul) n'est pas chargé au démarrage."""
-    script = (
-        "import sys, time\n"
-        f"sys.path.insert(0, {str(ROOT)!r})\n"
-        "from wt_soundboard.ui import app as app_mod\n"
-        f"a = app_mod.App({str(tmp_path / 'a')!r}, network=False, listen=False)\n"
-        "end = time.monotonic() + 3\n"
-        "while time.monotonic() < end:\n"
-        "    a.update(); time.sleep(0.02)\n"
-        "print('scipy' in sys.modules, a.fx_ok)\n"
-        "a.close()\n")
-    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
-                          timeout=120)
+    def script(folder: Path, longest: float = 3.0) -> str:
+        # (le dossier passe par repr : sous Windows, ses « \\ » y sont doublés). 3 s au moins ;
+        # jusqu'à ``longest`` s si l'effet radio se prépare encore (scipy à froid, sous Windows)
+        return ("import sys, time\n"
+                f"sys.path.insert(0, {str(ROOT)!r})\n"
+                "from wt_soundboard.ui import app as app_mod\n"
+                f"a = app_mod.App({str(folder)!r}, network=False, listen=False)\n"
+                "start = time.monotonic()\n"
+                "while time.monotonic() - start < 3 or (a.fx_ok is None and "
+                f"time.monotonic() - start < {longest}):\n"
+                "    a.update(); time.sleep(0.02)\n"
+                "print('scipy' in sys.modules, a.fx_ok)\n"
+                "a.close()\n")
+
+    done = subprocess.run([sys.executable, "-c", script(tmp_path / "a")], capture_output=True,
+                          text=True, timeout=120)
     assert done.stdout.split()[-2:] == ["False", "None"], done.stdout + done.stderr[-2000:]
     (tmp_path / "b").mkdir()
     (tmp_path / "b" / "config.json").write_text('{"radio_enabled": true}', "utf-8")
-    done = subprocess.run([sys.executable, "-c", script.replace(str(tmp_path / "a"),
-                                                                str(tmp_path / "b"))],
+    done = subprocess.run([sys.executable, "-c", script(tmp_path / "b", longest=30.0)],
                           capture_output=True, text=True, timeout=120)
     assert done.stdout.split()[-2:] == ["True", "True"], done.stdout + done.stderr[-2000:]
 
