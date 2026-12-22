@@ -4,7 +4,12 @@
 ``DOSSIER/selftest.json`` (code de sortie 0 si tout ce qui est obligatoire a marché).
 """
 
+import os
 import sys
+
+# avant tout import de numpy (donc aussi dans l'exe et l'auto-test) : l'appli ne fait aucun gros
+# calcul en parallèle ; sans ça, la bibliothèque de calcul réserve un fil et ~30 Mo par cœur
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 
 def _main() -> None:

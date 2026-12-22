@@ -14,13 +14,15 @@ from wt_soundboard.ui.pages.base import ErrorPage, Page
 
 log = logging.getLogger(__name__)
 
-# (clé, libellé de la barre latérale, symbole)
+# (clé, libellé de la barre latérale, symbole). Symboles du plan de base d'Unicode seulement :
+# un emoji « double » (🎧, 🎙…) visible au démarrage fait parcourir à Tk toutes les polices du PC
+# (1,2 s au premier lancement après le démarrage de Windows, mesuré).
 NAV: list[tuple[str, str, str]] = [
     ("home", "Accueil", "⌂"),
     ("sounds", "Mes sons", "♪"),
-    ("capture", "Son du jeu", "🎧"),
+    ("capture", "Son du jeu", "☊"),
     ("pads", "Boutons", "⌨"),
-    ("voice", "Ma voix", "🎙"),
+    ("voice", "Ma voix", "●"),
     ("artillery", "Artillerie", "◎"),
     ("settings", "Réglages", "⚙"),
     ("help", "Aide", "❓"),

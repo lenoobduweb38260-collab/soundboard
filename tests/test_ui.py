@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -115,6 +116,7 @@ def fake_audio_ok(app, monkeypatch) -> None:
     """Fait croire que le faux micro marche (il n'y a pas de carte son ici)."""
     monkeypatch.setattr(app.engine.audio, "error", None, raising=False)
     monkeypatch.setattr(app.engine.audio, "cable", object(), raising=False)
+    monkeypatch.setattr(app.engine.audio, "mic", object(), raising=False)
     monkeypatch.setattr(app.engine.audio, "levels", lambda: {"mic": 0.5, "out": 0.25})
     monkeypatch.setattr(app.engine.audio, "stop", lambda: None)
 
@@ -172,6 +174,7 @@ def test_status_band_says_what_is_wrong_then_ready(app, monkeypatch):
     assert app.status()[:2] == ("warn", expected)
     app.engine.nation = "germany"  # nation connue : il manque vraiment des sons
     assert app.status()[:2] == ("warn", "Aucun son pour cette nation")
+    assert "Rien pour la nation « Allemagne »" in app.status()[2]
     app.engine.nation = None
     assert app.status()[:2] == ("warn", "Choisis ta nation") and "drapeau" in app.status()[2]
     monkeypatch.setattr(app.engine.library, "counts", lambda *a, **k: {})
@@ -179,6 +182,57 @@ def test_status_band_says_what_is_wrong_then_ready(app, monkeypatch):
     assert app.status()[:2] == ("warn", "Aucun son pour l'instant")
     monkeypatch.setattr(app.engine.audio, "cable", None, raising=False)
     assert app.status()[:2] == ("error", "Faux micro introuvable")
+
+
+def test_status_band_never_says_ready_when_something_is_missing(app, monkeypatch):
+    """« Prêt » promet qu'un son partira au tir et que la voix passe : jamais si c'est faux."""
+    from wt_soundboard import audio as audio_mod
+
+    fake_audio_ok(app, monkeypatch)
+    monkeypatch.setattr(app.engine.library, "files", lambda nation, event: [Path("a.wav")])
+    monkeypatch.setattr(app.engine.library, "counts", lambda *a, **k: {"usa": {"reload": 1}})
+    app._recount()
+    assert app.status()[:2] == ("ok", "Prêt")
+    # aucun micro trouvé (micro Bluetooth pas encore connecté…) : la voix ne passe pas
+    monkeypatch.setattr(app.engine.audio, "mic", None, raising=False)
+    kind, text, detail = app.status()
+    assert (kind, text) == ("warn", "Ta voix ne passe pas") and "micro n'est pas trouvé" in detail
+    pump(app, 0.4)
+    assert app._status_dot.text == "Ta voix ne passe pas"
+    app.cfg["mic_passthrough"] = False  # voix coupée exprès : rien à dire
+    assert app.status()[:2] == ("ok", "Prêt")
+    app.cfg["mic_passthrough"] = True
+    monkeypatch.setattr(app.engine.audio, "mic", object(), raising=False)
+    # plus de touche de tir (✕ dans Réglages) : rien ne partira au tir
+    app.cfg["fire_key"] = ""
+    kind, text, detail = app.status()
+    assert (kind, text) == ("warn", "Pas de touche de tir") and "Déclenchement" in detail
+    app.cfg["reload_mode"] = "both"  # la détection à l'écran déclenche encore
+    assert app.status()[:2] == ("ok", "Prêt")
+    app.cfg["reload_mode"], app.cfg["fire_key"] = "fire_key", "mouse_left"
+    # seul le casque manque : le titre parle du casque, pas de la voix
+    monkeypatch.setattr(app.engine.audio, "part_problems", [audio_mod.MONITOR_MISSING_TEXT],
+                        raising=False)
+    assert app.status()[:2] == ("warn", "Casque introuvable")
+    monkeypatch.setattr(app.engine.audio, "mic", None, raising=False)  # pas de micro du tout
+    kind, text, detail = app.status()  # les deux manquent : les deux sont dits, la voix d'abord
+    assert (kind, text) == ("warn", "Ta voix ne passe pas")
+    assert detail == app_mod.NO_MIC_TEXT + " " + audio_mod.MONITOR_MISSING_TEXT
+    monkeypatch.setattr(app.engine.audio, "part_problems",
+                        [audio_mod.MIC_BLOCKED_TEXT, audio_mod.MONITOR_MISSING_TEXT], raising=False)
+    assert app.status()[:2] == ("warn", "Ta voix ne passe pas")
+
+
+def test_startup_texts_have_no_slow_emoji(app):
+    """Aucun symbole hors du plan de base dans la barre latérale et le bandeau : le premier
+    emoji « double » mesuré par Tk coûte 1,2 s au premier lancement (mesuré sous Windows)."""
+    texts = [icon for _, _, icon in pages_pkg.NAV]
+    texts += [str(w.cget("text")) for w in (app._restart_button, app._pause_button)]
+    for item in app.nav.values():
+        texts.append(str(item.icon.cget("text")))
+    assert all(ord(ch) <= 0xFFFF for text in texts for ch in text), texts
+    assert app._pause_button.cget("text") == "❚❚ Pause"  # pas « ⏸ », pris pour « ⏹ » sous Windows
+    assert "Relancer le son" in app._restart_button.cget("text")
 
 
 def test_nation_choice(app):
@@ -195,6 +249,153 @@ def test_nation_choice(app):
     assert "auto" in app._nation_label.cget("text").lower()
     app.set_nation("atlantide")  # inconnue : ignorée
     assert app.nation_mode() == "auto"
+
+
+def test_last_nation_is_only_a_nation_that_is_sure(app):
+    """Nation sûre (drapeau, F10, API du jeu) retenue dans last_nation ; jamais « usa » deviné."""
+    assert app.cfg["last_nation"] == "" and app.known_nation() is None
+    assert app.current_nation() in nations.NATIONS  # (les fenêtres qui en attendent une)
+    app.engine.post("nation", ("japan", "écran"))  # détection à l'écran : pas assez sûre
+    pump(app, 0.2)
+    assert app.cfg["last_nation"] == ""
+    app.engine.post("nation", ("germany", "API du jeu"))
+    assert wait_for(app, lambda: app.cfg["last_nation"] == "germany")
+    app.engine.nation = None  # l'API ne répond plus (GeForce Now…)
+    assert app.known_nation() == "germany" and app.current_nation() == "germany"
+    app.set_nation("italy")
+    assert app.cfg["last_nation"] == "italy"
+    app.set_nation("auto")
+    assert app.cfg["last_nation"] == "italy" and app.known_nation() == "italy"
+    pump(app, 0.5)
+    assert json.loads((app.base / "config.json").read_text("utf-8"))["last_nation"] == "italy"
+
+
+def _ear(app, monkeypatch):
+    """Ce qui est joué dans le casque (preview) ; la fenêtre n'est pas devant (le joueur est en jeu)."""
+    heard: list = []
+    monkeypatch.setattr(app.engine.audio, "preview",
+                        lambda x, sr=None: heard.append(x if sr is None else ("tone", len(x))) or 0.2,
+                        raising=False)
+    monkeypatch.setattr(app.engine.audio, "play_file",
+                        lambda *a, **k: pytest.fail("rien ne doit partir dans le micro"))
+    monkeypatch.setattr(app, "focus_displayof", lambda: None)
+    return heard
+
+
+def test_f9_and_f10_in_game_are_heard_in_the_headset_only(app, monkeypatch):
+    heard = _ear(app, monkeypatch)
+    voice = app.cfg.sounds_path / "germany" / "reload" / "Nachladen.wav"
+    voice.parent.mkdir(parents=True, exist_ok=True)
+    voice.write_bytes(b"RIFF")
+    monkeypatch.setattr(app.engine.library, "files",
+                        lambda nation, event: [voice] if nation == "germany" else [])
+    app.cfg["nation_mode"], app.engine.nation = "manual", "usa"
+    app.engine.cycle_nation()  # F10 : usa -> germany, une voix allemande au casque
+    assert wait_for(app, lambda: heard and not app._bg_threads)
+    assert heard == [voice] and app.cfg["last_nation"] == "germany"
+    app.engine.cycle_nation()  # germany -> ussr, pas de voix : un bip
+    assert wait_for(app, lambda: len(heard) == 2 and not app._bg_threads)
+    assert heard[1][0] == "tone"
+    app.engine.toggle()  # F9 : pause
+    app.engine.toggle()  # F9 : reprise
+    assert wait_for(app, lambda: len(heard) == 4 and not app._bg_threads)
+    assert heard[2][0] == heard[3][0] == "tone"
+    # le bouton de la fenêtre et le clic sur un drapeau : pas de petit son (il voit déjà)
+    app.toggle_pause()
+    app.toggle_pause()
+    app.set_nation("france")
+    pump(app, 0.4)
+    assert len(heard) == 4
+    # option coupée : plus rien
+    app.cfg["hotkey_beeps"] = False
+    app.engine.cycle_nation()
+    pump(app, 0.4)
+    assert len(heard) == 4
+    # fenêtre devant : rien non plus
+    app.cfg["hotkey_beeps"] = True
+    monkeypatch.setattr(app, "focus_displayof", lambda: app)
+    app.engine.toggle()
+    pump(app, 0.4)
+    assert len(heard) == 4
+    app.engine.toggle()
+    pump(app, 0.2)
+
+
+def test_manual_nation_at_start_makes_no_sound(tmp_path, monkeypatch):
+    """Mode manuel : au démarrage, le moteur annonce sa nation (source « manuel », comme F10).
+    Ce n'est pas un geste du joueur : aucun petit son à chaque lancement. F10 ensuite : oui."""
+    (tmp_path / "config.json").write_text(
+        json.dumps({"nation_mode": "manual", "manual_nation": "germany"}), "utf-8")
+    fed: list = []
+    monkeypatch.setattr(app_mod.App, "_feedback",
+                        lambda self, what, nation=None: fed.append((what, nation)))
+    application = make_app(tmp_path)
+    try:
+        assert wait_for(application, lambda: application.engine.nation == "germany")
+        pump(application, 0.3)
+        assert fed == []
+        application.engine.cycle_nation()  # F10
+        assert wait_for(application, lambda: fed)
+        assert fed[0][0] == "nation" and fed[0][1] != "germany"
+    finally:
+        settle(application)
+        application.close()
+
+
+def test_shot_without_a_nation_is_said_once(app, monkeypatch):
+    heard = _ear(app, monkeypatch)
+    app.engine.nation = None
+    for _ in range(3):
+        app.engine.post("log", "Aucun son pour Inconnue / Rechargement (quand tu tires) "
+                               "(dossier sounds/common/reload)")
+    assert wait_for(app, lambda: heard and not app._bg_threads)
+    pump(app, 0.2)
+    said = [t for t in app.toasts.toasts if t.text == app_mod.NO_NATION_SHOT_TEXT]
+    assert len(said) == 1 and said[0].kind == "warn" and len(heard) == 1
+    app.toasts.clear()
+
+
+def test_first_run_asks_geforce_now_once(app, monkeypatch):
+    asked: list = []
+
+    def answer(dialog) -> None:
+        asked.append(dialog)
+        dialog.ok_button.invoke()  # « GeForce Now »
+
+    auto_answer(answer)
+    app.show_page("help")
+    assert app.cfg["first_run_done"] is False
+    app.ask_first_run()
+    assert len(asked) == 1 and app.cfg["first_run_done"] is True
+    assert app.current_page == "home"
+    assert any(t.text == app_mod.GFN_HINT_TEXT for t in app.toasts.toasts)
+    assert "en dessous" not in app_mod.GFN_HINT_TEXT  # le message est en bas, sous les drapeaux
+    assert app.nation_mode() == "auto"  # rien n'est deviné : c'est lui qui clique son drapeau
+    app.ask_first_run()  # une seule fois
+    assert len(asked) == 1
+    app.toasts.clear()
+    # nation déjà choisie (ancienne config) : pas de question
+    app.cfg["first_run_done"] = False
+    app.set_nation("france")
+    app.ask_first_run()
+    assert len(asked) == 1 and app.cfg["first_run_done"] is True
+
+
+def test_main_asks_the_first_run_question_for_the_player_only(tmp_path, monkeypatch):
+    from wt_soundboard import config as config_mod
+
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: tmp_path)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: None)
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    made = _FakeApp.made[0]
+    assert made.later and made.later[0][1] == made.ask_first_run
+    monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path / "essai"))
+    app_mod.main()
+    assert _FakeApp.made[1].later == []
 
 
 def test_help_page_has_real_content(app):
@@ -543,7 +744,20 @@ def test_engine_events_reach_pages_and_are_handled(app, monkeypatch):
     assert wait_for(app, lambda: app.audio_problem == [])
     pump(app, 0.2)
     assert not app._restart_button.winfo_manager()
-    assert any("reparti" in t.text for t in app.toasts.toasts)
+    assert any(t.text == app_mod.AUDIO_BACK_TEXT for t in app.toasts.toasts)
+    app.toasts.clear()
+    # pendant une relance demandée par le joueur, c'est la relance qui dit le résultat
+    post("audio_problem", ["cable"])
+    assert wait_for(app, lambda: app.audio_problem == ["cable"])
+    assert any(t.text == app_mod.AUDIO_STOPPED_TEXT for t in app.toasts.toasts)
+    assert "débranché ?" not in app_mod.AUDIO_STOPPED_TEXT  # Windows coupe aussi le son seul
+    app.toasts.clear()
+    app.audio_restarting = True
+    post("audio_problem", [])
+    assert wait_for(app, lambda: app.audio_problem == [])
+    pump(app, 0.1)
+    assert not any(t.text == app_mod.AUDIO_BACK_TEXT for t in app.toasts.toasts)
+    app.audio_restarting = False
     app.toasts.clear()
 
     # une page qui plante dans on_event ne bloque pas les autres
@@ -554,6 +768,66 @@ def test_engine_events_reach_pages_and_are_handled(app, monkeypatch):
     assert len(app.errors) == 1 and "home" in app.errors[0]
     app.errors.clear()
     app.toasts.clear()
+
+
+def test_hidden_window_only_serves_messages_then_comes_back(app, monkeypatch):
+    """Fenêtre réduite (le joueur joue) : plus de vumètres, de page ni de comptage des sons ;
+    les messages (toasts, mini-fenêtre, moteur) passent toujours. Elle revient : tout repart."""
+    spy = app.add_page(SpyPage)
+    app.show_page("spy")
+    counted: list = []
+    real_files = app.engine.library.files
+    monkeypatch.setattr(app.engine.library, "files",
+                        lambda *a, **k: counted.append(1) or real_files(*a, **k))
+    pump(app, 0.4)
+    assert spy.calls.count("tick") >= 2
+    app.withdraw()  # (sous Xvfb, sans gestionnaire de fenêtres, iconify ne réduit pas)
+    pump(app, 0.3)
+    spy.calls.clear()
+    counted.clear()
+    app._recount_at = 0.0  # un comptage serait dû
+    ran: list = []
+    app.call_soon(ran.append, 1)
+    app.engine.post("log", "pendant que c'est réduit")
+    pump(app, 1.0)
+    assert ran == [1] and "pendant que c'est réduit" in [t for _, t in app.activity]
+    assert "tick" not in spy.calls and counted == []
+    assert app._hidden
+    # en jeu, appli réduite : l'écoute du clavier et de la souris reste surveillée
+    restarted: list = []
+    app.inputs_active = True
+    monkeypatch.setattr(app.inputs, "alive", lambda: False, raising=False)
+    monkeypatch.setattr(app.inputs, "stop", lambda: restarted.append("stop"))
+    monkeypatch.setattr(app.inputs, "start", lambda: restarted.append("start"))
+    app._inputs_checked_at = 0.0
+    pump(app, 0.6)
+    assert restarted[:2] == ["stop", "start"] and app._hidden
+    app.inputs_active = False
+    app.deiconify()
+    assert wait_for(app, lambda: "tick" in spy.calls, 2.0)
+    assert not app._hidden and counted  # comptage refait dès le retour
+    app.show_page("home")
+
+
+def test_sound_counts_are_read_once_per_recount(app, monkeypatch):
+    """Les pages relisent les comptages du socle au lieu de reparcourir tous les dossiers."""
+    reads: list = []
+    monkeypatch.setattr(app.engine.library, "counts",
+                        lambda enabled_only=False: reads.append(enabled_only) or
+                        {"usa": {"reload": 2 if enabled_only else 3}})
+    app._recount()
+    assert reads == [False] and app._sound_total == 3
+    assert app.sound_counts() == {"usa": {"reload": 3}} and reads == [False]
+    assert app.sound_counts(enabled_only=True) == {"usa": {"reload": 2}}
+    app.sound_counts(enabled_only=True)
+    assert reads == [False, True]
+    app.refresh_library()  # un son ajouté : le socle relit (et l'Accueil, qui compte encore seule)
+    assert reads[2] is False
+    app.sound_counts(enabled_only=True)
+    done = len(reads)
+    app.sound_counts(enabled_only=True)
+    app.sound_counts()
+    assert len(reads) == done
 
 
 def test_page_lifecycle_show_tick_hide_close(tmp_path):
@@ -645,6 +919,7 @@ def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
                               10, "")
     checks: list[str] = []
     monkeypatch.setattr(updater, "check", lambda repo, *a, **k: checks.append(repo) or info)
+    monkeypatch.delattr(updater, "restart_into", raising=False)  # (essai à part, plus bas)
     app.check_updates(manual=False)
     assert wait_for(app, lambda: app.update_info is info)
     assert app._update_button.winfo_manager()
@@ -711,6 +986,122 @@ def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
     monkeypatch.setattr(updater, "check", lambda repo, *a, **k: None)
     app.check_updates(manual=True)
     assert wait_for(app, lambda: any("Impossible de vérifier" in t.text for t in app.toasts.toasts))
+    app.toasts.clear()
+
+
+def test_update_comes_from_the_official_project_whatever_the_sounds_address(app, monkeypatch,
+                                                                              tmp_path):
+    """« Adresse du projet GitHub » sert aux sons d'un copain : jamais au programme qu'on lance."""
+    official = getattr(updater, "UPDATE_REPO", "lenoobduweb38260-collab/soundboard")
+    assert app_mod.update_repo() == official == "lenoobduweb38260-collab/soundboard"
+    app.cfg["github_repo"] = "copain/sons"
+    info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
+                              "", "", 2, "")
+    checks: list[str] = []
+    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: checks.append(repo) or info)
+    app.check_updates(manual=False)
+    assert wait_for(app, lambda: app.update_info is info)
+    program = tmp_path / "Bureau"
+    program.mkdir()
+    monkeypatch.setattr(app_mod, "exe_dir", lambda: program)
+    monkeypatch.setattr(updater, "download", lambda url, dest, **k: Path(dest))
+    monkeypatch.delattr(updater, "restart_into", raising=False)
+    auto_answer(lambda dialog: dialog.close(True))
+    app.start_update()
+    assert wait_for(app, lambda: len(checks) == 2 and not app._updating)
+    assert checks == [official, official]
+    app.toasts.clear()
+
+
+def test_update_already_downloaded_is_not_downloaded_again(app, monkeypatch, tmp_path):
+    import hashlib
+
+    program = tmp_path / "Bureau"
+    program.mkdir()
+    body = b"MZ" + b"x" * 1000
+    (program / "WTSoundboard-nouveau.exe").write_bytes(body)
+    info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
+                              "", "", len(body), hashlib.sha256(body).hexdigest())
+    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: info)
+    monkeypatch.setattr(app_mod, "exe_dir", lambda: program)
+    monkeypatch.setattr(updater, "download", lambda *a, **k: pytest.fail("retéléchargé"))
+    monkeypatch.delattr(updater, "restart_into", raising=False)
+    app.update_info = info
+    seen: list = []
+    auto_answer(lambda dialog: seen.append(dialog.title()) or dialog.close(True))
+    app.start_update()
+    assert wait_for(app, lambda: len(seen) >= 2 and not app._updating)
+    assert any("WTSoundboard-nouveau.exe" in text for _, text in app.activity)
+    # fichier différent (coupé, abîmé) : il est bien retéléchargé
+    (program / "WTSoundboard-nouveau.exe").write_bytes(body[:-1] + b"y")
+    assert not app_mod._already_downloaded(program / "WTSoundboard-nouveau.exe", info.size,
+                                           info.sha256)
+    assert app_mod._already_downloaded(program / "absent.exe", 1, "ab") is False
+
+
+def test_update_can_restart_on_the_new_version(tmp_path, monkeypatch):
+    """Quand la mise à jour sait remplacer l'exe (updater.restart_into) : on propose de relancer."""
+    application = make_app(tmp_path)
+    try:
+        settle(application)
+        new_exe = tmp_path / "WTSoundboard-nouveau.exe"
+        info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
+                                  "", "", 2, "")
+        monkeypatch.setattr(updater, "check", lambda repo, *a, **k: info)
+        monkeypatch.setattr(app_mod, "exe_dir", lambda: tmp_path)
+        monkeypatch.setattr(updater, "download", lambda url, dest, **k: new_exe)
+        swapped: list = []
+        monkeypatch.setattr(updater, "restart_into", lambda path: swapped.append(path),
+                            raising=False)
+        application.update_info = info
+        auto_answer(lambda dialog: dialog.close(True))
+        application.start_update()
+        assert wait_for(application, lambda: application.closing, 10)
+        assert swapped == [new_exe] and application._closed
+    finally:
+        widgets.Dialog.auto = None
+        application.close()
+
+
+def test_github_failures_say_the_real_reason(app, monkeypatch):
+    import email.message
+    import urllib.error
+
+    def http(code, remaining=None):
+        headers = email.message.Message()
+        if remaining is not None:
+            headers["X-RateLimit-Remaining"] = remaining
+        return urllib.error.HTTPError("https://api.github.com/x", code, "x", headers, None)
+
+    text = app_mod.github_error_text
+    assert text(http(403, "0"), "a/b") == app_mod.GITHUB_BUSY_TEXT
+    assert text(http(429), "a/b") == app_mod.GITHUB_BUSY_TEXT
+    assert text(http(403, "12"), "a/b") == app_mod.GITHUB_REFUSED_TEXT
+    assert "« copain/sons »" in text(http(404), "copain/sons")
+    assert text(ValueError("pas du JSON"), "a/b") == app_mod.GITHUB_PORTAL_TEXT
+    assert text(PermissionError("refusé"), "a/b") == app_mod.GITHUB_DISK_TEXT
+    assert "pas d'internet" in text(urllib.error.URLError("hors ligne"), "a/b")
+    assert text(http(404), "a/b", sounds=False) == app_mod.UPDATE_UNKNOWN_TEXT
+    assert text(http(403, "0"), sounds=False) == app_mod.GITHUB_BUSY_TEXT
+    assert text(None, sounds=False) == app_mod.UPDATE_UNKNOWN_TEXT
+
+    from wt_soundboard import sync
+
+    app.cfg["github_repo"] = "copain/sons"
+    monkeypatch.setattr(sync, "sync_sounds", lambda *a, **k: (_ for _ in ()).throw(http(404)))
+    app.sync_sounds()
+    assert wait_for(app, lambda: not app.syncing and app.toasts.toasts)
+    told = [t.text for t in app.toasts.toasts]
+    assert any("Je ne trouve pas le projet GitHub « copain/sons »" in t and
+               "restent utilisables" in t for t in told)
+    assert not any("pas d'internet" in t for t in told)
+    app.toasts.clear()
+    # recherche de mise à jour : la cause donnée par updater (s'il la garde) est dite
+    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: None)
+    monkeypatch.setattr(updater, "last_error", http(403, "0"), raising=False)
+    app.check_updates(manual=True)
+    assert wait_for(app, lambda: any(t.text == app_mod.GITHUB_BUSY_TEXT
+                                     for t in app.toasts.toasts))
     app.toasts.clear()
 
 
@@ -791,6 +1182,25 @@ def test_copy_log_and_theme_switch(app):
 
 
 # ---------------------------------------------------------------- widgets
+def test_copied_log_hides_the_home_folder_even_without_the_log_file(app, monkeypatch):
+    """Secours (fichier journal illisible) : le journal d'activité copié cache aussi ton dossier
+    personnel (donc ton nom)."""
+    from wt_soundboard import logsetup
+
+    monkeypatch.setattr(logsetup, "tail", lambda *a, **k: "")
+    app.log(f"Son ajouté : {Path.home() / 'Musique' / 'cri.wav'}")
+    app.copy_log()
+    copied = app.clipboard_get()
+    assert "cri.wav" in copied and str(Path.home()) not in copied
+    app.toasts.clear()
+
+
+def test_screen_photo_hotkey_is_not_called_capture(app):
+    """F6 garde un son (« Tes captures ») ; F7 prend une photo de l'écran : pas le même mot."""
+    assert app.hotkey_labels["capture"].startswith("Photo de l'écran")
+    assert "aptur" not in app.hotkey_labels["capture"]
+
+
 def test_flags_exist_for_every_nation_and_differ():
     arrays = {key: flags.flag_array(key, 48, 32) for key in list(nations.NATIONS) + ["auto", "common"]}
     for key, array in arrays.items():
@@ -1839,6 +2249,175 @@ def test_close_is_clean_and_saves(tmp_path):
         application.winfo_exists()  # la fenêtre est bien détruite
 
 
+def test_close_lets_go_of_the_push_to_talk_key_for_good(tmp_path, monkeypatch):
+    """Un son lancé juste avant la fermeture a pu appuyer la touche après l'arrêt du moteur :
+    la fermeture la relâche en tout dernier (arrêt définitif si PushToTalk sait le faire)."""
+    order: list = []
+    application = make_app(tmp_path)
+    settle(application)
+    ptt = application.engine.ptt
+    real_stop = application.engine.stop
+    monkeypatch.setattr(application.engine, "stop", lambda: real_stop() or order.append("moteur"))
+    if hasattr(ptt, "shutdown"):
+        monkeypatch.setattr(ptt, "shutdown", lambda: order.append("touche"))
+    else:
+        monkeypatch.setattr(ptt, "release", lambda: order.append("touche"))
+    application.run_bg(lambda: time.sleep(0.3) or order.append("son lancé"))
+    application.close()
+    assert "moteur" in order and order[-2:] == ["son lancé", "touche"]
+    assert order.index("moteur") < order.index("son lancé")
+
+
+def test_push_to_talk_left_down_by_a_crash_is_released_at_start(tmp_path, monkeypatch):
+    from wt_soundboard import inputs as inputs_mod
+
+    asked: list = []
+    monkeypatch.setattr(inputs_mod, "release_leftover", lambda base: asked.append(base) or True,
+                        raising=False)
+    application = make_app(tmp_path)
+    try:
+        assert asked == [application.base]
+        assert app_mod.PTT_LEFT_DOWN_TEXT in [text for _, text in application.activity]
+        settle(application)
+    finally:
+        application.close()
+
+
+def test_dead_keyboard_and_mouse_listening_is_restarted(app, monkeypatch):
+    calls: list = []
+    app.inputs_active = True
+    monkeypatch.setattr(app.inputs, "alive", lambda: False, raising=False)
+    monkeypatch.setattr(app.inputs, "stop", lambda: calls.append("stop"))
+    monkeypatch.setattr(app.inputs, "start", lambda: calls.append("start"))
+    app._inputs_checked_at = 0.0
+    pump(app, 0.3)
+    assert calls[:2] == ["stop", "start"]
+    assert app_mod.LISTEN_AGAIN_TEXT in [text for _, text in app.activity]
+    monkeypatch.setattr(app.inputs, "alive", lambda: True, raising=False)
+    calls.clear()
+    app._inputs_checked_at = 0.0
+    pump(app, 0.3)
+    assert calls == []
+    app.inputs_active = False
+
+
+def test_no_keyboard_and_mouse_is_said_plainly(tmp_path, monkeypatch):
+    class Deaf(app_mod.InputManager):
+        def __init__(self):
+            super().__init__()
+            self.available = False
+
+    monkeypatch.setattr(app_mod, "InputManager", Deaf)
+    application = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    try:
+        pump(application, 0.15)
+        settle(application)
+        assert app_mod.NO_INPUTS_TEXT in [text for _, text in application.activity]
+        assert "tires" in app_mod.NO_INPUTS_TEXT
+    finally:
+        application.close()
+
+
+def test_window_cross_offers_to_reduce_when_the_fake_mic_is_in_use(tmp_path, monkeypatch):
+    """La croix : fermer coupe la voix du joueur chez ses coéquipiers. Elle propose « Réduire » ;
+    fermer la question ne fait rien ; « Quitter quand même » ferme vraiment."""
+    application = make_app(tmp_path)
+    try:
+        settle(application)
+        cross = lambda: application.tk.call(application.protocol("WM_DELETE_WINDOW"))  # noqa: E731
+        fake_audio_ok(application, monkeypatch)
+        texts: list = []
+
+        def answer_with(result):
+            def answer(dialog) -> None:
+                texts.append(" ".join(str(w.cget("text")) for w in dialog.body.winfo_children()))
+                dialog.close(result)
+            return answer
+
+        reduced: list = []
+        monkeypatch.setattr(application, "iconify", lambda: reduced.append(1))  # (Xvfb : pas de
+        auto_answer(answer_with("reduce"))  # gestionnaire de fenêtres pour la réduire vraiment)
+        cross()
+        pump(application, 0.2)
+        assert not application.closing and reduced == [1]
+        assert "n'entendent plus ta voix" in texts[0]
+        auto_answer(answer_with(None))  # question fermée (Échap, croix) : rien
+        cross()
+        pump(application, 0.1)
+        assert not application.closing and reduced == [1]
+        # fermée depuis la barre des tâches alors qu'elle est réduite : la fenêtre revient
+        # d'abord, sinon la question reste invisible (mesuré sous Windows)
+        shown: list = []
+        monkeypatch.setattr(application, "state", lambda *a: "iconic")
+        monkeypatch.setattr(application, "deiconify", lambda: shown.append(1))
+        cross()
+        pump(application, 0.1)
+        assert shown == [1] and len(texts) == 3 and not application.closing
+        monkeypatch.undo()
+        fake_audio_ok(application, monkeypatch)
+        auto_answer(answer_with("quit"))
+        cross()
+        assert application.closing and application._closed
+    finally:
+        widgets.Dialog.auto = None
+        application.close()
+
+
+def test_window_cross_closes_at_once_without_a_fake_mic(tmp_path):
+    application = make_app(tmp_path)
+    settle(application)
+    widgets.Dialog.auto = lambda dialog: pytest.fail("question posée")
+    try:
+        assert getattr(application.engine.audio, "cable", None) is None  # pas de carte son ici
+        application.tk.call(application.protocol("WM_DELETE_WINDOW"))
+        assert application._closed
+    finally:
+        widgets.Dialog.auto = None
+
+
+def test_pc_shutdown_saves_settings_right_away(app):
+    """Arrêt du PC : Windows termine le programme sans passer par close() ; ce qui attendait
+    d'être enregistré (0,4 s de délai) l'est tout de suite."""
+    app.var("cooldown", tk.DoubleVar).set(8.5)
+    assert json.loads((app.base / "config.json").read_text("utf-8")).get("cooldown") != 8.5 \
+        if (app.base / "config.json").exists() else True
+    app.tk.call(app.protocol("WM_SAVE_YOURSELF"))
+    assert json.loads((app.base / "config.json").read_text("utf-8"))["cooldown"] == 8.5
+    assert not app.closing  # Windows peut encore annuler l'arrêt
+
+
+def test_start_does_not_load_the_effects_library_for_nothing(tmp_path):
+    """Sans effet radio coché, scipy (58 Mo, ~1 s de calcul) n'est pas chargé au démarrage."""
+    script = (
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "from wt_soundboard.ui import app as app_mod\n"
+        f"a = app_mod.App({str(tmp_path / 'a')!r}, network=False, listen=False)\n"
+        "end = time.monotonic() + 3\n"
+        "while time.monotonic() < end:\n"
+        "    a.update(); time.sleep(0.02)\n"
+        "print('scipy' in sys.modules, a.fx_ok)\n"
+        "a.close()\n")
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          timeout=120)
+    assert done.stdout.split()[-2:] == ["False", "None"], done.stdout + done.stderr[-2000:]
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "config.json").write_text('{"radio_enabled": true}', "utf-8")
+    done = subprocess.run([sys.executable, "-c", script.replace(str(tmp_path / "a"),
+                                                                str(tmp_path / "b"))],
+                          capture_output=True, text=True, timeout=120)
+    assert done.stdout.split()[-2:] == ["True", "True"], done.stdout + done.stderr[-2000:]
+
+
+def test_run_py_keeps_the_maths_library_to_one_thread():
+    script = (f"import sys, os; sys.path.insert(0, {str(ROOT)!r}); os.environ.pop("
+              "'OPENBLAS_NUM_THREADS', None); import run; "
+              "print(os.environ.get('OPENBLAS_NUM_THREADS'), 'numpy' in sys.modules)")
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          timeout=60, cwd=str(ROOT))
+    assert done.stdout.split() == ["1", "False"], done.stderr
+
+
 def test_main_sets_up_the_log_and_closes_cleanly(tmp_path, monkeypatch):
     monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
     monkeypatch.setenv("WT_SOUNDBOARD_OFFLINE", "1")
@@ -1914,6 +2493,8 @@ def test_status_says_when_the_fake_mic_is_not_a_fake_mic(app, monkeypatch):
 def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
     import threading as _threading
 
+    from wt_soundboard import audio as audio_mod
+
     gate = _threading.Event()
     calls: list[int] = []
 
@@ -1946,6 +2527,30 @@ def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
     assert seen.count("audio") == 2  # les pages sont prévenues même après une panne
     assert any("relancer le son" in t.text for t in app.toasts.toasts)
     app.toasts.clear()
+
+    # le faux micro repart mais le casque manque encore : on ne dit pas « tout est relancé »
+    fake_audio_ok(app, monkeypatch)
+    monkeypatch.setattr(app.engine.audio, "part_problems", ["Ton casque ne s'ouvre pas."],
+                        raising=False)
+    monkeypatch.setattr(app.engine, "restart_audio", lambda: None)
+    app.restart_audio()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    texts = [t.text for t in app.toasts.toasts]
+    assert app_mod.RESTARTED_TEXT not in texts
+    assert any(t.startswith("Le son est relancé, mais") and "casque" in t for t in texts)
+    app.toasts.clear()
+    monkeypatch.setattr(app.engine.audio, "part_problems", [], raising=False)
+    # relancé, le casque manque toujours ET aucun micro : les deux sont dits
+    monkeypatch.setattr(app.engine.audio, "part_problems", [audio_mod.MONITOR_MISSING_TEXT],
+                        raising=False)
+    monkeypatch.setattr(app.engine.audio, "mic", None, raising=False)
+    app.restart_audio()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    texts = [t.text for t in app.toasts.toasts]
+    assert texts == ["Le son est relancé, mais : " + app_mod.NO_MIC_TEXT + " "
+                     + audio_mod.MONITOR_MISSING_TEXT]
+    app.toasts.clear()
+    monkeypatch.setattr(app.engine.audio, "part_problems", [], raising=False)
 
 
 def test_live_error_message_is_shown_as_is():
@@ -2016,34 +2621,91 @@ def test_exe_started_inside_the_zip_is_detected(tmp_path):
     assert not app_mod.launched_from_temp(inside, frozen=True, windows=False, temp=str(temp))
 
 
-def test_main_refuses_to_run_inside_the_zip(tmp_path, monkeypatch):
+class _FakeApp:
+    """Remplace App dans les essais de main() : retient comment elle a été créée."""
+
+    made: list = []
+
+    def __init__(self, base=None, **kwargs):
+        self.base, self.kwargs, self._closed = base, kwargs, False
+        self.later: list = []
+        self.cfg: dict = {}
+        _FakeApp.made.append(self)
+
+    def schedule_save(self) -> None:
+        pass
+
+    def after(self, ms, fn):
+        self.later.append((ms, fn))
+
+    def ask_first_run(self) -> None:
+        pass
+
+    def mainloop(self, n: int = 0) -> None:
+        pass
+
+    def close(self) -> None:
+        self._closed = True
+
+
+def test_main_inside_the_zip_starts_and_says_it(tmp_path, monkeypatch):
+    """Exe lancé depuis le dossier temporaire : les données sont dans le profil, donc à l'abri.
+    L'appli démarre (ne bloque plus le joueur) et le dit ; c'est le dossier du PROGRAMME qui compte."""
     from wt_soundboard import config as config_mod
 
+    data = tmp_path / "donnees"
     monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
-    monkeypatch.setattr(config_mod, "app_dir", lambda: tmp_path)
-    monkeypatch.setattr(app_mod, "launched_from_temp", lambda base: True)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    looked: list = []
+    monkeypatch.setattr(app_mod, "exe_dir", lambda: tmp_path / "Temp" / "WTSoundboard")
+    monkeypatch.setattr(app_mod, "launched_from_temp",
+                        lambda folder: looked.append(folder) or True)
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: None)
     told: list = []
     monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": told.append(text))
-    monkeypatch.setattr(app_mod.App, "__init__", lambda *a, **k: pytest.fail("fenêtre créée"))
-    with pytest.raises(SystemExit) as exit_info:
-        app_mod.main()
-    assert exit_info.value.code == 0 and told == [app_mod.ZIP_TEXT]
-    assert "Extraire tout" in app_mod.ZIP_TEXT
-    assert list(tmp_path.iterdir()) == []  # rien écrit dans le dossier temporaire
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert looked == [tmp_path / "Temp" / "WTSoundboard"]  # le programme, pas les données
+    assert told == []  # aucune boîte bloquante
+    made = _FakeApp.made[0]
+    assert made.kwargs["notes"] == [app_mod.ZIP_TEXT] and made._closed
+    assert "Bureau" in app_mod.ZIP_TEXT and "à l'abri" in app_mod.ZIP_TEXT
+
+
+def test_zip_note_is_shown_in_the_window(tmp_path):
+    application = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True,
+                              notes=[app_mod.ZIP_TEXT])
+    try:
+        pump(application, 0.15)
+        settle(application)
+        kept = [t for t in application.toasts.toasts if t.text == app_mod.ZIP_TEXT]
+        assert kept and kept[0].kind == "warn"
+        assert app_mod.ZIP_TEXT in [text for _, text in application.activity]
+    finally:
+        application.close()
 
 
 class FakeKernel32:
-    """Faux Windows pour le mutex : se souvient des noms déjà pris."""
+    """Faux Windows pour le mutex : se souvient des noms déjà pris.
+
+    ``other_account`` : noms pris par un autre compte de la session (accès refusé)."""
 
     def __init__(self):
         self.names: set = set()
+        self.other_account: set = set()
         self.closed: list = []
         self.last = 0
+        self.count = 100
 
     def CreateMutexW(self, _attrs, _owner, name):  # noqa: N802 (nom de Windows)
+        if name in self.other_account:
+            self.last = 5
+            return 0
         self.last = 183 if name in self.names else 0
         self.names.add(name)
-        return len(self.names) + 100
+        self.count += 1
+        return self.count
 
     def CloseHandle(self, handle):  # noqa: N802
         self.closed.append(handle)
@@ -2064,17 +2726,184 @@ def test_single_instance_per_folder(tmp_path):
         assert app_mod.single_instance(one) == (True, None)
 
 
-def test_main_second_launch_says_already_open(tmp_path, monkeypatch):
+def test_single_instance_has_one_fixed_name_for_the_player(tmp_path):
+    """L'exe du joueur : un seul verrou quel que soit le dossier (nouvel exe posé ailleurs,
+    appli lancée avec le compte d'un parent…), et les anciennes versions sont vues."""
+    k = FakeKernel32()
+    one, two = tmp_path / "a", tmp_path / "b"
+    first = app_mod.single_instance(one, kernel32=k, last_error=lambda: k.last, per_folder=False)
+    assert first[0] is True and len(first[1]) == 2
+    assert app_mod.LOCK_NAME in k.names and app_mod.folder_lock_name(one) in k.names
+    # autre dossier des données : refusé quand même
+    assert app_mod.single_instance(two, kernel32=k, last_error=lambda: k.last,
+                                   per_folder=False) == (False, None)
+    # verrou pris par un autre compte de la même session : accès refusé = déjà ouverte
+    k2 = FakeKernel32()
+    k2.other_account.add(app_mod.LOCK_NAME)
+    assert app_mod.single_instance(one, kernel32=k2, last_error=lambda: k2.last,
+                                   per_folder=False) == (False, None)
+    # une 2.0.1 ouverte sur le même dossier (verrou par dossier seulement) : vue
+    k3 = FakeKernel32()
+    app_mod.single_instance(one, kernel32=k3, last_error=lambda: k3.last)  # comme la 2.0.1
+    assert app_mod.single_instance(one, kernel32=k3, last_error=lambda: k3.last,
+                                   per_folder=False) == (False, None)
+    # une 2.0.0 ouverte dans son ancien dossier (posé ailleurs) : vue aussi
+    k4 = FakeKernel32()
+    old = tmp_path / "Telechargements" / "WTSoundboard"
+    app_mod.single_instance(old, kernel32=k4, last_error=lambda: k4.last)  # comme la 2.0.0
+    assert app_mod.single_instance(one, kernel32=k4, last_error=lambda: k4.last,
+                                   per_folder=False, others=(old,)) == (False, None)
+    assert k4.closed  # rien n'est gardé ouvert pour rien
+    # personne d'autre : on démarre, et les essais (verrou par dossier) ne sont pas gênés
+    k5 = FakeKernel32()
+    assert app_mod.single_instance(one, kernel32=k5, last_error=lambda: k5.last,
+                                   per_folder=False, others=(old,))[0] is True
+    assert app_mod.single_instance(two, kernel32=k5, last_error=lambda: k5.last)[0] is True
+
+
+def _second_launch(tmp_path, monkeypatch, *, shown=None, frees_after=None, newer=False):
+    """main() alors qu'une appli tient déjà le verrou ; rend (messages, applis créées)."""
     monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
-    monkeypatch.setattr(app_mod, "single_instance", lambda base: (False, None))
+    calls = {"n": 0}
+
+    def fake_lock(base, **kwargs):
+        calls["n"] += 1
+        free = frees_after is not None and calls["n"] > frees_after
+        return (True, None) if free else (False, None)
+
+    monkeypatch.setattr(app_mod, "single_instance", fake_lock)
+    monkeypatch.setattr(app_mod, "show_existing_window", lambda: shown)
+    monkeypatch.setattr(app_mod, "is_new_download", lambda: newer)
+    monkeypatch.setattr(app_mod, "LOCK_WAIT", 0.6)
+    monkeypatch.setattr(app_mod, "LOCK_RETRY", 0.05)
     told: list = []
     monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": told.append(text))
-    monkeypatch.setattr(app_mod.App, "__init__", lambda *a, **k: pytest.fail("fenêtre créée"))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
     hook_before = sys.excepthook
-    with pytest.raises(SystemExit) as exit_info:
+    code = None
+    try:
         app_mod.main()
-    assert exit_info.value.code == 0 and told == [app_mod.ALREADY_OPEN_TEXT]
+    except SystemExit as exc:
+        code = exc.code
     assert sys.excepthook is hook_before
+    return code, told, _FakeApp.made, calls["n"]
+
+
+def test_main_second_launch_says_already_open(tmp_path, monkeypatch):
+    code, told, made, tries = _second_launch(tmp_path, monkeypatch)
+    assert code == 0 and told == [app_mod.ALREADY_OPEN_TEXT] and made == []
+    assert tries > 3  # on a laissé à l'autre le temps de se fermer avant d'abandonner
+
+
+def test_main_second_launch_brings_the_window_back(tmp_path, monkeypatch):
+    """Double-clic de trop : la fenêtre déjà ouverte revient devant, sans message à fermer."""
+    code, told, made, tries = _second_launch(tmp_path, monkeypatch, shown=True)
+    assert code == 0 and told == [] and made == [] and tries == 1
+
+
+def test_main_window_seen_but_not_brought_back_says_it_at_once(tmp_path, monkeypatch):
+    """Fenêtre trouvée mais Windows refuse de la mettre devant (elle clignote) : l'autre appli
+    ne se ferme pas, inutile de faire attendre le joueur 8 s avant le message."""
+    code, told, made, tries = _second_launch(tmp_path, monkeypatch, shown=False)
+    assert code == 0 and told == [app_mod.ALREADY_OPEN_TEXT] and made == [] and tries == 1
+
+
+def test_main_waits_for_an_app_that_is_closing(tmp_path, monkeypatch):
+    """L'ancienne appli se ferme (fenêtre déjà cachée) : la nouvelle attend son verrou et démarre."""
+    code, told, made, _tries = _second_launch(tmp_path, monkeypatch, frees_after=3)
+    assert code is None and told == [] and len(made) == 1
+
+
+def test_main_new_download_says_to_close_the_old_version(tmp_path, monkeypatch):
+    assert app_mod.is_new_download("C:/x/WTSoundboard-nouveau.exe", frozen=True)
+    assert not app_mod.is_new_download("C:/x/WTSoundboard.exe", frozen=True)
+    assert not app_mod.is_new_download("C:/x/WTSoundboard-nouveau.exe", frozen=False)
+    code, told, made, _tries = _second_launch(tmp_path, monkeypatch, shown=True, newer=True)
+    assert code == 0 and told == [app_mod.OLD_STILL_OPEN_TEXT] and made == []
+
+
+def test_show_existing_window_is_harmless_without_windows():
+    if not sys.platform.startswith("win"):
+        assert app_mod.show_existing_window() is None
+
+
+def test_main_offers_to_take_back_the_old_install(tmp_path, monkeypatch):
+    """Joueur venu de la 2.0.0 qui pose la nouvelle version ailleurs : on lui propose de reprendre
+    ses sons et réglages (copiés), une seule fois."""
+    from wt_soundboard import config as config_mod
+
+    data = tmp_path / "LocalAppData" / "WT Soundboard"
+    old = tmp_path / "Bureau" / "WTSoundboard"
+    (old / "sounds" / "germany" / "reload").mkdir(parents=True)
+    (old / "sounds" / "germany" / "reload" / "ma_voix.wav").write_bytes(b"RIFF")
+    (old / "config.json").write_text('{"cooldown": 7.0, "manual_nation": "germany"}', "utf-8")
+    (old / "WTSoundboard.exe").write_bytes(b"MZ")
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install",
+                        lambda data=None, **k: old if not (data / "config.json").exists() else None)
+    asked: list = []
+    monkeypatch.setattr(app_mod, "_ask_before_start", lambda text: asked.append(text) or True)
+    monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": pytest.fail(text))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert len(asked) == 1 and str(old) in asked[0] and "rien n'est effacé" in asked[0]
+    assert (data / "sounds" / "germany" / "reload" / "ma_voix.wav").read_bytes() == b"RIFF"
+    assert json.loads((data / "config.json").read_text("utf-8"))["cooldown"] == 7.0
+    assert (old / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()  # copié, pas déplacé
+    assert _FakeApp.made[-1].cfg["old_install_dir"] == str(old)  # retenue pour son verrou
+    app_mod.main()  # config.json est là maintenant : plus de question
+    assert len(asked) == 1
+
+
+def test_old_install_found_once_keeps_its_old_exe_from_opening_too(tmp_path, monkeypatch):
+    """Les fois suivantes, l'appli tient aussi le verrou de l'ancien dossier : l'ancien exe
+    (raccourci du Bureau…) ne s'ouvre pas en même temps qu'elle."""
+    from wt_soundboard import config as config_mod
+
+    data, old = tmp_path / "donnees", tmp_path / "Bureau" / "WTSoundboard"
+    old.mkdir(parents=True)
+    data.mkdir()
+    (data / "config.json").write_text(json.dumps({"old_install_dir": str(old)}), "utf-8")
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: pytest.fail("cherché"))
+    seen: list = []
+    real_lock = app_mod.single_instance
+    monkeypatch.setattr(app_mod, "single_instance",
+                        lambda base, **k: seen.append(k) or (True, None))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert seen == [{"per_folder": False, "others": (old,)}]
+    assert config_mod.remembered_old_install(data) == old
+    shutil.rmtree(old)  # ancien dossier effacé : plus rien à tenir
+    assert config_mod.remembered_old_install(data) is None
+    # la 2.0.0 lancée après la nouvelle voit qu'une appli est ouverte
+    k = FakeKernel32()
+    assert real_lock(data, kernel32=k, last_error=lambda: k.last, per_folder=False,
+                     others=(old,))[0] is True
+    assert real_lock(old, kernel32=k, last_error=lambda: k.last) == (False, None)
+
+
+def test_main_old_install_refused_is_left_alone(tmp_path, monkeypatch):
+    from wt_soundboard import config as config_mod
+
+    data = tmp_path / "donnees"
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: tmp_path / "ancien")
+    monkeypatch.setattr(app_mod, "_ask_before_start", lambda text: False)
+    monkeypatch.setattr(config_mod, "copy_old_install", lambda *a: pytest.fail("copié"))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert len(_FakeApp.made) == 1
 
 
 def test_read_only_folder_is_said_at_start(tmp_path, monkeypatch):
@@ -2088,6 +2917,49 @@ def test_read_only_folder_is_said_at_start(tmp_path, monkeypatch):
         assert "Documents" in kept[0].text
     finally:
         application.close()
+
+
+def test_read_only_text_says_what_helps(tmp_path, monkeypatch):
+    """Dossier protégé : « déplace l'exe » seulement quand les données sont à côté de lui."""
+    import pathlib
+
+    blocked = tmp_path / "bloque"
+
+    def refuse(self, *a, **k):
+        if blocked in self.parents or self == blocked:
+            raise PermissionError("refusé")
+        return real_write(self, *a, **k)
+
+    real_write = pathlib.Path.write_bytes
+    monkeypatch.setattr(pathlib.Path, "write_bytes", refuse)
+    beside = app_mod.folder_problem(blocked, program=blocked)
+    assert beside == app_mod.READ_ONLY_TEXT.format(folder=blocked) and "Déplace" in beside
+    profile = app_mod.folder_problem(blocked, program=tmp_path / "Bureau")
+    assert profile == app_mod.READ_ONLY_PROFILE_TEXT.format(folder=blocked)
+    assert "Déplace" not in profile and "Redémarre le PC" in profile
+
+
+def test_window_icon_comes_from_the_exe(monkeypatch, tmp_path):
+    """Pas la plume de Tk : dans l'exe, l'icône rangée dans l'exe (toutes les fenêtres en
+    héritent) ; depuis le code source, assets/icon.ico s'il existe."""
+    calls: list = []
+
+    class Root:
+        def iconbitmap(self, default=None):
+            calls.append(default)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "WTSoundboard.exe"))
+    app_mod.set_window_icon(Root())
+    assert calls == [str(tmp_path / "WTSoundboard.exe")]
+    monkeypatch.setattr(sys, "frozen", False)
+    icon = ROOT / "assets" / "icon.ico"
+    app_mod.set_window_icon(Root())
+    assert calls[1:] == ([str(icon)] if icon.is_file() else [])
+    monkeypatch.setattr(sys, "platform", "linux")
+    app_mod.set_window_icon(Root())  # hors de Windows : rien
+    assert len(calls) == (2 if icon.is_file() else 1)
 
 
 def test_folder_problem_on_a_writable_folder(tmp_path):
