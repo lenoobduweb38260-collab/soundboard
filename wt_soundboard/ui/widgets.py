@@ -105,6 +105,9 @@ def can_press(name: str | None) -> bool:
     if getattr(inputs, "keyboard", None) is None:
         return True
     try:
+        can_hold = getattr(inputs.PushToTalk, "can_hold", None)
+        if can_hold is not None:  # la règle de la touche pour parler elle-même
+            return bool(can_hold(name))
         return inputs.PushToTalk._resolve(name) is not None  # noqa: SLF001
     except Exception:  # pragma: no cover - par prudence : ne jamais bloquer le choix
         return True
