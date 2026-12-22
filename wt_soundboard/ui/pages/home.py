@@ -106,6 +106,12 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
     if audio_problem:
         return Step("warn", "Un appareil de son s'est arrêté (débranché ?). Rebranche-le, puis "
                             "clique sur « Relancer le son ».", "relance le son", "stopped")
+    problems = getattr(audio, "part_problems", None)
+    if isinstance(problems, list) and problems:  # micro ou casque qui ne s'ouvre pas
+        text = " ".join(str(p) for p in problems)
+        if "lui-même" in text:  # « Mon micro » réglé sur le faux micro : à corriger dans Réglages
+            return Step("error", text, "corrige le réglage du son", "error")
+        return Step("warn", text, "relance le son", "stopped")
     if getattr(audio, "mic", None) is not None:
         return Step("ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")
     if cfg.get("mic_passthrough", True):

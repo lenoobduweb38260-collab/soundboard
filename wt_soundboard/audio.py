@@ -302,6 +302,15 @@ def auto_mic(devices: list[dict]) -> int | None:
 
 
 # ---------------------------------------------------------------- micro
+# micro ou casque qui ne s'ouvre pas : le faux micro marche quand même (les sons partent)
+MIC_BLOCKED_TEXT = ("Ton micro ne s'ouvre pas : les sons partent, mais pas ta voix. Vérifie qu'il "
+                    "est branché. Sinon Windows le bloque : Paramètres, Confidentialité et "
+                    "sécurité, Microphone, puis active l'accès pour les applications de bureau. "
+                    "Clique ensuite sur « Relancer le son ».")
+MONITOR_MISSING_TEXT = ("Ton casque ne s'ouvre pas : tes coéquipiers entendent les sons, mais pas "
+                        "toi. Rebranche-le, puis clique sur « Relancer le son ».")
+
+
 class MicSource:
     """Capture le vrai micro et le met à disposition du mixeur (tampon circulaire)."""
 
@@ -662,6 +671,7 @@ class AudioEngine:
         self._worker: threading.Thread | None = None
         self._capture_lock = threading.Lock()
         self._sleep: Callable[[float], None] = time.sleep  # remplaçable dans les tests
+        self.part_problems: list[str] = []  # micro / casque en panne, faux micro ouvert
 
     def start(self) -> None:
         self.stop()
@@ -669,8 +679,54 @@ class AudioEngine:
             self._start()
         self.apply_live_settings()  # effet radio et musique : préparés dans un fil à part
 
+    def _open_mic(self, devices: list[dict], latency: Any) -> None:
+        cfg = self.cfg
+        if cfg["mic_device"]:
+            mic_idx = find_device(cfg["mic_device"], "input")
+        else:
+            mic_idx = auto_mic(devices)
+        if mic_idx is None:
+            return
+        if is_virtual_cable(devices[mic_idx]["name"]):
+            raise ValueError("« Mon micro » est réglé sur le faux micro lui-même : choisis ton "
+                             "vrai micro dans Réglages, onglet « Audio » (sinon écho).")
+        self.mic = MicSource(mic_idx, self.cable.samplerate, latency=latency)
+        self.mic_name = devices[mic_idx]["name"]
+        self.cable.mic = self.mic
+        self.cable.mic_volume = cfg["mic_volume"]
+
+    def _open_monitor(self, devices: list[dict], out_idx: int | None, latency: Any) -> None:
+        cfg = self.cfg
+        if cfg["monitor_device"]:
+            mon_idx = find_device(cfg["monitor_device"], "output")
+        else:
+            mon_idx = sd.default.device[1]
+            if mon_idx is None or mon_idx < 0:
+                mon_idx = next((d["index"] for d in devices if d["out"] > 0), None)
+        if (mon_idx is not None and mon_idx != out_idx
+                and not is_virtual_cable_input(devices[mon_idx]["name"])):
+            self.monitor = OutputMixer(mon_idx, cfg["monitor_volume"], latency=latency)
+            self.monitor_name = devices[mon_idx]["name"]
+
+    def _close_part(self, name: str) -> None:
+        """Referme le micro ou le casque à moitié ouvert (le faux micro reste ouvert)."""
+        part = getattr(self, name, None)
+        if part is not None:
+            try:
+                part.close()
+            except Exception:  # noqa: BLE001
+                pass
+        setattr(self, name, None)
+        if name == "mic":
+            self.mic_name = ""
+            if self.cable is not None:
+                self.cable.mic = None
+        else:
+            self.monitor_name = ""
+
     def _start(self) -> None:
         self.error = None
+        self.part_problems: list[str] = []  # micro / casque en panne, faux micro ouvert
         self.cable_name = self.mic_name = self.monitor_name = ""
         if sd is None:
             self.error = "carte son introuvable"
@@ -687,33 +743,24 @@ class AudioEngine:
             if out_idx is not None:
                 self.cable = OutputMixer(out_idx, cfg["sound_volume"], latency=latency)
                 self.cable_name = devices[out_idx]["name"]
-            # 2) vrai micro renvoyé dans le micro virtuel
+            # 2) vrai micro renvoyé dans le micro virtuel. Seul le faux micro est indispensable :
+            # un micro ou un casque qui ne s'ouvre pas est signalé, mais les sons partent quand même.
             if self.cable is not None and cfg["mic_passthrough"]:
-                if cfg["mic_device"]:
-                    mic_idx = find_device(cfg["mic_device"], "input")
-                else:
-                    mic_idx = auto_mic(devices)
-                if mic_idx is not None:
-                    if is_virtual_cable(devices[mic_idx]["name"]):
-                        raise ValueError(
-                            "« Mon micro » est réglé sur le micro virtuel lui-même : "
-                            "choisis ton vrai micro (sinon écho).")
-                    self.mic = MicSource(mic_idx, self.cable.samplerate, latency=latency)
-                    self.mic_name = devices[mic_idx]["name"]
-                    self.cable.mic = self.mic
-                    self.cable.mic_volume = cfg["mic_volume"]
+                try:
+                    self._open_mic(devices, latency)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Micro impossible à ouvrir : %s", exc, exc_info=True)
+                    self._close_part("mic")
+                    own = isinstance(exc, ValueError) and "lui-même" in str(exc)
+                    self.part_problems.append(str(exc) if own else MIC_BLOCKED_TEXT)
             # 3) retour dans le casque
             if cfg["monitor_enabled"]:
-                if cfg["monitor_device"]:
-                    mon_idx = find_device(cfg["monitor_device"], "output")
-                else:
-                    mon_idx = sd.default.device[1]
-                    if mon_idx is None or mon_idx < 0:
-                        mon_idx = next((d["index"] for d in devices if d["out"] > 0), None)
-                if (mon_idx is not None and mon_idx != out_idx
-                        and not is_virtual_cable_input(devices[mon_idx]["name"])):
-                    self.monitor = OutputMixer(mon_idx, cfg["monitor_volume"], latency=latency)
-                    self.monitor_name = devices[mon_idx]["name"]
+                try:
+                    self._open_monitor(devices, out_idx, latency)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Casque impossible à ouvrir : %s", exc, exc_info=True)
+                    self._close_part("monitor")
+                    self.part_problems.append(MONITOR_MISSING_TEXT)
             if self.mic is not None and cfg.get("radio_enabled"):
                 # Effet déjà coché : on le prépare AVANT de lancer les flux. Sa toute première
                 # mise en route charge un gros composant de calcul (une demi-seconde) ; faite

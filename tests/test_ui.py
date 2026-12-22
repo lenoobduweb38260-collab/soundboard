@@ -168,7 +168,12 @@ def test_status_band_says_what_is_wrong_then_ready(app, monkeypatch):
 
     monkeypatch.setattr(app.engine.library, "files", lambda nation, event: [])
     app._recount()
+    expected = "Choisis ta nation" if app.engine.nation is None else "Aucun son pour cette nation"
+    assert app.status()[:2] == ("warn", expected)
+    app.engine.nation = "germany"  # nation connue : il manque vraiment des sons
     assert app.status()[:2] == ("warn", "Aucun son pour cette nation")
+    app.engine.nation = None
+    assert app.status()[:2] == ("warn", "Choisis ta nation") and "drapeau" in app.status()[2]
     monkeypatch.setattr(app.engine.library, "counts", lambda *a, **k: {})
     app._recount()
     assert app.status()[:2] == ("warn", "Aucun son pour l'instant")

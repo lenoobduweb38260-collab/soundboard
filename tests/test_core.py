@@ -1230,13 +1230,31 @@ def test_audio_start_error_messages_are_french(tmp_path, monkeypatch):
     assert engine.error.startswith("le son ne démarre pas") and engine.cable is None
     sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2)
     cfg, engine = _audio(tmp_path, monkeypatch, sd, mic_device="CABLE Output (VB-Audio Virtual Cable) [MME]")
-    assert "choisis ton vrai micro" in engine.error
+    # micro mal choisi : dit clairement, mais le faux micro reste ouvert (les sons partent)
+    assert engine.error is None and engine.cable is not None and engine.mic is None
+    assert any("choisis ton vrai micro" in p for p in engine.part_problems)
+    engine.stop()
     cfg, engine = _audio(tmp_path, monkeypatch, sd, output_device="Débranché [MME]")
     assert engine.error.startswith("Appareil audio introuvable")
+    engine.stop()
     cfg, engine = _audio(tmp_path, monkeypatch, sd)  # réglages normaux
     assert engine.error is None and engine.mic_name == MIC[0] and engine.monitor_name == HEADSET[0]
     assert sorted((s.kind, s.device) for s in sd.streams if not s.closed) == [
         ("input", 2), ("output", 0), ("output", 1)]
+
+
+def test_missing_mic_or_headset_keeps_the_fake_mic_open(tmp_path, monkeypatch):
+    """Micro ou casque choisi absent (débranché, refusé par Windows) : les sons partent quand même."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, mic_device="Micro USB débranché [MME]")
+    assert engine.error is None and engine.cable is not None and engine.mic is None
+    assert engine.part_problems and "pas ta voix" in engine.part_problems[0]
+    assert engine.monitor is not None  # le casque, lui, marche
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_device="Casque (USB Audio) [MME]")
+    assert engine.error is None and engine.cable is not None and engine.monitor is None
+    assert engine.mic is not None and "casque" in engine.part_problems[0]
+    open_kinds = sorted(s.kind for s in sd.streams if not s.closed)
+    assert open_kinds.count("output") >= 1 and "input" in open_kinds
 
 
 def test_levels_for_vu_meters(tmp_path):

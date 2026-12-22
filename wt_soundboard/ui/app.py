@@ -968,6 +968,11 @@ class App(tk.Tk):
             return ("warn", "Le son s'est arrêté",
                     "Un appareil audio a été débranché. Rebranche-le, puis clique sur "
                     "« Relancer le son ».")
+        problems = getattr(audio, "part_problems", None)
+        if isinstance(problems, list) and problems:
+            title = "Ta voix ne passe pas" if getattr(audio, "mic", None) is None and \
+                self.cfg.get("mic_passthrough", True) else "Casque introuvable"
+            return ("warn", title, " ".join(str(p) for p in problems))
         cable_name = getattr(audio, "cable_name", "")
         if isinstance(cable_name, str) and cable_name.strip() and not _is_fake_mic(cable_name):
             return ("warn", "Le faux micro n'est pas le bon",
@@ -979,6 +984,11 @@ class App(tk.Tk):
             if self._sound_total == 0:
                 return ("warn", "Aucun son pour l'instant",
                         "Ajoute des sons dans la page « Mes sons ».")
+            if self.engine.nation is None:  # mode Auto, nation pas encore trouvée
+                return ("warn", "Choisis ta nation",
+                        "Tes sons sont rangés par nation, et l'appli ne sait pas encore laquelle tu "
+                        "joues (avec GeForce Now, elle ne peut pas la deviner). Clique sur ton "
+                        "drapeau dans la page Accueil.")
             return ("warn", "Aucun son pour cette nation",
                     f"Il n'y a pas de son pour {nation_label(self.engine.nation)}. "
                     "Ajoutes-en dans « Mes sons ».")
