@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -75,7 +77,25 @@ def _summary(lines: list[str]) -> None:
         pass  # le résumé n'est qu'un plus
 
 
+def _cache_off(extra: list[str]) -> bool:
+    """``-p no:cacheprovider`` (ou ``-pno:cacheprovider``) : pas de cache, donc pas de --lf."""
+    return any(arg.endswith("no:cacheprovider") for arg in extra)
+
+
 def run(files: list[Path], extra: list[str], *, retry: bool = False) -> int:
+    if not retry or _cache_off(extra):
+        return _run(files, extra, retry=retry)
+    # cache de pytest neuf, à ce lancement : un essai qui plante le programme (blocage coupé
+    # par --timeout) n'y est pas noté, et un vieil échec noté hier ne doit pas faire croire
+    # qu'une relance --lf a tout repassé
+    cache = tempfile.mkdtemp(prefix="wt-essais-cache-")
+    try:
+        return _run(files, [*extra, "-o", f"cache_dir={cache}"], retry=True)
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+
+
+def _run(files: list[Path], extra: list[str], *, retry: bool) -> int:
     failed: list[Path] = []
     codes: dict[Path, int] = {}
     started = time.monotonic()
@@ -87,7 +107,7 @@ def run(files: list[Path], extra: list[str], *, retry: bool = False) -> int:
     if retry and failed:
         # --lf : seulement les essais ratés si pytest a pu les noter (pas après un blocage
         # coupé par --timeout : tout le fichier est alors relancé)
-        again = extra if "no:cacheprovider" in extra else [*extra, "--lf"]
+        again = extra if _cache_off(extra) else [*extra, "--lf"]
         report.append("### Essais relancés")
         still: list[Path] = []
         for path in failed:

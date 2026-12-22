@@ -194,6 +194,7 @@ def test_ci_workflow_uses_short_timeouts_and_a_read_only_token():
 def test_run_tests_retries_only_what_failed(tmp_path, monkeypatch):
     """Un fichier raté une fois est relancé seul ; dedans, seuls les essais ratés (--lf)."""
     tool = _load_tool("run_tests")
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")  # pas de cache dans /tmp
     mark = tmp_path / "deja_rate"
     good = tmp_path / "test_bon.py"
     good.write_text(f"from pathlib import Path\ndef test_ok():\n"
@@ -220,6 +221,24 @@ def test_run_tests_retries_only_what_failed(tmp_path, monkeypatch):
     always.write_text("def test_ko():\n    assert False\n", encoding="utf-8")
     assert tool.main([str(always), "--relance", "--", "-p", "no:cacheprovider"]) == 1
     assert "`test_toujours.py` : encore en échec" in summary.read_text("utf-8")
+
+
+def test_run_tests_retry_ignores_failures_noted_by_an_older_run(tmp_path, monkeypatch):
+    """Un vieux cache de pytest (essai raté hier, qui passe aujourd'hui) ne doit pas faire croire
+    que la relance a tout repassé : un essai qui plante le programme (comme un blocage coupé
+    par --timeout) n'est noté nulle part, il faut alors relancer tout le fichier."""
+    tool = _load_tool("run_tests")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")  # cache ici
+    crash = tmp_path / "test_plante.py"
+    crash.write_text("import os\ndef test_hier():\n    pass\n"
+                     "def test_plante():\n    os._exit(3)\n", encoding="utf-8")
+    old = tmp_path / ".pytest_cache" / "v" / "cache"
+    old.mkdir(parents=True)
+    (old / "lastfailed").write_text(json.dumps({"test_plante.py::test_hier": True}),
+                                    encoding="utf-8")
+    assert tool.main([str(crash), "--relance"]) == 1
 
 
 def test_run_tests_runs_a_ci_entry(monkeypatch, capsys):
