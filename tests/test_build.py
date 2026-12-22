@@ -244,6 +244,23 @@ def test_ci_matrix_runs_every_test_file_once():
     assert all((ROOT / f).is_file() for e in big for f in e["fichiers"])
 
 
+def test_big_screen_entry_runs_a_real_test():
+    """L'entrée « accueil 1920x1080 » prend une machine à chaque envoi : son essai doit exister
+    et tourner pour de vrai sous Windows (sauté seulement sur un écran trop petit), sinon
+    c'est une machine pour rien."""
+    tool = _load_tool("run_tests")
+    for entry in tool.BIG_SCREEN_ENTRIES:
+        pattern = entry["options"][entry["options"].index("-k") + 1]
+        for name in entry["fichiers"]:
+            tree = ast.parse((ROOT / name).read_text("utf-8"))
+            tests = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                     and n.name.startswith("test_") and pattern in n.name]
+            assert len(tests) == 1, (name, pattern)
+            marks = " ".join(ast.unparse(d) for d in tests[0].decorator_list)
+            assert "skip" not in marks and "win32" not in marks, marks
+            body = ast.unparse(tests[0])
+            assert "winfo_screenwidth" in body, "sauté seulement si l'écran est trop petit"
+
 def test_ci_matrix_groups_new_quick_files(tmp_path):
     tool = _load_tool("run_tests")
     for name in ("test_ui_neuf.py", "test_selftest.py", "test_a.py", "test_b.py"):
