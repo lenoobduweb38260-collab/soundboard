@@ -446,7 +446,7 @@ def test_first_launch_says_what_is_missing(app, page, monkeypatch):
     assert [n for n, s in styles.items() if s == "Accent.TButton"] == ["install_button"]
     assert text_of(page.install_button) == "Installer VB-Cable"
     # le même nom que dans le bandeau et Réglages (les textes disent « clique sur « Relancer… »)
-    assert text_of(page.retry_button) == "🔄 Relancer le son"
+    assert text_of(page.retry_button) == "⟳ Relancer le son"
     assert text_of(page.record_button).endswith("Enregistrer ma voix")
     assert text_of(page.pack_button).endswith("Ajouter des bruitages")
     assert text_of(page.test_button).endswith("Tester un son")
@@ -487,10 +487,10 @@ def test_voice_not_passing_and_no_sound_card(app, page, monkeypatch):
     assert shown(page.retry_button) and not page.install_button.winfo_manager()
     assert "étape 1 : fais passer ta voix" in text_of(page.subtitle_label)
 
-    assert text_of(page.retry_button) == "🔄 Relancer le son"
+    assert text_of(page.retry_button) == "⟳ Relancer le son"
     soundcard(app, monkeypatch, broken=True)
     assert page.steps["mic"].mode == "nocard"
-    assert text_of(page.retry_button) == "🔄 Relancer le son"
+    assert text_of(page.retry_button) == "⟳ Relancer le son"
     assert text_of(page.mic_text) == "Le son ne marche pas : carte son introuvable."
     assert shown(page.retry_button) and not page.install_button.winfo_manager()
     assert not page.settings_button.winfo_manager()  # rien à choisir dans Réglages

@@ -180,7 +180,7 @@ def test_page_builds_and_lists_sounds(app, page):
     assert str(page.capture_button.cget("text")) in ("🎧 Depuis le son du jeu", "🎧 Son du jeu")
     assert str(page.fx_button.cget("text")) == "➕ Bruitages"
     # récupérer les voix toutes prêtes : dit avec des mots du joueur, pas « GitHub »
-    assert str(page.sync_button.cget("text")) == "🔄 Récupérer les voix"
+    assert str(page.sync_button.cget("text")) == "⟳ Récupérer les voix"
     assert str(page.upload_button.cget("text")) == "Partager mes sons…"
     # le drapeau inventé « Toutes les nations » a son nom écrit dessous
     assert page.picker.tiles["common"].badge_label.cget("text") == "Toutes · 0"

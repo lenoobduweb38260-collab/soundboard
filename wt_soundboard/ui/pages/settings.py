@@ -587,7 +587,7 @@ class SettingsPage(Page):
         self.test_button = ttk.Button(row, text="▶ Tester", style="Accent.TButton",
                                       command=self.test_sound)
         self.test_button.pack(side="left")
-        self.restart_button = ttk.Button(row, text="🔄 Relancer le son", command=self.restart_audio)
+        self.restart_button = ttk.Button(row, text="⟳ Relancer le son", command=self.restart_audio)
         self.restart_button.pack(side="left", padx=(px(8), 0))
         WrapLabel(card.body, style="Small.TLabel",
                   text="« Tester » joue un son tout de suite, même hors bataille et en pause : "

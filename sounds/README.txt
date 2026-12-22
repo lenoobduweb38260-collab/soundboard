@@ -29,7 +29,7 @@ Les captures du « son du jeu » sont à part, dans le dossier « captures », �
 dossier « sounds ».
 
 Sons partagés : mets-les sur GitHub (« Partager mes sons… » dans la page « Mes sons »).
-L'appli les récupère toute seule à chaque démarrage (ou avec « 🔄 Récupérer les voix »),
+L'appli les récupère toute seule à chaque démarrage (ou avec « ⟳ Récupérer les voix »),
 sans jamais écraser un son que tu as fait ou modifié (l'ancienne version va dans la
 corbeille). Une voix que tu mets à la corbeille ne revient pas toute seule : pour la ravoir,
 ouvre « 🗑 Corbeille » et clique sur « Remettre » (ou « Tout remettre »).

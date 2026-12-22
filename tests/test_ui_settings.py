@@ -329,7 +329,7 @@ def test_audio_lists_devices_and_shows_what_is_missing(app, page):
     # « Relancer le son » relit la liste des appareils : plus besoin de relancer l'appli
     assert ("Si un appareil que tu viens de brancher n'est pas dans la liste, clique sur "
             "« Relancer le son ».") in shown and "relance l'appli" not in shown
-    for label in ("▶ Tester", "🔄 Relancer le son", "M'entendre dans le casque",
+    for label in ("▶ Tester", "⟳ Relancer le son", "M'entendre dans le casque",
                   "Envoyer ma voix dans le faux micro", "Touche pour parler", "Volume des sons"):
         assert label in shown, label
     fake_outputs(app)

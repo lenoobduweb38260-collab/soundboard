@@ -41,7 +41,7 @@ CABLE_HINT = ("Choisis « CABLE Output » comme micro dans War Thunder ou Discor
 # ouvre l'Aide sur « La première fois », où tout est dit ; sa bulle d'aide donne CABLE_HINT.
 # Avant l'installation de VB-Cable, rien : la fenêtre « Installer le faux micro » le dit.
 CABLE_LINK_TEXT = "Où choisir « CABLE Output » ?"
-RESTART_TEXT = "🔄 Relancer le son"  # le même nom (et symbole) que dans le bandeau et Réglages
+RESTART_TEXT = "⟳ Relancer le son"  # même nom et symbole que le bandeau (app.RESTART_LABEL)
 VOICES_TEXT = "⟳ Récupérer les voix"  # (⟳ et pas un emoji : voir le bouton « Enregistrer »)
 LOG_BUTTON = "Voir le journal"  # bouton des messages qui renvoient au journal d'activité
 RECOUNT_EVERY = 4.0  # secondes entre deux comptages des sons (lecture de dossiers)

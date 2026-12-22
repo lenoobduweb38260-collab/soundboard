@@ -167,7 +167,7 @@ Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 | Le son ne part jamais quand je tire | Sur l'Accueil, « En bataille : non » alors que tu joues ? Décoche **Jouer seulement en bataille** (**Réglages** → **Déclenchement**). Vérifie aussi **Touche de tir**. |
 | Trop de sons | **Réglages** → **Déclenchement** : augmente **Temps minimum entre deux sons**, ou baisse **Chance de jouer**. |
 | Je parle en push-to-talk | **Réglages** → **Audio** → **Touche pour parler** : l'appli l'appuie pendant le son. |
-| « Le son s'est arrêté » | Un casque ou un micro a été débranché : rebranche-le, puis **🔄 Relancer le son**. |
+| « Le son s'est arrêté » | Un casque ou un micro a été débranché : rebranche-le, puis **⟳ Relancer le son**. |
 | La musique de fond ne marche pas | Il faut Windows 11, et l'application doit être lancée. La page **Ma voix** dit ce qui manque. |
 | La capture du son du jeu ne marche pas | Elle ne marche que sous Windows. Sinon, enregistre avec un autre logiciel et utilise **📁 Ajouter des fichiers…**. |
 | Les touches F8, F9… ne marchent pas pendant que je joue | Ça arrive quand le jeu est lancé en administrateur. Dans ce cas seulement : ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. Si Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli s'ouvrirait sans tes sons ni tes réglages. |
@@ -178,7 +178,7 @@ Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 ## 🛠️ Pour aller plus loin (facultatif)
 
 - **Sons partagés sur GitHub** : **Mes sons** → **Partager mes sons…** ouvre GitHub dans ton
-  navigateur, au bon dossier (il faut y être connecté) ; **🔄 Récupérer les voix** les récupère
+  navigateur, au bon dossier (il faut y être connecté) ; **⟳ Récupérer les voix** les récupère
   (c'est aussi fait à chaque démarrage). Un son que tu as modifié n'est jamais écrasé : l'ancienne
   version va dans la corbeille. Une voix que tu mets à la corbeille ne revient pas toute seule :
   pour la ravoir, ouvre **🗑 Corbeille** et clique sur **Remettre** (ou **Tout remettre**).

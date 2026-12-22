@@ -24,7 +24,7 @@ from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
 
 EVENT_LABELS = widgets.EVENT_LABELS
-SYNC_TEXT = "🔄 Récupérer les voix"  # (la page Aide et l'Accueil disent le même nom)
+SYNC_TEXT = "⟳ Récupérer les voix"  # même nom et symbole que l'Accueil (home.VOICES_TEXT)
 GITHUB_ORIGIN = "toute prête"  # colonne « Origine » d'une voix récupérée sur Internet
 COMMON_LABEL = "Toutes les nations"
 
