@@ -1194,13 +1194,14 @@ def test_background_work_never_touches_tk_from_a_thread(app, page, monkeypatch):
 
 def test_closing_during_background_work(tmp_path, monkeypatch):
     release = threading.Event()
+    WORK_WAIT = 8.0  # le travail « en cours » dure jusqu'à la fermeture (machine lente : large)
 
     def slow_devices(kind):
-        release.wait(1.0)
+        release.wait(WORK_WAIT)
         return []
 
     def slow_check(*a, **k):
-        release.wait(1.0)
+        release.wait(WORK_WAIT)
         return None
 
     monkeypatch.setattr(audio_mod, "list_devices", slow_devices)
@@ -1209,8 +1210,8 @@ def test_closing_during_background_work(tmp_path, monkeypatch):
     try:
         a.geometry("+0+0")
         pump(a, 0.1)
-        monkeypatch.setattr(a.engine, "restart_audio", lambda: release.wait(1.0))
-        monkeypatch.setattr(a.engine, "trigger", lambda *x, **k: release.wait(1.0))
+        monkeypatch.setattr(a.engine, "restart_audio", lambda: release.wait(WORK_WAIT))
+        monkeypatch.setattr(a.engine, "trigger", lambda *x, **k: release.wait(WORK_WAIT))
         a.show_page("settings")
         page = a.pages["settings"]
         for key in ("screen", "app", "audio"):
@@ -1226,5 +1227,8 @@ def test_closing_during_background_work(tmp_path, monkeypatch):
         a.close()  # en plein travail : pas de plantage, les fils finissent
     release.set()
     assert errors == [] and a.thread_violations == []
+    end = time.monotonic() + 5.0  # les fils libérés finissent
+    while a.live_threads() and time.monotonic() < end:
+        time.sleep(0.02)
     assert a.live_threads() == []
     assert page._capture_job is None and page._restart_guard is None and page._check_guard is None
