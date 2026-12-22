@@ -328,3 +328,19 @@ def test_push_to_talk_sends_the_same_key_down_and_up_on_windows(monkeypatch):
     assert pressed == [("down", ("vk", 0x31, 0x02)), ("up", ("vk", 0x31, 0x02))]
     # un caractère qui demande Maj n'est pas une touche qu'on peut appuyer : refusé, signalé
     assert not ptt.can_hold("1") and ptt.can_hold("v") and ptt.can_hold("num5")
+
+
+def test_push_to_talk_stays_up_after_shutdown(monkeypatch):
+    """Un son lancé juste avant la fermeture appuyait la touche APRÈS l'arrêt : elle restait
+    enfoncée pour le jeu une fois l'appli fermée."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    ptt = inputs_mod.PushToTalk()
+    ptt.hold("v", 30)
+    ptt.shutdown()
+    assert not ptt.held and pressed == [("down", "v"), ("up", "v")]
+    ptt.hold("v", 30)  # le son qui finissait de se décoder dans un fil de fond
+    assert not ptt.held and pressed == [("down", "v"), ("up", "v")]
+    ptt.shutdown()  # deux fois : sans effet
+    ptt.release()
+    assert pressed == [("down", "v"), ("up", "v")]

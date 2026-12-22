@@ -331,6 +331,7 @@ class PushToTalk:
         self._kb_obj: object | None = None
         self._ms_obj: object | None = None
         self._warned: set[str] = set()  # touches impossibles à appuyer, déjà signalées
+        self._closed = False  # appli fermée : plus aucun appui
         # remplaçables dans les essais : le joueur tient-il la touche ? Windows la voit-il enfoncée ?
         self.player_holds: Callable[[str], bool] = player_holds
         self.key_is_down: Callable[[object], bool | None] = key_is_down
@@ -390,6 +391,8 @@ class PushToTalk:
         return self._held is not None
 
     def hold(self, name: str, duration: float) -> None:
+        if self._closed:
+            return
         key = self._resolve(name)
         if key is None:
             name = normalize(name)
@@ -399,6 +402,8 @@ class PushToTalk:
                             "choisis-en une autre dans les réglages.", name)
             return
         with self._lock:
+            if self._closed:  # fermée pendant qu'un son se préparait
+                return
             now = time.monotonic()
             end = now + max(0.0, duration)
             if self._held is None:
@@ -439,6 +444,14 @@ class PushToTalk:
     def release(self) -> None:
         """Relâche tout de suite (son coupé, arrêt du moteur)."""
         with self._lock:
+            self._release_now()
+
+    def shutdown(self) -> None:
+        """Fermeture de l'appli : relâche la touche, et plus aucun son ne la rappuie ensuite (un
+        son qui finissait de se préparer dans un fil de fond l'appuyait après la fermeture, et
+        elle restait enfoncée pour le jeu). À appeler une fois les fils de fond attendus."""
+        with self._lock:
+            self._closed = True
             self._release_now()
 
     def _release_now(self) -> None:
