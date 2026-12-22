@@ -38,7 +38,8 @@ def test_sound_folders_for_every_event_plus_pads_and_captures(tmp_path):
 # ------------------------------------------------------------------ config
 NEW_KEYS = {"ready_enabled": False, "ready_delay": 6.0, "pads": [], "theme": "dark",
             "capture_seconds": 6.0, "capture_device": "", "first_run_done": False,
-            "ui_scale": 1.0, "check_updates": True, "default_pack_done": False}
+            "ui_scale": 1.0, "check_updates": True, "default_pack_done": False,
+            "last_nation": "", "hotkey_beeps": True}
 
 
 def test_new_config_keys_have_defaults(tmp_path):
@@ -421,3 +422,16 @@ def test_old_install_is_copied_never_moved_nor_overwritten(tmp_path):
     assert Config(data / "config.json")["cooldown"] == 7.0
     assert (old / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()  # rien n'est déplacé
     assert config_mod.copy_old_install(old, data) == 0  # deuxième fois : rien à faire
+
+
+def test_last_nation_is_only_a_real_nation(tmp_path):
+    """La dernière nation confirmée : vide au départ (jamais « usa » par défaut), une vraie nation
+    sinon ; une valeur abîmée redevient vide."""
+    cfg = Config(tmp_path / "config.json")
+    assert cfg["last_nation"] == "" and cfg["hotkey_beeps"] is True
+    cfg["last_nation"] = "germany"
+    cfg.save()
+    assert Config(tmp_path / "config.json")["last_nation"] == "germany"
+    for bad in ("atlantide", 3, None):
+        (tmp_path / "config.json").write_text(json.dumps({"last_nation": bad}), "utf-8")
+        assert Config(tmp_path / "config.json")["last_nation"] == ""

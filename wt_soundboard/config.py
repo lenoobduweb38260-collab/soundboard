@@ -242,6 +242,9 @@ DEFAULTS: dict[str, Any] = {
     # --- nation ---
     "nation_mode": "auto",  # auto | api | screen | manual
     "manual_nation": "usa",
+    # dernière nation CONFIRMÉE (drapeau cliqué, F10, ou trouvée par l'API du jeu) ; vide tant
+    # que rien n'est sûr (ne jamais se rabattre sur manual_nation, qui vaut « usa » au départ)
+    "last_nation": "",
     "api_url": "http://127.0.0.1:8111",
     # --- sons sur GitHub ---
     "github_repo": "lenoobduweb38260-collab/soundboard",
@@ -258,6 +261,8 @@ DEFAULTS: dict[str, Any] = {
     "first_run_done": False,
     "check_updates": True,
     "default_pack_done": False,
+    # petits sons dans le casque (jamais dans le micro) pour F9 pause / F10 nation en jeu
+    "hotkey_beeps": True,
     # --- raccourcis ---
     "hotkeys": {
         "capture": "f7",  # capture d'écran (calibration)
@@ -522,6 +527,8 @@ class Config:
         self.data["templates"] = [t for t in self.data["templates"] if _valid_template(t)]
         if self.data.get("manual_nation") not in NATIONS:
             self.data["manual_nation"] = "usa"
+        if self.data.get("last_nation") not in NATIONS:
+            self.data["last_nation"] = ""
         if not self.data["sounds_dir"].strip():
             self.data["sounds_dir"] = DEFAULTS["sounds_dir"]
         self.data["music_app"] = clean_app_name(self.data["music_app"])

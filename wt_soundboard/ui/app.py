@@ -76,6 +76,19 @@ RESTARTED_TEXT = "Le son est relancé."
 # bandeau : aucun micro trouvé (le faux micro marche : les sons partent)
 NO_MIC_TEXT = ("Les sons partent, mais ton micro n'est pas trouvé : tes coéquipiers n'entendent pas "
                "ta voix. Branche-le, puis regarde l'étape 1 de l'Accueil.")
+# premier tir sans son parce que la nation n'est pas connue (dit une fois par lancement)
+NO_NATION_SHOT_TEXT = ("Aucun son n'est parti : l'appli ne sait pas quelle nation tu joues. Clique "
+                       "sur ton drapeau dans l'Accueil.")
+FIRST_RUN_TITLE = "Bienvenue"
+FIRST_RUN_TEXT = ("Tu joues à War Thunder avec GeForce Now, ou avec le jeu installé sur ce PC ?\n\n"
+                  "Avec GeForce Now, l'appli ne peut pas deviner ta nation : tu la choisis toi-même "
+                  "en cliquant sur ton drapeau.")
+GFN_HINT_TEXT = ("Clique sur ton drapeau, juste en dessous : c'est la nation dont tes sons vont "
+                 "partir. Tu peux en changer quand tu veux (touche F10 en jeu).")
+PC_HINT_TEXT = "D'accord : l'appli trouvera ta nation toute seule pendant la bataille."
+# lignes du journal écrites par Engine.toggle (raccourci F9 ou bouton Pause)
+TOGGLE_LOGS = {"Soundboard ACTIVÉE": "on", "Soundboard en pause": "pause"}
+CONFIRMED_SOURCES = ("manuel", "API du jeu", "raccourci")  # nations sûres, gardées dans last_nation
 NO_FIRE_KEY_TEXT = ("Aucune touche de tir : rien ne part quand tu tires. Choisis-en une dans "
                     "Réglages, onglet « Déclenchement ».")
 CABLE_STILL_MISSING = ("Le faux micro est toujours introuvable. Si tu viens de l'installer, "
@@ -102,6 +115,22 @@ def _audio_text(name: str) -> str:
         return str(getattr(audio_mod, name, "") or "")
     except Exception:  # noqa: BLE001
         return ""
+
+
+def feedback_tone(what: str, sr: int = 48000) -> tuple[Any, int]:
+    """Petits sons du casque : « on » monte, « pause » descend, « nothing » deux notes graves,
+    « nation » un bip court. Rend ``(tableau, fréquence)``."""
+    import numpy as np
+
+    notes = {"on": (523.0, 784.0), "pause": (784.0, 523.0), "nothing": (330.0, 330.0)}.get(
+        what, (660.0,))
+    parts = []
+    for freq in notes:
+        t = np.arange(int(sr * 0.09)) / sr
+        env = np.minimum(1.0, np.minimum(t / 0.005, (0.09 - t) / 0.03))
+        parts.append(0.25 * np.sin(2 * np.pi * freq * t) * env)
+        parts.append(np.zeros(int(sr * 0.04)))
+    return np.concatenate(parts).astype(np.float32), sr
 
 
 def _is_fake_mic(name: str) -> bool:
@@ -260,6 +289,9 @@ class App(tk.Tk):
         self._sound_total = 0
         self._recount_at = 0.0
         self._band_state: tuple = ()
+        self._no_nation_said = False  # « aucun son : choisis ta nation », une fois par lancement
+        self._ui_nation: tuple[str | None, float] = (None, 0.0)  # dernier drapeau cliqué ici
+        self._ui_toggle_at = 0.0  # dernier clic sur Pause / Reprendre dans la fenêtre
 
         self.cfg = Config(Path(base) / "config.json") if base is not None else Config()
         self.base: Path = self.cfg.base
@@ -946,13 +978,49 @@ class App(tk.Tk):
 
     # ================================================================ nation, état
     def current_nation(self) -> str:
-        """Nation utilisée maintenant : celle du moteur, sinon celle choisie à la main.
+        """Nation utilisée maintenant : celle du moteur, sinon la dernière sûre, sinon celle
+        choisie à la main (« usa » au départ : pour ranger un son, préférer ``known_nation``).
 
         En mode Auto, tant que rien n'est détecté, ``app.engine.nation`` vaut ``None`` (les sons
-        de secours « common » sont joués) et cette fonction rend la dernière nation choisie.
+        de secours « common » sont joués).
         """
-        nation = self.engine.nation or self.cfg.get("manual_nation") or "usa"
+        nation = self.known_nation() or self.cfg.get("manual_nation") or "usa"
         return nation if nation in NATIONS else "usa"
+
+    def known_nation(self) -> str | None:
+        """Nation SÛRE : celle du moteur, sinon la dernière confirmée (``last_nation`` : drapeau
+        cliqué, F10, ou trouvée par l'API du jeu). None si rien n'est sûr : il faut alors
+        demander au joueur, ne jamais deviner « États-Unis »."""
+        for nation in (self.engine.nation, self.cfg.get("last_nation")):
+            if nation in NATIONS:
+                return nation
+        return None
+
+    def _confirm_nation(self, nation: Any) -> None:
+        """Retient une nation sûre (``last_nation``)."""
+        if nation in NATIONS and self.cfg.get("last_nation") != nation:
+            self.cfg["last_nation"] = nation
+            self.schedule_save()
+
+    def ask_first_run(self) -> None:
+        """Premier lancement : « GeForce Now ou jeu sur ce PC ? » (une seule fois, jamais si une
+        nation est déjà choisie). Avec GeForce Now, l'appli ne peut pas deviner la nation : sans
+        drapeau cliqué, aucun son ne partirait au tir."""
+        if self._closing or self.cfg.get("first_run_done"):
+            return
+        self.cfg["first_run_done"] = True
+        self.schedule_save()
+        if self.nation_mode() == "manual" or self.known_nation():
+            return
+        gfn = confirm(self, FIRST_RUN_TITLE, FIRST_RUN_TEXT, ok_text="GeForce Now",
+                      cancel_text="Sur ce PC")
+        if self._closing:
+            return
+        if gfn:
+            self.show_page("home")
+            self.toast(GFN_HINT_TEXT, "info", 0)
+        else:
+            self.toast(PC_HINT_TEXT, "info", 6000)
 
     def nation_mode(self) -> str:
         """"auto" ou "manual"."""
@@ -967,6 +1035,8 @@ class App(tk.Tk):
         elif key in NATIONS:
             self.cfg["nation_mode"] = "manual"
             self.cfg["manual_nation"] = key
+            self._ui_nation = (key, time.monotonic())
+            self._confirm_nation(key)
             self.engine.set_nation(key, "manuel")
         else:
             return
@@ -1063,7 +1133,8 @@ class App(tk.Tk):
         self.after_idle(self._fit_band)
 
     def toggle_pause(self) -> None:
-        """Bouton Pause / Reprendre (même effet que le raccourci)."""
+        """Bouton Pause / Reprendre (même effet que le raccourci, sans le petit son)."""
+        self._ui_toggle_at = time.monotonic()
         self.engine.toggle()
 
     def stop_sounds(self) -> None:
@@ -1226,6 +1297,11 @@ class App(tk.Tk):
     def _on_engine_event(self, kind: str, payload: Any) -> None:
         if kind == "log":
             self.log(payload)
+            if isinstance(payload, str) and payload.startswith("Aucun son pour") \
+                    and self.engine.nation is None:
+                self._say_no_nation()
+            elif payload in TOGGLE_LOGS and time.monotonic() - self._ui_toggle_at > 1.0:
+                self._feedback(TOGGLE_LOGS[payload])  # F9 en jeu (pas le bouton de la fenêtre)
             return
         if kind == "played":
             name = payload.get("label") or payload.get("file") or "son"
@@ -1237,6 +1313,14 @@ class App(tk.Tk):
                                               payload.get("source") or "") if p)
                 self.log(f"♪ {name} ({where})")
         elif kind == "nation":
+            nation, source = (tuple(payload) + ("", ""))[:2] if isinstance(payload, (tuple, list)) \
+                else (payload, "")
+            if source in CONFIRMED_SOURCES:
+                self._confirm_nation(nation)
+            clicked, at = self._ui_nation
+            if source in ("manuel", "raccourci") and nation in NATIONS and \
+                    not (clicked == nation and time.monotonic() - at < 3.0):
+                self._feedback("nation", nation)  # F10 en jeu : la voix de la nation, au casque
             self._recount()
             self._refresh_band()
         elif kind == "config":
@@ -1262,6 +1346,43 @@ class App(tk.Tk):
             elif was:
                 self.toast("Le son est reparti.", "ok")
         self._emit(kind, payload)
+
+    def _say_no_nation(self) -> None:
+        """Premier tir sans son parce que la nation est inconnue : dit une fois par lancement."""
+        if self._no_nation_said:
+            return
+        self._no_nation_said = True
+        self.toast(NO_NATION_SHOT_TEXT, "warn", 0, action=("Choisir", lambda: self.show_page("home")))
+        self._feedback("nothing")
+
+    def _feedback(self, what: str, nation: str | None = None) -> None:
+        """Petit son de confirmation dans le casque SEULEMENT (jamais dans le micro), pour ce que
+        le joueur fait en jeu sans voir la fenêtre : F9 (« on » / « pause »), F10 (« nation » :
+        une voix de la nation, sinon un bip), tir sans son (« nothing »). Rien si l'option
+        « hotkey_beeps » est coupée, ou si la fenêtre est devant (il voit déjà le changement)."""
+        if not self.cfg.get("hotkey_beeps", True) or self._closing:
+            return
+        try:
+            if self.focus_displayof() is not None:
+                return
+        except (tk.TclError, KeyError):
+            pass
+        path = None
+        if what == "nation" and nation in NATIONS:
+            try:
+                files = self.engine.library.files(nation, "reload")
+                path = files[0] if files else None
+            except Exception:  # noqa: BLE001 - pas de voix : un bip suffit
+                path = None
+        audio = self.engine.audio
+
+        def play() -> float:
+            if path is not None:
+                return float(audio.preview(path) or 0.0)
+            x, sr = feedback_tone(what)
+            return float(audio.preview(x, sr) or 0.0)
+
+        self.run_bg(play, lambda _d: None, lambda exc: log.debug("Petit son raté : %s", exc))
 
     def _update_meters(self) -> None:
         try:
@@ -2090,6 +2211,8 @@ def main() -> None:
         logsetup.disable_crash_log()
         logsetup.shutdown()
         raise SystemExit(1) from None
+    if not env_dir:  # (les essais et l'auto-test donnent leur dossier : pas de question)
+        app.after(700, app.ask_first_run)
     try:
         app.mainloop()
     finally:

@@ -236,6 +236,131 @@ def test_nation_choice(app):
     assert app.nation_mode() == "auto"
 
 
+def test_last_nation_is_only_a_nation_that_is_sure(app):
+    """Nation sûre (drapeau, F10, API du jeu) retenue dans last_nation ; jamais « usa » deviné."""
+    assert app.cfg["last_nation"] == "" and app.known_nation() is None
+    assert app.current_nation() in nations.NATIONS  # (les fenêtres qui en attendent une)
+    app.engine.post("nation", ("japan", "écran"))  # détection à l'écran : pas assez sûre
+    pump(app, 0.2)
+    assert app.cfg["last_nation"] == ""
+    app.engine.post("nation", ("germany", "API du jeu"))
+    assert wait_for(app, lambda: app.cfg["last_nation"] == "germany")
+    app.engine.nation = None  # l'API ne répond plus (GeForce Now…)
+    assert app.known_nation() == "germany" and app.current_nation() == "germany"
+    app.set_nation("italy")
+    assert app.cfg["last_nation"] == "italy"
+    app.set_nation("auto")
+    assert app.cfg["last_nation"] == "italy" and app.known_nation() == "italy"
+    pump(app, 0.5)
+    assert json.loads((app.base / "config.json").read_text("utf-8"))["last_nation"] == "italy"
+
+
+def _ear(app, monkeypatch):
+    """Ce qui est joué dans le casque (preview) ; la fenêtre n'est pas devant (le joueur est en jeu)."""
+    heard: list = []
+    monkeypatch.setattr(app.engine.audio, "preview",
+                        lambda x, sr=None: heard.append(x if sr is None else ("tone", len(x))) or 0.2,
+                        raising=False)
+    monkeypatch.setattr(app.engine.audio, "play_file",
+                        lambda *a, **k: pytest.fail("rien ne doit partir dans le micro"))
+    monkeypatch.setattr(app, "focus_displayof", lambda: None)
+    return heard
+
+
+def test_f9_and_f10_in_game_are_heard_in_the_headset_only(app, monkeypatch):
+    heard = _ear(app, monkeypatch)
+    voice = app.cfg.sounds_path / "germany" / "reload" / "Nachladen.wav"
+    voice.parent.mkdir(parents=True, exist_ok=True)
+    voice.write_bytes(b"RIFF")
+    monkeypatch.setattr(app.engine.library, "files",
+                        lambda nation, event: [voice] if nation == "germany" else [])
+    app.cfg["nation_mode"], app.engine.nation = "manual", "usa"
+    app.engine.cycle_nation()  # F10 : usa -> germany, une voix allemande au casque
+    assert wait_for(app, lambda: heard and not app._bg_threads)
+    assert heard == [voice] and app.cfg["last_nation"] == "germany"
+    app.engine.cycle_nation()  # germany -> ussr, pas de voix : un bip
+    assert wait_for(app, lambda: len(heard) == 2 and not app._bg_threads)
+    assert heard[1][0] == "tone"
+    app.engine.toggle()  # F9 : pause
+    app.engine.toggle()  # F9 : reprise
+    assert wait_for(app, lambda: len(heard) == 4 and not app._bg_threads)
+    assert heard[2][0] == heard[3][0] == "tone"
+    # le bouton de la fenêtre et le clic sur un drapeau : pas de petit son (il voit déjà)
+    app.toggle_pause()
+    app.toggle_pause()
+    app.set_nation("france")
+    pump(app, 0.4)
+    assert len(heard) == 4
+    # option coupée : plus rien
+    app.cfg["hotkey_beeps"] = False
+    app.engine.cycle_nation()
+    pump(app, 0.4)
+    assert len(heard) == 4
+    # fenêtre devant : rien non plus
+    app.cfg["hotkey_beeps"] = True
+    monkeypatch.setattr(app, "focus_displayof", lambda: app)
+    app.engine.toggle()
+    pump(app, 0.4)
+    assert len(heard) == 4
+    app.engine.toggle()
+    pump(app, 0.2)
+
+
+def test_shot_without_a_nation_is_said_once(app, monkeypatch):
+    heard = _ear(app, monkeypatch)
+    app.engine.nation = None
+    for _ in range(3):
+        app.engine.post("log", "Aucun son pour Inconnue / Rechargement (quand tu tires) "
+                               "(dossier sounds/common/reload)")
+    assert wait_for(app, lambda: heard and not app._bg_threads)
+    pump(app, 0.2)
+    said = [t for t in app.toasts.toasts if t.text == app_mod.NO_NATION_SHOT_TEXT]
+    assert len(said) == 1 and said[0].kind == "warn" and len(heard) == 1
+    app.toasts.clear()
+
+
+def test_first_run_asks_geforce_now_once(app, monkeypatch):
+    asked: list = []
+
+    def answer(dialog) -> None:
+        asked.append(dialog)
+        dialog.ok_button.invoke()  # « GeForce Now »
+
+    auto_answer(answer)
+    app.show_page("help")
+    assert app.cfg["first_run_done"] is False
+    app.ask_first_run()
+    assert len(asked) == 1 and app.cfg["first_run_done"] is True
+    assert app.current_page == "home"
+    assert any(t.text == app_mod.GFN_HINT_TEXT for t in app.toasts.toasts)
+    assert app.nation_mode() == "auto"  # rien n'est deviné : c'est lui qui clique son drapeau
+    app.ask_first_run()  # une seule fois
+    assert len(asked) == 1
+    app.toasts.clear()
+    # nation déjà choisie (ancienne config) : pas de question
+    app.cfg["first_run_done"] = False
+    app.set_nation("france")
+    app.ask_first_run()
+    assert len(asked) == 1 and app.cfg["first_run_done"] is True
+
+
+def test_main_asks_the_first_run_question_for_the_player_only(tmp_path, monkeypatch):
+    from wt_soundboard import config as config_mod
+
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: tmp_path)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: None)
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    made = _FakeApp.made[0]
+    assert made.later and made.later[0][1] == made.ask_first_run
+    monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path / "essai"))
+    app_mod.main()
+    assert _FakeApp.made[1].later == []
+
+
 def test_help_page_has_real_content(app):
     app.show_page("help")
     pump(app, 0.2)
@@ -2075,7 +2200,14 @@ class _FakeApp:
 
     def __init__(self, base=None, **kwargs):
         self.base, self.kwargs, self._closed = base, kwargs, False
+        self.later: list = []
         _FakeApp.made.append(self)
+
+    def after(self, ms, fn):
+        self.later.append((ms, fn))
+
+    def ask_first_run(self) -> None:
+        pass
 
     def mainloop(self, n: int = 0) -> None:
         pass
