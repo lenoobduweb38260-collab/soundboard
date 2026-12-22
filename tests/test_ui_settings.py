@@ -928,11 +928,14 @@ def test_app_tab_theme_scale_folders_log(app, page, monkeypatch):
 def test_check_updates_button(app, page, monkeypatch):
     open_tab(app, page, "app")
     gate = threading.Event()
-    answer: dict[str, object] = {"info": None}
+    answer: dict[str, object] = {"info": None, "error": updater.NO_INTERNET}
 
-    def fake_check(repo, *a, **k):
+    def fake_check(*a, **k):  # sans dépôt : les mises à jour viennent du projet officiel
         gate.wait(5)
+        updater.last_error = "" if answer["info"] is not None else answer["error"]
         return answer["info"]
+
+    monkeypatch.setattr(updater, "last_error", "")
 
     monkeypatch.setattr(updater, "check", fake_check)
     assert page.update_dot.text == "Pas encore vérifié depuis le lancement."
@@ -942,10 +945,17 @@ def test_check_updates_button(app, page, monkeypatch):
     page.check_button.invoke()  # double clic : une seule recherche
     gate.set()
     assert wait_for(app, lambda: not page._checking)
-    assert has_toast(app, "Impossible de vérifier", "warn")
+    assert toasts(app, "warn")  # le socle prévient lui aussi
     assert page.check_button.instate(["!disabled"]) and not page.update_button.winfo_manager()
-    # la ligne sous la version dit la même chose que le message (pas « pas encore vérifié »)
-    assert page.update_dot.kind == "warn" and "Je n'ai pas pu vérifier" in page.update_dot.text
+    # la ligne sous la version dit la vraie raison, celle de la vérification (pas « pas encore
+    # vérifié »)
+    assert page.update_dot.kind == "warn" and page.update_dot.text == updater.NO_INTERNET
+    # une autre raison (GitHub débordé) : c'est elle qui est dite
+    app.toasts.clear()
+    answer["error"] = updater.TOO_MANY
+    page.check_button.invoke()
+    assert wait_for(app, lambda: not page._checking)
+    assert page.update_dot.text == updater.TOO_MANY
     # 2) déjà à jour
     app.toasts.clear()
     answer["info"] = updater.UpdateInfo(available=False, url="", date="", notes="")

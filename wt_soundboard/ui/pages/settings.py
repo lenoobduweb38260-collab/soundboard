@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from wt_soundboard import audio as audio_mod
 from wt_soundboard import engine as engine_mod
+from wt_soundboard import updater
 from wt_soundboard.config import DEFAULTS
 from wt_soundboard.nations import NATIONS, nation_label
 from wt_soundboard.ui import widgets
@@ -419,6 +420,7 @@ class SettingsPage(Page):
         # mises à jour
         self._checking = False
         self._check_failed = False  # la dernière vérification n'a pas eu de réponse
+        self._check_reason = ""  # pourquoi (phrase de updater.last_error), si on le sait
         self._check_guard: str | None = None
         # détection à l'écran
         self._capture_job: str | None = None
@@ -521,6 +523,9 @@ class SettingsPage(Page):
                 self._show_scores(payload)
         elif kind == "update":
             self._check_failed = payload is None  # vérification faite, réussie ou non
+            # lu tout de suite : une autre vérification pourrait l'écraser
+            self._check_reason = (str(getattr(updater, "last_error", "") or "").strip()
+                                  if payload is None else "")
             self._check_finished()
             if self._ready("app"):
                 self._refresh_app()
@@ -1291,8 +1296,8 @@ class SettingsPage(Page):
         elif info is not None:
             self.update_dot.set("ok", "Tu as la dernière version.")
         elif self._check_failed:
-            self.update_dot.set("warn", "Je n'ai pas pu vérifier (pas d'internet ?). Réessaie "
-                                        "plus tard.")
+            self.update_dot.set("warn", self._check_reason or "Je n'ai pas pu vérifier (pas "
+                                                              "d'internet ?). Réessaie plus tard.")
         else:
             self.update_dot.set("off", "Pas encore vérifié depuis le lancement.")
         available = bool(info is not None and getattr(info, "available", False))
@@ -1325,13 +1330,13 @@ class SettingsPage(Page):
             self.app.check_updates(manual=True)
         except Exception:  # noqa: BLE001
             log.exception("Vérification de mise à jour impossible")
-            self._check_failed = True
+            self._check_failed, self._check_reason = True, ""
             self._check_finished()
             self.app.toast("Impossible de vérifier les mises à jour pour l'instant.", "error", 6000)
 
     def _check_timed_out(self) -> None:
         self._check_guard = None
-        self._check_failed = True
+        self._check_failed, self._check_reason = True, ""  # pas de réponse : raison inconnue
         self._check_finished()
 
     def _check_finished(self) -> None:
