@@ -10,6 +10,7 @@ Un son que tu as créé ou modifié n'est jamais écrasé ni effacé : au pire i
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import logging
@@ -299,6 +300,7 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
             todo.append(rel)
 
     current = 0  # premier son de ``todo`` pas encore traité
+    arrived: list[str] = []  # sons nouveaux posés pendant cette synchro
     try:
         for current, rel in enumerate(todo):
             where = f" ({_place(rel.split('/', 1)[0])})" if "/" in rel else ""
@@ -323,8 +325,11 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
                 stats["refused"] += 1
                 not_done(rel)
                 continue
+            before = stats["downloaded"]
             _install(dest, rel, bytes(data), sha, previous.get(rel), library, stats,
                      not_done, failed, progress)
+            if stats["downloaded"] > before and rel not in previous:
+                arrived.append(rel)
         current = len(todo)
     except BaseException:
         # coupure en route : seuls les sons vraiment installés sont notés comme venus de
@@ -335,6 +340,7 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
         for rel, old_sha in previous.items():
             manifest.setdefault(rel, old_sha)
         try:
+            _refuse_trashed_meanwhile(dest, arrived, files)
             _write_manifest(manifest_path, manifest)
         except Exception:  # noqa: BLE001
             log.exception("Synchro : manifeste non enregistré après la coupure")
@@ -366,8 +372,32 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
             stats["kept"] += 1
             manifest[rel] = old_sha  # on réessaiera à la prochaine synchro
 
+    _refuse_trashed_meanwhile(dest, arrived, files)
     _write_manifest(manifest_path, manifest)
     return stats
+
+
+def _refuse_trashed_meanwhile(dest: Path, arrived: list[str], files: dict[str, str]) -> None:
+    """Une voix arrivée pendant cette synchro et déjà mise à la corbeille par le joueur (avant
+    que le manifeste ne la dise « de GitHub », donc sans refus) : refusée maintenant, sinon la
+    prochaine synchro la remettrait. Ne lève jamais."""
+    gone: dict[str, str] = {}
+    for rel in arrived:
+        local = dest / rel
+        try:
+            if os.path.lexists(local):
+                continue
+            folder = (dest / TRASH / rel).parent
+            pattern = glob.escape(local.stem) + "*" + glob.escape(local.suffix)
+            if any(_local_sha(p) == files[rel] for p in folder.glob(pattern)):
+                gone[rel] = files[rel]
+        except (OSError, ValueError):
+            continue
+    if gone:
+        try:
+            update_refused(dest, add=gone)
+        except LibraryError as exc:
+            log.warning("Synchro : liste des sons refusés non enregistrée (%s)", exc)
 
 
 def _refused_now(dest: Path, files: dict[str, str], previous: dict[str, str]) -> dict[str, str]:

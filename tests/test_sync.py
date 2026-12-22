@@ -279,6 +279,41 @@ def test_sound_trashed_during_the_download_is_not_put_back(tmp_path):
     assert [p.read_bytes() for p in lib.trash()] == [b"V1"]
 
 
+def test_new_voice_trashed_before_the_end_of_its_first_download_is_refused(tmp_path):
+    """Premier lancement : une voix arrive, le joueur clique 🗑 dessus avant la fin de la
+    récupération (elle n'était pas encore notée « de GitHub ») : elle ne revient pas."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/a.wav": b"A", "usa/reload/b.wav": b"B"})
+    lib = SoundLibrary(dest)
+    a = dest / "usa" / "reload" / "a.wav"
+
+    def fetch(url):
+        if url.endswith("/sounds/usa/reload/b.wav"):
+            lib.remove(a)  # « a » vient d'arriver : 🗑
+        return remote.fetch(url)
+
+    assert sync.sync_sounds("me/sb", dest, fetch=fetch)["downloaded"] == 2
+    assert "usa/reload/a.wav" in library_mod.read_refused(dest) and lib.refused_count() == 1
+    stats = remote.sync(dest)
+    assert stats["downloaded"] == 0 and stats["refused"] == 1 and not a.exists()
+    assert len(lib.trash()) == 1
+    # le même cas quand le réseau coupe juste après
+    remote.files["usa/reload/c.wav"] = b"C"
+    remote.files["usa/reload/d.wav"] = b"D"
+    c = dest / "usa" / "reload" / "c.wav"
+
+    def cut(url):
+        if url.endswith("/sounds/usa/reload/d.wav"):
+            lib.remove(c)
+            raise urllib.error.URLError("réseau coupé")
+        return remote.fetch(url)
+
+    with pytest.raises(OSError):
+        sync.sync_sounds("me/sb", dest, fetch=cut)
+    assert "usa/reload/c.wav" in library_mod.read_refused(dest)
+    assert remote.sync(dest)["downloaded"] == 1 and not c.exists()
+
+
 def test_sound_the_player_recorded_and_restored_from_trash_survives(tmp_path):
     dest = tmp_path / "sounds"
     lib = SoundLibrary(dest)
