@@ -885,7 +885,13 @@ class Engine:
         """Le jeu a changé la taille de l'écran (plein écran à une autre résolution que le
         bureau) : la photo garde l'ancienne taille, il faut un nouveau grabber. Les modèles
         d'image sont remis à l'échelle tout seuls (``LoadedTemplate.for_size``). Dit une fois
-        par nouvelle taille ; rien si la taille ne se lit pas."""
+        par nouvelle taille ; rien si la taille ne se lit pas.
+
+        Aussi vrai quand l'écran choisi, introuvable au départ, est rebranché : le grabber
+        regardait l'écran principal à sa place.
+        """
+        if self._screen_is_back(grabber):
+            return True
         try:
             now = screen.current_size(int(self.cfg["monitor_index"]))
             old = tuple(grabber.size)
@@ -897,6 +903,21 @@ class Engine:
             self._sizes_said.add(tuple(now))
             self.post("log", f"La taille de ton écran a changé ({old[0]}×{old[1]} → "
                              f"{now[0]}×{now[1]}) : la détection s'adapte.")
+        return True
+
+    def _screen_is_back(self, grabber: screen.ScreenGrabber) -> bool:
+        """L'écran choisi manquait (le grabber a pris l'écran principal) et il est revenu."""
+        wanted = getattr(grabber, "requested_index", None)
+        used = getattr(grabber, "used_index", wanted)
+        if not isinstance(wanted, int) or wanted < 1 or used == wanted:
+            return False
+        try:
+            if screen.monitor_count() < wanted:
+                return False
+        except Exception:  # noqa: BLE001 - écran en plein changement : on verra au tour suivant
+            return False
+        self._screens_said.discard(wanted)  # s'il repart, on le redira
+        self.post("log", f"L'écran n° {wanted} est revenu : je le regarde de nouveau.")
         return True
 
     def _say_missing_screen(self, grabber: screen.ScreenGrabber) -> None:

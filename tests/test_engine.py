@@ -22,6 +22,7 @@ def _screen_size_unknown(monkeypatch):
     """Les faux grabbers ont leur propre taille : la vraie taille de l'écran (vérifiée toutes
     les 2 s par le moteur) ne doit pas les faire recréer. Un essai peut la remplacer."""
     monkeypatch.setattr(screen, "current_size", lambda *a, **k: None)
+    monkeypatch.setattr(screen, "monitor_count", lambda: 1)  # (un seul écran, comme ici)
 
 
 # ------------------------------------------------------------------ nations
@@ -1521,6 +1522,51 @@ def test_engine_says_once_that_the_chosen_screen_is_missing(tmp_path, monkeypatc
     assert _drain(eng) == []
 
 
+def test_engine_looks_again_at_the_chosen_screen_once_plugged_back(tmp_path, monkeypatch):
+    """Écran n° 2 débranché au lancement, puis rebranché : le moteur revient dessus tout seul,
+    même s'il a la même taille que l'écran principal."""
+    cfg, eng = _engine(tmp_path)
+    cfg["monitor_index"] = 2
+    screens = [1]  # nombre d'écrans branchés
+    made = []
+
+    class Grabber:
+        size = (1920, 1080)  # les deux écrans ont la même taille
+
+        def __init__(self, index):
+            self.requested_index = index
+            self.used_index = index if index <= screens[0] else 1
+            made.append(self.used_index)
+
+        def grab_parts(self, boxes):
+            return [np.zeros((h, w, 3), np.uint8) for x, y, w, h in boxes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(engine_mod, "OUTPUT_CHECK", 0.05)
+    monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", Grabber)
+    monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: (1920, 1080))
+    monkeypatch.setattr(engine_mod.screen, "monitor_count", lambda: screens[0])
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
+    thread = threading.Thread(target=eng._run, daemon=True)
+    thread.start()
+    try:
+        assert _wait_until(lambda: made == [1])
+        time.sleep(0.2)
+        assert made == [1]  # toujours absent : on ne refait rien
+        screens[0] = 2  # rebranché
+        assert _wait_until(lambda: made == [1, 2])
+        time.sleep(0.2)
+        assert made == [1, 2]
+    finally:
+        eng._stop.set()
+        thread.join(5)
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["L'écran n° 2 est introuvable (débranché ?) : je regarde l'écran principal.",
+                    "L'écran n° 2 est revenu : je le regarde de nouveau."]
+
+
 def test_choosing_another_screen_is_not_told_as_a_size_change(tmp_path, monkeypatch):
     """Le joueur choisit l'écran n° 2 (plus petit) dans les réglages : le moteur le prend, sans
     dire au journal que « la taille de ton écran a changé »."""
@@ -1543,6 +1589,7 @@ def test_choosing_another_screen_is_not_told_as_a_size_change(tmp_path, monkeypa
     monkeypatch.setattr(engine_mod, "OUTPUT_CHECK", 0.05)
     monkeypatch.setattr(engine_mod.screen, "ScreenGrabber", Grabber)
     monkeypatch.setattr(engine_mod.screen, "current_size", lambda index=1, **k: sizes[index])
+    monkeypatch.setattr(engine_mod.screen, "monitor_count", lambda: 2)
     monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: None)
     thread = threading.Thread(target=eng._run, daemon=True)
     thread.start()
