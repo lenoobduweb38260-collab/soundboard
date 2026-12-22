@@ -1630,6 +1630,12 @@ def test_start_swap_remet_l_ancienne_si_la_nouvelle_ne_peut_pas_prendre_sa_place
     "https://github.com/lenoobduweb38260-collab/soundboard/archive/main.zip",
     "https://a:b@github.com/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
     "https://github.com:8443/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    # adresse mal formée : refusée avec la phrase, pas une erreur technique
+    "https://github.com:99999/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    "https://github.com:abc/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    "https://[github.com/lenoobduweb38260-collab/soundboard/releases/latest/download/x.exe",
+    "https://github.com/lenoobduweb38260-collab/soundboard/releases/..",
+    "https://github.com/lenoobduweb38260-collab/soundboard/releases/%2e%2e",
 ])
 def test_download_adresse_refusee(tmp_path, url):
     fetch = Fetch(EXE)

@@ -283,14 +283,18 @@ def download_url(repo: str = UPDATE_REPO) -> str:
 
 
 def _official(url: Any) -> bool:
-    """Vrai si ``url`` mène à une publication du dépôt officiel (https, github.com)."""
-    parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
-    if parts.scheme != "https" or (parts.hostname or "").lower() != "github.com":
+    """Vrai si ``url`` mène à une publication du dépôt officiel (https, github.com).
+    Ne lève jamais d'erreur (une adresse mal formée est refusée)."""
+    try:
+        parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+        if parts.scheme != "https" or (parts.hostname or "").lower() != "github.com":
+            return False
+        if parts.username or parts.password or parts.port not in (None, 443):
+            return False  # .port lève ValueError pour « :abc » ou « :99999 »
+        path = urllib.parse.unquote(parts.path)
+    except ValueError:
         return False
-    if parts.username or parts.password or parts.port not in (None, 443):
-        return False
-    path = urllib.parse.unquote(parts.path)
-    if "/../" in path or "/./" in path or "\\" in path:
+    if "\\" in path or any(segment in (".", "..") for segment in path.split("/")):
         return False
     return path.lower().startswith(f"/{UPDATE_REPO.lower()}/releases/")
 
