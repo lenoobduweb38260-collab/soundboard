@@ -31,10 +31,15 @@ LISTEN_DEFAULT = ("Tu parles, puis tu te réentends dans ton casque. Personne d'
 LISTEN_STOPPED = ("Écoute arrêtée parce que tu as quitté la page. Reclique sur « M'écouter » "
                   "pour recommencer.")
 LISTEN_STOPPING = "Écoute arrêtée parce que tu as quitté la page. Attends un instant…"
-LISTEN_FAILED = "Impossible d'écouter ton micro. Le détail est dans le journal."
+# quand ça rate encore : copier le journal (Aide) et l'envoyer à qui l'aide
+HELP_LOG = ("Si ça revient : dans l'Aide, clique sur « Copier le journal » et envoie-le à "
+            "qui t'aide.")
+LISTEN_FAILED = f"Impossible d'écouter ton micro. Réessaie. {HELP_LOG}"
 REPLAY_FAILED = "Impossible de te faire réécouter ta voix dans ton casque."
 QUIET_PEAK = 0.004  # en dessous : on n'a presque rien entendu
-APPLY_FAILED = "Ce réglage n'a pas pu être appliqué. Le détail est dans le journal."
+APPLY_FAILED = f"Ce réglage n'a pas pu être appliqué. Réessaie. {HELP_LOG}"
+CHOOSE_FAILED = "Je n'ai pas pu choisir cette application. Clique sur « Actualiser » et réessaie."
+REFRESH_TEXT = "⟳ Actualiser"  # (pas d'emoji : il ralentirait le lancement de l'appli)
 APPS_FAILED = ("Je n'ai pas pu chercher les applications. Clique sur Actualiser pour "
                "réessayer.")
 APPS_SEARCHING = "Je cherche les applications qui jouent du son…"
@@ -44,6 +49,20 @@ CHOOSE_APP = "Choisis une application…"
 NO_APP = "Aucune application trouvée"
 RADIO_UNAVAILABLE = "L'effet radio n'est pas disponible sur cette installation."
 MUSIC_UNAVAILABLE = "La musique de fond n'est pas possible sur ce PC"
+# Windows 10 ne sait pas donner le son d'UNE application à l'appli, mais il sait envoyer une
+# application dans un autre appareil : Spotify directement dans le faux micro.
+WIN10_SETTINGS = "ms-settings:apps-volume"
+WIN10_TITLE = "Autre solution sous Windows 10"
+WIN10_STEPS = [
+    "Lance ta musique (Spotify…).",
+    "Clique sur « Ouvrir les réglages de Windows », juste en dessous. (Sinon : Paramètres → "
+    "Système → Son → « Volume des applications et préférences des appareils », tout en bas.)",
+    "En face de ton application, dans « Sortie », choisis « CABLE Input » (son nom contient "
+    "« VB-Audio Virtual Cable »).",
+]
+WIN10_LIMITS = ("Tes coéquipiers entendent alors ta musique, au volume de l'application. Mais "
+                "toi, tu ne l'entends plus, et elle ne baisse pas pendant les sons. Pour revenir "
+                "comme avant, remets « Par défaut » dans « Sortie ».")
 # L'interrupteur est remis à l'arrêt par la page : on dit « rallume », pas « décoche puis recoche ».
 PROBLEM_TEXTS = {
     RADIO_PROBLEM: ("L'effet radio a eu un problème : je l'ai coupé, ta voix passe normalement. "
@@ -247,6 +266,22 @@ class VoicePage(Page):
         self.music_blocked_text = widgets.WrapLabel(self.music_blocked, text="",
                                                     style="Muted.TLabel")
         self.music_blocked_text.pack(fill="x", pady=(px(4), 0))
+        # Windows 10 seulement : l'autre solution (cachée sinon)
+        self.win10_box = ttk.Frame(self.music_blocked)
+        ttk.Label(self.win10_box, text=WIN10_TITLE, style="Strong.TLabel").pack(
+            anchor="w", pady=(px(10), 0))
+        for number, text in enumerate(WIN10_STEPS, 1):
+            row = ttk.Frame(self.win10_box)
+            row.pack(fill="x", pady=(px(6), 0))
+            ttk.Label(row, text=str(number), style="Accent.TLabel", width=2).pack(
+                side="left", anchor="n")
+            widgets.WrapLabel(row, text=text).pack(side="left", fill="x", expand=True)
+        self.win10_limits = widgets.WrapLabel(self.win10_box, text=WIN10_LIMITS,
+                                              style="Muted.TLabel")
+        self.win10_limits.pack(fill="x", pady=(px(6), 0))
+        self.win10_button = ttk.Button(self.win10_box, text="Ouvrir les réglages de Windows",
+                                       command=self.open_app_volume)
+        self.win10_button.pack(anchor="w", pady=(px(8), 0))
 
         # --- réglages
         self.music_settings = ttk.Frame(body)
@@ -254,7 +289,7 @@ class VoicePage(Page):
         row = ttk.Frame(self.music_settings)
         row.pack(fill="x", pady=(px(12), 0))
         ttk.Label(row, text="Application").pack(side="left", padx=(0, px(12)))
-        self.refresh_button = ttk.Button(row, text="🔄 Actualiser", command=self.refresh_apps)
+        self.refresh_button = ttk.Button(row, text=REFRESH_TEXT, command=self.refresh_apps)
         self.refresh_button.pack(side="right")
         self.app_combo = ttk.Combobox(row, state="disabled", values=[], width=24)
         self.app_combo.set(NO_APP)
@@ -388,12 +423,12 @@ class VoicePage(Page):
                     "jusqu'à tes coéquipiers. La page « Accueil » t'explique comment l'installer.")
         elif not has_mic and passthrough:
             title = "Micro introuvable"
-            text = ("Je ne trouve pas ton micro : l'effet radio n'a rien à traiter. Branche ton "
-                    "micro, puis vérifie-le sur la page « Accueil »." + music_note)
+            text = ("Je ne trouve pas ton micro : pas de voix à transformer pour l'effet radio. "
+                    "Branche ton micro, puis vérifie-le sur la page « Accueil »." + music_note)
         elif not has_mic:
             title = "Ton micro n'est pas envoyé dans le faux micro"
-            text = ("L'effet radio n'a donc rien à traiter. Dans Réglages, onglet « Audio », "
-                    "allume « Envoyer ma voix dans le faux micro »." + music_note)
+            text = ("L'effet radio n'a donc pas de voix à transformer. Dans Réglages, onglet "
+                    "« Audio », allume « Envoyer ma voix dans le faux micro »." + music_note)
             target, button = "settings", "Ouvrir les réglages"
         else:
             if self.notice.winfo_manager():
@@ -477,8 +512,9 @@ class VoicePage(Page):
         if music_ok:
             self.music_dot.set(*music_view(music, self._problems["music"]))
         else:
-            self.music_blocked_text.configure(
-                text=str(music.get("reason") or music.get("status") or ""))
+            reason = str(music.get("reason") or music.get("status") or "")
+            self.music_blocked_text.configure(text=reason)
+            self._show_win10(reason)
 
     @staticmethod
     def _number(value: Any, default: float = 0.0) -> float:
@@ -504,11 +540,47 @@ class VoicePage(Page):
             self.music_dot.pack_forget()
             self.music_blocked.pack(fill="x")
 
+    def _show_win10(self, reason: str) -> None:
+        """L'autre solution, seulement quand la raison est « Windows trop ancien »."""
+        old = str(getattr(appaudio, "_MSG_OLD_WINDOWS", "") or "")
+        wanted = bool(old) and reason.strip() == old.strip()
+        if wanted and not self.win10_box.winfo_manager():
+            self.win10_box.pack(fill="x")
+        elif not wanted and self.win10_box.winfo_manager():
+            self.win10_box.pack_forget()
+
+    def open_app_volume(self) -> None:
+        """Ouvre la page de Windows où l'on choisit la sortie de chaque application."""
+        def work() -> bool:
+            import os
+
+            starter = getattr(os, "startfile", None)
+            if starter is None:  # pas Windows
+                return False
+            starter(WIN10_SETTINGS)
+            return True
+
+        def done(opened: bool) -> None:
+            if not opened:
+                failed(None)
+
+        def failed(exc: BaseException | None) -> None:
+            if exc is not None:
+                log.warning("Réglages de Windows impossibles à ouvrir", exc_info=exc)
+            self.app.toast("Je n'arrive pas à ouvrir les réglages de Windows. Fais-le à la main : "
+                           "Paramètres → Système → Son → « Volume des applications et préférences "
+                           "des appareils ».", "warn", 0)
+
+        try:
+            self.app.run_bg(work, done, failed)
+        except Exception as exc:  # noqa: BLE001
+            failed(exc)
+
     # ------------------------------------------------------------------ « M'écouter »
     def _listen_text(self) -> str:
         seconds = f"{self.LISTEN_SECONDS:g}".replace(".", ",")
         unit = "seconde" if self.LISTEN_SECONDS < 2 else "secondes"
-        return f"🎧 M'écouter {seconds} {unit}"
+        return f"▶ M'écouter {seconds} {unit}"  # (pas d'emoji : lancement plus rapide)
 
     def _set_listen(self, kind: str, text: str) -> None:
         if (kind, text) != self._listen_shown:
@@ -699,8 +771,7 @@ class VoicePage(Page):
                 self._show_advice()
         except Exception:  # noqa: BLE001 - un choix ne doit jamais rester sans réponse
             log.exception("Choix de l'application impossible")
-            self.app.toast("Je n'ai pas pu choisir cette application. Le détail est dans le "
-                           "journal.", "error", 6000)
+            self.app.toast(CHOOSE_FAILED, "error", 6000)
 
     def _show_advice(self) -> None:
         """Mise en garde propre au programme choisi (Discord, navigateur, lanceur de jeux…)."""
