@@ -34,3 +34,17 @@ def test_classic_name_still_preferred():
     assert audio.auto_cable(devs) == 1
     assert not audio.is_virtual_cable_input("Haut-parleurs (Realtek Audio)")
     assert not audio.is_virtual_cable("Microphone (Realtek Audio)")
+
+
+def test_full_name_undoes_the_31_letters_cut_of_mme():
+    """Réglages montre « Speakers (VB-Audio Virtual Cable) », pas « … Virtual Cabl »."""
+    devs = [
+        dev(4, "Speakers (VB-Audio Virtual Cabl", out=2),
+        dev(5, "Speakers (VB-Audio Virtual Cable)", api="Windows WASAPI", out=2),
+        dev(6, "Microphone (Realtek(R) Audio)", inn=2),
+        dev(7, "Casque (Realtek(R) Audio)", out=2),
+    ]
+    assert audio.full_name("Speakers (VB-Audio Virtual Cabl", devs) == "Speakers (VB-Audio Virtual Cable)"
+    assert audio.full_name("Casque (Realtek(R) Audio)", devs) == "Casque (Realtek(R) Audio)"
+    assert audio.full_name("CABLE Input (VB-Audio Virtual C", devs) == "CABLE Input (VB-Audio Virtual C"
+    assert audio.full_name("", devs) == "" and audio.full_name(None, devs) == ""

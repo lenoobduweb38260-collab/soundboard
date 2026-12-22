@@ -235,6 +235,26 @@ def test_mic_records_and_returns_mono(sd):
     assert np.array_equal(again, x)
 
 
+def test_mic_tells_the_sound_engine_while_its_stream_is_open(sd):
+    """Pendant un enregistrement, « Relancer le son » ne relit pas la liste des appareils
+    (ce qui fermerait le micro au milieu de l'enregistrement)."""
+    from wt_soundboard import audio
+
+    assert audio._pa_users == 0
+    rec = MicRecorder(device=3)
+    rec.start()
+    assert rec.recording and audio._pa_users == 1
+    rec.start()  # déjà en cours : rien de plus
+    assert audio._pa_users == 1
+    rec.stop()
+    assert audio._pa_users == 0
+    rec.stop()
+    assert audio._pa_users == 0
+    sd.fail_all = True  # le micro refuse de s'ouvrir : rien ne reste compté
+    rec.start()
+    assert rec.error and audio._pa_users == 0
+
+
 def test_mic_stops_alone_at_max_seconds(sd):
     rec = MicRecorder(samplerate=44100, max_seconds=0.5)
     rec.start()

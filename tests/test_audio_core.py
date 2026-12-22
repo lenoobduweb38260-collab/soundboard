@@ -437,6 +437,63 @@ def test_mic_or_headset_that_refuses_to_start_keeps_the_fake_mic(tmp_path, monke
     assert all(s.closed for s in sd.streams)
 
 
+class _ReloadableSD(FakeSD):
+    """Faux sounddevice qui, comme PortAudio, ne voit un nouvel appareil qu'après relecture."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.plugged = list(self.devices)  # ce qui est vraiment branché
+        self.reloads = 0
+
+    def _terminate(self):
+        assert not [s for s in self.streams if not s.closed], "un flux ouvert serait coupé"
+        self.devices = []
+
+    def _initialize(self):
+        self.reloads += 1
+        self.devices = list(self.plugged)
+
+
+def test_restart_sees_a_device_plugged_after_the_launch(tmp_path, monkeypatch):
+    """VB-Cable (ou un casque) branché après le lancement : « Relancer le son » le trouve."""
+    sd = _ReloadableSD([HEADSET, MIC], default_out=0, default_in=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.cable is None and sd.reloads == 0  # au lancement : liste déjà fraîche
+    sd.plugged.append({"name": CABLE_IN[0], "hostapi": 0, "max_input_channels": 0,
+                       "max_output_channels": 2, "default_samplerate": 48000.0})
+    engine.preview(_tone(0.1), 44100)  # une écoute ouverte est fermée avant la relecture
+    engine.start()  # « Relancer le son »
+    assert sd.reloads == 1 and engine.cable is not None and engine.cable_name == CABLE_IN[0]
+    # un enregistrement en cours (flux ouvert ailleurs) : la liste n'est pas relue
+    audio_mod.portaudio_hold()
+    try:
+        engine.start()
+        assert sd.reloads == 1 and engine.cable is not None
+    finally:
+        audio_mod.portaudio_release()
+    engine.start()
+    assert sd.reloads == 2
+    # un vieux sounddevice sans ces fonctions : on démarre quand même, sans relire
+    engine.stop()
+    assert audio_mod.refresh_devices() is True
+    monkeypatch.setattr(audio_mod, "sd", FakeSD([CABLE_IN, HEADSET], default_out=1))
+    assert audio_mod.refresh_devices() is False
+    engine.start()
+    assert engine.error is None and engine.cable is not None
+
+
+def test_default_output_of_windows_going_to_the_fake_mic_is_known(tmp_path, monkeypatch):
+    """Sortie par défaut de Windows = le faux micro : le son du PC part chez les coéquipiers."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=0, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert engine.default_is_cable and engine.monitor is None
+    assert "Relancer le son" in audio_mod.DEFAULT_IS_CABLE_TEXT
+    sd = FakeSD([CABLE_IN, HEADSET, MIC], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd)
+    assert not engine.default_is_cable and engine.monitor is not None
+    assert [d["name"] for d in engine.devices] == [CABLE_IN[0], HEADSET[0], MIC[0]]
+
+
 def test_levels_for_vu_meters(tmp_path):
     cfg, engine = _bare_audio(tmp_path)
     assert engine.levels() == {"mic": 0.0, "out": 0.0, "music": 0.0, "monitor": 0.0, "preview": 0.0}

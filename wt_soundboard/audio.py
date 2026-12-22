@@ -79,6 +79,76 @@ def beep(rate: int = 48000, channels: int = 2, freq: float = 880.0, dur: float =
     return fit_channels(tone.astype(np.float32), channels)
 
 
+# ---------------------------------------------------------------- PortAudio partagé
+# PortAudio lit la liste des appareils une seule fois. Pour voir un appareil branché après le
+# lancement, il faut le fermer puis le rouvrir (``refresh_devices``) : cela couperait tout flux
+# encore ouvert. Les flux ouverts hors d'AudioEngine (enregistreur, « M'écouter » sans faux
+# micro) se déclarent donc avec ``portaudio_hold`` / ``portaudio_release``.
+_PA_LOCK = threading.RLock()
+_pa_users = 0
+
+
+def portaudio_hold() -> None:
+    """Un flux PortAudio va s'ouvrir hors d'AudioEngine : pas de relecture tant qu'il vit."""
+    global _pa_users
+    with _PA_LOCK:
+        _pa_users += 1
+
+
+def portaudio_release() -> None:
+    global _pa_users
+    with _PA_LOCK:
+        _pa_users = max(0, _pa_users - 1)
+
+
+def refresh_devices() -> bool:
+    """Relit la liste des appareils (un casque, un micro ou VB-Cable branché après le lancement
+    de l'appli devient visible). Ne fait rien si un autre flux est ouvert. Vrai si relue."""
+    if sd is None:
+        return False
+    terminate = getattr(sd, "_terminate", None)
+    initialize = getattr(sd, "_initialize", None)
+    if terminate is None or initialize is None:
+        return False
+    with _PA_LOCK:
+        if _pa_users:
+            log.info("Liste des appareils non relue : un enregistrement est en cours")
+            return False
+        try:
+            terminate()
+        except Exception:
+            log.exception("Relecture des appareils audio impossible")
+            return False
+        for attempt in range(3):  # sans PortAudio, plus aucun son : on insiste
+            try:
+                initialize()
+                return True
+            except Exception:
+                log.exception("PortAudio ne redémarre pas (essai %d)", attempt + 1)
+                time.sleep(0.2)
+    return False
+
+
+def full_name(name: str, devices: list[dict] | None = None) -> str:
+    """Nom entier d'un appareil, pour l'afficher : MME coupe les noms à 31 caractères
+    (« Speakers (VB-Audio Virtual Cabl »), les autres façons de parler à Windows non. Ne
+    change rien d'autre (le nom enregistré dans les réglages reste celui de MME)."""
+    name = str(name or "").strip()
+    if len(name) < 31:
+        return name
+    if devices is None:
+        try:
+            devices = describe_devices()
+        except Exception:
+            return name
+    best = name
+    for dev in devices or ():
+        other = str(dev.get("name", "")).strip()
+        if len(other) > len(best) and other.startswith(name):
+            best = other
+    return best
+
+
 def device_label(index: int) -> str:
     info = sd.query_devices(index)
     api = sd.query_hostapis(info["hostapi"])["name"]
@@ -92,9 +162,10 @@ def list_devices(kind: str) -> list[str]:
     key = "max_output_channels" if kind == "output" else "max_input_channels"
     labels = []
     try:
-        for i, info in enumerate(sd.query_devices()):
-            if info[key] > 0:
-                labels.append(device_label(i))
+        with _PA_LOCK:  # jamais pendant une relecture de la liste
+            for i, info in enumerate(sd.query_devices()):
+                if info[key] > 0:
+                    labels.append(device_label(i))
     except Exception:  # pragma: no cover
         log.exception("Impossible de lister les périphériques audio")
     return labels
@@ -105,9 +176,11 @@ def find_device(label: str, kind: str) -> int | None:
     if not label or sd is None:
         return None
     key = "max_output_channels" if kind == "output" else "max_input_channels"
-    devices = sd.query_devices()
+    with _PA_LOCK:
+        devices = sd.query_devices()
+        labels = {i: device_label(i) for i, info in enumerate(devices) if info[key] > 0}
     for i, info in enumerate(devices):
-        if info[key] > 0 and device_label(i) == label:
+        if info[key] > 0 and labels.get(i) == label:
             return i
     name = label.rsplit(" [", 1)[0].lower()  # le libellé a pu changer d'API
     for i, info in enumerate(devices):
@@ -241,10 +314,11 @@ _NOT_A_MIC = ("mapper", "mappeur", "principal", "primary", "stereo mix", "mixage
 
 def describe_devices() -> list[dict]:
     out = []
-    for i, info in enumerate(sd.query_devices()):
-        api = sd.query_hostapis(info["hostapi"])["name"]
-        out.append({"index": i, "name": info["name"], "api": api,
-                    "in": info["max_input_channels"], "out": info["max_output_channels"]})
+    with _PA_LOCK:  # jamais pendant une relecture de la liste
+        for i, info in enumerate(sd.query_devices()):
+            api = sd.query_hostapis(info["hostapi"])["name"]
+            out.append({"index": i, "name": info["name"], "api": api,
+                        "in": info["max_input_channels"], "out": info["max_output_channels"]})
     return out
 
 
@@ -316,6 +390,11 @@ MIC_BLOCKED_TEXT = ("Ton micro ne s'ouvre pas : les sons partent, mais pas ta vo
                     "Clique ensuite sur « Relancer le son ».")
 MONITOR_MISSING_TEXT = ("Ton casque ne s'ouvre pas : tes coéquipiers entendent les sons, mais pas "
                         "toi. Rebranche-le, puis clique sur « Relancer le son ».")
+# La sortie par défaut de Windows est le faux micro : le son du jeu part chez les coéquipiers.
+DEFAULT_IS_CABLE_TEXT = ("Windows envoie le son de ton PC dans le faux micro : tes coéquipiers "
+                         "entendent ton jeu, et toi tu n'entends rien. Dans les paramètres du son "
+                         "de Windows, choisis ton casque comme sortie, puis clique sur « Relancer "
+                         "le son ».")
 # Le faux micro lui-même refuse de démarrer (erreur du pilote). Sans point final : l'interface
 # l'écrit après « Le son ne marche pas : ».
 CABLE_BLOCKED_TEXT = ("le faux micro ne s'ouvre pas. Clique sur « Relancer le son ». Si ça "
@@ -774,9 +853,25 @@ class AudioEngine:
         self._capture_lock = threading.Lock()
         self._sleep: Callable[[float], None] = time.sleep  # remplaçable dans les tests
         self.part_problems: list[str] = []  # micro / casque en panne, faux micro ouvert
+        # la sortie par défaut de Windows mène au faux micro (DEFAULT_IS_CABLE_TEXT)
+        self.default_is_cable = False
+        self.devices: list[dict] = []  # appareils vus au dernier démarrage (pour full_name)
+        self._started_once = False
 
     def start(self) -> None:
+        """Démarre le son. Une relance relit d'abord la liste des appareils : un appareil
+        branché depuis le lancement de l'appli est alors trouvé."""
         self.stop()
+        if self._started_once:
+            with self._preview_lock:  # aucune écoute ne s'ouvre pendant la relecture
+                preview, self._preview = self._preview, None
+                if preview is not None:
+                    try:
+                        preview.close()
+                    except Exception:  # pragma: no cover
+                        pass
+                refresh_devices()
+        self._started_once = True
         with self._live_lock:
             self._start()
         self.apply_live_settings()  # effet radio et musique : préparés dans un fil à part
@@ -829,6 +924,8 @@ class AudioEngine:
     def _start(self) -> None:
         self.error = None
         self.part_problems: list[str] = []  # micro / casque en panne, faux micro ouvert
+        self.default_is_cable = False
+        self.devices = []
         self.cable_name = self.mic_name = self.monitor_name = ""
         if sd is None:
             self.error = "carte son introuvable"
@@ -836,7 +933,7 @@ class AudioEngine:
         cfg = self.cfg
         latency = cfg["audio_latency"]
         try:
-            devices = describe_devices()
+            devices = self.devices = describe_devices()
             # 1) micro virtuel : choisi, sinon trouvé automatiquement
             if cfg["output_device"]:
                 out_idx = find_device(cfg["output_device"], "output")
@@ -845,6 +942,7 @@ class AudioEngine:
             if out_idx is not None:
                 self.cable = OutputMixer(out_idx, cfg["sound_volume"], latency=latency)
                 self.cable_name = devices[out_idx]["name"]
+            self.default_is_cable = self._default_output_is_cable(devices)
             # 2) vrai micro renvoyé dans le micro virtuel. Seul le faux micro est indispensable :
             # un micro ou un casque qui ne s'ouvre pas est signalé, mais les sons partent quand même.
             if self.cable is not None and cfg["mic_passthrough"]:
@@ -881,6 +979,14 @@ class AudioEngine:
             log.exception("Erreur audio")
             self.error = CABLE_BLOCKED_TEXT
             self._teardown()
+
+    def _default_output_is_cable(self, devices: list[dict]) -> bool:
+        """La sortie par défaut de Windows mène au faux micro (le son du PC part dans le micro)."""
+        try:
+            idx = _real_default_output(devices)
+            return idx is not None and leads_to_mic(devices[idx]["name"], self.cable_name)
+        except Exception:  # noqa: BLE001 - jamais une raison de ne pas démarrer
+            return False
 
     def _start_part(self, name: str, problem: str) -> None:
         """Démarre le micro ou le casque ; s'il refuse, il est refermé et signalé, le faux micro
@@ -1516,6 +1622,7 @@ class AudioEngine:
             raise LiveError("Pas de carte son sur ce PC : impossible d'écouter ton micro.")
         cfg = self.cfg
         mic: MicSource | None = None
+        portaudio_hold()  # pas de relecture des appareils pendant que ce flux est ouvert
         try:
             devices = describe_devices()
             idx = find_device(cfg["mic_device"], "input") if cfg["mic_device"] else auto_mic(devices)
@@ -1547,6 +1654,7 @@ class AudioEngine:
                     mic.close()
                 except Exception:
                     pass
+            portaudio_release()
         if not len(voice):
             raise LiveError("Je n'ai rien reçu de ton micro. Vérifie qu'il est branché et que "
                             "Windows autorise les applis à l'utiliser.")
