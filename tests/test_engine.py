@@ -1120,6 +1120,34 @@ def test_a_shot_without_sound_says_why_at_most_every_20_seconds(tmp_path):
 REFUSAL_WHY_NOT_IN_FRONT = "le jeu n'était pas la fenêtre active"
 
 
+def test_a_click_in_the_app_itself_is_never_a_refused_shot(tmp_path, monkeypatch):
+    """Le joueur revient dans l'appli pour lire pourquoi son tir était muet : ses clics dans
+    l'appli ne doivent ni remplacer cette raison, ni remplir le journal."""
+    cfg, eng, now = _engine2(tmp_path)
+    monkeypatch.setattr(engine_mod.gamestate, "cursor_visible", lambda: True)
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: "War Thunder")
+    eng._update_battle(None)  # dans le jeu, souris visible : pas en bataille
+    assert not eng.app_in_front and not eng.in_battle
+    _shoot(eng, now, 100.0)
+    why = "la souris était visible, l'appli t'a cru au hangar ou dans un menu"
+    assert _drain(eng) == [("log", f"Tir entendu, mais pas de son : {why}.")]
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: "")  # l'appli est devant
+    eng._update_battle(None)
+    assert eng.app_in_front and eng.battle_reason == "le jeu n'est pas au premier plan"
+    for t in (130.0, 160.0):  # clics dans l'appli, bien après les 20 s
+        _shoot(eng, now, t)
+    cfg["enabled"] = False  # même en pause
+    _shoot(eng, now, 190.0)
+    assert _drain(eng) == [] and eng.last_refusal.why == why
+    assert eng.audio.played == []
+    monkeypatch.setattr(engine_mod.gamestate, "front_title", lambda: "Discord")  # autre programme
+    eng._update_battle(None)
+    cfg["enabled"] = True
+    _shoot(eng, now, 220.0)
+    assert not eng.app_in_front and eng.last_refusal.why == REFUSAL_WHY_NOT_IN_FRONT
+    assert len(_drain(eng)) == 1
+
+
 def test_push_to_talk_waits_for_the_end_of_the_sound_in_the_fake_mic(tmp_path):
     """Le son met encore la latence du flux à sortir du faux micro : la touche attend."""
     import types

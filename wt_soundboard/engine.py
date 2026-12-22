@@ -164,7 +164,9 @@ class Engine:
         self.clock: Callable[[], float] = time.monotonic  # remplaçable dans les tests
         self._pending_fire: float | None = None
         self._shot_time: float | None = None
-        self._shot_state: tuple[bool, str] | None = None  # (en bataille ?, raison) au moment du clic
+        # (en bataille ?, raison, l'appli était devant ?) au moment du clic
+        self._shot_state: tuple[bool, str, bool] | None = None
+        self.app_in_front = False  # une fenêtre de l'appli elle-même est au premier plan
         self.last_refusal: Refusal | None = None  # dernier vrai tir sans son (pause, pas en bataille)
         self._refusal_said = float("-inf")  # heure (clock) de la dernière ligne de journal à ce sujet
         self._last_play = 0.0
@@ -279,7 +281,8 @@ class Engine:
             with self._timer_lock:
                 if self._pending_fire is None:  # des clics rapprochés ne repoussent pas le son
                     self._shot_time = now
-                    self._shot_state = (bool(self.in_battle), str(self.battle_reason))
+                    self._shot_state = (bool(self.in_battle), str(self.battle_reason),
+                                        bool(self.app_in_front))
                     self._pending_fire = now + float(self.cfg["fire_delay"])
 
     def on_hotkey(self, name: str) -> None:
@@ -466,7 +469,7 @@ class Engine:
 
     def trigger(self, event: str = "reload", *, force: bool = False, source: str = "",
                 shot_time: float | None = None,
-                shot_state: tuple[bool, str] | None = None) -> bool:
+                shot_state: tuple[bool, str, bool] | None = None) -> bool:
         """Joue un son de la nation actuelle pour ``event``. Renvoie True si joué.
 
         Un rechargement accepté (hors ``force``) lance aussi le compte « canon prêt »,
@@ -538,8 +541,14 @@ class Engine:
             cooldown = min(cooldown, max(READY_MIN_COOLDOWN, reload_time - READY_MARGIN))
         return cooldown
 
-    def _refused(self, shot_state: tuple[bool, str] | None) -> None:
-        """Un vrai tir n'a pas fait de son : on le note, et on le dit au plus toutes les 20 s."""
+    def _refused(self, shot_state: tuple[bool, str, bool] | None) -> None:
+        """Un vrai tir n'a pas fait de son : on le note, et on le dit au plus toutes les 20 s.
+
+        Un clic dans l'appli elle-même n'est jamais un tir : il ne remplace pas ce qui s'est
+        passé dans le jeu (le joueur revient justement dans l'appli pour le lire).
+        """
+        if shot_state is not None and len(shot_state) > 2 and shot_state[2]:
+            return
         if not self.cfg["enabled"]:
             key = self.cfg["hotkeys"].get("toggle") if isinstance(self.cfg["hotkeys"], dict) else ""
             key = key.strip().lower() if isinstance(key, str) else ""
@@ -879,6 +888,7 @@ class Engine:
         """
         title = gamestate.front_title()
         in_front = gamestate.game_in_front(title)
+        self.app_in_front = title == ""
         if gamestate.is_gfn_title(title):
             self.gfn_seen = True
         api = self.api_status
