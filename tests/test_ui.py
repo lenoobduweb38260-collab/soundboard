@@ -2120,6 +2120,75 @@ def test_close_is_clean_and_saves(tmp_path):
         application.winfo_exists()  # la fenêtre est bien détruite
 
 
+def test_close_lets_go_of_the_push_to_talk_key_for_good(tmp_path, monkeypatch):
+    """Un son lancé juste avant la fermeture a pu appuyer la touche après l'arrêt du moteur :
+    la fermeture la relâche en tout dernier (arrêt définitif si PushToTalk sait le faire)."""
+    order: list = []
+    application = make_app(tmp_path)
+    settle(application)
+    ptt = application.engine.ptt
+    real_stop = application.engine.stop
+    monkeypatch.setattr(application.engine, "stop", lambda: real_stop() or order.append("moteur"))
+    if hasattr(ptt, "shutdown"):
+        monkeypatch.setattr(ptt, "shutdown", lambda: order.append("touche"))
+    else:
+        monkeypatch.setattr(ptt, "release", lambda: order.append("touche"))
+    application.run_bg(lambda: time.sleep(0.3) or order.append("son lancé"))
+    application.close()
+    assert "moteur" in order and order[-2:] == ["son lancé", "touche"]
+    assert order.index("moteur") < order.index("son lancé")
+
+
+def test_push_to_talk_left_down_by_a_crash_is_released_at_start(tmp_path, monkeypatch):
+    from wt_soundboard import inputs as inputs_mod
+
+    asked: list = []
+    monkeypatch.setattr(inputs_mod, "release_leftover", lambda base: asked.append(base) or True,
+                        raising=False)
+    application = make_app(tmp_path)
+    try:
+        assert asked == [application.base]
+        assert app_mod.PTT_LEFT_DOWN_TEXT in [text for _, text in application.activity]
+        settle(application)
+    finally:
+        application.close()
+
+
+def test_dead_keyboard_and_mouse_listening_is_restarted(app, monkeypatch):
+    calls: list = []
+    app.inputs_active = True
+    monkeypatch.setattr(app.inputs, "alive", lambda: False, raising=False)
+    monkeypatch.setattr(app.inputs, "stop", lambda: calls.append("stop"))
+    monkeypatch.setattr(app.inputs, "start", lambda: calls.append("start"))
+    app._inputs_checked_at = 0.0
+    pump(app, 0.3)
+    assert calls[:2] == ["stop", "start"]
+    assert app_mod.LISTEN_AGAIN_TEXT in [text for _, text in app.activity]
+    monkeypatch.setattr(app.inputs, "alive", lambda: True, raising=False)
+    calls.clear()
+    app._inputs_checked_at = 0.0
+    pump(app, 0.3)
+    assert calls == []
+    app.inputs_active = False
+
+
+def test_no_keyboard_and_mouse_is_said_plainly(tmp_path, monkeypatch):
+    class Deaf(app_mod.InputManager):
+        def __init__(self):
+            super().__init__()
+            self.available = False
+
+    monkeypatch.setattr(app_mod, "InputManager", Deaf)
+    application = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    try:
+        pump(application, 0.15)
+        settle(application)
+        assert app_mod.NO_INPUTS_TEXT in [text for _, text in application.activity]
+        assert "tires" in app_mod.NO_INPUTS_TEXT
+    finally:
+        application.close()
+
+
 def test_main_sets_up_the_log_and_closes_cleanly(tmp_path, monkeypatch):
     monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
     monkeypatch.setenv("WT_SOUNDBOARD_OFFLINE", "1")

@@ -88,6 +88,13 @@ GFN_HINT_TEXT = ("Clique sur ton drapeau, juste en dessous : c'est la nation don
 PC_HINT_TEXT = "D'accord : l'appli trouvera ta nation toute seule pendant la bataille."
 # lignes du journal écrites par Engine.toggle (raccourci F9 ou bouton Pause)
 TOGGLE_LOGS = {"Soundboard ACTIVÉE": "on", "Soundboard en pause": "pause"}
+# pynput absent ou cassé : ni raccourcis ni touche de tir
+NO_INPUTS_TEXT = ("L'appli ne voit pas ta souris ni ton clavier : aucun son ne partira quand tu "
+                  "tires. Relance l'appli ; si ça continue, réinstalle-la.")
+PTT_LEFT_DOWN_TEXT = ("Ta touche pour parler était restée appuyée (l'appli s'était mal fermée) : "
+                      "je l'ai relâchée.")
+LISTEN_AGAIN_TEXT = "L'écoute du clavier et de la souris s'était arrêtée : je l'ai relancée."
+INPUTS_CHECK_EVERY = 5.0  # secondes entre deux contrôles de l'écoute du clavier et de la souris
 CONFIRMED_SOURCES = ("manuel", "API du jeu", "raccourci")  # nations sûres, gardées dans last_nation
 NO_FIRE_KEY_TEXT = ("Aucune touche de tir : rien ne part quand tu tires. Choisis-en une dans "
                     "Réglages, onglet « Déclenchement ».")
@@ -327,6 +334,7 @@ class App(tk.Tk):
         mark("fenêtre")
         self.errors: list[str] = []  # erreurs attrapées dans les rappels (utile aux essais)
         self.network = network
+        self._listen = listen
         self._notes = [str(n) for n in notes if n]
         self._closing = False
         self._closed = False
@@ -362,6 +370,7 @@ class App(tk.Tk):
         self._no_nation_said = False  # « aucun son : choisis ta nation », une fois par lancement
         self._ui_nation: tuple[str | None, float] = (None, 0.0)  # dernier drapeau cliqué ici
         self._ui_toggle_at = 0.0  # dernier clic sur Pause / Reprendre dans la fenêtre
+        self._inputs_checked_at = time.monotonic()
 
         self.cfg = Config(Path(base) / "config.json") if base is not None else Config()
         self.base: Path = self.cfg.base
@@ -408,6 +417,7 @@ class App(tk.Tk):
 
         mark("préparation")
         self.engine = Engine(self.cfg)
+        self._release_leftover_ptt()
         mark("moteur")
         self.inputs = InputManager()
         self.inputs_active = False
@@ -525,7 +535,9 @@ class App(tk.Tk):
             self.log(locked)
             self.toast(locked, "error", 0)
         if not self.inputs.available:
-            self.log("Les raccourcis clavier ne marchent pas sur ce PC.")
+            self.log(NO_INPUTS_TEXT)
+            if self._listen:  # (pas dans les essais, qui n'écoutent rien)
+                self.toast(NO_INPUTS_TEXT, "error", 0)
         duplicates = self.key_conflicts()
         if duplicates:
             keys = ", ".join(key_label(k) for k, _ in duplicates)
@@ -1417,6 +1429,36 @@ class App(tk.Tk):
                 self.toast("Le son est reparti.", "ok")
         self._emit(kind, payload)
 
+    def _release_leftover_ptt(self) -> None:
+        """Touche pour parler restée appuyée par une appli tuée ou plantée pendant un son
+        (fichier témoin, voir ``inputs.release_leftover``) : relâchée au démarrage."""
+        try:
+            from wt_soundboard import inputs as inputs_mod
+
+            leftover = getattr(inputs_mod, "release_leftover", None)
+            if callable(leftover) and leftover(self.base):
+                self.log(PTT_LEFT_DOWN_TEXT)
+        except Exception:  # noqa: BLE001 - jamais bloquant au démarrage
+            log.warning("Contrôle de la touche pour parler impossible", exc_info=True)
+
+    def _check_inputs(self) -> None:
+        """L'écoute du clavier et de la souris (sans elle, rien ne part au tir) : relancée si
+        elle s'est arrêtée toute seule."""
+        self._inputs_checked_at = time.monotonic()
+        alive = getattr(self.inputs, "alive", None)
+        if not self.inputs_active or not callable(alive):
+            return
+        try:
+            if alive():
+                return
+            log.warning("Écoute du clavier et de la souris arrêtée : relance")
+            self.inputs.stop()
+            self.inputs.start()
+            self.rebind_inputs()
+            self.log(LISTEN_AGAIN_TEXT)
+        except Exception:  # noqa: BLE001
+            log.exception("Relance de l'écoute du clavier et de la souris")
+
     def _say_no_nation(self) -> None:
         """Premier tir sans son parce que la nation est inconnue : dit une fois par lancement."""
         if self._no_nation_said:
@@ -1467,6 +1509,8 @@ class App(tk.Tk):
     def _tick(self) -> None:
         if time.monotonic() - self._recount_at > 4.0:  # sons ajoutés à la main dans le dossier
             self._recount()
+        if time.monotonic() - self._inputs_checked_at > INPUTS_CHECK_EVERY:
+            self._check_inputs()
         self._refresh_band()
         key = self.current_page
         page = self.pages.get(key)
@@ -1826,6 +1870,15 @@ class App(tk.Tk):
         deadline = time.monotonic() + CLOSE_WAIT
         for thread in list(self._bg_threads):
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        # un son lancé juste avant la fermeture (bouton, « essayer ») a pu appuyer la touche pour
+        # parler APRÈS l'arrêt du moteur : relâchée pour de bon, plus rien ne peut l'appuyer
+        ptt = getattr(self.engine, "ptt", None)
+        final = getattr(ptt, "shutdown", None) or getattr(ptt, "release", None)
+        if callable(final):
+            try:
+                final()
+            except Exception:  # noqa: BLE001
+                log.exception("Relâchement de la touche pour parler à la fermeture")
         self._closed = True
         try:  # plus aucune minuterie en attente : rien ne doit sonner sur une fenêtre détruite
             jobs = self.tk.splitlist(self.tk.call("after", "info"))
