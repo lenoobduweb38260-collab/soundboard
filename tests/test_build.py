@@ -119,6 +119,7 @@ def test_batch_files_take_python_3_12_first():
     bat = (ROOT / "build_exe.bat").read_text("utf-8")
     assert "sys.version_info[:2] != (3, 12)" in bat  # un vieux .venv d'un autre Python : il le dit
 
+
 def _git(*args: str) -> subprocess.CompletedProcess:
     try:
         done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60)
@@ -161,6 +162,12 @@ def test_readme_names_the_buttons_like_the_app():
     assert f"**{sync}**" in readme
     assert 'text="Partager mes sons…"' in sounds and "**Partager mes sons…**" in readme
     assert '"Tout remettre"' in sounds and "**Tout remettre**" in readme
+    assert 'text="Remettre"' in sounds and "**Remettre**" in readme  # une voix à la fois
+    assert 'text="🗑 Corbeille"' in sounds and "**🗑 Corbeille**" in readme
+    # le petit LISEZ-MOI du dossier des sons dit les mêmes noms
+    folder = (ROOT / "sounds" / "README.txt").read_text("utf-8")
+    for name in (sync, "Partager mes sons…", "🗑 Corbeille", "Remettre", "Tout remettre"):
+        assert f"« {name} »" in folder, name
     for old in ("Déposer des sons sur GitHub", "🔄 GitHub**", "Réinstalle"):
         assert old not in readme, old
     # le même chemin de Windows que l'Accueil (GeForce Now : où choisir le micro)
@@ -262,6 +269,7 @@ def test_big_screen_entry_runs_a_real_test():
             body = ast.unparse(tests[0])
             assert "winfo_screenwidth" in body, "sauté seulement si l'écran est trop petit"
 
+
 def test_ci_matrix_groups_new_quick_files(tmp_path):
     tool = _load_tool("run_tests")
     for name in ("test_ui_neuf.py", "test_selftest.py", "test_a.py", "test_b.py"):
@@ -336,6 +344,7 @@ def test_update_lock_resolves_for_the_exe_machine():
     assert "--upgrade" not in cmd and "--upgrade" in tool.command(upgrade=True)
     assert tool.requirement_names("# x\nPyAudioWPatch>=0.2; sys_platform == 'win32'\n\nsv_ttk\n") \
         == ["pyaudiowpatch", "sv-ttk"]
+
 
 def test_run_tests_retries_only_what_failed(tmp_path, monkeypatch):
     """Un fichier raté une fois est relancé seul ; dedans, seuls les essais ratés (--lf)."""
