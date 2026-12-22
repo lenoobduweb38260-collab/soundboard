@@ -944,7 +944,9 @@ def test_play_failure_and_missing_file_are_explained(app, toasts, monkeypatch):
     monkeypatch.setattr(app.engine, "play_pad", crash)
     page.tiles[pad["id"]].button.invoke()
     idle(app)
-    assert toasts.has("n'est pas parti. Une erreur est arrivée", "error")
+    # le texte d'erreur commun de l'appli (celui de logsetup : « Ça n'a pas marché… »)
+    assert toasts.has(f"n'est pas parti. {app_mod.GENERIC_ERROR}", "error")
+    assert not toasts.has("boum")
 
 
 def test_mouse_click_on_the_big_button(app, monkeypatch):

@@ -523,7 +523,10 @@ def test_unexpected_error_gets_a_french_sentence(app, audio, monkeypatch):
     dlg.effect_button.invoke()
     wait_idle(app, dlg)
     assert dlg.status.kind == "error"
-    assert dlg.status.text == "Une erreur est arrivée. Le détail est dans le journal."
+    # le texte d'erreur commun de l'appli (celui de logsetup : « Ça n'a pas marché… »), sans
+    # le détail technique de l'exception
+    assert dlg.status.text == app_mod.GENERIC_ERROR
+    assert "ZeroDivision" not in dlg.status.text and "division" not in dlg.status.text
     assert not disabled(dlg.play_button)
     dlg.close()
 
