@@ -976,6 +976,9 @@ def test_screen_tab_capture_buttons(app, page, monkeypatch):
     page.new_template_button.invoke()
     assert has_toast(app, "Il faut d'abord une photo de ton écran", "warn")
     assert widgets.Dialog.current is None
+    # « photo » partout : « capture » veut dire un son gardé (page « Son du jeu »)
+    assert page.capture_button.cget("text") == "📷 Prendre la photo"
+    assert "Capturer" not in all_text(frame)
     # photo tout de suite
     calls = fake_capture(app, monkeypatch)
     app.toasts.clear()
@@ -990,7 +993,7 @@ def test_screen_tab_capture_buttons(app, page, monkeypatch):
     assert "Photo de l'écran dans 2 s" in page.capture_dot.text
     assert page.capture_later_button.cget("text") == "Annuler"
     page.capture_later_button.invoke()
-    assert page._capture_job is None and page.capture_later_button.cget("text") == "Capturer dans 2 s"
+    assert page._capture_job is None and page.capture_later_button.cget("text") == "Photo dans 2 s"
     pump(app, 0.3)
     assert calls == [1]
     # compte à rebours jusqu'au bout

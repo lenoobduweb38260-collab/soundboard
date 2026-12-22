@@ -79,7 +79,7 @@ UI_SCALES: list[tuple[float, str]] = [
 HOTKEY_ORDER = ("play", "toggle", "stop", "next_nation", "save_capture")
 HOTKEY_LAST = ("capture",)
 
-CAPTURE_WAIT = 5  # secondes de « Capturer dans 5 s »
+CAPTURE_WAIT = 5  # secondes de « Photo dans 5 s »
 CAPTURE_TIMEOUT_MS = 2500  # sans réponse du moteur après ce temps : on dit que ça n'a pas marché
 CHECK_TIMEOUT_MS = 30000
 RESTART_DELAY_MS = 350  # plusieurs changements d'appareil de suite = une seule relance
@@ -1405,9 +1405,9 @@ class SettingsPage(Page):
             self._step_labels.append(label)
         row = ttk.Frame(card.body)
         row.pack(fill="x", pady=(px(14), 0))
-        self.capture_button = ttk.Button(row, text="Capturer l'écran", command=self.capture_now)
+        self.capture_button = ttk.Button(row, text="📷 Prendre la photo", command=self.capture_now)
         self.capture_button.pack(side="left")
-        self.capture_later_button = ttk.Button(row, text=f"Capturer dans {CAPTURE_WAIT} s",
+        self.capture_later_button = ttk.Button(row, text=f"Photo dans {CAPTURE_WAIT} s",
                                                command=self.capture_later)
         self.capture_later_button.pack(side="left", padx=px(8))
         self.new_template_button = ttk.Button(row, text="➕ Nouveau modèle…",
@@ -1458,7 +1458,7 @@ class SettingsPage(Page):
         hotkeys = app.cfg["hotkeys"] if isinstance(app.cfg["hotkeys"], dict) else {}
         key = hotkeys.get("capture", "")
         press = (f"appuie sur {key_label(key)}" if key
-                 else f"reviens ici et clique sur « Capturer dans {CAPTURE_WAIT} s », puis "
+                 else f"reviens ici et clique sur « Photo dans {CAPTURE_WAIT} s », puis "
                       "retourne vite dans le jeu")
         steps = [f"En bataille, quand l'image à reconnaître est à l'écran, {press} : l'appli "
                  "prend une photo de ton écran.",
@@ -1543,7 +1543,7 @@ class SettingsPage(Page):
         else:
             self.capture_dot.set("off", "Pas encore de photo de ton écran.")
         self.capture_later_button.configure(
-            text="Annuler" if self._capture_job is not None else f"Capturer dans {CAPTURE_WAIT} s")
+            text="Annuler" if self._capture_job is not None else f"Photo dans {CAPTURE_WAIT} s")
 
     def capture_now(self) -> None:
         """Demande au moteur une photo de l'écran, tout de suite."""
@@ -1551,7 +1551,7 @@ class SettingsPage(Page):
         self._request_capture()
 
     def capture_later(self) -> None:
-        """« Capturer dans 5 s » : le temps de revenir dans le jeu. Un second clic annule."""
+        """« Photo dans 5 s » : le temps de revenir dans le jeu. Un second clic annule."""
         if self._capture_job is not None:
             self._cancel_countdown()
             self._set_capture_info("off", "")
@@ -1628,7 +1628,7 @@ class SettingsPage(Page):
             hotkeys = app.cfg["hotkeys"] if isinstance(app.cfg["hotkeys"], dict) else {}
             key = hotkeys.get("capture", "")
             how = f"appuie sur {key_label(key)} en jeu, ou " if key else ""
-            app.toast(f"Il faut d'abord une photo de ton écran : {how}clique sur « Capturer dans "
+            app.toast(f"Il faut d'abord une photo de ton écran : {how}clique sur « Photo dans "
                       f"{CAPTURE_WAIT} s ».", "warn", 7000)
             return
         if self._region_dialog is not None and not getattr(self._region_dialog, "closed", True):
