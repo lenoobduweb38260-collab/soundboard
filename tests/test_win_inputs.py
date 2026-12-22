@@ -1,6 +1,6 @@
 """Essais avec de VRAIES touches Windows (SendInput / GetAsyncKeyState) : noms des touches sur un
 clavier AZERTY, touche pour parler (pavé numérique, joueur qui parle déjà, sons qui se chevauchent,
-deux dispositions de clavier, appli tuée), écoute relancée. Sautés hors Windows.
+son long coupé, deux dispositions de clavier, appli tuée), écoute relancée. Sautés hors Windows.
 
 Les essais qui changent la disposition du clavier (LoadKeyboardLayout) tournent dans un programme
 à part : ce réglage vaut pour tout le programme et gênerait les autres essais.
@@ -245,6 +245,22 @@ def test_push_to_talk_overlapping_sounds(clean_keys):
     time.sleep(0.6)
     assert down(VK_V) and ptt.held
     assert wait_until(lambda: not down(VK_V), timeout=3)
+
+
+def test_push_to_talk_shortened_when_the_long_sound_is_cut(clean_keys):
+    """Une musique de 20 s coupée par un son court (« un son à la fois ») : le moteur demande
+    ``replace=True``, et Windows voit V relâchée à la fin du son court, sans trou entre les deux."""
+    from wt_soundboard.inputs import PushToTalk
+    ptt = PushToTalk()
+    try:
+        ptt.hold("v", 20.0)
+        time.sleep(0.1)
+        assert down(VK_V)
+        ptt.hold("v", 0.3, replace=True)
+        assert down(VK_V) and ptt.held  # toujours appuyée : pas de relâché-rappuyé
+        assert wait_until(lambda: not down(VK_V) and not ptt.held, timeout=3)
+    finally:
+        ptt.shutdown()
 
 
 def test_push_to_talk_releases_the_same_key_with_two_layouts():
