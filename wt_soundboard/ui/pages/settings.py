@@ -7,7 +7,6 @@ dans ``ui/dialogs/region.py`` (chargé seulement quand on s'en sert).
 
 from __future__ import annotations
 
-import inspect
 import logging
 import re
 import time
@@ -89,16 +88,6 @@ CAPTURE_TIMEOUT_MS = 2500  # sans réponse du moteur après ce temps : on dit qu
 CHECK_TIMEOUT_MS = 30000
 RESTART_DELAY_MS = 350  # plusieurs changements d'appareil de suite = une seule relance
 RESTART_TIMEOUT_MS = 12000  # la relance ne répond pas : le bouton redevient utilisable
-
-
-def _picker_options(**options: Any) -> dict[str, Any]:
-    """Options du choix de touche, sans celles que ``widgets.KeyPicker`` ne connaît pas encore.
-
-    ``must_press`` (refuser une touche que l'appli ne sait pas appuyer pour toi) arrive avec une
-    version plus récente des composants : sans elle, le choix marche comme avant.
-    """
-    known = inspect.signature(widgets.KeyPicker).parameters
-    return {name: value for name, value in options.items() if name in known}
 
 
 # ---------------------------------------------------------------- appareils audio
@@ -646,8 +635,8 @@ class SettingsPage(Page):
                         "Discord) : l'appli la tiendra appuyée pendant le son. Sinon, laisse vide.")
         # une touche que l'appli ne sait pas appuyer pour toi est refusée dès le choix
         self.ptt_picker = widgets.KeyPicker(cell, app, app.var("ptt_key"), exclusive=True,
-                                            mouse=True, on_change=lambda _n: self._keys_changed(),
-                                            **_picker_options(must_press=True))
+                                            mouse=True, must_press=True,
+                                            on_change=lambda _n: self._keys_changed())
         self.ptt_picker.pack(fill="x")
 
     def _refresh_audio(self) -> None:
@@ -1135,7 +1124,10 @@ class SettingsPage(Page):
                     row=i, column=0, sticky="new", padx=(0, px(14)), pady=(top + px(8), 0))
                 cell = ttk.Frame(self.keys_box)
                 cell.grid(row=i, column=1, sticky="ew", pady=(top, 0))
+                # « Jouer un son » envoie un son dans ton micro : prévenir si la touche sert
+                # aussi à écrire (Discord, tchat du jeu)
                 picker = widgets.KeyPicker(cell, app, app.var(f"hotkeys.{name}", default=""),
+                                           warn_typing=(name == "play"),
                                            on_change=lambda _n: self._keys_changed())
                 picker.pack(fill="x")
                 if name == "next_nation":  # en jeu, sans voir la fenêtre : le joueur doit le savoir

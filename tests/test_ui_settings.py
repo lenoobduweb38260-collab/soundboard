@@ -594,8 +594,8 @@ def test_volumes_and_switches(app, page, monkeypatch):
 
 
 def test_talk_key_refuses_a_key_already_used(app, page, monkeypatch):
-    if hasattr(widgets, "can_press"):  # sous Linux, l'appli ne sait pas appuyer sur les
-        monkeypatch.setattr(widgets, "can_press", lambda _name: True)  # boutons latéraux
+    # sous Linux, l'appli ne sait pas appuyer sur les boutons latéraux de la souris
+    monkeypatch.setattr(widgets, "can_press", lambda _name: True)
     open_tab(app, page, "audio")
     assert page.ptt_picker.mouse and page.ptt_picker.exclusive
     assert page.ptt_picker.choose("f8") is False  # F8 = « Jouer un son »
@@ -611,9 +611,8 @@ def test_talk_key_refuses_a_key_already_used(app, page, monkeypatch):
 def test_talk_key_the_app_cannot_press_is_refused(app, page, monkeypatch):
     """Une touche pour parler que l'appli ne sait pas appuyer : refusée dès le choix, avec un
     message, au lieu de ne rien faire en partie sans prévenir."""
-    if not hasattr(widgets, "can_press"):
-        pytest.skip("le choix de touche ne sait pas encore refuser une touche (composants)")
     open_tab(app, page, "audio")
+    assert page.ptt_picker.must_press  # l'option est posée directement, sans détour
     monkeypatch.setattr(widgets, "can_press", lambda name: name != "num5")
     assert page.ptt_picker.choose("num5") is False
     assert app.cfg["ptt_key"] == "" and has_toast(app, "ne sait pas appuyer", "error")
@@ -777,6 +776,14 @@ def test_keys_tab_lists_every_shortcut(app, page):
     assert ("Ta nation est alors choisie à la main : l'appli ne la reconnaît plus toute seule. "
             "Pour revenir, clique sur « Auto » dans l'Accueil.") in shown
     assert not any(picker.mouse for picker in page.key_pickers.values())  # clavier seulement
+    # seul « Jouer un son » envoie un son dans ton micro : lui seul prévient pour une lettre
+    assert [n for n, picker in page.key_pickers.items() if picker.warn_typing] == ["play"]
+    assert page.key_pickers["play"].choose("a") and has_toast(app, "sert aussi à écrire", "warn")
+    app.toasts.clear()
+    assert page.key_pickers["toggle"].choose("b") and not has_toast(app, "sert aussi à écrire")
+    page.key_pickers["play"].choose("f8")
+    page.key_pickers["toggle"].choose("f9")
+    app.toasts.clear()
     assert not page.keys_warning.winfo_manager()
     # changer une touche
     assert page.key_pickers["stop"].choose("f11") and app.cfg["hotkeys"]["stop"] == "f11"
