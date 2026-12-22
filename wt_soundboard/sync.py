@@ -91,11 +91,17 @@ def _safe_rel(rel: str) -> bool:
     return True
 
 
+def _place(folder: str) -> str:
+    """« Suède », « Toutes les nations » : le dossier d'un son, dit au joueur (sans parenthèses,
+    il est écrit entre parenthèses)."""
+    return "Toutes les nations" if folder == COMMON else folder_label(folder)
+
+
 def _where(rel: str) -> str:
     """« voix_1 (Suède) » : un son nommé pour le joueur, sans dossier ni extension."""
     parts = str(rel).split("/")
     stem = parts[-1].rsplit(".", 1)[0] if "." in parts[-1] else parts[-1]
-    return f"{stem} ({folder_label(parts[0])})" if len(parts) > 1 else stem
+    return f"{stem} ({_place(parts[0])})" if len(parts) > 1 else stem
 
 
 def _local_paths(remote: dict[str, str]) -> tuple[dict[str, str], list[str]]:
@@ -254,7 +260,7 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
     remote_of, twins = _local_paths(safe)
     for rel in twins:
         log.info("Synchro : %s ignoré (même nom qu'un autre son, aux majuscules près)", rel)
-        progress(f"Ignoré : deux sons du dépôt portent le même nom ({_where(rel)})")
+        progress(f"Ignoré (deux sons du dépôt portent le même nom) : {_where(rel)}")
     files = {mine: safe[rel] for mine, rel in remote_of.items()}
     stats = {"downloaded": 0, "unchanged": 0, "removed": 0, "total": len(files),
              "kept": 0, "trashed": 0, "failed": 0, "refused": 0}
@@ -295,7 +301,7 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
     current = 0  # premier son de ``todo`` pas encore traité
     try:
         for current, rel in enumerate(todo):
-            where = f" ({folder_label(rel.split('/', 1)[0])})" if "/" in rel else ""
+            where = f" ({_place(rel.split('/', 1)[0])})" if "/" in rel else ""
             log.info("Synchro : téléchargement %d/%d : %s", current + 1, len(todo), rel)
             progress(f"Récupération des voix : {current + 1} sur {len(todo)}{where}")
             sha = files[rel]

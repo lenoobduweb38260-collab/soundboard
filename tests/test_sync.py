@@ -606,7 +606,7 @@ def test_progress_speaks_to_the_player(tmp_path):
     said: list[str] = []
     sync.sync_sounds("me/sb", dest, fetch=remote.fetch, progress=said.append)
     assert "Récupération des voix : 2 sur 2 (Suède)" in said
-    assert any(line.startswith("Récupération des voix : 1 sur 2 (Toutes les nations") for line in said)
+    assert "Récupération des voix : 1 sur 2 (Toutes les nations)" in said
     assert not [line for line in said if "/" in line or ".mp3" in line or ".wav" in line]
 
 
