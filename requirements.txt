@@ -1,11 +1,14 @@
-numpy>=1.26
-scipy>=1.11
-Pillow>=10
-mss>=9.0
-sounddevice>=0.4.6
-soundfile>=0.12
-pynput>=1.7.6
-sv-ttk>=2.6
-PyAudioWPatch>=0.2.12; sys_platform == "win32"
+# Borne haute = prochaine version majeure : l'exe publié n'en prend jamais une sans qu'on l'ait
+# essayée (une version majeure peut tout casser). Pour en changer : relever la borne, puis
+# laisser passer les essais. pycaw est numérotée par dates (pas de version majeure).
+numpy>=1.26,<3
+scipy>=1.11,<2
+Pillow>=10,<14
+mss>=9.0,<11
+sounddevice>=0.4.6,<0.6
+soundfile>=0.12,<0.15
+pynput>=1.7.6,<2
+sv-ttk>=2.6,<3
+PyAudioWPatch>=0.2.12,<0.3; sys_platform == "win32"
 proc-tap==1.1.1; sys_platform == "win32"
 pycaw>=20240210; sys_platform == "win32"

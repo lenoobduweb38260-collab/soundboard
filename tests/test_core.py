@@ -1,5 +1,8 @@
-"""Essais des images (détection à l'écran, screen.py) et des dessins lissés (ui/draw.py)."""
+"""Essais des images (détection à l'écran, screen.py), des dessins lissés (ui/draw.py) et de la
+fenêtre « Enregistrer ma voix » (ui/dialogs/record.py)."""
+import ctypes
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +48,160 @@ def test_template_scaling_for_new_resolution():
 def test_union_box():
     assert screen.union_box([(0, 0, 10, 10), (20, 5, 5, 30)]) == (0, 0, 25, 35)
 
+
+
+# ------------------------------------------------------------------ photo de l'écran (ScreenGrabber)
+class _FakeScreens:
+    """Les écrans vus par mss : une liste qu'on peut changer (résolution changée, écran débranché).
+    Chaque ``FakeSct`` lit la liste à sa première demande et la garde, comme mss."""
+
+    def __init__(self, *sizes):
+        self.sizes = list(sizes)
+        self.grabs: list[dict] = []
+        self.context = "session"  # réglage d'échelle du fil (voir full_resolution)
+        self.seen: list[tuple[str, str]] = []
+        self.broken = False
+
+    def open(self):
+        if self.broken:
+            raise RuntimeError("écran en cours de changement")
+        self.seen.append(("ouverture", self.context))
+        return _FakeSct(self)
+
+
+class _FakeSct:
+    def __init__(self, screens):
+        self.screens = screens
+        self._monitors = None
+
+    @property
+    def monitors(self):
+        if self._monitors is None:
+            self.screens.seen.append(("liste", self.screens.context))
+            whole = {"left": 0, "top": 0, "width": sum(w for w, _ in self.screens.sizes),
+                     "height": max((h for _, h in self.screens.sizes), default=0)}
+            left, mons = 0, [whole]
+            for w, h in self.screens.sizes:
+                mons.append({"left": left, "top": 0, "width": w, "height": h})
+                left += w
+            self._monitors = mons
+        return self._monitors
+
+    def grab(self, area):
+        self.screens.grabs.append(dict(area))
+        self.screens.seen.append(("photo", self.screens.context))
+        ys, xs = np.mgrid[area["top"]:area["top"] + area["height"],
+                          area["left"]:area["left"] + area["width"]]
+        return np.dstack([xs % 251, ys % 241, (xs + ys) % 239, np.full_like(xs, 255)]).astype(np.uint8)
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+@pytest.fixture
+def fake_screens(monkeypatch):
+    screens = _FakeScreens((1920, 1080))
+    monkeypatch.setattr(screen, "mss", object())  # (mss « installé »)
+    monkeypatch.setattr(screen, "_open_mss", screens.open)
+    return screens
+
+
+def test_missing_screen_falls_back_to_the_main_one_and_says_so(fake_screens):
+    """Écran n° 2 choisi puis débranché : la photo se fait sur l'écran principal, et le moteur
+    peut le savoir (``used_index``) pour le dire au joueur."""
+    fake_screens.sizes = [(1920, 1080), (1280, 1024)]
+    two = screen.ScreenGrabber(2)
+    assert (two.requested_index, two.used_index, two.size) == (2, 2, (1280, 1024))
+    fake_screens.sizes = [(1920, 1080)]
+    gone = screen.ScreenGrabber(2)
+    assert (gone.requested_index, gone.used_index, gone.size) == (2, 1, (1920, 1080))
+    assert screen.ScreenGrabber(1).used_index == 1
+
+
+def test_current_size_sees_a_new_resolution(fake_screens):
+    """Le jeu passe l'écran en 1280×720 après l'ouverture de l'appli : la photo déjà prête garde
+    l'ancienne taille (mss la garde), ``current_size`` voit la nouvelle."""
+    grabber = screen.ScreenGrabber(1)
+    assert grabber.size == screen.current_size(1) == (1920, 1080)
+    fake_screens.sizes = [(1280, 720)]
+    assert grabber.size == (1920, 1080)  # (c'est pour ça qu'il faut demander à neuf)
+    assert screen.current_size(1) == (1280, 720)
+    assert screen.current_size(2) == (1280, 720)  # écran absent : le principal, comme la photo
+    assert screen.ScreenGrabber(1).size == (1280, 720)
+    fake_screens.broken = True
+    assert screen.current_size(1) is None  # jamais d'erreur : « je ne sais pas »
+
+
+def test_grab_parts_takes_one_photo_and_copies_only_the_zones(fake_screens):
+    """Deux modèles d'image dans deux coins : une seule photo, mais seules les deux petites zones
+    sont copiées (avant, tout le rectangle qui les englobe l'était, presque tout l'écran)."""
+    grabber = screen.ScreenGrabber(1)
+    boxes = [(20, 20, 150, 60), (1600, 760, 300, 300)]
+    parts = grabber.grab_parts(boxes)
+    assert len(fake_screens.grabs) == 1
+    assert fake_screens.grabs[0] == {"left": 20, "top": 20, "width": 1880, "height": 1040}
+    whole = grabber.grab(screen.union_box(boxes))
+    for (x, y, w, h), part in zip(boxes, parts):
+        assert part.shape == (h, w, 3) and part.dtype == np.uint8 and part.flags.c_contiguous
+        assert np.array_equal(part, whole[y - 20:y - 20 + h, x - 20:x - 20 + w])
+    assert not np.shares_memory(parts[0], parts[1])
+    assert grabber.grab_parts([]) == []
+
+
+def test_full_resolution_photo_sets_the_thread_then_puts_it_back(fake_screens, monkeypatch):
+    """Photo en vraie taille (mesure sur la carte, écran à une autre échelle) : le fil passe en
+    « par écran » pour ouvrir mss, lire les écrans et prendre la photo, puis revient à son réglage."""
+    calls = []
+    per_monitor = ctypes.c_void_p(-4).value  # (vu sans signe par ctypes)
+
+    handles = {"session": 0x1234, "par écran": 0x5678}  # réglage du fil -> son numéro Windows
+    names = {0x1234: "session", 0x5678: "par écran", per_monitor: "par écran"}
+
+    def setter(context):
+        calls.append(context.value)
+        old = fake_screens.context
+        fake_screens.context = names[context.value]
+        return handles[old]
+
+    monkeypatch.setattr(screen, "_thread_dpi_setter", lambda: setter)
+    normal = screen.ScreenGrabber(1)
+    normal.grab((0, 0, 10, 10))
+    assert calls == [] and normal.full_resolution is False
+    assert set(context for _, context in fake_screens.seen) == {"session"}
+
+    fake_screens.seen.clear()
+    full = screen.ScreenGrabber(1, full_resolution=True)
+    assert full.full_resolution is True and fake_screens.context == "session"
+    full.grab((0, 0, 10, 10))
+    full.grab_parts([(0, 0, 5, 5)])
+    assert fake_screens.context == "session"  # le fil est remis comme avant après chaque photo
+    assert [what for what, _ in fake_screens.seen] == ["ouverture", "liste", "photo", "photo"]
+    assert set(context for _, context in fake_screens.seen) == {"par écran"}
+    assert calls[-4:] == [per_monitor, 0x1234] * 2  # (les deux photos)
+    with screen.full_resolution() as applied:
+        assert applied is True and fake_screens.context == "par écran"
+    assert screen.current_size(1, full_resolution=True) == (1920, 1080)
+    assert fake_screens.context == "session"
+
+    # Windows trop ancien (la fonction manque ou refuse) : photo normale, sans erreur
+    monkeypatch.setattr(screen, "_thread_dpi_setter", lambda: None)
+    assert screen.ScreenGrabber(1, full_resolution=True).full_resolution is False
+    monkeypatch.setattr(screen, "_thread_dpi_setter", lambda: lambda context: 0)
+    with screen.full_resolution() as applied:
+        assert applied is False
+
+
+def test_full_resolution_does_nothing_outside_windows(monkeypatch):
+    monkeypatch.setattr(screen.sys, "platform", "linux")
+    assert screen._thread_dpi_setter() is None  # noqa: SLF001
+    with screen.full_resolution() as applied:
+        assert applied is False
 
 # ------------------------------------------------------------------ images : comme avec OpenCV
 # L'appli comparait et redimensionnait les images avec OpenCV ; elle le fait maintenant avec
@@ -393,3 +550,97 @@ def test_dimmed_icon_is_distinguished():
     hay_dim = np.clip(hay_dim + rng.integers(0, 5, hay_dim.shape), 0, 255).astype(np.uint8)
     assert screen.match_score(hay_bright, icon) > 0.9
     assert screen.match_score(hay_dim, icon) < 0.8
+
+
+# ------------------------------------------------------------------ « Enregistrer ma voix »
+def _flat(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def test_the_mic_settings_of_windows_are_named_the_same_everywhere():
+    """« Je n'ai rien entendu » et « Ton micro ne s'ouvre pas » montrent le même menu de Windows
+    (« Microphone », pas « Micro » ; « Confidentialité et sécurité » sous Windows 11)."""
+    pytest.importorskip("tkinter")
+    from wt_soundboard import audio
+    from wt_soundboard.ui.dialogs import record
+
+    for text in (audio.MIC_BLOCKED_TEXT, record.MUTED):
+        assert "Confidentialité et sécurité" in _flat(text), text
+        assert "Microphone" in _flat(text), text
+    assert "Micro)" not in _flat(record.MUTED)
+
+
+def _tk_app(tmp_path):
+    """L'appli entière, sans réseau ni écoute (fenêtres « Enregistrer ma voix » et suivantes)."""
+    tk = pytest.importorskip("tkinter")
+    pytest.importorskip("sv_ttk")
+    try:
+        tk.Tk().destroy()
+    except tk.TclError:
+        pytest.skip("pas d'écran")
+    from wt_soundboard.ui import app as app_mod
+
+    app = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    app.geometry("+0+0")
+    return app
+
+
+def _spin(app, seconds: float = 0.2, until=None) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not (until is not None and until()):
+        app.update()
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def tk_app(tmp_path):
+    app = _tk_app(tmp_path)
+    _spin(app, 0.15)
+    yield app
+    from wt_soundboard.ui import widgets
+
+    widgets.Dialog.auto = None
+    _spin(app, 60, until=lambda: not app._bg_threads)  # noqa: SLF001 - fils de fond du démarrage
+    errors, violations = list(app.errors), list(app.thread_violations)
+    app.close()
+    assert app.live_threads() == [] and errors == [] and violations == []
+
+
+def _open_recorder(app):
+    dlg = app.open_recorder(event="reload")
+    _spin(app, 8, until=lambda: dlg.state in ("idle", "nomic") and not dlg._monitor_busy)  # noqa: SLF001
+    assert dlg.state in ("idle", "nomic")
+    return dlg
+
+
+def test_recorder_shrinks_on_a_small_screen(tk_app, monkeypatch):
+    """Portable de 768 px de haut avec l'interface agrandie : la fenêtre était plus haute que
+    l'écran (mesuré sous Windows : 812 px pour 720 utiles) et « Annuler » passait sous la barre
+    des tâches. Elle se fait plus basse : moins de marges et un rond plus petit, puis sans la
+    phrase d'explication si ça ne suffit pas."""
+    from wt_soundboard.ui import theme
+    from wt_soundboard.ui.dialogs import record
+
+    normal = _open_recorder(tk_app)
+    assert normal.compact is False and normal.intro_label.winfo_ismapped()
+    full = normal.winfo_reqheight()
+    normal.close(None)
+    margin = theme.px(record.SCREEN_MARGIN)
+
+    small = full + margin - theme.px(40)  # il manque un peu de place
+    monkeypatch.setattr(record.RecorderDialog, "winfo_screenheight", lambda self: small)
+    dlg = _open_recorder(tk_app)
+    assert dlg.compact is True
+    assert dlg.winfo_reqheight() + margin <= small
+    assert dlg.intro_label.winfo_ismapped()  # la phrase du haut reste : assez de place sans elle
+    assert dlg.cancel_button.winfo_ismapped() and dlg.button.winfo_ismapped()
+    assert int(dlg.button.cget("height")) == theme.px(record.COMPACT_BUTTON_SIZE)
+    dlg.close(None)
+
+    tiny = full + margin - theme.px(140)  # il en manque beaucoup
+    monkeypatch.setattr(record.RecorderDialog, "winfo_screenheight", lambda self: tiny)
+    dlg = _open_recorder(tk_app)
+    assert dlg.compact is True and not dlg.intro_label.winfo_ismapped()
+    assert dlg.winfo_reqheight() + margin <= tiny
+    assert dlg.cancel_button.winfo_ismapped() and dlg.status.winfo_exists()
+    dlg.close(None)
