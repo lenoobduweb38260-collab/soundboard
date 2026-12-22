@@ -243,6 +243,24 @@ def test_github_sound_put_in_the_trash_never_comes_back(tmp_path):
     assert _trash(dest) == []
 
 
+def test_voice_renamed_by_the_player_never_comes_back_twice(tmp_path):
+    """Le joueur renomme une voix (« voix_1 » -> « Allez ») : l'ancien nom ne revient pas, même
+    si le dépôt renomme la voix, et même après « Tout remettre » (sinon elle serait en double)."""
+    dest = tmp_path / "sounds"
+    voice = _wav(value=0.2)
+    remote = Remote({"usa/reload/voix_1.wav": voice})
+    remote.sync(dest)
+    lib = SoundLibrary(dest)
+    mine = lib.rename(dest / "usa" / "reload" / "voix_1.wav", "Allez")
+    assert remote.sync(dest)["downloaded"] == 0
+    remote.files = {"usa/reload/voix_01.wav": voice}  # le dépôt renomme sa voix
+    stats = remote.sync(dest)
+    assert stats["downloaded"] == 0 and stats["refused"] == 1
+    assert lib.refused_count() == 0 and lib.forget_refused() == 0  # (« Tout remettre »)
+    assert remote.sync(dest)["downloaded"] == 0
+    assert sorted(p.name for p in (dest / "usa" / "reload").iterdir()) == [mine.name]
+
+
 def test_sound_trashed_during_the_download_is_not_put_back(tmp_path):
     dest = tmp_path / "sounds"
     remote = Remote({"usa/reload/a.wav": b"V1"})

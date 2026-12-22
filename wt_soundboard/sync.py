@@ -27,6 +27,7 @@ from wt_soundboard.library import (
     AUDIO_EXTS,
     TRASH,
     LibraryError,
+    read_deleted,
     read_refused,
     unique_path,
     update_refused,
@@ -365,19 +366,26 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
 
 def _refused_now(dest: Path, files: dict[str, str], previous: dict[str, str]) -> dict[str, str]:
     """Les sons refusés par le joueur. Un son refusé que le dépôt a seulement renommé (nom
-    nouveau, même empreinte, même dossier) est refusé lui aussi, et noté."""
+    nouveau, même empreinte, même dossier) est refusé lui aussi, et noté (comme le son
+    d'origine : supprimé, ou renommé / rangé ailleurs par le joueur)."""
     refused = read_refused(dest)
-    pairs = {(rel.rsplit("/", 1)[0], sha) for rel, sha in refused.items()}
+    deleted = read_deleted(dest)
+    pairs = {(rel.rsplit("/", 1)[0], sha): rel in deleted for rel, sha in refused.items()}
     renamed = {rel: sha for rel, sha in files.items()
                if rel not in refused and rel not in previous
                and (rel.rsplit("/", 1)[0], sha) in pairs and not os.path.lexists(dest / rel)}
     if not renamed:
         return refused
+    gone = {rel: sha for rel, sha in renamed.items() if pairs[(rel.rsplit("/", 1)[0], sha)]}
+    elsewhere = {rel: sha for rel, sha in renamed.items() if rel not in gone}
     try:
-        return update_refused(dest, add=renamed)
+        if gone:
+            update_refused(dest, add=gone)
+        if elsewhere:
+            update_refused(dest, add=elsewhere, moved=True)
     except LibraryError as exc:  # pas noté pour la prochaine fois, mais pas remis cette fois-ci
         log.warning("Synchro : liste des sons refusés non enregistrée (%s)", exc)
-        return {**refused, **renamed}
+    return {**refused, **renamed}
 
 
 def _install(dest: Path, rel: str, data: bytes, sha: str, old: str | None, library: Any,

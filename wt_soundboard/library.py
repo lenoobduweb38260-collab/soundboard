@@ -269,40 +269,67 @@ def _stamp(path: Path) -> tuple[int, int]:
 _REFUSED_LOCK = threading.Lock()  # la bibliothèque (fil de l'interface) et la synchro (fil de fond)
 
 
-def read_refused(root: Path) -> dict[str, str]:
-    """Sons GitHub refusés par le joueur : {chemin relatif : empreinte Git du son}.
-
-    Fichier absent, abîmé ou illisible : rien de refusé (jamais de plantage).
-    """
+def _read_refused_file(root: Path) -> tuple[dict[str, str], set[str]]:
+    """({chemin : empreinte} des refusés, chemins refusés parce que la voix a été renommée ou
+    rangée ailleurs par le joueur). Fichier absent, abîmé ou illisible : rien (jamais de plantage)."""
     try:
         raw = read_json(Path(root) / REFUSED_FILE)
         sounds = raw.get("sounds") if isinstance(raw, dict) else None
+        moved = raw.get("moved") if isinstance(raw, dict) else None
     except (OSError, ValueError, AttributeError):
-        return {}
+        return {}, set()
     if not isinstance(sounds, dict):
-        return {}
-    return {k: v for k, v in sounds.items() if isinstance(k, str) and isinstance(v, str)}
+        return {}, set()
+    refused = {k: v for k, v in sounds.items() if isinstance(k, str) and isinstance(v, str)}
+    kept = {k for k in moved if isinstance(k, str) and k in refused} if isinstance(moved, list) else set()
+    return refused, kept
+
+
+def read_refused(root: Path) -> dict[str, str]:
+    """Sons GitHub refusés par le joueur : {chemin relatif : empreinte Git du son}.
+
+    (Supprimés, ou renommés / rangés ailleurs : leur ancien chemin ne doit pas revenir.)
+    Fichier absent, abîmé ou illisible : rien de refusé (jamais de plantage).
+    """
+    return _read_refused_file(root)[0]
+
+
+def read_deleted(root: Path) -> dict[str, str]:
+    """Les refusés que le joueur a vraiment supprimés (pas ceux qu'il a renommés ou rangés
+    ailleurs : ils existent encore sous un autre nom). « Tout remettre » les fait revenir."""
+    refused, moved = _read_refused_file(root)
+    return {k: v for k, v in refused.items() if k not in moved}
 
 
 def update_refused(root: Path, add: dict[str, str] | None = None,
-                   drop: Any = (), clear: bool = False) -> dict[str, str]:
+                   drop: Any = (), clear: bool = False, moved: bool = False) -> dict[str, str]:
     """Ajoute / retire des sons refusés (écriture atomique). Lève ``LibraryError`` si le
-    fichier ne peut pas être écrit : alors rien n'a changé."""
+    fichier ne peut pas être écrit : alors rien n'a changé.
+
+    ``moved`` : les sons ajoutés existent encore sous un autre nom (renommés, rangés ailleurs).
+    ``clear`` oublie les sons supprimés, PAS ceux-là (sinon ils reviendraient en double).
+    """
     root = Path(root)
+    add = dict(add or {})
     with _REFUSED_LOCK:
-        before = read_refused(root)
-        refused = {} if clear else dict(before)
-        refused.update(add or {})
+        before, before_moved = _read_refused_file(root)
+        refused = {k: v for k, v in before.items() if k in before_moved} if clear else dict(before)
+        refused.update(add)
+        kept = set(before_moved) | set(add) if moved else set(before_moved) - set(add)
         for rel in drop:
             refused.pop(rel, None)
-        if refused == before:
+        kept &= set(refused)
+        if refused == before and kept == before_moved:
             return refused
         path = root / REFUSED_FILE
         tmp = path.with_name(f"{REFUSED_FILE}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             root.mkdir(parents=True, exist_ok=True)
             if refused:
-                data = {"version": 1, "sounds": {k: refused[k] for k in sorted(refused)}}
+                data: dict[str, Any] = {"version": 1,
+                                        "sounds": {k: refused[k] for k in sorted(refused)}}
+                if kept:
+                    data["moved"] = sorted(kept)
                 tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
                 replace_retrying(tmp, path)
             else:
@@ -513,30 +540,41 @@ class SoundLibrary:
                 log.warning("Réglages du son non enregistrés (%s) : %s", rel, exc)
 
     def _github_files(self) -> dict[str, str]:
-        """{chemin relatif : empreinte Git} des sons gérés par la synchro GitHub."""
-        path = self._root / GITHUB_MANIFEST
+        """{chemin relatif : empreinte Git} des sons gérés par la synchro GitHub.
+
+        Sans les refusés : la synchro n'y touche plus (un son à toi posé à cet endroit, par
+        exemple la version modifiée d'une voix « remplacée » dans l'éditeur, est à toi).
+        """
+        path, refused_path = self._root / GITHUB_MANIFEST, self._root / REFUSED_FILE
         try:
-            stamp = _stamp(path)
+            stamp: Any = _stamp(path)
         except OSError:
             self._github, self._github_stamp = {}, None
             return self._github
+        try:
+            stamp = (stamp, _stamp(refused_path))
+        except OSError:
+            stamp = (stamp, None)
         if stamp != self._github_stamp:
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-                self._github = ({k: v for k, v in raw.items() if isinstance(k, str)}
-                                if isinstance(raw, dict) else {})
+                github = ({k: v for k, v in raw.items() if isinstance(k, str)}
+                          if isinstance(raw, dict) else {})
             except (OSError, ValueError, RecursionError):
-                self._github = {}
+                github = {}
+            refused = read_refused(self._root) if stamp[1] is not None else {}
+            self._github = {k: v for k, v in github.items() if k not in refused}
             self._github_stamp = stamp
         return self._github
 
-    def _refuse(self, rel: str) -> bool:
+    def _refuse(self, rel: str, moved: bool = False) -> bool:
         """Note un son GitHub comme refusé AVANT de le déplacer (``LibraryError`` sinon : rien
-        n'a bougé). Faux si ce n'est pas un son de GitHub."""
+        n'a bougé). Faux si ce n'est pas un son de GitHub. ``moved`` : renommé / rangé
+        ailleurs (il existe encore : « Tout remettre » ne doit pas le faire revenir en double)."""
         sha = self._github_files().get(rel)
         if sha is None:
             return False
-        update_refused(self._root, add={rel: str(sha)})
+        update_refused(self._root, add={rel: str(sha)}, moved=moved)
         return True
 
     def _unrefuse(self, rel: str) -> None:
@@ -546,13 +584,17 @@ class SoundLibrary:
             log.warning("Son GitHub encore refusé (%s) : %s", rel, exc)
 
     def refused_count(self) -> int:
-        """Nombre de sons GitHub que le joueur a supprimés (la synchro ne les remet pas)."""
-        return len(read_refused(self._root))
+        """Nombre de sons GitHub que le joueur a supprimés (la synchro ne les remet pas).
+
+        Sans ceux qu'il a renommés ou rangés ailleurs : ils sont encore là, sous un autre nom.
+        """
+        return len(read_deleted(self._root))
 
     def forget_refused(self) -> int:
-        """Oublie tous les refus : la prochaine récupération remet ces voix. Renvoie leur nombre."""
+        """Oublie les sons supprimés : la prochaine récupération remet ces voix. Renvoie leur
+        nombre. (Les voix renommées ou rangées ailleurs restent refusées à leur ancien nom.)"""
         with self._lock:
-            n = len(read_refused(self._root))
+            n = len(read_deleted(self._root))
             if n:
                 update_refused(self._root, clear=True)
             return n
@@ -1003,8 +1045,16 @@ class SoundLibrary:
             self._forget(full)
             new_rel = dest.relative_to(self._root).as_posix()
             self._move_meta(rel, new_rel)
-            if new_rel == "/".join(parts[1:]):  # revenu à sa place exacte
+            place = "/".join(parts[1:])
+            if new_rel == place:  # revenu à sa place exacte
                 self._unrefuse(new_rel)
+            elif place in (deleted := read_deleted(self._root)):
+                # revenu à côté (la place était prise) : la voix existe de nouveau, sous un autre
+                # nom ; son ancien nom reste refusé, même après « Tout remettre »
+                try:
+                    update_refused(self._root, add={place: deleted[place]}, moved=True)
+                except LibraryError as exc:
+                    log.warning("Son GitHub refusé non mis à jour (%s) : %s", place, exc)
             return dest
 
     def moved_to_trash(self, old: Path | str, new: Path | str) -> None:
@@ -1065,7 +1115,7 @@ class SoundLibrary:
         new_rel = dest.relative_to(self._root).as_posix()
         # un son GitHub est d'abord refusé à son ancien chemin, sinon la synchro le
         # remettrait : il existerait en double (si ce n'est pas possible, rien ne bouge)
-        refused = self._refuse(rel)
+        refused = self._refuse(rel, moved=True)
         try:
             full.rename(dest)
         except OSError as exc:

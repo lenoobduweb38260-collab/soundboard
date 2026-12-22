@@ -685,8 +685,9 @@ def test_github_sound_restored_beside_another_stays_refused(tmp_path):
     _wav(a, value=0.1)  # un autre son a pris la place entre-temps
     back = lib.restore(gone)
     assert back.name == "a_2.wav" and "germany/reload/a.wav" in library.read_refused(root)
-    assert lib.forget_refused() == 1 and lib.refused_count() == 0  # « tout remettre »
-    assert lib.forget_refused() == 0
+    # la voix est revenue (sous le nom « a_2 ») : plus rien de supprimé, mais « a » reste refusé
+    assert lib.refused_count() == 0 and lib.forget_refused() == 0  # « tout remettre »
+    assert "germany/reload/a.wav" in library.read_refused(root)
 
 
 def test_refused_list_damaged_or_missing_never_crashes(tmp_path):
@@ -747,6 +748,36 @@ def test_github_sound_rename_and_move_refuse_the_old_name(tmp_path):
     assert sorted(library.read_refused(root)) == ["germany/reload/a.wav", "germany/reload/b.wav"]
     assert [e.name for e in lib.entries("germany", "reload")] == ["Feuer"]
     assert not [p for p in root.rglob("*.part")]
+    # pas « supprimées » : la corbeille n'en parle pas, et « Tout remettre » ne les fait pas
+    # revenir (elles existeraient en double, sous l'ancien et le nouveau nom)
+    assert lib.refused_count() == 0 and lib.forget_refused() == 0
+    assert sorted(library.read_refused(root)) == ["germany/reload/a.wav", "germany/reload/b.wav"]
+
+
+def test_forget_refused_keeps_the_voices_renamed_by_the_player(tmp_path):
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    _github(root, "germany/reload/a.wav", "germany/reload/b.wav")
+    lib.rename(a, "Feuer")
+    lib.remove(b).unlink()  # (fichier de la corbeille effacé à la main : seul le refus reste)
+    assert lib.refused_count() == 1
+    assert lib.forget_refused() == 1 and lib.refused_count() == 0
+    assert library.read_refused(root) == {"germany/reload/a.wav": "sha"}
+    assert library.read_deleted(root) == {}
+
+
+def test_a_sound_of_yours_at_a_refused_place_is_yours(tmp_path):
+    """Une voix refusée, puis un son à toi posé au même endroit (« Remplacer » dans l'éditeur) :
+    c'est un son à toi, pas une voix toute prête."""
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    _github(root, "germany/reload/a.wav")
+    lib.remove(a)
+    _wav(a, value=0.3)
+    assert lib.source_of(a) == "local" and lib.entry(a).source == "local"
+    gone = lib.remove(a)  # à la corbeille comme un son à toi ; la voix reste refusée
+    assert gone.parent.parent.parent.name == ".corbeille"
+    assert library.read_refused(root) == {"germany/reload/a.wav": "sha"}
 
 
 def test_real_sync_then_library_sees_github_sources(tmp_path):

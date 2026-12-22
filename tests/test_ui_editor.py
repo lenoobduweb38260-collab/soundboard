@@ -1113,6 +1113,7 @@ def test_replace_a_github_sound_keeps_its_name(app, audio):
     assert edited.result == old and old.read_bytes() != before
     assert [p.read_bytes() for p in lib.trash()] == [before]
     assert "usa/reload/Rechargez.wav" in library_mod.read_refused(app.cfg.sounds_path)
+    assert lib.source_of(old) == "local"  # (la version modifiée est à toi)
     assert any("corbeille" in t for t in toasts(app))
     assert not any("GitHub" in t or "désactivé" in t for t in toasts(app))
 
