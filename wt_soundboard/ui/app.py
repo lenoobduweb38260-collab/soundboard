@@ -112,7 +112,8 @@ FRIENDLY_ERRORS = {"LibraryError", "NameTaken", "ClipError", "FxError", "UpdateE
                    "RecorderError", "ArtilleryError", "AppAudioError", "LiveError"}
 
 HOTKEY_LABELS: dict[str, str] = {
-    "capture": "Capturer l'écran (réglages avancés)",
+    # « photo » et pas « capture » : la page « Son du jeu » appelle « captures » les sons gardés (F6)
+    "capture": "Photo de l'écran (réglages avancés)",
     "play": "Jouer un son",
     "toggle": "Pause / reprise",
     "next_nation": "Nation suivante",
@@ -1834,7 +1835,15 @@ class App(tk.Tk):
     # ================================================================ divers
     def copy_log(self) -> None:
         """Copie le journal de l'appli dans le presse-papiers."""
-        text = logsetup.tail() or "\n".join(f"[{stamp}] {line}" for stamp, line in self.activity)
+        text = logsetup.tail()
+        if not text:  # fichier journal illisible : le journal d'activité, masqué lui aussi
+            text = "\n".join(f"[{stamp}] {line}" for stamp, line in self.activity)
+            mask = getattr(logsetup, "_mask_home", None)
+            if callable(mask):
+                try:
+                    text = mask(text)
+                except Exception:  # noqa: BLE001
+                    log.debug("Masquage du journal impossible", exc_info=True)
         crash = logsetup.crash_tail(self.base)
         if crash:  # un plantage « dur » d'une fois précédente (fichier à part)
             text = f"{text}\n\n--- Dernier plantage ---\n{crash}"

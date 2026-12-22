@@ -1134,6 +1134,25 @@ def test_copy_log_and_theme_switch(app):
 
 
 # ---------------------------------------------------------------- widgets
+def test_copied_log_hides_the_home_folder_even_without_the_log_file(app, monkeypatch):
+    """Secours (fichier journal illisible) : le journal d'activité copié cache aussi ton dossier
+    personnel (donc ton nom)."""
+    from wt_soundboard import logsetup
+
+    monkeypatch.setattr(logsetup, "tail", lambda *a, **k: "")
+    app.log(f"Son ajouté : {Path.home() / 'Musique' / 'cri.wav'}")
+    app.copy_log()
+    copied = app.clipboard_get()
+    assert "cri.wav" in copied and str(Path.home()) not in copied
+    app.toasts.clear()
+
+
+def test_screen_photo_hotkey_is_not_called_capture(app):
+    """F6 garde un son (« Tes captures ») ; F7 prend une photo de l'écran : pas le même mot."""
+    assert app.hotkey_labels["capture"].startswith("Photo de l'écran")
+    assert "aptur" not in app.hotkey_labels["capture"]
+
+
 def test_flags_exist_for_every_nation_and_differ():
     arrays = {key: flags.flag_array(key, 48, 32) for key in list(nations.NATIONS) + ["auto", "common"]}
     for key, array in arrays.items():
