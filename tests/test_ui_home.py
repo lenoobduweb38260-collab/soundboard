@@ -222,18 +222,37 @@ def test_mic_step_says_what_is_wrong():
         "ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")
     step = home.mic_step(audio, cfg, ["cable"])
     assert (step.kind, step.mode) == ("warn", "stopped") and "Relancer le son" in step.text
+    # seul le micro s'est arrêté (débranché) : c'est sa voix qui ne passe plus
+    step = home.mic_step(audio, cfg, ["mic"])
+    assert (step.kind, step.mode) == ("warn", "stopped")
+    assert step.text.startswith("Ta voix ne passe plus : ton micro s'est arrêté")
+    assert "Relancer le son" in step.text
+    assert home.mic_step(audio, cfg, ["mic", "cable"]).text.startswith("Un appareil de son")
 
 
-def test_never_seen_devices_say_to_restart_the_app_or_the_pc():
-    """La liste des appareils n'est lue qu'au lancement : un appareil jamais vu demande de
-    relancer l'appli (ou le PC après l'installation de VB-Cable), pas seulement « réessaie »."""
+def test_fake_mic_that_refuses_to_start_asks_to_restart_the_sound():
+    """Le pilote du faux micro refuse de démarrer (audio.CABLE_BLOCKED_TEXT) : rien à corriger
+    dans Réglages, seulement « Relancer le son » (avant : « corrige le réglage du son »)."""
+    cfg = {"mic_passthrough": True, "output_device": ""}
+    audio = types.SimpleNamespace(error=audio_mod.CABLE_BLOCKED_TEXT, cable=None, mic=None)
+    step = home.mic_step(audio, cfg)
+    assert (step.kind, step.mode, step.todo) == ("error", "nocard", "relance le son")
+    assert step.text == f"Le son ne marche pas : {audio_mod.CABLE_BLOCKED_TEXT}."
+    assert "Relancer le son" in step.text
+
+
+def test_new_devices_are_found_by_restarting_the_sound():
+    """« Relancer le son » relit la liste des appareils (audio.refresh_devices) : un micro
+    branché après le lancement est trouvé sans relancer l'appli. Seule l'installation de
+    VB-Cable demande de redémarrer le PC."""
     cfg = {"mic_passthrough": True, "output_device": ""}
     audio = types.SimpleNamespace(error=None, cable=None, mic=None)
     assert "Si tu viens de l'installer, redémarre le PC." in home.mic_step(audio, cfg).text
     audio.cable = object()
     step = home.mic_step(audio, cfg)
     assert step.mode == "novoice" and "réessaie" not in step.text
-    assert "clique sur « Relancer le son »" in step.text and "relance l'appli" in step.text
+    assert step.text.endswith("Branche-le, puis clique sur « Relancer le son ».")
+    assert "relance l'appli" not in step.text
 
 
 def test_windows_output_on_the_fake_mic_is_a_warning():
@@ -249,6 +268,8 @@ def test_windows_output_on_the_fake_mic_is_a_warning():
     # (son casque peut encore donner les sons de l'appli : c'est le jeu qu'il n'entend plus)
     assert "tu ne l'entends plus" in step.text and "n'entends rien" not in step.text
     assert step.todo == "choisis ton casque dans Windows"
+    # (vu au lancement du son : après le changement dans Windows, il faut le relancer)
+    assert step.text.endswith("Puis clique sur « Relancer le son ».")
     audio.default_is_cable = "oui"  # (seul un vrai True compte)
     assert home.mic_step(audio, cfg).kind == "ok"
 
@@ -989,6 +1010,7 @@ def test_test_button_says_why_the_headset_is_silent():
     audio.part_problems = []
     audio.default_is_cable = True  # Windows envoie le son du PC dans le faux micro
     assert "Windows envoie le son de ton PC dans le faux micro" in home.monitor_reason(audio, cfg)
+    assert home.monitor_reason(audio, cfg).endswith("Puis clique sur « Relancer le son ».")
 
 
 def test_test_failure_has_a_button_to_the_log(app, page, monkeypatch):
@@ -1032,6 +1054,8 @@ def test_windows_output_on_the_fake_mic_on_the_page(app, page, monkeypatch):
     assert "étape 1 : choisis ton casque dans Windows" in text_of(page.subtitle_label)
     assert shown(page.windows_sound_button)
     assert str(page.windows_sound_button.cget("style")) == "Accent.TButton"
+    # puis « Relancer le son » (la sortie de Windows est lue au lancement du son)
+    assert shown(page.retry_button) and str(page.retry_button.cget("style")) == "TButton"
     assert shown(page.cable_link)
     import os
 

@@ -116,6 +116,10 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
         if reason.lower().startswith(NO_CARD):  # rien à choisir dans Réglages : on réessaie
             return Step("error", f"Le son ne marche pas : {reason}.", "fais marcher le son",
                         "nocard")
+        blocked = str(getattr(audio_mod, "CABLE_BLOCKED_TEXT", "") or "")
+        if blocked and reason.lower().startswith(blocked.split(".")[0].lower()):
+            # le pilote du faux micro refuse de démarrer : rien à choisir dans Réglages non plus
+            return Step("error", f"Le son ne marche pas : {reason}.", "relance le son", "nocard")
         # appareil introuvable, micro mal choisi… : le remède est dans Réglages
         return Step("error", f"Le son ne marche pas : {reason}.", "corrige le réglage du son",
                     "error")
@@ -124,11 +128,15 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
         if chosen:
             return Step("error", f"Le faux micro choisi dans Réglages est introuvable ({chosen}).",
                         "retrouve le faux micro", "missing")
-        # (la liste des appareils n'est lue qu'au lancement de l'appli : un faux micro installé
-        # après n'est vu qu'en relançant l'appli, et l'installation demande de redémarrer le PC)
+        # (« Relancer le son » relit la liste des appareils, mais l'installation de VB-Cable
+        # demande de redémarrer le PC)
         return Step("error", "Il n'est pas installé sur ce PC, ou pas trouvé. Si tu viens de "
                              "l'installer, redémarre le PC.",
                     "installe le faux micro", "missing")
+    if audio_problem and set(audio_problem) == {"mic"}:  # le flux du micro s'est arrêté
+        return Step("warn", "Ta voix ne passe plus : ton micro s'est arrêté (débranché ?). "
+                            "Rebranche-le, puis clique sur « Relancer le son ».",
+                    "relance le son", "stopped")
     if audio_problem:
         return Step("warn", "Un appareil de son s'est arrêté (débranché ?). Rebranche-le, puis "
                             "clique sur « Relancer le son ».", "relance le son", "stopped")
@@ -140,18 +148,19 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
         return Step("warn", text, "relance le son", "stopped")
     if getattr(audio, "default_is_cable", False) is True:
         # tout le son du PC part dans le micro (et le joueur n'entend plus son jeu)
+        # (vu au lancement du son : après le changement dans Windows, il faut le relancer)
         return Step("warn", "Windows envoie tout le son de ton PC dans le faux micro : tes "
                             "coéquipiers entendent ton jeu, et toi, tu ne l'entends plus. "
                             f"Choisis ton casque comme sortie de Windows : {SOUND_SETTINGS} → "
-                            "Sortie.",
+                            "Sortie. Puis clique sur « Relancer le son ».",
                     "choisis ton casque dans Windows", "default_cable")
     if getattr(audio, "mic", None) is not None:
         return Step("ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")
     if cfg.get("mic_passthrough", True):
-        # micro débranché puis rebranché : la relance suffit ; micro jamais vu depuis le
-        # lancement de l'appli : il faut la relancer (la liste des appareils est lue une fois)
+        # (« Relancer le son » relit la liste des appareils : un micro branché après le
+        # lancement de l'appli est trouvé, sauf pendant un enregistrement)
         return Step("warn", "Les sons passent, mais pas ta voix : ton micro n'est pas trouvé. "
-                            "Branche-le, puis clique sur « Relancer le son », ou relance l'appli.",
+                            "Branche-le, puis clique sur « Relancer le son ».",
                     "fais passer ta voix", "novoice")
     return Step("ok", "Prêt : les sons passent par le faux micro. Ta voix n'y est pas renvoyée "
                       "(c'est ton réglage).", "", "ok")
@@ -348,7 +357,8 @@ def monitor_reason(audio: Any, cfg: Any) -> str:
         return "ton casque ne s'ouvre pas. Rebranche-le, puis clique sur « Relancer le son »."
     if getattr(audio, "default_is_cable", False) is True:
         return ("Windows envoie le son de ton PC dans le faux micro. Choisis ton casque comme "
-                f"sortie de Windows : {SOUND_SETTINGS} → Sortie.")
+                f"sortie de Windows : {SOUND_SETTINGS} → Sortie. Puis clique sur « Relancer le "
+                "son ».")
     return "ton casque n'est pas trouvé. Regarde Réglages, onglet « Audio »."
 
 
@@ -774,8 +784,8 @@ class HomePage(Page):
             self.mic_buttons.show(self.settings_button, self.retry_button)
         elif mic.mode in ("nocard", "stopped", "novoice"):
             self.mic_buttons.show(self.retry_button)
-        elif mic.mode == "default_cable":
-            self.mic_buttons.show(self.windows_sound_button)
+        elif mic.mode == "default_cable":  # (puis relancer : c'est vu au lancement du son)
+            self.mic_buttons.show(self.windows_sound_button, self.retry_button)
         else:
             self.mic_buttons.show()
         # le lien « Réglages du son » ferait doublon avec le gros bouton
