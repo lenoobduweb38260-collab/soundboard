@@ -44,17 +44,32 @@ SR = 44100
 
 
 # ---------------------------------------------------------------- aides
+def spin(app, budget: float = 0.05) -> None:
+    """Traite les événements Tk en attente, pendant ``budget`` secondes au plus.
+
+    Pas ``app.update()`` : il traite tout jusqu'à ce qu'il ne reste rien, et des minuteries
+    rapides (40 ms dans ces essais) plus lentes que leur propre période sur une machine lente
+    (Windows de la CI) le font tourner sans fin : l'essai se figeait.
+    """
+    import _tkinter
+
+    end = time.monotonic() + budget
+    while time.monotonic() < end:
+        if not app.tk.dooneevent(_tkinter.ALL_EVENTS | _tkinter.DONT_WAIT):
+            break
+
+
 def pump(app, seconds: float = 0.2) -> None:
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        app.update()
+        spin(app)
         time.sleep(0.005)
 
 
 def wait_for(app, condition, timeout: float = 5.0) -> bool:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        app.update()
+        spin(app)
         if condition():
             return True
         time.sleep(0.005)
