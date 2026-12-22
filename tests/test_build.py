@@ -5,10 +5,12 @@ from __future__ import annotations
 import ast
 import ctypes
 import importlib.util
+import io
 import json
 import struct
 import subprocess
 import sys
+import tarfile
 import zlib
 from pathlib import Path
 
@@ -99,6 +101,29 @@ def test_batch_files_have_windows_line_ends():
     for name in ("build_exe.bat", "lancer.bat"):
         data = (ROOT / name).read_bytes()
         assert data.count(b"\n") == data.count(b"\r\n") > 0, name
+
+
+def _git(*args: str) -> subprocess.CompletedProcess:
+    try:
+        done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("git introuvable")
+    if done.returncode != 0:
+        pytest.skip(f"pas un dépôt git : {done.stderr[:200]!r}")
+    return done
+
+
+def test_batch_files_keep_windows_line_ends_whoever_copies_them():
+    """.gitattributes : un .bat sort TOUJOURS du dépôt avec des fins de ligne Windows, même
+    s'il a été modifié sous Linux, quel que soit le réglage git de la copie, et dans le ZIP
+    de GitHub (fait par « git archive », comme ici)."""
+    for name in ("build_exe.bat", "lancer.bat"):
+        attrs = _git("check-attr", "text", "eol", "--", name).stdout.decode()
+        assert f"{name}: text: set" in attrs and f"{name}: eol: crlf" in attrs, attrs
+        data = _git("archive", "--format=tar", "HEAD", "--", name).stdout
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            body = tar.extractfile(name).read()
+        assert body.count(b"\n") == body.count(b"\r\n") > 0, name
 
 
 # ---------------------------------------------------------------- LISEZ-MOI
