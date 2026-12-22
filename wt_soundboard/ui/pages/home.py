@@ -139,10 +139,11 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> St
             return Step("error", text, "corrige le réglage du son", "error")
         return Step("warn", text, "relance le son", "stopped")
     if getattr(audio, "default_is_cable", False) is True:
-        # tout le son du PC part dans le micro (et le joueur n'entend plus rien)
+        # tout le son du PC part dans le micro (et le joueur n'entend plus son jeu)
         return Step("warn", "Windows envoie tout le son de ton PC dans le faux micro : tes "
-                            "coéquipiers entendent ton jeu, et toi tu n'entends rien. Choisis ton "
-                            f"casque comme sortie de Windows : {SOUND_SETTINGS} → Sortie.",
+                            "coéquipiers entendent ton jeu, et toi, tu ne l'entends plus. "
+                            f"Choisis ton casque comme sortie de Windows : {SOUND_SETTINGS} → "
+                            "Sortie.",
                     "choisis ton casque dans Windows", "default_cable")
     if getattr(audio, "mic", None) is not None:
         return Step("ok", "Prêt : les sons et ta voix passent par le faux micro.", "", "ok")

@@ -676,7 +676,7 @@ def test_failures_say_what_to_do_not_just_see_the_log():
         assert "Le détail est dans le journal" not in text
         assert "éessaie" in text  # (« Réessaie » ou « réessaie » : quoi faire)
     for text in (voice_mod.LISTEN_FAILED, voice_mod.APPLY_FAILED):
-        assert "Aide, « Copier le journal »" in text and "envoie-le" in text
+        assert "dans l'Aide, clique sur « Copier le journal »" in text and "envoie-le" in text
     assert "« Actualiser »" in voice_mod.CHOOSE_FAILED
 
 

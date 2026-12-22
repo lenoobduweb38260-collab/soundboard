@@ -62,7 +62,8 @@ PROBLEMS: list[tuple[str, str]] = [
     ("Je joue avec GeForce Now.",
      f"Tout marche pareil. Dans Windows, choisis « CABLE Output » comme micro : "
      f"{SOUND_SETTINGS} → Entrée. Puis choisis ta nation sur l'Accueil : l'appli ne peut pas "
-     "la deviner toute seule."),
+     "la deviner toute seule (sauf si tu règles l'onglet « Détection à l'écran », dans "
+     "Réglages)."),
     ("Mon antivirus dit que l'appli est un virus.",
      "C'est une fausse alerte courante pour les petits programmes gratuits qui ne sont pas "
      "« signés ». Ouvre Sécurité Windows → Protection contre les virus et menaces → Historique "
@@ -81,7 +82,7 @@ TRUST: list[str] = [
     "jeu. Elle ne prend une photo de l'écran que si tu le demandes (modèle d'image, "
     "artillerie), et ne l'envoie nulle part.",
     "Tes sons et tes réglages sont dans le dossier de l'appli (bouton « Ouvrir le dossier de "
-    "l'appli », en bas). Pour tout effacer, supprime ce dossier.",
+    "l'appli », en bas). Pour tout effacer : ferme l'appli, puis supprime ce dossier.",
 ]
 
 # raccourcis en haut de la page : (clé de la carte, texte du lien)

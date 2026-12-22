@@ -32,7 +32,8 @@ LISTEN_STOPPED = ("Écoute arrêtée parce que tu as quitté la page. Reclique s
                   "pour recommencer.")
 LISTEN_STOPPING = "Écoute arrêtée parce que tu as quitté la page. Attends un instant…"
 # quand ça rate encore : copier le journal (Aide) et l'envoyer à qui l'aide
-HELP_LOG = "Si ça revient : Aide, « Copier le journal », et envoie-le à qui t'aide."
+HELP_LOG = ("Si ça revient : dans l'Aide, clique sur « Copier le journal » et envoie-le à "
+            "qui t'aide.")
 LISTEN_FAILED = f"Impossible d'écouter ton micro. Réessaie. {HELP_LOG}"
 REPLAY_FAILED = "Impossible de te faire réécouter ta voix dans ton casque."
 QUIET_PEAK = 0.004  # en dessous : on n'a presque rien entendu

@@ -245,6 +245,8 @@ def test_windows_output_on_the_fake_mic_is_a_warning():
     step = home.mic_step(audio, cfg)
     assert (step.kind, step.mode) == ("warn", "default_cable")
     assert "tes coéquipiers entendent ton jeu" in step.text and "→ Sortie" in step.text
+    # (son casque peut encore donner les sons de l'appli : c'est le jeu qu'il n'entend plus)
+    assert "tu ne l'entends plus" in step.text and "n'entends rien" not in step.text
     assert step.todo == "choisis ton casque dans Windows"
     audio.default_is_cable = "oui"  # (seul un vrai True compte)
     assert home.mic_step(audio, cfg).kind == "ok"
@@ -1122,6 +1124,8 @@ def test_help_texts_answer_the_known_problems(app):
     answers = dict(help_mod.PROBLEMS)
     gfn = answers["Je joue avec GeForce Now."]
     assert "Paramètres du son → Entrée" in gfn and "réglages de son de Windows" not in gfn
+    # (la nation peut quand même se lire à l'écran : ne pas dire « jamais »)
+    assert "« Détection à l'écran »" in gfn
     admin = answers["Les touches F8, F9… ne marchent pas pendant que je joue."]
     assert admin.startswith("Seulement si War Thunder est lui-même lancé en administrateur")
     assert "autre compte" in admin
@@ -1131,6 +1135,8 @@ def test_help_texts_answer_the_known_problems(app):
     trust = " ".join(help_mod.TRUST)
     for needle in ("n'en garde aucun", "seule touche", "GitHub", "ne touche pas au jeu", "effacer"):
         assert needle in trust, needle
+    # (ouverte, l'appli réécrit ses réglages en se fermant, et Windows bloque son journal)
+    assert "ferme l'appli, puis supprime ce dossier" in trust
     texts: list[str] = []
 
     def walk(widget) -> None:
