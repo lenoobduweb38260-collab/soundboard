@@ -41,6 +41,7 @@ from typing import Any, Callable
 
 from wt_soundboard import __version__, logsetup, updater
 from wt_soundboard.config import DEFAULTS, Config, exe_dir
+from wt_soundboard import engine as engine_mod
 from wt_soundboard.engine import HOTKEY_NAMES, Engine
 from wt_soundboard.inputs import InputManager
 from wt_soundboard.inputs import normalize as normalize_key
@@ -87,6 +88,10 @@ NO_MIC_TEXT = ("Les sons partent, mais ton micro n'est pas trouvé : tes coéqui
 # premier tir sans son parce que la nation n'est pas connue (dit une fois par lancement)
 NO_NATION_SHOT_TEXT = ("Aucun son n'est parti : l'appli ne sait pas quelle nation tu joues. Clique "
                        "sur ton drapeau dans l'Accueil.")
+# premier tir sans son alors que la nation est connue (dit une fois par nation et par lancement)
+NO_SOUND_SHOT_TEXT = ("Aucun son n'est parti : tu n'as pas de son pour la nation « {nation} ». "
+                      "Ajoutes-en dans « Mes sons ». Si ce n'est pas ta nation, clique sur ton "
+                      "drapeau dans l'Accueil.")
 FIRST_RUN_TITLE = "Bienvenue"
 FIRST_RUN_TEXT = ("Tu joues à War Thunder avec GeForce Now, ou avec le jeu installé sur ce PC ?\n\n"
                   "Avec GeForce Now, l'appli ne peut pas deviner ta nation : tu la choisis toi-même "
@@ -95,8 +100,6 @@ FIRST_RUN_TEXT = ("Tu joues à War Thunder avec GeForce Now, ou avec le jeu inst
 GFN_HINT_TEXT = ("Clique sur ton drapeau, ici dans l'Accueil : c'est la nation dont tes sons vont "
                  "partir. Tu peux en changer quand tu veux (touche F10 en jeu).")
 PC_HINT_TEXT = "D'accord : l'appli trouvera ta nation toute seule pendant la bataille."
-# lignes du journal écrites par Engine.toggle (raccourci F9 ou bouton Pause)
-TOGGLE_LOGS = {"Soundboard ACTIVÉE": "on", "Soundboard en pause": "pause"}
 # pynput absent ou cassé : ni raccourcis ni touche de tir
 NO_INPUTS_TEXT = ("L'appli ne voit pas ta souris ni ton clavier : aucun son ne partira quand tu "
                   "tires. Relance l'appli ; si ça continue, réinstalle-la.")
@@ -107,7 +110,8 @@ PTT_LEFT_DOWN_TEXT = ("Ta touche pour parler était restée appuyée (l'appli s'
                       "je l'ai relâchée.")
 LISTEN_AGAIN_TEXT = "L'écoute du clavier et de la souris s'était arrêtée : je l'ai relancée."
 INPUTS_CHECK_EVERY = 5.0  # secondes entre deux contrôles de l'écoute du clavier et de la souris
-CONFIRMED_SOURCES = ("manuel", "API du jeu", "raccourci")  # nations sûres, gardées dans last_nation
+# nations sûres, gardées dans last_nation (« API du jeu » : nom d'avant de engine.API_SOURCE)
+CONFIRMED_SOURCES = ("manuel", engine_mod.API_SOURCE, "API du jeu", "raccourci")
 NO_FIRE_KEY_TEXT = ("Aucune touche de tir : rien ne part quand tu tires. Choisis-en une dans "
                     "Réglages, onglet « Déclenchement ».")
 CABLE_STILL_MISSING = ("Le faux micro est toujours introuvable. Si tu viens de l'installer, "
@@ -382,9 +386,8 @@ class App(tk.Tk):
         self._counts: dict[bool, dict] = {}  # comptages des sons, partagés (voir sound_counts)
         self._hidden = False  # fenêtre réduite : la boucle ralentit
         self._band_state: tuple = ()
-        self._no_nation_said = False  # « aucun son : choisis ta nation », une fois par lancement
-        self._ui_nation: tuple[str | None, float] = (None, 0.0)  # dernier drapeau cliqué ici
-        self._ui_toggle_at = 0.0  # dernier clic sur Pause / Reprendre dans la fenêtre
+        # tir sans son : dit une fois par lancement et par nation (None : nation inconnue)
+        self._no_sound_said: set[str | None] = set()
         self._inputs_checked_at = time.monotonic()
 
         self.cfg = Config(Path(base) / "config.json") if base is not None else Config()
@@ -1147,7 +1150,6 @@ class App(tk.Tk):
         elif key in NATIONS:
             self.cfg["nation_mode"] = "manual"
             self.cfg["manual_nation"] = key
-            self._ui_nation = (key, time.monotonic())
             self._confirm_nation(key)
             self.engine.set_nation(key, "manuel")
         else:
@@ -1243,7 +1245,8 @@ class App(tk.Tk):
         mode = self.nation_mode()
         nation = self.engine.nation
         enabled = bool(self.cfg["enabled"])
-        state = (kind, text, mode, nation, enabled, bool(self.audio_problem), theme.name)
+        source = getattr(self.engine, "nation_source", "")
+        state = (kind, text, mode, nation, source, enabled, bool(self.audio_problem), theme.name)
         if state == self._band_state and not force:
             return
         self._band_state = state
@@ -1252,8 +1255,13 @@ class App(tk.Tk):
         self._flag_label.configure(image=flags.flag_image(flag_key, px(39), px(26), self))
         if nation in NATIONS:
             self._nation_label.configure(text=NATIONS[nation])
-            self._nation_hint.configure(text="trouvée toute seule" if mode == "auto"
-                                        else "choisie par toi")
+            if mode != "auto":
+                hint = "choisie par toi"
+            elif source == getattr(engine_mod, "LAST_TIME", None):
+                hint = "reprise de la dernière fois"  # le jeu ne l'a pas encore dite
+            else:
+                hint = "trouvée toute seule"
+            self._nation_hint.configure(text=hint)
         else:
             self._nation_label.configure(text="Nation : auto")
             self._nation_hint.configure(text="pas encore trouvée")
@@ -1267,7 +1275,6 @@ class App(tk.Tk):
 
     def toggle_pause(self) -> None:
         """Bouton Pause / Reprendre (même effet que le raccourci, sans le petit son)."""
-        self._ui_toggle_at = time.monotonic()
         self.engine.toggle()
 
     def stop_sounds(self) -> None:
@@ -1459,11 +1466,6 @@ class App(tk.Tk):
     def _on_engine_event(self, kind: str, payload: Any) -> None:
         if kind == "log":
             self.log(payload)
-            if isinstance(payload, str) and payload.startswith("Aucun son pour") \
-                    and self.engine.nation is None:
-                self._say_no_nation()
-            elif payload in TOGGLE_LOGS and time.monotonic() - self._ui_toggle_at > 1.0:
-                self._feedback(TOGGLE_LOGS[payload])  # F9 en jeu (pas le bouton de la fenêtre)
             return
         if kind == "played":
             name = payload.get("label") or payload.get("file") or "son"
@@ -1479,10 +1481,6 @@ class App(tk.Tk):
                 else (payload, "")
             if source in CONFIRMED_SOURCES:
                 self._confirm_nation(nation)
-            clicked, at = self._ui_nation
-            if source in ("manuel", "raccourci") and nation in NATIONS and \
-                    not (clicked == nation and time.monotonic() - at < 3.0):
-                self._feedback("nation", nation)  # F10 en jeu : la voix de la nation, au casque
             self._recount()
             self._refresh_band()
         elif kind == "config":
@@ -1490,8 +1488,16 @@ class App(tk.Tk):
             self.sync_vars()
             self._refresh_band()
         elif kind == "hotkey":
+            # « toggle » et « next_nation » : déjà faits par le moteur (raccourci en jeu, F9 /
+            # F10). Le bouton Pause et les drapeaux de la fenêtre n'envoient pas cet événement.
             if payload == "stop":
                 self.engine.stop_sounds()
+            elif payload == "toggle":
+                self._feedback("on" if self.cfg["enabled"] else "pause")
+            elif payload == "next_nation":
+                self._feedback("nation", self.engine.nation)  # la voix de la nation, au casque
+        elif kind == "no_sound":
+            self._say_no_sound(payload)
         elif kind == "sound_error":
             path, message = payload.get("path"), payload.get("message", "")
             name = getattr(path, "name", str(path))
@@ -1538,12 +1544,22 @@ class App(tk.Tk):
         except Exception:  # noqa: BLE001
             log.exception("Relance de l'écoute du clavier et de la souris")
 
-    def _say_no_nation(self) -> None:
-        """Premier tir sans son parce que la nation est inconnue : dit une fois par lancement."""
-        if self._no_nation_said:
+    def _say_no_sound(self, payload: Any) -> None:
+        """Un tir sans aucun son à jouer (événement ``no_sound`` du moteur) : dit une fois par
+        lancement et par nation, avec un petit son dans le casque (le joueur est en jeu)."""
+        info = payload if isinstance(payload, dict) else {}
+        if info.get("event", "reload") != "reload":  # (« canon prêt » : le tir l'a déjà dit)
             return
-        self._no_nation_said = True
-        self.toast(NO_NATION_SHOT_TEXT, "warn", 0, action=("Choisir", lambda: self.show_page("home")))
+        nation = info.get("nation") if info.get("nation") in NATIONS else None
+        if nation in self._no_sound_said:
+            return
+        self._no_sound_said.add(nation)
+        if nation is None:
+            self.toast(NO_NATION_SHOT_TEXT, "warn", 0,
+                       action=("Choisir", lambda: self.show_page("home")))
+        else:
+            self.toast(NO_SOUND_SHOT_TEXT.format(nation=nation_label(nation)), "warn", 0,
+                       action=("Mes sons", lambda: self.show_page("sounds")))
         self._feedback("nothing")
 
     def _feedback(self, what: str, nation: str | None = None) -> None:

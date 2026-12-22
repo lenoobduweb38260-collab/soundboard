@@ -40,6 +40,7 @@ if not _has_display():
 
 import numpy as np  # noqa: E402
 
+from wt_soundboard import engine as engine_mod  # noqa: E402
 from wt_soundboard import nations, updater  # noqa: E402
 from wt_soundboard.ui import app as app_mod  # noqa: E402
 from wt_soundboard.ui import flags, theme, widgets  # noqa: E402
@@ -258,7 +259,7 @@ def test_last_nation_is_only_a_nation_that_is_sure(app):
     app.engine.post("nation", ("japan", "écran"))  # détection à l'écran : pas assez sûre
     pump(app, 0.2)
     assert app.cfg["last_nation"] == ""
-    app.engine.post("nation", ("germany", "API du jeu"))
+    app.engine.post("nation", ("germany", engine_mod.API_SOURCE))  # (« lue dans le jeu »)
     assert wait_for(app, lambda: app.cfg["last_nation"] == "germany")
     app.engine.nation = None  # l'API ne répond plus (GeForce Now…)
     assert app.known_nation() == "germany" and app.current_nation() == "germany"
@@ -282,6 +283,12 @@ def _ear(app, monkeypatch):
     return heard
 
 
+def _press(app, name):
+    """Le raccourci ``name`` (« toggle » = F9, « next_nation » = F10) comme en jeu : par
+    l'action que le moteur branche sur la touche (pas par un appel direct)."""
+    app.engine.hotkey_actions()[app_mod.normalize_key(app.cfg["hotkeys"][name])]()
+
+
 def test_f9_and_f10_in_game_are_heard_in_the_headset_only(app, monkeypatch):
     heard = _ear(app, monkeypatch)
     voice = app.cfg.sounds_path / "germany" / "reload" / "Nachladen.wav"
@@ -290,16 +297,18 @@ def test_f9_and_f10_in_game_are_heard_in_the_headset_only(app, monkeypatch):
     monkeypatch.setattr(app.engine.library, "files",
                         lambda nation, event: [voice] if nation == "germany" else [])
     app.cfg["nation_mode"], app.engine.nation = "manual", "usa"
-    app.engine.cycle_nation()  # F10 : usa -> germany, une voix allemande au casque
+    _press(app, "next_nation")  # F10 : usa -> germany, une voix allemande au casque
     assert wait_for(app, lambda: heard and not app._bg_threads)
     assert heard == [voice] and app.cfg["last_nation"] == "germany"
-    app.engine.cycle_nation()  # germany -> ussr, pas de voix : un bip
+    _press(app, "next_nation")  # germany -> ussr, pas de voix : un bip
     assert wait_for(app, lambda: len(heard) == 2 and not app._bg_threads)
     assert heard[1][0] == "tone"
-    app.engine.toggle()  # F9 : pause
-    app.engine.toggle()  # F9 : reprise
+    _press(app, "toggle")  # F9 : pause
+    assert wait_for(app, lambda: len(heard) == 3 and not app._bg_threads)
+    _press(app, "toggle")  # F9 : reprise
     assert wait_for(app, lambda: len(heard) == 4 and not app._bg_threads)
     assert heard[2][0] == heard[3][0] == "tone"
+    assert heard[2][1] == heard[3][1]  # (deux notes chacun : « pause » descend, « on » monte)
     # le bouton de la fenêtre et le clic sur un drapeau : pas de petit son (il voit déjà)
     app.toggle_pause()
     app.toggle_pause()
@@ -308,16 +317,16 @@ def test_f9_and_f10_in_game_are_heard_in_the_headset_only(app, monkeypatch):
     assert len(heard) == 4
     # option coupée : plus rien
     app.cfg["hotkey_beeps"] = False
-    app.engine.cycle_nation()
+    _press(app, "next_nation")
     pump(app, 0.4)
     assert len(heard) == 4
     # fenêtre devant : rien non plus
     app.cfg["hotkey_beeps"] = True
     monkeypatch.setattr(app, "focus_displayof", lambda: app)
-    app.engine.toggle()
+    _press(app, "toggle")
     pump(app, 0.4)
     assert len(heard) == 4
-    app.engine.toggle()
+    _press(app, "toggle")
     pump(app, 0.2)
 
 
@@ -334,7 +343,7 @@ def test_manual_nation_at_start_makes_no_sound(tmp_path, monkeypatch):
         assert wait_for(application, lambda: application.engine.nation == "germany")
         pump(application, 0.3)
         assert fed == []
-        application.engine.cycle_nation()  # F10
+        _press(application, "next_nation")  # F10
         assert wait_for(application, lambda: fed)
         assert fed[0][0] == "nation" and fed[0][1] != "germany"
     finally:
@@ -343,16 +352,51 @@ def test_manual_nation_at_start_makes_no_sound(tmp_path, monkeypatch):
 
 
 def test_shot_without_a_nation_is_said_once(app, monkeypatch):
+    """Tir sans aucun son (événement « no_sound » du moteur) : dit une fois, petit son au casque."""
     heard = _ear(app, monkeypatch)
     app.engine.nation = None
     for _ in range(3):
-        app.engine.post("log", "Aucun son pour Inconnue / Rechargement (quand tu tires) "
-                               "(dossier sounds/common/reload)")
+        app.engine.post("no_sound", {"event": "reload", "nation": None})
     assert wait_for(app, lambda: heard and not app._bg_threads)
     pump(app, 0.2)
     said = [t for t in app.toasts.toasts if t.text == app_mod.NO_NATION_SHOT_TEXT]
     assert len(said) == 1 and said[0].kind == "warn" and len(heard) == 1
     app.toasts.clear()
+    # nation connue, mais aucun son pour elle : dit aussi, une fois (pas pour « canon prêt »)
+    app.engine.post("no_sound", {"event": "ready", "nation": "japan"})
+    for _ in range(2):
+        app.engine.post("no_sound", {"event": "reload", "nation": "japan"})
+    assert wait_for(app, lambda: len(heard) == 2 and not app._bg_threads)
+    pump(app, 0.2)
+    texts = [t.text for t in app.toasts.toasts]
+    assert texts == [app_mod.NO_SOUND_SHOT_TEXT.format(nation=nations.nation_label("japan"))]
+    assert "« Japon »" in texts[0] and len(heard) == 2
+    app.toasts.clear()
+
+
+def test_a_real_shot_without_sound_reaches_the_player(app, monkeypatch):
+    """Par le vrai moteur : un tir sans son (aucun son rangé) est dit au joueur."""
+    heard = _ear(app, monkeypatch)
+    monkeypatch.setattr(app.engine.library, "files", lambda nation, event: [])
+    app.engine.nation = None
+    app.cfg["enabled"] = True
+    app.engine.in_battle = True
+    assert app.engine.trigger("reload") is False
+    assert wait_for(app, lambda: any(t.text == app_mod.NO_NATION_SHOT_TEXT
+                                     for t in app.toasts.toasts))
+    assert wait_for(app, lambda: heard and not app._bg_threads)
+    app.toasts.clear()
+
+
+def test_band_says_when_the_nation_comes_from_last_time(app):
+    """En Auto, nation reprise du lancement d'avant : le bandeau ne dit pas « trouvée toute seule »."""
+    app.cfg["nation_mode"] = "auto"
+    app.engine.nation, app.engine.nation_source = "germany", engine_mod.LAST_TIME
+    app._refresh_band(force=True)
+    assert app._nation_hint.cget("text") == "reprise de la dernière fois"
+    app.engine.nation_source = engine_mod.API_SOURCE
+    app._refresh_band()
+    assert app._nation_hint.cget("text") == "trouvée toute seule"
 
 
 def test_first_run_asks_geforce_now_once(app, monkeypatch):
