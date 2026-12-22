@@ -97,7 +97,7 @@ def test_both_exe_recipes_give_the_icon_and_the_version():
 def test_batch_files_have_windows_line_ends():
     """Un .bat avec des fins de ligne Linux, des accents et « chcp 65001 » est mal lu par
     cmd.exe (mesuré sur la machine Windows : « '001' is not recognized… », rien n'est
-    fabriqué) ; « Download ZIP » de GitHub garde les fins de ligne telles quelles."""
+    fabriqué). Voir aussi .gitattributes et l'essai suivant."""
     for name in ("build_exe.bat", "lancer.bat"):
         data = (ROOT / name).read_bytes()
         assert data.count(b"\n") == data.count(b"\r\n") > 0, name
@@ -132,7 +132,8 @@ def _git(*args: str) -> subprocess.CompletedProcess:
 def test_batch_files_keep_windows_line_ends_whoever_copies_them():
     """.gitattributes : un .bat sort TOUJOURS du dépôt avec des fins de ligne Windows, même
     s'il a été modifié sous Linux, quel que soit le réglage git de la copie, et dans le ZIP
-    de GitHub (fait par « git archive », comme ici)."""
+    de GitHub, qui suit .gitattributes comme « git archive » (vérifié sur 3 projets publics :
+    gradlew.bat rangé en LF, en CRLF dans le ZIP)."""
     for name in ("build_exe.bat", "lancer.bat"):
         attrs = _git("check-attr", "text", "eol", "--", name).stdout.decode()
         assert f"{name}: text: set" in attrs and f"{name}: eol: crlf" in attrs, attrs
