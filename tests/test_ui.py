@@ -7,6 +7,7 @@ le fil principal », et vérifie à la fin : aucune erreur attrapée, aucun fil 
 
 from __future__ import annotations
 
+import collections
 import importlib.util
 import json
 import os
@@ -116,7 +117,9 @@ def app(tmp_path):
 def fake_audio_ok(app, monkeypatch) -> None:
     """Fait croire que le faux micro marche (il n'y a pas de carte son ici)."""
     monkeypatch.setattr(app.engine.audio, "error", None, raising=False)
-    monkeypatch.setattr(app.engine.audio, "cable", object(), raising=False)
+    # (``problems`` : les pannes du flux, lues par audio.poll_live ; aucune ici)
+    monkeypatch.setattr(app.engine.audio, "cable", types.SimpleNamespace(problems=collections.deque()),
+                        raising=False)
     monkeypatch.setattr(app.engine.audio, "mic", object(), raising=False)
     monkeypatch.setattr(app.engine.audio, "levels", lambda: {"mic": 0.5, "out": 0.25})
     monkeypatch.setattr(app.engine.audio, "stop", lambda: None)
@@ -303,7 +306,12 @@ def test_f9_and_f10_in_game_are_heard_in_the_headset_only(app, monkeypatch):
     voice.write_bytes(b"RIFF")
     monkeypatch.setattr(app.engine.library, "files",
                         lambda nation, event: [voice] if nation == "germany" else [])
+    tones: list[str] = []  # quel petit son (« on » monte, « pause » descend, « nation »…)
+    real_tone = app_mod.feedback_tone
+    monkeypatch.setattr(app_mod, "feedback_tone", lambda what, *a: tones.append(what) or
+                        real_tone(what, *a))
     app.cfg["nation_mode"], app.engine.nation = "manual", "usa"
+    app.cfg["enabled"] = True
     _press(app, "next_nation")  # F10 : usa -> germany, une voix allemande au casque
     assert wait_for(app, lambda: heard and not app._bg_threads)
     assert heard == [voice] and app.cfg["last_nation"] == "germany"
@@ -316,6 +324,7 @@ def test_f9_and_f10_in_game_are_heard_in_the_headset_only(app, monkeypatch):
     assert wait_for(app, lambda: len(heard) == 4 and not app._bg_threads)
     assert heard[2][0] == heard[3][0] == "tone"
     assert heard[2][1] == heard[3][1]  # (deux notes chacun : « pause » descend, « on » monte)
+    assert tones == ["nation", "pause", "on"]  # 1re F9 : la pause ; 2e : la reprise
     # le bouton de la fenêtre et le clic sur un drapeau : pas de petit son (il voit déjà)
     app.toggle_pause()
     app.toggle_pause()
