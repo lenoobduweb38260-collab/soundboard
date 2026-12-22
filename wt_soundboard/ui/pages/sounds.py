@@ -604,10 +604,9 @@ class SoundsPage(Page):
         mine = self._counts.get(self.nation, {})
         self.tabs.set_counts({key: int(mine.get(key, 0)) for key in EVENT_LABELS})
         # (un nombre sous chaque drapeau, même zéro : la rangée garde toujours la même hauteur ;
-        # le drapeau « Toutes les nations » est inventé : son nom est écrit dessous)
+        # le drapeau « Toutes les nations » est inventé : NationPicker écrit lui-même « Toutes · N »)
         badges = {nation: str(sum(self._counts.get(nation, {}).values()))
                   for nation in (*NATIONS, COMMON)}
-        badges[COMMON] = f"Toutes · {badges[COMMON]}"
         self.picker.set_badges(badges)
         n = self._trash_count
         self.trash_button.configure(text=f"🗑 Corbeille ({n})" if n else "🗑 Corbeille (vide)")
