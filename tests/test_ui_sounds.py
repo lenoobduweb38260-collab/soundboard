@@ -562,6 +562,29 @@ def test_trash_emptied_by_hand_can_still_bring_back_the_voices(app, page):
     dlg.close()
 
 
+def test_trash_restoring_the_last_voice_says_the_trash_is_empty(app, page):
+    """« Remettre » la seule voix toute prête supprimée : la corbeille est vide, sans phrase
+    sur des voix supprimées (il n'y en a plus)."""
+    lib = app.engine.library
+    path = row_named(page, "Obus engagé").entry.path
+    rel = path.relative_to(app.cfg.sounds_path).as_posix()
+    (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps({rel: "abc"}), encoding="utf-8")
+    lib.clear_cache()
+    lib.remove(path)
+    app.refresh_library()
+    wait(app, lambda: loaded(page) and page._refused == 1)  # noqa: SLF001
+    page.trash_button.invoke()
+    dlg = widgets.Dialog.current
+    pump(app, 0.1)
+    assert len(dlg.lines) == 1
+    dlg.restore(next(iter(dlg.lines)))
+    pump(app, 0.05)
+    assert path.exists() and lib.refused_count() == 0
+    assert str(dlg.empty.cget("text")) == "La corbeille est vide."
+    assert dlg.all_button.instate(["disabled"])
+    dlg.close()
+
+
 def test_trash_window_restores(app, page, monkeypatch):
     audio = FakeAudio(app, monkeypatch)
     lib = app.engine.library

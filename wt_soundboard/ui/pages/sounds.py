@@ -1068,6 +1068,7 @@ class SoundsPage(Page):
                 return None
             drop_line(path)
             if not quiet:
+                refused[0] = _refused_count(lib)  # (une voix toute prête n'est plus supprimée)
                 app.toast(f"« {back.stem} » est revenu dans {where(path) or 'tes sons'}.", "ok")
                 app.refresh_library()
                 if pending and len(lines) < MAX_TRASH_LINES:
