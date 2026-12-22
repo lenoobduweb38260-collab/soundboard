@@ -7,7 +7,6 @@ dans ``ui/dialogs/region.py`` (chargé seulement quand on s'en sert).
 
 from __future__ import annotations
 
-import inspect
 import logging
 import re
 import time
@@ -17,10 +16,12 @@ from typing import Any, Callable
 
 from wt_soundboard import audio as audio_mod
 from wt_soundboard import engine as engine_mod
+from wt_soundboard import updater
 from wt_soundboard.config import DEFAULTS
 from wt_soundboard.nations import NATIONS, nation_label
 from wt_soundboard.ui import widgets
 from wt_soundboard.ui.pages.base import Page
+from wt_soundboard.ui.pages.home import monitor_reason
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import WrapLabel, key_label
 
@@ -49,25 +50,18 @@ RELOAD_MODES: dict[str, str] = {
 BATTLE_REASONS: dict[str, str] = {
     "API du jeu": "c'est le jeu qui le dit",
     "modèle « en bataille »": "d'après ton modèle d'image",
-    "le jeu n'est pas au premier plan": "le jeu n'est pas la fenêtre active",
+    engine_mod.NOT_IN_FRONT: "le jeu n'est pas la fenêtre active",
     "souris visible (hangar / menu)": "la souris est visible, comme dans le hangar ou un menu",
     "souris cachée (en bataille)": "la souris est cachée, comme quand tu vises",
     "non vérifié": "elle ne peut pas le vérifier sur ce PC",
-    "en avion ou en hélicoptère": "tu es en avion ou en hélicoptère",
+    engine_mod.IN_PLANE: "tu es en avion ou en hélicoptère",
 }
 
-# « Jouer seulement en bataille » décoché
+# « Jouer seulement en bataille » décoché (le moteur garde quand même « le jeu est devant »)
 BATTLE_OFF_TEXT = ("Décoché : le son part à chaque tir, même dans le hangar, mais seulement "
                    "quand le jeu est devant (pas dans Discord ni dans ton navigateur).")
-# moteur plus ancien, qui ne regarde pas si le jeu est devant quand la case est décochée
-BATTLE_OFF_EVERYWHERE_TEXT = ("Décoché : le son part à chaque clic, même dans le hangar, dans "
-                              "Discord ou dans ton navigateur.")
-
-
-def battle_off_text() -> str:
-    """Ce que fait la case « Jouer seulement en bataille » décochée, avec le moteur présent."""
-    # le moteur qui garde « le jeu est devant » quand la case est décochée a NOT_IN_FRONT
-    return BATTLE_OFF_TEXT if hasattr(engine_mod, "NOT_IN_FRONT") else BATTLE_OFF_EVERYWHERE_TEXT
+# décoché, mais le jeu dit « en avion » : le moteur ne joue pas de son de char
+BATTLE_OFF_PLANE_TEXT = "En ce moment : pas de son, tu es en avion ou en hélicoptère."
 
 UI_SCALES: list[tuple[float, str]] = [
     (0.9, "Petite (90 %)"),
@@ -89,16 +83,6 @@ CAPTURE_TIMEOUT_MS = 2500  # sans réponse du moteur après ce temps : on dit qu
 CHECK_TIMEOUT_MS = 30000
 RESTART_DELAY_MS = 350  # plusieurs changements d'appareil de suite = une seule relance
 RESTART_TIMEOUT_MS = 12000  # la relance ne répond pas : le bouton redevient utilisable
-
-
-def _picker_options(**options: Any) -> dict[str, Any]:
-    """Options du choix de touche, sans celles que ``widgets.KeyPicker`` ne connaît pas encore.
-
-    ``must_press`` (refuser une touche que l'appli ne sait pas appuyer pour toi) arrive avec une
-    version plus récente des composants : sans elle, le choix marche comme avant.
-    """
-    known = inspect.signature(widgets.KeyPicker).parameters
-    return {name: value for name, value in options.items() if name in known}
 
 
 # ---------------------------------------------------------------- appareils audio
@@ -135,11 +119,7 @@ def whole_name(name: str, labels: list[str]) -> str:
 
 
 NOT_FAKE_MIC = " (pas un faux micro)"
-# la sortie par défaut de Windows est le faux micro (le moteur audio le dit dans default_is_cable)
-DEFAULT_IS_CABLE_TEXT = ("Windows envoie le son de ton PC dans le faux micro : tes coéquipiers "
-                         "entendent ton jeu, et toi tu n'entends rien. Dans les paramètres du son "
-                         "de Windows, choisis ton casque comme sortie, puis clique sur « Relancer "
-                         "le son ».")
+STOPPED_TEXT = "Arrêté (débranché ?). Clique sur « Relancer le son »."
 
 
 def monitor_missing_reason(audio: Any, chosen: str = "") -> str:
@@ -147,11 +127,11 @@ def monitor_missing_reason(audio: Any, chosen: str = "") -> str:
 
     ``chosen`` : le casque choisi dans la liste (vide = « Automatique »). La sortie de Windows
     n'explique un casque absent qu'en « Automatique » : c'est alors elle que l'appli prend."""
-    missing = getattr(audio_mod, "MONITOR_MISSING_TEXT", "")
-    if missing and missing in list(getattr(audio, "part_problems", None) or ()):
+    missing = audio_mod.MONITOR_MISSING_TEXT
+    if missing in list(getattr(audio, "part_problems", None) or ()):
         return missing  # le casque ne s'ouvre pas : c'est la vraie panne, même si Windows…
-    if not chosen and getattr(audio, "default_is_cable", False):
-        return str(getattr(audio_mod, "DEFAULT_IS_CABLE_TEXT", DEFAULT_IS_CABLE_TEXT))
+    if not chosen and getattr(audio, "default_is_cable", False) is True:
+        return audio_mod.DEFAULT_IS_CABLE_TEXT
     return "Aucun casque ni haut-parleur trouvé."
 
 
@@ -440,6 +420,7 @@ class SettingsPage(Page):
         # mises à jour
         self._checking = False
         self._check_failed = False  # la dernière vérification n'a pas eu de réponse
+        self._check_reason = ""  # pourquoi (phrase de updater.last_error), si on le sait
         self._check_guard: str | None = None
         # détection à l'écran
         self._capture_job: str | None = None
@@ -542,6 +523,9 @@ class SettingsPage(Page):
                 self._show_scores(payload)
         elif kind == "update":
             self._check_failed = payload is None  # vérification faite, réussie ou non
+            # lu tout de suite : une autre vérification pourrait l'écraser
+            self._check_reason = (str(getattr(updater, "last_error", "") or "").strip()
+                                  if payload is None else "")
             self._check_finished()
             if self._ready("app"):
                 self._refresh_app()
@@ -607,8 +591,9 @@ class SettingsPage(Page):
         self.restart_button.pack(side="left", padx=(px(8), 0))
         WrapLabel(card.body, style="Small.TLabel",
                   text="« Tester » joue un son tout de suite, même hors bataille et en pause : "
-                       "tu dois l'entendre dans ton casque. Si un appareil que tu viens de brancher n'est pas dans la liste, "
-                       "ferme puis relance l'appli.").pack(fill="x", pady=(px(8), 0))
+                       "tu dois l'entendre dans ton casque. Si un appareil que tu viens de "
+                       "brancher n'est pas dans la liste, clique sur « Relancer le son ».").pack(
+            fill="x", pady=(px(8), 0))
 
         card = self.card("Les sons", parent=tab)
         form = Form(card.body)
@@ -646,8 +631,8 @@ class SettingsPage(Page):
                         "Discord) : l'appli la tiendra appuyée pendant le son. Sinon, laisse vide.")
         # une touche que l'appli ne sait pas appuyer pour toi est refusée dès le choix
         self.ptt_picker = widgets.KeyPicker(cell, app, app.var("ptt_key"), exclusive=True,
-                                            mouse=True, on_change=lambda _n: self._keys_changed(),
-                                            **_picker_options(must_press=True))
+                                            mouse=True, must_press=True,
+                                            on_change=lambda _n: self._keys_changed())
         self.ptt_picker.pack(fill="x")
 
     def _refresh_audio(self) -> None:
@@ -765,7 +750,7 @@ class SettingsPage(Page):
             if error:
                 dots["output_device"].set("off", "Pas utilisé pour l'instant.")
             elif cable and "cable" in stopped:
-                dots["output_device"].set("warn", "Arrêté (débranché ?). Clique sur « Relancer le son ».")
+                dots["output_device"].set("warn", STOPPED_TEXT)
             elif cable and cable_name and not is_fake_mic(cable_name):
                 dots["output_device"].set(
                     "warn", f"Les sons partent dans « {plain(cable_name)} », qui n'est pas un faux "
@@ -781,7 +766,7 @@ class SettingsPage(Page):
             elif error:
                 dots["monitor_device"].set("off", "Pas utilisé pour l'instant.")
             elif monitor_name and "monitor" in stopped:
-                dots["monitor_device"].set("warn", "Arrêté (débranché ?). Clique sur « Relancer le son ».")
+                dots["monitor_device"].set("warn", STOPPED_TEXT)
             elif monitor_name:
                 dots["monitor_device"].set("ok", f"Utilisé en ce moment : {monitor_name}")
             else:  # la vraie raison : sortie de Windows = faux micro, casque qui ne s'ouvre pas…
@@ -791,6 +776,8 @@ class SettingsPage(Page):
                                               "est décoché.")
             elif error:
                 dots["mic_device"].set("off", "Pas utilisé pour l'instant.")
+            elif "mic" in stopped:  # le micro ne donne plus rien : ta voix ne passe plus
+                dots["mic_device"].set("warn", STOPPED_TEXT)
             elif mic_name:
                 dots["mic_device"].set("ok", f"Utilisé en ce moment : {mic_name}")
             elif not cable:
@@ -882,12 +869,9 @@ class SettingsPage(Page):
             elif cable and monitor:
                 app.toast("Son de test parti : tu dois l'entendre dans ton casque, et tes "
                           "coéquipiers l'entendent aussi.", "ok", 5000)
-            elif cable and not app.cfg.get("monitor_enabled"):
-                app.toast("Son de test parti dans le faux micro. Tu ne l'entends pas : "
-                          "« M'entendre dans le casque » est décoché.", "ok", 6000)
-            elif cable:
-                app.toast("Son de test parti dans le faux micro. Tu ne l'entends pas : regarde "
-                          "le message sous « Ton casque ».", "ok", 6000)
+            elif cable:  # même raison que sur l'Accueil
+                app.toast("Son de test parti dans le faux micro. Tu ne l'entends pas toi-même : "
+                          f"{monitor_reason(audio, app.cfg)}", "ok", 7000)
             else:
                 app.toast("Son de test joué dans ton casque seulement : le faux micro n'est pas "
                           "trouvé, tes coéquipiers n'entendent rien.", "warn", 7000)
@@ -976,7 +960,10 @@ class SettingsPage(Page):
         """Sous la case : ce que l'appli croit en ce moment (pour comprendre un son qui ne part pas)."""
         app = self.app
         if app.cfg.get("battle_detect", "auto") == "off":
-            kind, text = "off", battle_off_text()
+            if getattr(app.engine, "battle_reason", "") == engine_mod.IN_PLANE:
+                kind, text = "pause", BATTLE_OFF_PLANE_TEXT
+            else:
+                kind, text = "off", BATTLE_OFF_TEXT
         else:
             reason = BATTLE_REASONS.get(str(getattr(app.engine, "battle_reason", "") or ""), "")
             if getattr(app.engine, "in_battle", True):
@@ -1082,6 +1069,17 @@ class SettingsPage(Page):
         self.keys_box.pack(fill="x")
         self.keys_box.columnconfigure(0, minsize=px(215))
         self.keys_box.columnconfigure(1, weight=1)
+        beeps = ttk.Frame(card.body)
+        beeps.pack(fill="x", pady=(px(18), 0))
+        # en jeu, sans voir la fenêtre : un petit son dans le casque seulement (jamais le micro)
+        self.beeps_check = ttk.Checkbutton(
+            beeps, text="Petits sons de confirmation dans mon casque", style="Switch.TCheckbutton",
+            variable=app.var("hotkey_beeps", tk.BooleanVar))
+        self.beeps_check.pack(anchor="w")
+        WrapLabel(beeps, style="Small.TLabel",
+                  text="En jeu, un petit son confirme tes raccourcis : pause, reprise, nation "
+                       "suivante. Il te prévient aussi quand un tir ne trouve pas de son. Tes "
+                       "coéquipiers ne l'entendent pas.").pack(fill="x", pady=(px(3), 0))
         ttk.Button(card.actions, text="Remettre les touches d'origine", style="Small.TButton",
                    command=self.reset_keys).pack(side="left")
         self.key_pickers: dict[str, widgets.KeyPicker] = {}
@@ -1135,7 +1133,10 @@ class SettingsPage(Page):
                     row=i, column=0, sticky="new", padx=(0, px(14)), pady=(top + px(8), 0))
                 cell = ttk.Frame(self.keys_box)
                 cell.grid(row=i, column=1, sticky="ew", pady=(top, 0))
+                # « Jouer un son » envoie un son dans ton micro : prévenir si la touche sert
+                # aussi à écrire (Discord, tchat du jeu)
                 picker = widgets.KeyPicker(cell, app, app.var(f"hotkeys.{name}", default=""),
+                                           warn_typing=(name == "play"),
                                            on_change=lambda _n: self._keys_changed())
                 picker.pack(fill="x")
                 if name == "next_nation":  # en jeu, sans voir la fenêtre : le joueur doit le savoir
@@ -1306,8 +1307,8 @@ class SettingsPage(Page):
         elif info is not None:
             self.update_dot.set("ok", "Tu as la dernière version.")
         elif self._check_failed:
-            self.update_dot.set("warn", "Je n'ai pas pu vérifier (pas d'internet ?). Réessaie "
-                                        "plus tard.")
+            self.update_dot.set("warn", self._check_reason or "Je n'ai pas pu vérifier (pas "
+                                                              "d'internet ?). Réessaie plus tard.")
         else:
             self.update_dot.set("off", "Pas encore vérifié depuis le lancement.")
         available = bool(info is not None and getattr(info, "available", False))
@@ -1340,13 +1341,13 @@ class SettingsPage(Page):
             self.app.check_updates(manual=True)
         except Exception:  # noqa: BLE001
             log.exception("Vérification de mise à jour impossible")
-            self._check_failed = True
+            self._check_failed, self._check_reason = True, ""
             self._check_finished()
             self.app.toast("Impossible de vérifier les mises à jour pour l'instant.", "error", 6000)
 
     def _check_timed_out(self) -> None:
         self._check_guard = None
-        self._check_failed = True
+        self._check_failed, self._check_reason = True, ""  # pas de réponse : raison inconnue
         self._check_finished()
 
     def _check_finished(self) -> None:

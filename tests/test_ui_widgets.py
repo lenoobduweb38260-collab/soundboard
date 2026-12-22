@@ -181,6 +181,22 @@ def test_can_press_follows_the_push_to_talk(monkeypatch):
     assert widgets.can_press("zzz") is True
 
 
+def test_can_press_asks_the_push_to_talk_itself(monkeypatch):
+    """La touche est refusée selon la règle de la touche pour parler (PushToTalk.can_hold) :
+    sous Windows, « 1 » sur un clavier AZERTY demande Maj, l'appli ne sait pas l'appuyer."""
+    if inputs.keyboard is None:  # pas de clavier simulé ici : on ne refuse rien
+        pytest.skip("pas de clavier simulé")
+    asked: list[str] = []
+
+    def can_hold(name):
+        asked.append(name)
+        return name != "1"
+
+    monkeypatch.setattr(inputs.PushToTalk, "can_hold", staticmethod(can_hold))
+    assert widgets.can_press("1") is False and widgets.can_press("f8") is True
+    assert asked == ["1", "f8"]
+
+
 def test_typing_keys_are_letters_digits_and_space():
     for name in ("a", "Z", "5", "&", "é", "space", "ù"):
         assert widgets.is_typing_key(name), name
