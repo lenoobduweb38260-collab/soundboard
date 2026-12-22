@@ -1000,6 +1000,19 @@ def test_key_change_rebinds_and_reports_conflicts(app, toasts, monkeypatch):
     assert "« Jouer un son »" in str(page.tiles[other["id"]].note.cget("text")).replace("\u00a0", " ")
 
 
+def test_letter_key_on_a_pad_warns_it_also_types(app, toasts):
+    """Une lettre, un chiffre ou Espace sur un bouton : le son partirait aussi quand le joueur
+    écrit dans Discord ou le tchat du jeu (les boutons jouent même en pause). Prévenu, mais
+    la touche est gardée ; F1 à F12 et le pavé numérique ne préviennent pas."""
+    pad = add_pad(app, "Rire")
+    tile = pads_page(app).tiles[pad["id"]]
+    assert tile.key_picker.choose("num7") and not toasts.has("sert aussi à écrire")
+    assert tile.key_picker.choose("g")
+    assert app.cfg.pad(pad["id"])["key"] == "g"
+    assert toasts.has("Attention : G sert aussi à écrire.", "warn")
+    assert toasts.has("Mieux vaut F1 à F12 ou le pavé numérique.", "warn")
+
+
 def test_volume_slider_is_saved(app):
     pad = add_pad(app, "Rire")
     page = pads_page(app)
