@@ -1036,6 +1036,10 @@ def test_no_tank_sound_and_no_nation_in_a_plane(tmp_path, monkeypatch):
     ("off", wt_api.unreachable(), "Discord", True, (False, "le jeu n'est pas au premier plan")),
     ("off", wt_api.unreachable(), "War Thunder", True, (True, "vérification désactivée")),
     ("off", wt_api.unreachable(), None, None, (True, "vérification désactivée")),
+    # … et jamais de son de char en avion, même case décochée
+    ("off", _vehicle(army="air"), "War Thunder", False, (False, "en avion ou en hélicoptère")),
+    ("off", _vehicle(army="air", in_vehicle=False), "War Thunder", False,
+     (True, "vérification désactivée")),
     # sans API (GeForce Now) : souris
     ("auto", wt_api.unreachable(), "War Thunder on GeForce NOW", False,
      (True, "souris cachée (en bataille)")),

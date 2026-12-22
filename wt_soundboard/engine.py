@@ -875,6 +875,7 @@ class Engine:
         Avec l'API du jeu, ou la vérification décochée : si Windows dit que le jeu n'est PAS
         la fenêtre active, aucun son automatique ne part (un clic dans Discord, le navigateur
         ou l'appli n'est pas un tir). Hors Windows (impossible à savoir), on ne bloque rien.
+        Quand le jeu dit « en avion ou en hélicoptère », aucun son, même case décochée.
         """
         title = gamestate.front_title()
         in_front = gamestate.game_in_front(title)
@@ -883,7 +884,9 @@ class Engine:
         api = self.api_status
         if self.cfg["battle_detect"] == "off":
             state, reason = True, "vérification désactivée"
-            if in_front is False:
+            if api.get("reachable") and api.get("in_vehicle") and api.get("army") == AIR:
+                state, reason = False, IN_PLANE  # même case décochée : pas de son de char en avion
+            elif in_front is False:
                 state, reason = False, NOT_IN_FRONT
         elif api.get("reachable"):
             state, reason = bool(api.get("in_vehicle")), "API du jeu"
