@@ -177,9 +177,10 @@ Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 
 ## 🛠️ Pour aller plus loin (facultatif)
 
-- **Sons partagés sur GitHub** : **Mes sons** → **Déposer des sons sur GitHub** ouvre le bon
-  dossier ; **🔄 GitHub** les récupère (c'est aussi fait à chaque démarrage). Un son que tu as
-  modifié n'est jamais écrasé : l'ancienne version va dans la corbeille.
+- **Sons partagés sur GitHub** : **Mes sons** → **Partager mes sons…** ouvre le bon
+  dossier ; **🔄 Récupérer les voix** les récupère (c'est aussi fait à chaque démarrage). Un son
+  que tu as modifié n'est jamais écrasé : l'ancienne version va dans la corbeille. Une voix que
+  tu mets à la corbeille ne revient pas ; **Tout remettre** (dans la corbeille) la fait revenir.
 - **Détection à l'écran (avancé)** (**Réglages**) : l'appli peut reconnaître l'indicateur de
   rechargement, le drapeau de ta nation ou la mini-carte. Appuie sur **F7** en jeu, puis
   **➕ Nouveau modèle…** et entoure l'élément.

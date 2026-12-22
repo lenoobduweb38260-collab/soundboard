@@ -2,6 +2,7 @@
 d'essai. Rien de lourd ici (ni Tk, ni son) : ce fichier tourne partout."""
 from __future__ import annotations
 
+import ast
 import ctypes
 import importlib.util
 import json
@@ -98,6 +99,35 @@ def test_batch_files_have_windows_line_ends():
     for name in ("build_exe.bat", "lancer.bat"):
         data = (ROOT / name).read_bytes()
         assert data.count(b"\n") == data.count(b"\r\n") > 0, name
+
+
+# ---------------------------------------------------------------- LISEZ-MOI
+def _constant(module: str, name: str) -> str:
+    """Un texte de l'interface, lu dans le code sans l'importer (pas de Tk ici)."""
+    tree = ast.parse((ROOT / module).read_text("utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == name for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{name} introuvable dans {module}")
+
+
+def test_readme_names_the_buttons_like_the_app():
+    """Le LISEZ-MOI dit les mêmes noms que les boutons (le joueur les cherche à l'écran)."""
+    readme = (ROOT / "README.md").read_text("utf-8")
+    sounds = (ROOT / "wt_soundboard" / "ui" / "pages" / "sounds.py").read_text("utf-8")
+    sync = _constant("wt_soundboard/ui/pages/sounds.py", "SYNC_TEXT")
+    assert f"**{sync}**" in readme
+    assert 'text="Partager mes sons…"' in sounds and "**Partager mes sons…**" in readme
+    assert '"Tout remettre"' in sounds and "**Tout remettre**" in readme
+    for old in ("Déposer des sons sur GitHub", "🔄 GitHub**", "Réinstalle"):
+        assert old not in readme, old
+    # le même chemin de Windows que l'Accueil (GeForce Now : où choisir le micro)
+    where = _constant("wt_soundboard/ui/pages/home.py", "SOUND_SETTINGS")
+    assert "haut-parleur" in where and "Paramètres du son" in where
+    assert "**Paramètres du son** → **Entrée**" in readme
+    # tout effacer : appli fermée d'abord (une appli ouverte tient ses fichiers)
+    assert "Pour tout effacer : ferme l'appli" in readme
+    assert readme.count("fenêtré sans bordure") >= 1
 
 
 # ---------------------------------------------------------------- nom et version de l'exe
