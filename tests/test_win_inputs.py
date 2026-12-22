@@ -217,6 +217,24 @@ def test_push_to_talk_leaves_the_key_of_a_player_who_talks(clean_keys):
     assert wait_until(lambda: not down(VK_V))
 
 
+def test_push_to_talk_takes_over_when_the_player_stops_talking(clean_keys):
+    """Le joueur tenait V au 1er son puis l'a lâchée : le son suivant (pendant le 1er) appuie V,
+    et V est relâchée à la fin du son le plus long."""
+    from wt_soundboard.inputs import PushToTalk
+    ptt = PushToTalk()
+    key(VK_V, SCAN_V)  # le « joueur » parle
+    time.sleep(0.1)
+    ptt.hold("v", 1.2)
+    key(VK_V, SCAN_V, up=True)  # il a fini
+    assert wait_until(lambda: not down(VK_V))
+    ptt.hold("v", 0.2)  # un 2e son, plus court
+    time.sleep(0.1)
+    assert down(VK_V) and ptt.held
+    time.sleep(0.4)
+    assert down(VK_V)  # gardée jusqu'à la fin du 1er son
+    assert wait_until(lambda: not down(VK_V) and not ptt.held, timeout=3)
+
+
 def test_push_to_talk_overlapping_sounds(clean_keys):
     """ENTREES-9 : un son court par-dessus un long relâchait la touche à la fin du court."""
     from wt_soundboard.inputs import PushToTalk
