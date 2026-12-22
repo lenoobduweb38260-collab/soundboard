@@ -474,7 +474,7 @@ def test_pad_with_unreadable_file_and_without_audio(tmp_path):
     wav = cfg.pads_path / "ok.wav"
     _write_wav(wav, rate=48000)
     ok = cfg.add_pad("Ok", "pads/ok.wav")
-    assert eng.play_pad(ok["id"]) is False  # ni micro virtuel ni casque
+    assert eng.play_pad(ok["id"]) is False  # ni faux micro ni casque
     assert _drain(eng)[-1][1] == "Bouton « Ok » : le son n'est pas parti (ni faux micro ni casque)."
     eng.audio.cable = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
     assert eng.play_pad(ok["id"]) is True and eng.audio.cable.busy
@@ -862,6 +862,49 @@ def test_restart_audio_does_not_say_fixed_when_the_fake_mic_is_still_missing(tmp
     logs = [text for kind, text in _drain(eng) if kind == "log"]
     assert logs == ["Son relancé, mais le faux micro est toujours introuvable."]
     audio.stop()
+
+
+def test_a_stopped_mic_is_named_in_plain_words(tmp_path):
+    """« mic » n'est pas une sortie : jamais « le son ne sort plus vers mic »."""
+    import types
+
+    cfg, eng, now = _engine2(tmp_path)
+    dead: list[str] = []
+    eng.audio = types.SimpleNamespace(dead_outputs=lambda: list(dead))
+    dead[:] = ["mic"]
+    assert eng.check_outputs() == ["mic"]
+    events = _drain(eng)
+    assert events == [("audio_problem", ["mic"]), ("log", engine_mod.MIC_STOPPED)]
+    assert "Ton micro" in engine_mod.MIC_STOPPED and "relance le son" in engine_mod.MIC_STOPPED
+    dead[:] = ["monitor", "mic"]
+    eng.check_outputs()
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert len(logs) == 2 and "vers ton casque (" in logs[0] and logs[1] == engine_mod.MIC_STOPPED
+    assert not [text for text in logs if "mic " in text or "mic)" in text]
+    assert engine_mod.OUTPUT_LABELS["mic"] == "ton micro"
+    assert "micro virtuel" not in engine_mod.NO_OUTPUT and "faux micro" in engine_mod.NO_OUTPUT
+
+
+def test_restart_audio_says_what_is_still_broken(tmp_path):
+    """« Son relancé. » seulement si tout marche ; sinon ce qui reste en panne (micro, casque)."""
+    import types
+
+    from wt_soundboard import audio as audio_mod
+
+    cfg, eng, now = _engine2(tmp_path)
+    eng.audio = types.SimpleNamespace(start=lambda: None, error=None, cable=object(),
+                                      part_problems=[audio_mod.MIC_BLOCKED_TEXT])
+    eng.restart_audio()
+    logs = [text for kind, text in _drain(eng) if kind == "log"]
+    assert logs == ["Son relancé, mais ton micro ne s'ouvre pas" + audio_mod.MIC_BLOCKED_TEXT[24:]]
+    eng.audio.part_problems = [audio_mod.MIC_BLOCKED_TEXT, audio_mod.MONITOR_MISSING_TEXT]
+    eng.restart_audio()
+    (log_line,) = [text for kind, text in _drain(eng) if kind == "log"]
+    assert log_line.startswith("Son relancé, mais ton micro") and log_line.endswith(
+        audio_mod.MONITOR_MISSING_TEXT)
+    eng.audio.part_problems = []
+    eng.restart_audio()
+    assert [text for kind, text in _drain(eng) if kind == "log"] == ["Son relancé."]
 
 
 # ------------------------------------------------------------------ API du jeu, bataille

@@ -90,7 +90,10 @@ PTT_EARLY = 0.3  # son coupé plus tôt que ça avant sa fin : on relâche la to
 SCAN_RETRY = 2.0  # après une erreur de détection à l'écran, on attend avant de réessayer
 NO_OUTPUT = "Le son n'est pas parti : ni le faux micro ni ton casque ne marchent."
 OUTPUT_CHECK = 2.0  # secondes entre deux vérifications des sorties audio
-OUTPUT_LABELS = {"cable": "le faux micro", "monitor": "ton casque", "preview": "ton casque (écoute)"}
+OUTPUT_LABELS = {"cable": "le faux micro", "monitor": "ton casque", "preview": "ton casque (écoute)",
+                 "mic": "ton micro"}
+MIC_STOPPED = ("Ton micro s'est arrêté (débranché ?) : ta voix ne passe plus. "
+               "Rebranche-le puis relance le son.")
 HOTKEY_NAMES = ("capture", "play", "toggle", "next_nation", "save_capture", "stop")
 NOT_IN_FRONT = "le jeu n'est pas au premier plan"  # mêmes mots que gamestate.mouse_battle_state
 IN_PLANE = "en avion ou en hélicoptère"
@@ -129,7 +132,7 @@ class Engine:
     « next_nation » : déjà faits par le moteur, l'interface peut le faire entendre dans le
     casque), ``("no_sound", {"event", "nation"})`` (un tir sans aucun son à jouer),
     ``("sound_error", {"path", "message"})``,
-    ``("audio_problem", ["cable" | "monitor" | "preview", …])`` (liste vide = c'est reparti),
+    ``("audio_problem", ["cable" | "monitor" | "preview" | "mic", …])`` (liste vide = c'est reparti),
     ``("live_problem", {"what": "radio" | "music", "message": str})`` (effet radio ou musique
     de fond coupés après un problème ; le son et la voix continuent).
     """
@@ -236,7 +239,13 @@ class Engine:
         elif getattr(self.audio, "cable", None) is None:
             self.post("log", "Son relancé, mais le faux micro est toujours introuvable.")
         else:
-            self.post("log", "Son relancé.")
+            problems = getattr(self.audio, "part_problems", None)  # micro ou casque restés en panne
+            problems = [str(p).strip() for p in problems or () if str(p).strip()]
+            if problems:
+                first = problems[0][:1].lower() + problems[0][1:]
+                self.post("log", "Son relancé, mais " + " ".join([first] + problems[1:]))
+            else:
+                self.post("log", "Son relancé.")
 
     def check_outputs(self) -> list[str]:
         """Sorties audio arrêtées toutes seules (casque débranché…) ; prévient une fois.
@@ -251,10 +260,13 @@ class Engine:
         if dead != self._dead_outputs:
             self._dead_outputs = dead
             self.post("audio_problem", list(dead))
-            if dead:
-                names = " et ".join(dict.fromkeys(OUTPUT_LABELS.get(d, d) for d in dead))
+            outputs = [d for d in dead if d != "mic"]  # le micro n'est pas une sortie : à part
+            if outputs:
+                names = " et ".join(dict.fromkeys(OUTPUT_LABELS.get(d, d) for d in outputs))
                 self.post("log", f"Le son ne sort plus vers {names} (appareil débranché ?). "
                                  "Rebranche-le puis relance le son.")
+            if "mic" in dead:
+                self.post("log", MIC_STOPPED)
         return dead
 
     def _audio_event(self, kind: str, payload: Any) -> None:
