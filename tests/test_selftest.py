@@ -101,6 +101,33 @@ def test_a_missing_mp3_reader_gives_exit_code_1(tmp_path, monkeypatch):
     assert not got["steps"]["lecture d'un son mp3"]["ok"]
 
 
+def test_a_listener_that_dies_does_not_block_the_selftest(tmp_path, monkeypatch):
+    """L'écoute du clavier meurt avant d'être prête (crochet refusé par Windows) : pynput
+    attendrait pour toujours. L'étape échoue vite, et la suite de l'auto-test continue."""
+    import threading
+
+    try:
+        from pynput import keyboard
+    except ImportError:
+        pytest.skip("pynput ne marche pas ici (pas d'écran)")
+
+    class Dead(keyboard.Listener):
+        def _run(self):
+            raise RuntimeError("crochet refusé")
+
+    monkeypatch.setattr(keyboard, "Listener", Dead)
+    monkeypatch.setattr(selftest, "LISTEN_READY_TIMEOUT", 1.0, raising=False)
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)  # (l'erreur voulue du fil)
+    test = selftest.SelfTest(tmp_path)
+    runner = threading.Thread(target=test.functions, daemon=True)
+    runner.start()
+    runner.join(20)
+    assert not runner.is_alive(), "l'auto-test reste bloqué sur l'écoute du clavier"
+    steps = {s["name"]: s for s in test.report.data["steps"]}
+    listen = steps["écoute du clavier et de la souris"]
+    assert not listen["ok"] and "ne démarre pas" in listen["error"]
+
+
 @pytest.mark.skipif(not _has_display(), reason="pas d'écran")
 def test_selftest_runs_the_whole_app(tmp_path):
     out = tmp_path / "rapport"

@@ -39,11 +39,12 @@ log = logging.getLogger("wt_soundboard.selftest")
 REPORT_NAME = "selftest.json"
 DEFAULT_TIMEOUT = 300.0
 SR = 44100
+LISTEN_READY_TIMEOUT = 5.0  # secondes pour que l'écoute du clavier ou de la souris démarre
 
 # Bibliothèques : (nom à importer, obligatoire ?). Les obligatoires sont dans requirements.txt
-# pour cette plateforme : leur absence dans l'exe est un défaut de fabrication. Pour pynput, ce
-# sont ses parties clavier et souris qui comptent (« pynput » seul se charge même quand elles
-# manquent, et alors la touche de tir ne marche plus).
+# pour cette plateforme : leur absence dans l'exe est un défaut de fabrication. Pour pynput, ses
+# parties clavier et souris sont nommées une à une (et, sous Windows, les pièces propres à Windows
+# qu'il charge à la demande) : le rapport dit alors laquelle manque à la touche de tir.
 COMMON_LIBS: list[tuple[str, bool]] = [
     ("numpy", True), ("soundfile", True), ("sounddevice", True), ("mss", True),
     ("PIL.Image", True), ("pynput.keyboard", True), ("pynput.mouse", True), ("sv_ttk", True),
@@ -51,6 +52,15 @@ COMMON_LIBS: list[tuple[str, bool]] = [
 ]
 WINDOWS_LIBS: list[str] = ["pynput.keyboard._win32", "pynput.mouse._win32", "pyaudiowpatch",
                            "proctap", "proctap._native", "pycaw.utils", "comtypes", "psutil"]
+
+
+def _ready_in_time(listener: Any, timeout: float) -> bool:
+    """``listener.wait()`` de pynput, mais borné : si l'écoute meurt avant d'être prête (crochet
+    refusé), ``wait()`` attendrait pour toujours et bloquerait tout l'auto-test."""
+    waiter = threading.Thread(target=listener.wait, name="selftest-attente-ecoute", daemon=True)
+    waiter.start()
+    waiter.join(timeout)
+    return not waiter.is_alive()
 
 
 def _is_windows() -> bool:
@@ -321,17 +331,24 @@ class SelfTest:
 
             listeners = [keyboard.Listener(on_press=lambda key: None),
                          mouse.Listener(on_click=lambda *args: None)]
+            ready: list[Any] = []
             try:
                 for listener in listeners:
                     listener.start()
                 for listener in listeners:
-                    listener.wait()
+                    if not _ready_in_time(listener, LISTEN_READY_TIMEOUT):
+                        raise RuntimeError(f"{type(listener).__module__} ne démarre pas")
+                    ready.append(listener)
                     if not listener.running:
                         raise RuntimeError(f"{type(listener).__module__} ne démarre pas")
             finally:
                 for listener in listeners:
-                    listener.stop()
-                for listener in listeners:
+                    if listener in ready:
+                        listener.stop()
+                    elif listener.is_alive():  # (pas prête : stop() attendrait aussi pour toujours)
+                        threading.Thread(target=listener.stop, name="selftest-arret-ecoute",
+                                         daemon=True).start()
+                for listener in ready:
                     listener.join(5)
             info["backends"] = [type(listener).__module__ for listener in listeners]
 
