@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 # identifiant -> nom affiché
 NATIONS: dict[str, str] = {
     "usa": "États-Unis",
@@ -26,6 +28,10 @@ EVENTS: dict[str, str] = {
 COMMON = "common"  # sons de secours, pour toutes les nations
 PADS = "pads"  # sons libres des boutons de soundboard
 
+# Noms d'AVIONS qui commencent comme un préfixe de nation : Iliouchine (« il_2_1941 »,
+# « il_28 »… : URSS, Allemagne, Chine, pas Israël) et FR-1 Fireball (États-Unis, pas France).
+_NOT_A_PREFIX = re.compile(r"^(il_(2|8|28)(m|sh)?(_|$)|fr_1_)")
+
 # Préfixes des noms internes des véhicules (ex. "germ_pzkpfw_vi_ausf_h1_tiger")
 _PREFIXES: list[tuple[str, str]] = [
     ("ussr_", "ussr"),
@@ -47,6 +53,8 @@ def nation_from_vehicle_type(vehicle_type: str | None) -> str | None:
     if not vehicle_type:
         return None
     name = vehicle_type.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    if _NOT_A_PREFIX.match(name):
+        return None
     for prefix, nation in _PREFIXES:
         if name.startswith(prefix):
             return nation
