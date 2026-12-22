@@ -963,6 +963,22 @@ def open_dialog(app, **kw):
     return dlg
 
 
+def press(app, dlg, keysym: str) -> None:
+    """Une touche tapée dans la fenêtre ``dlg``. Tk donne une touche à la fenêtre qui a le
+    clavier : sur une machine chargée, celui-ci n'est pas toujours encore arrivé dans la fenêtre
+    qui vient de s'ouvrir (la touche partirait alors dans la fenêtre principale). On le lui
+    donne, et on attend qu'il y soit, avant de taper."""
+    dlg.focus_force()
+    end = time.monotonic() + 3.0
+    while time.monotonic() < end:
+        app.update()
+        focus = app.focus_get()
+        if focus is not None and focus.winfo_toplevel() is dlg:
+            break
+        time.sleep(0.01)
+    dlg.event_generate(f"<{keysym}>")
+
+
 def test_open_recorder_signature():
     sig = inspect.signature(record.open_recorder)
     assert list(sig.parameters) == ["app", "nation", "event", "on_saved"]
@@ -1203,7 +1219,8 @@ def test_recorder_close_while_recording_releases_mic(app, mic):
     dlg.toggle()
     wait(app, lambda: dlg.state == "rec")
     rec = mic.instances[1]
-    dlg.event_generate("<Escape>")
+    app.focus_force()  # (le clavier est ailleurs : la touche doit quand même arriver ici)
+    press(app, dlg, "Escape")
     assert dlg.closed
     wait(app, lambda: rec.calls == ["start", "cancel"], what="le micro rendu")
     assert not any(r.recording for r in mic.instances) and record._open == []  # noqa: SLF001
@@ -1213,7 +1230,8 @@ def test_recorder_enter_key_and_double_click(app, mic, monkeypatch):
     opened = []
     monkeypatch.setattr(app, "open_editor", lambda x, sr, **kw: opened.append(kw))
     dlg = open_dialog(app)
-    dlg.event_generate("<Return>")
+    app.focus_force()  # (le clavier est ailleurs : la touche doit quand même arriver ici)
+    press(app, dlg, "Return")
     dlg.event_generate("<Return>")  # pendant « Je prépare le micro… » : sans effet
     wait(app, lambda: dlg.state == "rec")
     assert len(mic.instances) == 2
