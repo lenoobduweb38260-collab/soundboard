@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import struct
+import sys
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 
@@ -22,35 +26,122 @@ def _open_mss():
     return maker()
 
 
-class ScreenGrabber:
-    """Capture rapide d'un écran avec mss. À utiliser dans un seul thread."""
+def _pick_monitor(monitors: list, monitor_index: int) -> int:
+    """Numéro d'écran vraiment pris : celui demandé s'il existe, sinon l'écran principal (1),
+    ou l'ensemble des écrans (0) si mss n'en voit aucun."""
+    if 1 <= monitor_index < len(monitors):
+        return monitor_index
+    return 1 if len(monitors) > 1 else 0
 
-    def __init__(self, monitor_index: int = 1):
+
+# ---------------------------------------------------------------- photo en vraie taille (Windows)
+_PER_MONITOR_V2 = -4  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+
+
+def _thread_dpi_setter():
+    """``SetThreadDpiAwarenessContext`` de Windows (10 version 1607 et plus), ou None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.WinDLL("user32")  # à part : ne change pas les réglages des autres modules
+        setter = user32.SetThreadDpiAwarenessContext
+    except (AttributeError, OSError):  # Windows trop ancien
+        return None
+    setter.restype = ctypes.c_void_p
+    setter.argtypes = [ctypes.c_void_p]
+    return setter
+
+
+@contextmanager
+def full_resolution(wanted: bool = True) -> Iterator[bool]:
+    """Le temps du bloc, dans ce fil seulement : Windows donne les vraies tailles des écrans.
+
+    L'appli est réglée sur l'échelle de l'écran principal à l'ouverture de la session. Sur un
+    écran à une autre échelle (deuxième écran, échelle changée sans se déconnecter), Windows lui
+    donne sinon une photo réduite. Rend True si c'est appliqué ; False hors de Windows, sur un
+    Windows trop ancien, ou avec ``wanted=False``. L'ancien réglage du fil est toujours remis.
+    """
+    setter = _thread_dpi_setter() if wanted else None
+    old = None
+    if setter is not None:
+        try:
+            old = setter(ctypes.c_void_p(_PER_MONITOR_V2))
+        except OSError:
+            old = None
+    try:
+        yield bool(old)
+    finally:
+        if old:
+            try:
+                setter(ctypes.c_void_p(old))
+            except OSError:  # pragma: no cover - rien d'autre à faire
+                pass
+
+
+_full_resolution = full_resolution  # (le nom est repris par un argument plus bas)
+
+
+class ScreenGrabber:
+    """Capture rapide d'un écran avec mss. À utiliser dans un seul thread.
+
+    ``monitor_index`` : écran demandé (1 = principal). S'il n'existe pas (deuxième écran
+    débranché), l'écran principal est pris : ``used_index`` dit celui qui l'a été.
+    ``full_resolution`` : photo en vraie taille même sur un écran à une autre échelle que la
+    session (voir ``full_resolution()``) ; les tailles sont alors celles de cette photo.
+    """
+
+    def __init__(self, monitor_index: int = 1, *, full_resolution: bool = False):
         if mss is None:
             raise RuntimeError("mss n'est pas installé")
-        self._sct = _open_mss()
-        self.set_monitor(monitor_index)
+        self._full = bool(full_resolution)
+        with self._dpi() as applied:
+            self.full_resolution = applied  # vrai seulement si Windows l'a accepté
+            self._sct = _open_mss()
+            self.set_monitor(monitor_index)
+
+    def _dpi(self):
+        return _full_resolution(self._full)
 
     def set_monitor(self, monitor_index: int) -> None:
-        monitors = self._sct.monitors
-        if not 1 <= monitor_index < len(monitors):
-            monitor_index = 1 if len(monitors) > 1 else 0
-        self.monitor = monitors[monitor_index]
+        with self._dpi():
+            monitors = self._sct.monitors
+        self.requested_index = int(monitor_index)
+        self.used_index = _pick_monitor(monitors, int(monitor_index))
+        self.monitor = monitors[self.used_index]
 
     @property
     def size(self) -> tuple[int, int]:
         return self.monitor["width"], self.monitor["height"]
 
-    def grab(self, box: tuple[int, int, int, int] | None = None) -> np.ndarray:
-        """Renvoie une image BGR de l'écran entier, ou de ``box`` = (x, y, w, h)."""
+    def _grab_raw(self, box: tuple[int, int, int, int] | None) -> np.ndarray:
+        """Pixels BGRA de l'écran entier ou de ``box`` = (x, y, w, h), sans copie."""
         if box is None:
             area = self.monitor
         else:
             x, y, w, h = box
             area = {"left": self.monitor["left"] + x, "top": self.monitor["top"] + y,
                     "width": w, "height": h}
-        shot = self._sct.grab(area)
-        return np.asarray(shot)[:, :, :3].copy()
+        with self._dpi():
+            shot = self._sct.grab(area)
+        return np.asarray(shot)
+
+    def grab(self, box: tuple[int, int, int, int] | None = None) -> np.ndarray:
+        """Renvoie une image BGR de l'écran entier, ou de ``box`` = (x, y, w, h)."""
+        return self._grab_raw(box)[:, :, :3].copy()
+
+    def grab_parts(self, boxes: list[tuple[int, int, int, int]]) -> list[np.ndarray]:
+        """Images BGR de plusieurs zones (x, y, w, h), prises d'une seule photo.
+
+        La photo couvre le rectangle qui englobe toutes les zones, mais seules les zones sont
+        copiées : deux modèles d'image dans deux coins ne font plus copier tout l'écran.
+        """
+        union = union_box(list(boxes))
+        if union is None:
+            return []
+        raw = self._grab_raw(union)
+        ux, uy = union[0], union[1]
+        return [np.ascontiguousarray(raw[y - uy:y - uy + h, x - ux:x - ux + w, :3])
+                for x, y, w, h in boxes]
 
     def close(self) -> None:
         self._sct.close()
@@ -61,6 +152,25 @@ def monitor_count() -> int:
         return 0
     with _open_mss() as sct:
         return len(sct.monitors) - 1
+
+
+def current_size(monitor_index: int = 1, *, full_resolution: bool = False) -> tuple[int, int] | None:
+    """Taille actuelle de l'écran ``monitor_index`` (le principal s'il n'existe plus), lue à neuf.
+
+    Un ``ScreenGrabber`` garde la taille de sa création : si le jeu change la résolution ensuite
+    (plein écran à une autre taille que le bureau), comparer ``grabber.size`` à ceci dit qu'il
+    faut en créer un nouveau. None si l'écran ne se lit pas (mss absent ou en panne).
+    """
+    if mss is None:
+        return None
+    try:
+        with _full_resolution(full_resolution):
+            with _open_mss() as sct:
+                monitors = sct.monitors
+                monitor = monitors[_pick_monitor(monitors, int(monitor_index))]
+                return int(monitor["width"]), int(monitor["height"])
+    except Exception:  # noqa: BLE001 - mss lève des erreurs variées (écran en cours de changement)
+        return None
 
 
 def take_screenshot(monitor_index: int = 1) -> np.ndarray:
