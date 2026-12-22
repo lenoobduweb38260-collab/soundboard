@@ -1438,6 +1438,9 @@ def test_home_reuses_the_count_of_the_app(app, page, monkeypatch):
     real = library.counts
     monkeypatch.setattr(library, "counts", lambda enabled_only=False: calls.append(enabled_only)
                         or real(enabled_only=enabled_only))
+    real_both = getattr(library, "counts_both", None)
+    if real_both is not None:  # (le socle peut compter les deux d'un coup)
+        monkeypatch.setattr(library, "counts_both", lambda: calls.append("both") or real_both())
     add_sound(app, "france", name="Chargez")
     add_sound(app, "common", name="Rechargez")
     app.set_nation("france")
@@ -1459,9 +1462,6 @@ def test_home_reuses_the_count_of_the_app(app, page, monkeypatch):
     # sans comptage du socle : l'Accueil compte lui-même, comme avant
     calls.clear()
     monkeypatch.setattr(app, "sound_counts", None, raising=False)
-    real_both = getattr(library, "counts_both", None)
-    if real_both is not None:  # (le socle peut compter les deux d'un coup)
-        monkeypatch.setattr(library, "counts_both", lambda: calls.append("both") or real_both())
     page._recount()
     assert sorted(calls) == [False, True]
     # fenêtre réduite : le tour régulier ne relit pas les dossiers
