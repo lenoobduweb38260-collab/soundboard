@@ -530,6 +530,8 @@ def test_trigger_tab_settings(app, page):
                   "Secondes après le tir"):
         assert label in shown, label
     assert page.fire_picker.mouse and page.fire_picker.value_label.cget("text") == "Clic gauche"
+    # la touche de tir ne peut pas être enlevée : sans elle, plus aucun son au tir
+    assert not page.fire_picker.clear_button.winfo_manager()
     assert page.fire_picker.choose("space") and app.cfg["fire_key"] == "space"
     # délai : virgule acceptée, bornes tenues, texte illisible ignoré puis remis
     field = page.fire_delay

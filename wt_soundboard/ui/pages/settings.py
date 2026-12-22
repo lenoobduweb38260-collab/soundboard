@@ -831,7 +831,9 @@ class SettingsPage(Page):
         form.pack(fill="x")
         cell = form.row("Touche de tir", "La touche avec laquelle tu tires dans le jeu "
                                          "(d'habitude le clic gauche).")
+        # pas de ✕ : sans touche de tir, plus aucun son ne partirait quand tu tires
         self.fire_picker = widgets.KeyPicker(cell, app, app.var("fire_key"), mouse=True,
+                                             allow_clear=False,
                                              on_change=lambda _n: self._keys_changed())
         self.fire_picker.pack(fill="x")
         cell = form.row("Délai après le tir", "Le temps d'attente entre ton tir et le son.")
