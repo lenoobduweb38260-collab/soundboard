@@ -148,7 +148,8 @@ class Engine:
         self._last_play = 0.0
         self._ready_at: float | None = None  # heure prévue du son « canon prêt »
         self._ready_deadline = 0.0
-        self._playing: tuple[str, float] = ("", 0.0)  # (événement, heure de fin) du dernier son
+        # (événement, heure de fin dans le faux micro) du son qui finit le plus tard
+        self._playing: tuple[str, float] = ("", 0.0)
         self._play_lock = threading.RLock()  # une lecture à la fois (peut durer : décodage)
         self._timer_lock = threading.Lock()  # minuteries ; jamais gardé longtemps
         self._no_output_said = False  # pour ne pas répéter « le son n'est pas parti »
@@ -386,6 +387,7 @@ class Engine:
                     if self._playing[0] != "ready" or now >= self._playing[1]:
                         return False
                     self.audio.stop_sounds(preview=False)  # le tir coupe « canon prêt »
+                    self._playing = ("", 0.0)
                 if random.random() > float(cfg["chance"]):
                     self._last_play = now
                     return False
@@ -459,11 +461,20 @@ class Engine:
 
     def _played(self, path: Path | None, event: str, duration: float, source: str,
                 nation: str | None, **extra: Any) -> None:
-        """Après une lecture : push-to-talk, compteurs, dernier son, message à l'interface."""
+        """Après une lecture : push-to-talk, compteurs, dernier son, message à l'interface.
+
+        Le son met encore ``output_latency()`` à sortir du faux micro : la touche push-to-talk
+        est tenue jusque-là (+ 0,15 s). Si un son plus long joue encore, elle est tenue jusqu'à
+        la fin de celui-là, pas relâchée à la fin du plus court.
+        """
         now = self.clock()
+        end = now + self.output_latency() + max(0.0, duration)
+        if self._playing[1] > end:  # un son plus long joue encore : c'est lui qui finit
+            end = self._playing[1]
+        else:
+            self._playing = (event, end)
         if self.cfg["ptt_key"] and duration > 0:
-            self.ptt.hold(self.cfg["ptt_key"], duration + 0.15)
-        self._playing = (event, now + max(0.0, duration))
+            self.ptt.hold(self.cfg["ptt_key"], end - now + 0.15)
         self.stats["total"] += 1
         self.stats[event] = self.stats.get(event, 0) + 1
         self.last_played = LastPlayed(path, nation, event, time.time())
@@ -506,12 +517,23 @@ class Engine:
                 self._play_ready(now)
         self._release_ptt_if_cut(now)
 
+    def output_latency(self) -> float:
+        """Temps (s) que met un son à sortir du faux micro une fois donné au flux (0 si inconnu)."""
+        stream = getattr(getattr(self.audio, "cable", None), "stream", None)
+        latency = getattr(stream, "latency", 0.0)
+        if isinstance(latency, (tuple, list)):  # flux entrée + sortie : (entrée, sortie)
+            latency = latency[-1] if latency else 0.0
+        if isinstance(latency, bool) or not isinstance(latency, (int, float)):
+            return 0.0
+        return min(1.0, max(0.0, float(latency)))
+
     def _release_ptt_if_cut(self, now: float) -> None:
         """Filet de sécurité : un son coupé avant la fin (par n'importe qui) relâche la touche."""
-        if self._playing[1] - now <= PTT_EARLY or not getattr(self.ptt, "held", False):
+        early = PTT_EARLY + self.output_latency()  # la fin du son est encore dans le flux
+        if self._playing[1] - now <= early or not getattr(self.ptt, "held", False):
             return
         with self._play_lock:
-            if self._playing[1] - now > PTT_EARLY and not self.audio.busy:
+            if self._playing[1] - now > early and not self.audio.busy:
                 self.ptt.release()
                 self._playing = ("", 0.0)
 
@@ -566,6 +588,7 @@ class Engine:
             with self._play_lock:
                 if self.cfg["one_at_a_time"]:
                     self.audio.stop_sounds(preview=False)
+                    self._playing = ("", 0.0)
                 try:
                     duration = self.audio.play_file(path, volume=pad.get("volume", 1.0))
                 finally:

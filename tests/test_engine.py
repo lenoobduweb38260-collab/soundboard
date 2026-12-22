@@ -1091,3 +1091,40 @@ def test_a_shot_without_sound_says_why_at_most_every_20_seconds(tmp_path):
 
 
 REFUSAL_WHY_NOT_IN_FRONT = "le jeu n'était pas la fenêtre active"
+
+
+def test_push_to_talk_waits_for_the_end_of_the_sound_in_the_fake_mic(tmp_path):
+    """Le son met encore la latence du flux à sortir du faux micro : la touche attend."""
+    import types
+
+    cfg, eng, now = _engine2(tmp_path, ptt_key="v")
+    eng.ptt = FakePTT()
+    eng.audio.cable = types.SimpleNamespace(stream=types.SimpleNamespace(latency=0.09))
+    assert eng.output_latency() == pytest.approx(0.09)
+    assert eng.trigger("reload")
+    assert eng.ptt.calls == [("hold", "v", 0.74)]  # 0,5 s de son + 0,09 s de flux + 0,15 s
+    assert eng._playing == ("reload", pytest.approx(100.59))
+    for odd in (None, "bizarre", True, -1.0, 50.0, (0.01, 0.2)):
+        eng.audio.cable.stream.latency = odd
+        assert 0.0 <= eng.output_latency() <= 1.0
+    eng.audio.cable.stream.latency = (0.01, 0.2)
+    assert eng.output_latency() == pytest.approx(0.2)
+
+
+def test_push_to_talk_is_held_until_the_longest_sound_ends(tmp_path):
+    cfg, eng, now = _engine2(tmp_path, ptt_key="v", one_at_a_time=False)
+    eng.ptt = FakePTT()
+    _write_wav(cfg.pads_path / "long.wav")
+    pad = cfg.add_pad("Musique", "pads/long.wav")
+    eng.audio.duration = 30.0
+    assert eng.play_pad(pad["id"])
+    now[0] = 101.0
+    eng.audio.duration = 0.5
+    assert eng.trigger("reload", force=True, source="raccourci")  # par-dessus la musique
+    assert eng.ptt.calls == [("hold", "v", 30.15), ("hold", "v", 29.15)]  # pas 0,65 s
+    assert eng._playing == ("pad", 130.0)
+    # « un son à la fois » : le bouton coupe la musique, sa fin à elle ne compte plus
+    cfg["one_at_a_time"] = True
+    now[0] = 102.0
+    assert eng.play_pad(pad["id"]) and eng._playing == ("pad", 102.5)
+    assert eng.ptt.calls[-1] == ("hold", "v", 0.65)
