@@ -845,7 +845,11 @@ def test_clicking_a_flag_chooses_the_nation(app, page, monkeypatch):
     assert app.cfg["nation_mode"] == "auto" and app.engine.nation is None
     assert text_of(page.nation_text).startswith("Auto :")
 
-    # le jeu donne la nation tout seul (fil du moteur) : la page suit
+    # le jeu donne la nation tout seul (fil du moteur) : la page suit. Le jeu est « devant »
+    # (sous Windows, c'est la fenêtre de l'essai qui l'est : le moteur dirait « pas en bataille »)
+    from wt_soundboard import gamestate
+
+    monkeypatch.setattr(gamestate, "front_title", lambda: "War Thunder")
     monkeypatch.setattr(app.engine.api, "poll", lambda: {
         "reachable": True, "in_vehicle": True, "type": "germ_tiger", "nation": "germany"})
     assert wait_for(app, lambda: "Trouvée toute seule : Allemagne" in text_of(page.nation_text), 8)
