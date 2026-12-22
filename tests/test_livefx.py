@@ -19,7 +19,7 @@ from wt_soundboard import livefx
 from wt_soundboard.livefx import RadioVoice
 
 ROOT = Path(__file__).resolve().parent.parent
-REAL_CLIP = Path("/tmp/claude-0/s/223274384760/scratchpad/tts/voices_v3/france/2.wav")
+REAL_CLIP = ROOT / "sounds" / "france" / "reload" / "voix_2.mp3"  # une vraie voix livrée avec l'appli
 SR = 48000
 
 
