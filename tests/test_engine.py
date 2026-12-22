@@ -82,6 +82,22 @@ class FakeGrabber:
         return img[y:y + h, x:x + w]
 
 
+class PartsGrabber(FakeGrabber):
+    """Comme le vrai : ``grab_parts`` (une photo, seules les zones copiées) ; jamais tout l'écran."""
+
+    def __init__(self, frames):
+        super().__init__(frames)
+        self.calls: list[list[tuple]] = []
+
+    def grab(self, box=None):
+        raise AssertionError("le moteur doit passer par grab_parts")
+
+    def grab_parts(self, boxes):
+        self.calls.append(list(boxes))
+        img = self.frames[min(self.i, len(self.frames) - 1)]
+        return [img[y:y + h, x:x + w] for x, y, w, h in boxes]
+
+
 def _engine(tmp_path):
     cfg = Config(tmp_path / "config.json")
     cfg.base = tmp_path
@@ -95,7 +111,8 @@ def _engine(tmp_path):
     return cfg, eng
 
 
-def test_engine_screen_detection_end_to_end(tmp_path):
+@pytest.mark.parametrize("grabber_class", [FakeGrabber, PartsGrabber])
+def test_engine_screen_detection_end_to_end(tmp_path, grabber_class):
     cfg, eng = _engine(tmp_path)
     _write_wav(tmp_path / "sounds" / "germany" / "reload" / "nachladen.wav")
     _write_wav(tmp_path / "sounds" / "usa" / "reload" / "reloading.wav")
@@ -121,7 +138,7 @@ def test_engine_screen_detection_end_to_end(tmp_path):
         return img
 
     frames = [with_flag(off)] * 8 + [with_flag(on)] * 4 + [with_flag(off)] * 4 + [with_flag(on)] * 4
-    grabber = FakeGrabber(frames)
+    grabber = grabber_class(frames)
     eng._load_templates()
     for frame in range(len(frames)):
         grabber.i = frame
@@ -129,6 +146,8 @@ def test_engine_screen_detection_end_to_end(tmp_path):
 
     assert eng.nation == "germany"
     assert [p.name for p in eng.audio.played] == ["nachladen.wav", "nachladen.wav"]
+    if grabber_class is PartsGrabber:  # une seule photo par image, une zone par modèle
+        assert [len(c) for c in grabber.calls] == [2 if f % 4 == 0 else 1 for f in range(len(frames))]
 
 
 def test_engine_gate_blocks_outside_battle(tmp_path):

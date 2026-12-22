@@ -935,15 +935,18 @@ class Engine:
         active = [t for t in templates if t.spec["kind"] != "nation" or check_nations]
         if not active:
             return None
-        boxes = {id(t): screen.search_box(t.spec["region"], size) for t in active}
-        union = screen.union_box(list(boxes.values()))
-        image = grabber.grab(union)
-        ux, uy = union[0], union[1]
+        boxes = [screen.search_box(t.spec["region"], size) for t in active]
+        grab_parts = getattr(grabber, "grab_parts", None)
+        if callable(grab_parts):  # une seule photo, mais seules les zones sont copiées
+            parts = grab_parts(boxes)
+        else:  # ancienne façon (faux grabbers des essais) : la zone qui les englobe, découpée
+            union = screen.union_box(boxes)
+            image = grabber.grab(union)
+            ux, uy = union[0], union[1]
+            parts = [image[y - uy:y - uy + h, x - ux:x - ux + w] for x, y, w, h in boxes]
 
-        for t in active:
-            x, y, w, h = boxes[id(t)]
-            crop = image[y - uy:y - uy + h, x - ux:x - ux + w]
-            t.score = screen.match_score(crop, t.for_size(size))
+        for t, part in zip(active, parts):
+            t.score = screen.match_score(part, t.for_size(size))
 
         # condition « en bataille »
         gates = [t for t in active if t.spec["kind"] == "gate"]
