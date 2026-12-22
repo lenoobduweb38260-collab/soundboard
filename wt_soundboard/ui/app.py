@@ -40,7 +40,7 @@ from tkinter import ttk
 from typing import Any, Callable
 
 from wt_soundboard import __version__, logsetup, updater
-from wt_soundboard.config import Config, exe_dir
+from wt_soundboard.config import DEFAULTS, Config, exe_dir
 from wt_soundboard.engine import HOTKEY_NAMES, Engine
 from wt_soundboard.inputs import InputManager
 from wt_soundboard.inputs import normalize as normalize_key
@@ -105,6 +105,76 @@ HOTKEY_LABELS: dict[str, str] = {
     "save_capture": "Garder le son du jeu",
     "stop": "Couper tous les sons",
 }
+
+
+# pannes de GitHub dites clairement (le détail technique reste dans le fichier journal)
+GITHUB_BUSY_TEXT = "GitHub reçoit trop de demandes pour l'instant. Réessaie dans une heure."
+GITHUB_REFUSED_TEXT = "GitHub refuse de répondre pour l'instant. Réessaie plus tard."
+GITHUB_MISSING_TEXT = ("Je ne trouve pas le projet GitHub « {repo} ». Vérifie l'adresse dans "
+                       "Réglages ; si tu n'y as pas touché, préviens qui t'aide.")
+GITHUB_PORTAL_TEXT = ("Ta connexion demande peut-être de te connecter (Wi-Fi d'hôtel…) : ouvre ton "
+                      "navigateur, puis réessaie.")
+GITHUB_DISK_TEXT = "Windows m'empêche d'enregistrer les sons. Redémarre le PC, puis réessaie."
+SOUNDS_KEPT = " Les sons déjà là restent utilisables."
+UPDATE_UNKNOWN_TEXT = "Impossible de vérifier (pas d'internet ?). Réessaie plus tard."
+UPDATE_READY_TEXT = ("La nouvelle version est prête. Je ferme l'appli et je la relance sur la "
+                     "nouvelle version ? Tes sons et tes réglages sont gardés.")
+
+
+def update_repo() -> str:
+    """Le projet GitHub d'où vient le nouvel exe : TOUJOURS celui de l'appli.
+
+    Jamais le réglage « Adresse du projet GitHub » (``github_repo``), qui sert aux sons : un
+    copain qui y met son projet ne doit pas décider du programme que tu lances.
+    """
+    return str(getattr(updater, "UPDATE_REPO", "") or DEFAULTS["github_repo"])
+
+
+def github_error_text(exc: BaseException | None, repo: str = "", *, sounds: bool = True) -> str:
+    """Phrase simple pour une panne de GitHub, selon sa vraie cause (pas toujours « internet »).
+
+    ``sounds`` : récupération des sons (sinon : recherche d'une mise à jour, dans le projet
+    officiel, où « introuvable » ne veut rien dire pour le joueur).
+    """
+    import urllib.error
+
+    if isinstance(exc, urllib.error.HTTPError):
+        headers = getattr(exc, "headers", None)
+        try:
+            remaining = headers.get("X-RateLimit-Remaining") if headers is not None else None
+        except Exception:  # noqa: BLE001
+            remaining = None
+        if exc.code == 429 or (exc.code == 403 and str(remaining) == "0"):
+            return GITHUB_BUSY_TEXT
+        if exc.code == 403:
+            return GITHUB_REFUSED_TEXT
+        if exc.code == 404 and sounds and repo:
+            return GITHUB_MISSING_TEXT.format(repo=repo)
+    elif isinstance(exc, PermissionError) and sounds:
+        return GITHUB_DISK_TEXT
+    elif isinstance(exc, ValueError):  # page de connexion d'un Wi-Fi à la place de GitHub
+        return GITHUB_PORTAL_TEXT
+    if sounds:
+        return "Impossible de joindre GitHub (pas d'internet ?)."
+    return UPDATE_UNKNOWN_TEXT
+
+
+def _already_downloaded(path: Path, size: Any, sha256: Any) -> bool:
+    """Le nouvel exe est-il déjà là, complet et vérifié (même taille, même empreinte) ?"""
+    import hashlib
+
+    try:
+        if not path.is_file() or not size or path.stat().st_size != int(size):
+            return False
+        if not sha256:
+            return False  # rien pour vérifier : on retélécharge
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest().lower() == str(sha256).lower()
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _audio_text(name: str) -> str:
@@ -1499,10 +1569,11 @@ class App(tk.Tk):
             self.clear_busy(token)
             if error is not None:
                 log.info("Synchro GitHub impossible : %s", error)  # détail technique : fichier journal
-                self.log(SYNC_FAILED_TEXT)
+                reason = github_error_text(error, repo)
+                generic = reason.startswith("Impossible de joindre GitHub")
+                self.log(SYNC_FAILED_TEXT if generic else reason + SOUNDS_KEPT)
                 if not quiet:
-                    self.toast("Impossible de joindre GitHub (pas d'internet ?). Les sons déjà "
-                               "là restent utilisables.", "warn", 6000)
+                    self.toast(reason + SOUNDS_KEPT, "warn", 6000)
                 self._emit("sync", {"state": "error", "error": str(error)})
             else:
                 assert stats is not None
@@ -1559,7 +1630,7 @@ class App(tk.Tk):
 
     def check_updates(self, manual: bool = True) -> None:
         """Cherche une nouvelle version en arrière-plan. ``manual`` : dire aussi « rien de neuf »."""
-        repo = str(self.cfg.get("github_repo", ""))
+        repo = update_repo()
 
         def done(info: Any) -> None:
             self.update_info = info
@@ -1575,8 +1646,8 @@ class App(tk.Tk):
                     self._update_button.pack_forget()
                 if manual:
                     if info is None:
-                        self.toast("Impossible de vérifier (pas d'internet ?). Réessaie plus tard.",
-                                   "warn")
+                        self.toast(github_error_text(getattr(updater, "last_error", None),
+                                                     sounds=False), "warn")
                     else:
                         self.toast("Tu as déjà la dernière version.", "ok")
             self._emit("update", info)
@@ -1601,7 +1672,7 @@ class App(tk.Tk):
             return
         self._updating = True
         token = self.set_busy("Téléchargement de la nouvelle version…")
-        repo = str(self.cfg.get("github_repo", ""))
+        repo = update_repo()
         program_dir = exe_dir()  # le nouvel exe arrive à côté de l'ancien (pas dans les données)
         last = [0.0]
 
@@ -1617,8 +1688,10 @@ class App(tk.Tk):
             current = fresh if fresh is not None else info
             if not current.available:
                 return None
-            return updater.download(current.url, updater.new_exe_path(program_dir),
-                                    progress=progress,
+            dest = updater.new_exe_path(program_dir)
+            if _already_downloaded(dest, current.size, current.sha256):
+                return dest  # déjà là et vérifié : pas besoin de tout retélécharger
+            return updater.download(current.url, dest, progress=progress,
                                     expected_size=current.size, expected_sha256=current.sha256)
 
         def finish() -> None:
@@ -1632,6 +1705,19 @@ class App(tk.Tk):
                 self._update_button.pack_forget()
                 return
             self.log(f"Nouvelle version téléchargée : {path.name}")
+            swap = getattr(updater, "restart_into", None)  # remplace l'exe puis le relance
+            if callable(swap) and confirm(self, "Mise à jour", UPDATE_READY_TEXT,
+                                          ok_text="Relancer maintenant", cancel_text="Plus tard"):
+                try:
+                    swap(path)
+                except Exception as exc:  # noqa: BLE001 - l'ancien exe reste : on dit quoi faire
+                    log.warning("Remplacement de l'exe impossible", exc_info=True)
+                    self.log(f"Mise à jour : {self.error_text(exc)}")
+                    show_message(self, "Mise à jour", updater.install_hint(path), kind="ok")
+                    return
+                self.log("Je me ferme pour lancer la nouvelle version.")
+                self.close()
+                return
             show_message(self, "Mise à jour", updater.install_hint(path), kind="ok")
 
         def failed(exc: BaseException) -> None:

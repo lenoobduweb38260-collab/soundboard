@@ -809,6 +809,7 @@ def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
                               10, "")
     checks: list[str] = []
     monkeypatch.setattr(updater, "check", lambda repo, *a, **k: checks.append(repo) or info)
+    monkeypatch.delattr(updater, "restart_into", raising=False)  # (essai à part, plus bas)
     app.check_updates(manual=False)
     assert wait_for(app, lambda: app.update_info is info)
     assert app._update_button.winfo_manager()
@@ -875,6 +876,122 @@ def test_update_is_offered_then_downloaded(app, monkeypatch, tmp_path):
     monkeypatch.setattr(updater, "check", lambda repo, *a, **k: None)
     app.check_updates(manual=True)
     assert wait_for(app, lambda: any("Impossible de vérifier" in t.text for t in app.toasts.toasts))
+    app.toasts.clear()
+
+
+def test_update_comes_from_the_official_project_whatever_the_sounds_address(app, monkeypatch,
+                                                                              tmp_path):
+    """« Adresse du projet GitHub » sert aux sons d'un copain : jamais au programme qu'on lance."""
+    official = getattr(updater, "UPDATE_REPO", "lenoobduweb38260-collab/soundboard")
+    assert app_mod.update_repo() == official == "lenoobduweb38260-collab/soundboard"
+    app.cfg["github_repo"] = "copain/sons"
+    info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
+                              "", "", 2, "")
+    checks: list[str] = []
+    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: checks.append(repo) or info)
+    app.check_updates(manual=False)
+    assert wait_for(app, lambda: app.update_info is info)
+    program = tmp_path / "Bureau"
+    program.mkdir()
+    monkeypatch.setattr(app_mod, "exe_dir", lambda: program)
+    monkeypatch.setattr(updater, "download", lambda url, dest, **k: Path(dest))
+    monkeypatch.delattr(updater, "restart_into", raising=False)
+    auto_answer(lambda dialog: dialog.close(True))
+    app.start_update()
+    assert wait_for(app, lambda: len(checks) == 2 and not app._updating)
+    assert checks == [official, official]
+    app.toasts.clear()
+
+
+def test_update_already_downloaded_is_not_downloaded_again(app, monkeypatch, tmp_path):
+    import hashlib
+
+    program = tmp_path / "Bureau"
+    program.mkdir()
+    body = b"MZ" + b"x" * 1000
+    (program / "WTSoundboard-nouveau.exe").write_bytes(body)
+    info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
+                              "", "", len(body), hashlib.sha256(body).hexdigest())
+    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: info)
+    monkeypatch.setattr(app_mod, "exe_dir", lambda: program)
+    monkeypatch.setattr(updater, "download", lambda *a, **k: pytest.fail("retéléchargé"))
+    monkeypatch.delattr(updater, "restart_into", raising=False)
+    app.update_info = info
+    seen: list = []
+    auto_answer(lambda dialog: seen.append(dialog.title()) or dialog.close(True))
+    app.start_update()
+    assert wait_for(app, lambda: len(seen) >= 2 and not app._updating)
+    assert any("WTSoundboard-nouveau.exe" in text for _, text in app.activity)
+    # fichier différent (coupé, abîmé) : il est bien retéléchargé
+    (program / "WTSoundboard-nouveau.exe").write_bytes(body[:-1] + b"y")
+    assert not app_mod._already_downloaded(program / "WTSoundboard-nouveau.exe", info.size,
+                                           info.sha256)
+    assert app_mod._already_downloaded(program / "absent.exe", 1, "ab") is False
+
+
+def test_update_can_restart_on_the_new_version(tmp_path, monkeypatch):
+    """Quand la mise à jour sait remplacer l'exe (updater.restart_into) : on propose de relancer."""
+    application = make_app(tmp_path)
+    try:
+        settle(application)
+        new_exe = tmp_path / "WTSoundboard-nouveau.exe"
+        info = updater.UpdateInfo(True, "https://github.com/x/y/releases/latest/download/WTSoundboard.exe",
+                                  "", "", 2, "")
+        monkeypatch.setattr(updater, "check", lambda repo, *a, **k: info)
+        monkeypatch.setattr(app_mod, "exe_dir", lambda: tmp_path)
+        monkeypatch.setattr(updater, "download", lambda url, dest, **k: new_exe)
+        swapped: list = []
+        monkeypatch.setattr(updater, "restart_into", lambda path: swapped.append(path),
+                            raising=False)
+        application.update_info = info
+        auto_answer(lambda dialog: dialog.close(True))
+        application.start_update()
+        assert wait_for(application, lambda: application.closing, 10)
+        assert swapped == [new_exe] and application._closed
+    finally:
+        widgets.Dialog.auto = None
+        application.close()
+
+
+def test_github_failures_say_the_real_reason(app, monkeypatch):
+    import email.message
+    import urllib.error
+
+    def http(code, remaining=None):
+        headers = email.message.Message()
+        if remaining is not None:
+            headers["X-RateLimit-Remaining"] = remaining
+        return urllib.error.HTTPError("https://api.github.com/x", code, "x", headers, None)
+
+    text = app_mod.github_error_text
+    assert text(http(403, "0"), "a/b") == app_mod.GITHUB_BUSY_TEXT
+    assert text(http(429), "a/b") == app_mod.GITHUB_BUSY_TEXT
+    assert text(http(403, "12"), "a/b") == app_mod.GITHUB_REFUSED_TEXT
+    assert "« copain/sons »" in text(http(404), "copain/sons")
+    assert text(ValueError("pas du JSON"), "a/b") == app_mod.GITHUB_PORTAL_TEXT
+    assert text(PermissionError("refusé"), "a/b") == app_mod.GITHUB_DISK_TEXT
+    assert "pas d'internet" in text(urllib.error.URLError("hors ligne"), "a/b")
+    assert text(http(404), "a/b", sounds=False) == app_mod.UPDATE_UNKNOWN_TEXT
+    assert text(http(403, "0"), sounds=False) == app_mod.GITHUB_BUSY_TEXT
+    assert text(None, sounds=False) == app_mod.UPDATE_UNKNOWN_TEXT
+
+    from wt_soundboard import sync
+
+    app.cfg["github_repo"] = "copain/sons"
+    monkeypatch.setattr(sync, "sync_sounds", lambda *a, **k: (_ for _ in ()).throw(http(404)))
+    app.sync_sounds()
+    assert wait_for(app, lambda: not app.syncing and app.toasts.toasts)
+    told = [t.text for t in app.toasts.toasts]
+    assert any("Je ne trouve pas le projet GitHub « copain/sons »" in t and
+               "restent utilisables" in t for t in told)
+    assert not any("pas d'internet" in t for t in told)
+    app.toasts.clear()
+    # recherche de mise à jour : la cause donnée par updater (s'il la garde) est dite
+    monkeypatch.setattr(updater, "check", lambda repo, *a, **k: None)
+    monkeypatch.setattr(updater, "last_error", http(403, "0"), raising=False)
+    app.check_updates(manual=True)
+    assert wait_for(app, lambda: any(t.text == app_mod.GITHUB_BUSY_TEXT
+                                     for t in app.toasts.toasts))
     app.toasts.clear()
 
 
