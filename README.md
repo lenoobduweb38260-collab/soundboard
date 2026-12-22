@@ -35,7 +35,7 @@ ne double-clique pas une deuxième fois.
 > apparaît pour tous les programmes qui ne sont pas signés.
 >
 > Ton antivirus dit que c'est un virus et le fichier a disparu ? C'est une fausse alerte
-> fréquente pour les petits programmes non signés. Si tu l'as bien téléchargé avec le lien
+> fréquente pour les programmes non signés comme celui-ci. Si tu l'as bien téléchargé avec le lien
 > ci-dessus : ouvre **Sécurité Windows** → **Protection contre les virus et menaces** →
 > **Historique de protection**. Choisis le fichier, puis **Actions** → **Restaurer**.
 > Relance-le ensuite.
@@ -170,7 +170,7 @@ Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 | « Le son s'est arrêté » | Un casque ou un micro a été débranché : rebranche-le, puis **🔄 Relancer le son**. |
 | La musique de fond ne marche pas | Il faut Windows 11, et l'application doit être lancée. La page **Ma voix** dit ce qui manque. |
 | La capture du son du jeu ne marche pas | Elle ne marche que sous Windows. Sinon, enregistre avec un autre logiciel et utilise **📁 Ajouter des fichiers…**. |
-| Les touches F8, F9… ne marchent pas pendant que je joue | Seulement si le jeu est lui-même lancé en administrateur : ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. Si Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli s'ouvrirait sans tes sons ni tes réglages. |
+| Les touches F8, F9… ne marchent pas pendant que je joue | Ça arrive quand le jeu est lancé en administrateur. Dans ce cas seulement : ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. Si Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli s'ouvrirait sans tes sons ni tes réglages. |
 | Rien n'y fait | Page **Aide** → **Copier le journal**, et envoie-le à la personne qui t'aide. |
 
 ---
