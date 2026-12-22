@@ -49,7 +49,10 @@ def char_key(char: str) -> tuple[int, bool] | None:
     Windows)."""
     if not WINDOWS or len(char) != 1:
         return None
-    res = _win_user32().VkKeyScanW(char)
+    try:
+        res = _win_user32().VkKeyScanW(char)
+    except (OSError, TypeError, ValueError):  # caractère hors du plan de base (emoji…)
+        return None
     if res == -1:
         return None
     return res & 0xFF, bool((res >> 8) & 0xFF)

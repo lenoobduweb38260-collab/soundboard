@@ -197,6 +197,19 @@ def test_a_shifted_hotkey_is_reported_once(monkeypatch, caplog):
     assert len(lines) == 1 and "« 1 »" in lines[0] and "Maj" in lines[0]
 
 
+def test_an_odd_character_in_the_settings_does_not_break_the_hotkeys(monkeypatch):
+    """Un caractère que Windows ne sait pas chercher (emoji…) ne doit pas faire planter le
+    réglage des raccourcis : il est simplement ignoré par la vérification « avec Maj »."""
+    def refuse(char):
+        raise TypeError("one character unicode string expected")
+    monkeypatch.setattr(inputs_mod, "WINDOWS", True)
+    monkeypatch.setattr(inputs_mod, "_win_user32", lambda: types.SimpleNamespace(VkKeyScanW=refuse))
+    assert inputs_mod.char_key("\U0001F600") is None
+    im = InputManager()
+    im.configure({"\U0001F600": lambda: None}, "", None)
+    assert im.set_dynamic({"\U0001F600": lambda: None}) == ["\U0001F600"]
+
+
 # ------------------------------------------------------------------ touche pour parler
 def test_push_to_talk_on_the_number_pad(monkeypatch, caplog):
     """« Pavé 5 » n'était jamais appuyée, sans rien dire ; une touche impossible est signalée."""
