@@ -123,7 +123,10 @@ class Engine:
 
     Événements envoyés : ``("log", texte)``, ``("played", {...})``, ``("nation", (nation, source))``,
     ``("config", None)``, ``("captured", taille)``, ``("scores", {...})``,
-    ``("hotkey", "save_capture" | "stop")``, ``("sound_error", {"path", "message"})``,
+    ``("hotkey", "save_capture" | "stop" | "toggle" | "next_nation")`` (« toggle » et
+    « next_nation » : déjà faits par le moteur, l'interface peut le faire entendre dans le
+    casque), ``("no_sound", {"event", "nation"})`` (un tir sans aucun son à jouer),
+    ``("sound_error", {"path", "message"})``,
     ``("audio_problem", ["cable" | "monitor" | "preview", …])`` (liste vide = c'est reparti),
     ``("live_problem", {"what": "radio" | "music", "message": str})`` (effet radio ou musique
     de fond coupés après un problème ; le son et la voix continuent).
@@ -302,8 +305,8 @@ class Engine:
         named: dict[str, Callable[[], None]] = {
             "capture": self.request_capture,
             "play": lambda: self.trigger("reload", force=True, source="raccourci"),
-            "toggle": self.toggle,
-            "next_nation": self.cycle_nation,
+            "toggle": lambda: self._from_hotkey("toggle", self.toggle),
+            "next_nation": lambda: self._from_hotkey("next_nation", self.cycle_nation),
             "save_capture": lambda: self.on_hotkey("save_capture"),
             "stop": lambda: self.on_hotkey("stop"),
         }
@@ -314,6 +317,12 @@ class Engine:
             if isinstance(key, str) and normalize_key(key):
                 actions.setdefault(normalize_key(key), named[name])
         return actions
+
+    def _from_hotkey(self, name: str, action: Callable[[], None]) -> None:
+        """Raccourci fait par le moteur (pause, nation suivante), puis dit à l'interface : en
+        plein jeu, le joueur ne voit pas la fenêtre (petit son dans son casque, lot interface)."""
+        action()
+        self.post("hotkey", name)
 
     def pad_actions(self) -> dict[str, Callable[[], None]]:
         """Touche -> « jouer ce bouton », pour les pads qui ont une touche.
@@ -487,6 +496,7 @@ class Engine:
                 path, duration = self._play_pick(event)
                 if path is None and not force:
                     self.post("log", self._no_sound_text(event))
+                    self.post("no_sound", {"event": event, "nation": self.nation})
                     self._last_play = now
                     return False
                 if path is None:

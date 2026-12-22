@@ -737,11 +737,12 @@ def test_missing_sound_message_uses_the_event_label(tmp_path):
     cfg, eng, now = _engine2(tmp_path)
     (tmp_path / "sounds" / "uk" / "reload" / "r.wav").unlink()
     assert eng.trigger("reload") is False
-    assert _drain(eng)[-1] == ("log", "Tir sans son : rien dans « Royaume-Uni · Rechargement ».")
+    logs = [p for kind, p in _drain(eng) if kind == "log"]
+    assert logs == ["Tir sans son : rien dans « Royaume-Uni · Rechargement »."]
     eng.nation = None  # nation pas encore connue et aucun son « toutes nations »
     now[0] += 10
     assert eng.trigger("reload") is False
-    message = _drain(eng)[-1][1]
+    message = [p for kind, p in _drain(eng) if kind == "log"][-1]
     assert "pas encore ta nation" in message and "Choisis ton drapeau" in message
     assert "sounds/" not in message and "(" not in message  # ni chemin ni parenthèses
 
@@ -1225,3 +1226,28 @@ def test_the_nation_sounds_are_decoded_before_the_first_shot(tmp_path, monkeypat
     assert _wait(lambda: eng._preload_thread is None and len(loaded) == 4)
     key = (str(tmp_path / "sounds" / "germany" / "reload" / "nachladen.wav"), 22050, 1)
     assert key in eng.library._cache
+
+
+def test_pause_and_next_nation_keys_tell_the_interface(tmp_path):
+    """En plein jeu la fenêtre est cachée : l'interface doit pouvoir le faire entendre."""
+    cfg, eng, now = _engine2(tmp_path)
+    actions = eng.hotkey_actions()
+    actions["f9"]()
+    assert cfg["enabled"] is False and _drain(eng)[-1] == ("hotkey", "toggle")
+    actions["f10"]()
+    events = _drain(eng)
+    assert eng.nation == "japan" and events[-1] == ("hotkey", "next_nation")
+    assert ("nation", ("japan", "manuel")) in events
+    eng.toggle()  # bouton de la fenêtre : le joueur la voit, rien de plus
+    eng.cycle_nation()
+    assert not [e for e in _drain(eng) if e[0] == "hotkey"]
+    assert eng.audio.played == []  # jamais rien dans le faux micro pour ça
+
+
+def test_a_shot_with_no_sound_at_all_is_told_to_the_interface(tmp_path):
+    cfg, eng, now = _engine2(tmp_path)
+    (tmp_path / "sounds" / "uk" / "reload" / "r.wav").unlink()
+    assert eng.trigger("reload") is False
+    assert ("no_sound", {"event": "reload", "nation": "uk"}) in _drain(eng)
+    assert eng.trigger("reload", force=True) is True  # « Tester » : bip, pas d'événement
+    assert not [e for e in _drain(eng) if e[0] == "no_sound"]
