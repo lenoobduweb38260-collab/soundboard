@@ -124,7 +124,7 @@ def app(tmp_path):
 def page(app):
     """La page ouverte sur France / Rechargement avec trois sons."""
     lib = app.engine.library
-    app.cfg["nation_mode"], app.cfg["manual_nation"] = "manual", "france"
+    app.set_nation("france")  # (comme un clic sur le drapeau : la nation est sûre)
     for name in ("Chargez", "Obus engagé", "On recharge"):
         lib.add_array(tone(), SR, "france", "reload", name)
     lib.add_array(tone(), SR, "france", "ready", "Canon prêt")
@@ -188,7 +188,7 @@ def test_page_builds_and_lists_sounds(app, page):
 
 
 def test_empty_folder_says_what_to_do(app):
-    app.cfg["nation_mode"], app.cfg["manual_nation"] = "manual", "italy"
+    app.set_nation("italy")
     app.show_page("sounds")
     page = app.pages["sounds"]
     wait(app, lambda: loaded(page) and page._loaded_once, what="le dossier vide")  # noqa: SLF001
@@ -241,7 +241,7 @@ def test_nation_and_event_choice(app, page):
     assert "éteint" in str(page.info.cget("text"))  # « Canon prêt » n'est pas allumé dans Réglages
     # la page suit la nation du jeu tant que le joueur n'a rien choisi ici… ensuite elle reste
     app.show_page("home")
-    app.cfg["manual_nation"] = "usa"
+    app.set_nation("usa")
     app.show_page("sounds")
     pump(app, 0.1)
     assert page.nation == "france"
@@ -786,7 +786,7 @@ def test_upload_link_error_paths(app, page, monkeypatch):
 # ================================================================ 200 sons : fluide, rien de recréé
 def test_two_hundred_sounds_stay_smooth(app, monkeypatch):
     lib = app.engine.library
-    app.cfg["nation_mode"], app.cfg["manual_nation"] = "manual", "ussr"
+    app.set_nation("ussr")
     short = tone(0.05)
     for i in range(200):
         lib.add_array(short, SR, "ussr", "reload", f"Son numéro {i:03d}")
@@ -880,6 +880,7 @@ def test_close_app_during_background_work(tmp_path, monkeypatch):
         a.geometry("+0+0")
         lib = a.engine.library
         lib.add_array(tone(), SR, "usa", "reload", "Un")
+        a.set_nation("usa")
         a.show_page("sounds")
         page = a.pages["sounds"]
         wait(a, lambda: loaded(page) and len(shown_rows(page)) == 1)
