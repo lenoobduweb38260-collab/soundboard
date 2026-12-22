@@ -236,6 +236,21 @@ def feedback_tone(what: str, sr: int = 48000) -> tuple[Any, int]:
     return np.concatenate(parts).astype(np.float32), sr
 
 
+def _whole_name(audio: Any, name: str) -> str:
+    """Nom entier d'un appareil pour l'afficher (Windows coupe certains noms à 31 caractères),
+    d'après la liste déjà lue par le son (jamais relue ici, dans le fil de l'interface)."""
+    name = str(name).strip()
+    devices = getattr(audio, "devices", None)
+    if not isinstance(devices, list):
+        return name
+    try:
+        from wt_soundboard import audio as audio_mod
+
+        return str(audio_mod.full_name(name, devices) or name)
+    except Exception:  # noqa: BLE001
+        return name
+
+
 def _is_fake_mic(name: str) -> bool:
     """Le nom de la sortie « faux micro » ressemble-t-il vraiment à un faux micro ?"""
     try:
@@ -1195,7 +1210,8 @@ class App(tk.Tk):
         cable_name = getattr(audio, "cable_name", "")
         if isinstance(cable_name, str) and cable_name.strip() and not _is_fake_mic(cable_name):
             return ("warn", "Le faux micro n'est pas le bon",
-                    f"Les sons partent dans « {cable_name.strip()} », qui n'est pas un faux micro : "
+                    f"Les sons partent dans « {_whole_name(audio, cable_name)} », qui n'est pas "
+                    "un faux micro : "
                     "tes coéquipiers ne les entendent pas. Va dans Réglages, onglet « Audio ».")
         if getattr(audio, "mic", None) is None and self.cfg.get("mic_passthrough", True):
             # aucun micro trouvé (pas seulement « refuse de s'ouvrir ») : même alerte que l'Accueil
@@ -1248,8 +1264,13 @@ class App(tk.Tk):
         ici au lieu de reparcourir tous les dossiers à chaque fois."""
         key = bool(enabled_only)
         if key not in self._counts:
-            self._counts[key] = self.engine.library.counts(enabled_only=key) if key \
-                else self.engine.library.counts()
+            lib = self.engine.library
+            both = getattr(lib, "counts_both", None)
+            if callable(both):  # les deux comptages en UN passage dans les dossiers
+                every, ready = both()
+                self._counts = {False: every, True: ready}
+            else:
+                self._counts[key] = lib.counts(enabled_only=key) if key else lib.counts()
         return self._counts[key]
 
     def _refresh_band(self, force: bool = False) -> None:
@@ -1644,7 +1665,8 @@ class App(tk.Tk):
                     on_saved: Callable[[Path], None] | None = None) -> Any:
         """Ouvre l'éditeur de son sur le tableau ``x`` (fréquence ``sr``).
 
-        ``nation`` : clé de nation, "common" ou "pads" (défaut : la nation en cours).
+        ``nation`` : clé de nation, "common" ou "pads" (défaut : la nation sûre,
+        ``known_nation`` ; None si aucune : l'éditeur la fait choisir).
         ``source_path`` : fichier d'origine si on modifie un son existant.
         ``on_saved(chemin)`` : appelé après l'enregistrement.
         """
@@ -1656,7 +1678,8 @@ class App(tk.Tk):
                 raise
             self.toast("L'éditeur de son arrive bientôt.", "info")
             return None
-        return editor.open_editor(self, x, sr, name=name, nation=nation or self.current_nation(),
+        # nation sûre seulement : sinon l'éditeur la fait choisir (jamais « usa » deviné)
+        return editor.open_editor(self, x, sr, name=name, nation=nation or self.known_nation(),
                                   event=event, source_path=source_path, on_saved=on_saved)
 
     def open_recorder(self, nation: str | None = None, event: str = "reload",
@@ -1669,7 +1692,7 @@ class App(tk.Tk):
                 raise
             self.toast("L'enregistrement de ta voix arrive bientôt.", "info")
             return None
-        return record.open_recorder(self, nation=nation or self.current_nation(), event=event,
+        return record.open_recorder(self, nation=nation or self.known_nation(), event=event,
                                     on_saved=on_saved)
 
     def refresh_library(self) -> None:

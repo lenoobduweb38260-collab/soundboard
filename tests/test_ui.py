@@ -154,7 +154,7 @@ def test_status_band_says_what_is_wrong_then_ready(app, monkeypatch):
 
     fake_audio_ok(app, monkeypatch)
     monkeypatch.setattr(app.engine.library, "files", lambda nation, event: [Path("a.wav")])
-    monkeypatch.setattr(app.engine.library, "counts", lambda *a, **k: {"usa": {"reload": 1}})
+    monkeypatch.setattr(app.engine.library, "counts_both", lambda: ({"usa": {"reload": 1}},) * 2)
     app._recount()
     assert app.status()[:2] == ("ok", "Prêt")
     pump(app, 0.5)
@@ -178,7 +178,7 @@ def test_status_band_says_what_is_wrong_then_ready(app, monkeypatch):
     assert "Rien pour la nation « Allemagne »" in app.status()[2]
     app.engine.nation = None
     assert app.status()[:2] == ("warn", "Choisis ta nation") and "drapeau" in app.status()[2]
-    monkeypatch.setattr(app.engine.library, "counts", lambda *a, **k: {})
+    monkeypatch.setattr(app.engine.library, "counts_both", lambda: ({}, {}))
     app._recount()
     assert app.status()[:2] == ("warn", "Aucun son pour l'instant")
     monkeypatch.setattr(app.engine.audio, "cable", None, raising=False)
@@ -191,7 +191,7 @@ def test_status_band_never_says_ready_when_something_is_missing(app, monkeypatch
 
     fake_audio_ok(app, monkeypatch)
     monkeypatch.setattr(app.engine.library, "files", lambda nation, event: [Path("a.wav")])
-    monkeypatch.setattr(app.engine.library, "counts", lambda *a, **k: {"usa": {"reload": 1}})
+    monkeypatch.setattr(app.engine.library, "counts_both", lambda: ({"usa": {"reload": 1}},) * 2)
     app._recount()
     assert app.status()[:2] == ("ok", "Prêt")
     # aucun micro trouvé (micro Bluetooth pas encore connecté…) : la voix ne passe pas
@@ -864,24 +864,20 @@ def test_hidden_window_only_serves_messages_then_comes_back(app, monkeypatch):
 
 
 def test_sound_counts_are_read_once_per_recount(app, monkeypatch):
-    """Les pages relisent les comptages du socle au lieu de reparcourir tous les dossiers."""
+    """Les pages relisent les comptages du socle au lieu de reparcourir tous les dossiers ; les
+    deux comptages (tous les sons, sons prêts) se font en UN passage (library.counts_both)."""
     reads: list = []
-    monkeypatch.setattr(app.engine.library, "counts",
-                        lambda enabled_only=False: reads.append(enabled_only) or
-                        {"usa": {"reload": 2 if enabled_only else 3}})
+    every, ready = {"usa": {"reload": 3}}, {"usa": {"reload": 2}}
+    monkeypatch.setattr(app.engine.library, "counts_both", lambda: reads.append(1) or (every, ready))
     app._recount()
-    assert reads == [False] and app._sound_total == 3
-    assert app.sound_counts() == {"usa": {"reload": 3}} and reads == [False]
-    assert app.sound_counts(enabled_only=True) == {"usa": {"reload": 2}}
-    app.sound_counts(enabled_only=True)
-    assert reads == [False, True]
-    app.refresh_library()  # un son ajouté : le socle relit (et l'Accueil, qui compte encore seule)
-    assert reads[2] is False
-    app.sound_counts(enabled_only=True)
-    done = len(reads)
+    assert reads == [1] and app._sound_total == 3
+    assert app.sound_counts() == every and app.sound_counts(enabled_only=True) == ready
+    assert reads == [1]
+    app.refresh_library()  # un son ajouté : le socle relit
+    assert reads == [1, 1]
     app.sound_counts(enabled_only=True)
     app.sound_counts()
-    assert len(reads) == done
+    assert reads == [1, 1]
 
 
 def test_page_lifecycle_show_tick_hide_close(tmp_path):
@@ -957,6 +953,12 @@ def test_editor_and_recorder_are_called_when_present(app, monkeypatch):
     monkeypatch.setitem(sys.modules, "wt_soundboard.ui.dialogs.record", FakeRecord)
     monkeypatch.setattr(dialogs, "editor", FakeEditor, raising=False)
     monkeypatch.setattr(dialogs, "record", FakeRecord, raising=False)
+    # aucune nation sûre (Auto, rien trouvé, jamais choisie) : pas de nation devinée
+    assert app.known_nation() is None and app.current_nation() == "usa"
+    app.open_editor(np.zeros(10, np.float32), 48000)
+    app.open_recorder()
+    assert calls[0][4]["nation"] is None and calls[1][2]["nation"] is None
+    calls.clear()
     app.set_nation("france")
     saved = lambda path: None  # noqa: E731
     assert app.open_editor(np.zeros(10, np.float32), 48000, name="Tir", on_saved=saved) == "fenêtre"
@@ -2641,6 +2643,12 @@ def test_status_says_when_the_fake_mic_is_not_a_fake_mic(app, monkeypatch):
     kind, text, detail = app.status()
     assert (kind, text) == ("warn", "Le faux micro n'est pas le bon")
     assert "Casque (Logitech G Pro X)" in detail and "onglet « Audio »" in detail
+    # nom coupé à 31 caractères par Windows : le nom entier est montré (liste déjà lue)
+    cut = "Casque (Logitech G Pro X Wirele"
+    monkeypatch.setattr(app.engine.audio, "cable_name", cut, raising=False)
+    monkeypatch.setattr(app.engine.audio, "devices",
+                        [{"name": cut}, {"name": cut + "ss Gaming Headset)"}], raising=False)
+    assert "« Casque (Logitech G Pro X Wireless Gaming Headset) »" in app.status()[2]
     for name in ("CABLE Input (VB-Audio Virtual Cable)", "Voicemeeter Input", ""):
         monkeypatch.setattr(app.engine.audio, "cable_name", name, raising=False)
         assert app.status()[1] != "Le faux micro n'est pas le bon", name
