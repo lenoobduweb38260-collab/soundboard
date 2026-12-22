@@ -21,7 +21,9 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -41,6 +43,10 @@ USER_AGENT = "wt-soundboard-auto"  # le même que sync.py
 TAG = "latest"
 EXE_NAME = "WTSoundboard.exe"
 NEW_EXE_NAME = "WTSoundboard-nouveau.exe"
+OLD_EXE_NAME = "WTSoundboard-ancien.exe"  # l'ancienne version, gardée le temps du relais
+AFTER_UPDATE_ARG = "--apres-mise-a-jour"  # donné à la nouvelle version qu'on relance
+SWAP_WAIT_S = 30  # attente (en secondes) de la fermeture de l'appli avant l'échange
+SWAP_RENAME_TRIES = 15  # essais de renommage (1 par seconde) si un fichier est tenu
 MAX_API_BYTES = 2_000_000  # une réponse de l'API plus grosse que ça n'est pas normale
 MAX_NOTES = 2000
 CHUNK = 64 * 1024
@@ -327,15 +333,24 @@ def cleanup(base: Path) -> int:
     """Supprime les restes d'un téléchargement interrompu (appli fermée en plein milieu).
 
     Ne touche qu'aux fichiers ``WTSoundboard-nouveau*.exe.part`` posés directement dans
-    ``base``. Renvoie le nombre de fichiers supprimés ; ne lève jamais d'erreur et ne fait
-    rien pendant un téléchargement. À appeler une fois au démarrage.
+    ``base``, et à l'ancienne version ``WTSoundboard-ancien*.exe`` laissée par un
+    remplacement réussi (jamais au programme en train de tourner). Renvoie le nombre de
+    fichiers supprimés ; ne lève jamais d'erreur et ne fait rien pendant un
+    téléchargement. À appeler une fois au démarrage.
     """
     if not _busy.acquire(blocking=False):
         return 0
     removed = 0
     try:
         stem, suffix = Path(NEW_EXE_NAME).stem, Path(NEW_EXE_NAME).suffix
-        for leftover in Path(base).glob(f"{stem}*{suffix}.part"):
+        old_stem = Path(OLD_EXE_NAME).stem
+        running = _running_exe()
+        leftovers = list(Path(base).glob(f"{stem}*{suffix}.part"))
+        leftovers += [old for old in Path(base).glob(f"{old_stem}*{suffix}")
+                      if re.fullmatch(rf"{re.escape(old_stem)}(-\d+)?{re.escape(suffix)}",
+                                      old.name, re.IGNORECASE)
+                      and not _same_file(old, running)]
+        for leftover in leftovers:
             try:
                 if leftover.is_file():
                     leftover.unlink()
@@ -670,8 +685,190 @@ def progress_text(done: int, total: int = 0) -> str:
 
 
 def install_hint(path: Path) -> str:
-    """Explique au joueur quoi faire du fichier téléchargé."""
+    """Explique au joueur quoi faire du fichier téléchargé (quand l'appli ne peut pas se
+    remplacer toute seule, voir ``start_swap``)."""
     return (f"La nouvelle version est prête : « {Path(path).name} », rangée dans le même "
             "dossier que l'appli. Ferme l'appli, puis lance ce nouveau fichier. Tes sons et "
             "tes réglages sont gardés. Ferme toujours l'appli avant de renommer ou de "
             "déplacer le fichier. Quand tout marche, tu peux supprimer l'ancien fichier.")
+
+
+SWAP_QUESTION = ("La nouvelle version est prête. Je redémarre l'appli dessus ? Ça prend "
+                 "quelques secondes. Tes sons et tes réglages sont gardés.")
+
+
+# ------------------------------------------------------------------ remplacement de l'exe
+#
+# Un exe PyInstaller « un seul fichier » relit son propre fichier tant qu'il tourne : on ne
+# peut ni le remplacer, ni le renommer sans risque pendant qu'il tourne (il s'arrête net au
+# premier module chargé ensuite). Donc l'appli écrit ce petit script juste avant de se
+# fermer : il attend qu'elle soit fermée (ses DEUX programmes : le lanceur et Python),
+# renomme l'ancienne en WTSoundboard-ancien.exe, met la nouvelle à sa place (même nom,
+# même dossier : le raccourci du joueur et config.json d'une 2.0.0 restent bons), et la
+# relance. Si un renommage échoue, l'ancienne est remise et relancée.
+# Les chemins passent par des variables d'environnement (WTSB_*) : le fichier reste en
+# ASCII (cmd lit un .cmd dans la page de code de la console, pas en UTF-8), et un « % », un
+# « & » ou un accent dans un chemin ne sont pas interprétés.
+_SWAP_SCRIPT = r"""@echo off
+rem Mise a jour de WT Soundboard : remplace l'appli par sa nouvelle version, puis s'efface.
+setlocal
+set "SYS=%SystemRoot%\System32"
+set /a n=0
+:attente
+set "encore="
+for %%p in (%WTSB_PIDS%) do call :vivant %%p
+if not defined encore goto ancien
+set /a n+=1
+if %n% geq %WTSB_WAIT% goto ancien
+"%SYS%\PING.EXE" -n 2 127.0.0.1 >nul 2>&1
+goto attente
+:vivant
+"%SYS%\tasklist.exe" /fi "PID eq %1" /nh 2>nul | "%SYS%\find.exe" "%1" >nul 2>&1 && set "encore=1"
+exit /b 0
+:ancien
+set /a n=0
+:essai_ancien
+move /y "%WTSB_OLD%" "%WTSB_BACKUP%" >nul 2>&1 && goto nouveau
+set /a n+=1
+if %n% geq %WTSB_TRIES% goto relancer
+"%SYS%\PING.EXE" -n 2 127.0.0.1 >nul 2>&1
+goto essai_ancien
+:nouveau
+set /a n=0
+:essai_nouveau
+move /y "%WTSB_NEW%" "%WTSB_OLD%" >nul 2>&1 && goto lancer
+set /a n+=1
+if %n% geq %WTSB_TRIES% goto retour
+"%SYS%\PING.EXE" -n 2 127.0.0.1 >nul 2>&1
+goto essai_nouveau
+:retour
+move /y "%WTSB_BACKUP%" "%WTSB_OLD%" >nul 2>&1
+:relancer
+if exist "%WTSB_OLD%" goto relancer_ancien
+start "" "%WTSB_BACKUP%"
+goto fin
+:relancer_ancien
+start "" "%WTSB_OLD%"
+goto fin
+:lancer
+start "" "%WTSB_OLD%" %WTSB_ARGS%
+:fin
+(goto) 2>nul & del "%~f0"
+"""
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def can_swap() -> bool:
+    """Vrai si l'appli peut se remplacer toute seule par sa nouvelle version (exe Windows).
+    Sinon (code source, autre système) : ``install_hint``."""
+    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+
+
+def start_swap(new_exe: Path, *, running: Path | None = None,
+               wait_pids: Iterable[int] | None = None,
+               args: Iterable[str] = (AFTER_UPDATE_ARG,),
+               popen: Callable[..., Any] | None = None) -> Path:
+    """Lance le remplacement de l'appli par ``new_exe`` ; l'appelant DOIT se fermer juste
+    après (le script attend sa fermeture, ``SWAP_WAIT_S`` secondes au plus).
+
+    ``running`` : l'exe à remplacer (celui qui tourne) ; ``wait_pids`` : les programmes à
+    attendre (par défaut ce programme et son lanceur PyInstaller) ; ``args`` : donnés à la
+    nouvelle version ; ``popen`` : remplaçable pour les tests. Renvoie le chemin du script.
+    Seule erreur possible : ``UpdateError`` (rien n'a été changé ; ``install_hint`` reste
+    valable).
+    """
+    manual = UpdateError(_swap_refused(new_exe))
+    try:
+        new = Path(new_exe)
+        old = Path(running) if running is not None else _running_exe()
+        if old is None or not old.is_file() or not new.is_file() or _same_file(new, old):
+            raise ValueError("fichiers introuvables")
+        if not os.path.samefile(new.parent, old.parent):
+            raise ValueError("pas dans le même dossier")  # config.json d'une 2.0.0 est là
+        with open(new, "rb") as src:
+            if src.read(2) != b"MZ":
+                raise ValueError("ce n'est pas un programme Windows")
+        backup = old.with_name(OLD_EXE_NAME)
+        if _same_file(backup, old) or _same_file(backup, new):
+            backup = old.with_name(f"{Path(OLD_EXE_NAME).stem}-2{Path(OLD_EXE_NAME).suffix}")
+        with contextlib.suppress(OSError):
+            backup.unlink()  # reste d'une fois précédente
+        pids = [int(p) for p in (wait_pids if wait_pids is not None else _own_pids(old))]
+        script = Path(tempfile.gettempdir()) / f"WTSoundboard-maj-{os.getpid()}.cmd"
+        script.write_bytes(_SWAP_SCRIPT.replace("\r\n", "\n").replace("\n", "\r\n")
+                           .encode("ascii"))
+    except Exception as exc:
+        log.warning("Remplacement automatique impossible : %s: %s", exc.__class__.__name__, exc)
+        raise manual from exc
+    env = _child_env()
+    env.update(WTSB_OLD=str(old), WTSB_NEW=str(new), WTSB_BACKUP=str(backup),
+               WTSB_PIDS=" ".join(str(p) for p in pids if p > 0),
+               WTSB_WAIT=str(int(SWAP_WAIT_S)), WTSB_TRIES=str(int(SWAP_RENAME_TRIES)),
+               WTSB_ARGS=subprocess.list2cmdline(list(args)))
+    comspec = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "cmd.exe"
+    # /s et les guillemets doublés : cmd garde le chemin du script entier, espaces compris
+    command = f'"{comspec}" /d /s /c ""{script}""'
+    start = popen if popen is not None else subprocess.Popen
+    flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
+    last: BaseException | None = None
+    # d'abord hors du « job » du lanceur (sinon il pourrait emporter le script en se fermant)
+    for extra in (_CREATE_BREAKAWAY_FROM_JOB, 0):
+        try:
+            start(command, executable=str(comspec), cwd=str(old.parent), env=env,
+                  creationflags=flags | extra, stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+            log.info("Remplacement lancé : %s -> %s (ancienne gardée sous %s)",
+                     new.name, old.name, backup.name)
+            return script
+        except OSError as exc:
+            last = exc
+    with contextlib.suppress(OSError):
+        script.unlink()
+    log.warning("Remplacement automatique impossible : %s: %s",
+                last.__class__.__name__ if last else "?", last)
+    raise manual from last
+
+
+def _swap_refused(new_exe: Any) -> str:
+    try:
+        name = Path(new_exe).name
+    except TypeError:
+        name = NEW_EXE_NAME
+    return (f"Je n'ai pas pu redémarrer l'appli toute seule. Ferme-la, puis lance "
+            f"« {name} ». Tes sons et tes réglages sont gardés.")
+
+
+def _own_pids(exe: Path) -> list[int]:
+    """Ce programme, et son lanceur quand c'est le même exe (PyInstaller « un seul
+    fichier » : un programme qui déballe, un autre qui fait tourner l'appli)."""
+    pids = [os.getpid()]
+    try:
+        import psutil  # dans requirements.txt ; sans lui, on attend seulement ce programme
+
+        parent = psutil.Process(os.getppid())
+        if _same_file(Path(parent.exe()), exe):
+            pids.append(parent.pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _child_env() -> dict[str, str]:
+    """Environnement pour la nouvelle version : sans ce que PyInstaller a posé pour CE
+    programme (sinon la nouvelle croirait être le second programme de l'ancienne)."""
+    env = dict(os.environ)
+    meipass = str(getattr(sys, "_MEIPASS", "") or "")
+    for key in list(env):
+        value = env[key]
+        if key.upper().startswith(("_PYI_", "_MEIPASS")):
+            del env[key]
+        elif meipass and key.upper() != "PATH" and value.lower().startswith(meipass.lower()):
+            del env[key]  # TCL_LIBRARY, TK_LIBRARY… : dans le dossier déballé de l'ancienne
+    if meipass and "PATH" in {k.upper() for k in env}:
+        for key in [k for k in env if k.upper() == "PATH"]:
+            env[key] = os.pathsep.join(part for part in env[key].split(os.pathsep)
+                                       if not part.lower().startswith(meipass.lower()))
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # PyInstaller ≥ 6.9 : « programme neuf »
+    return env

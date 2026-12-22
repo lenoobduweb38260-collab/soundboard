@@ -1405,6 +1405,217 @@ def test_cleanup_supprime_les_restes_d_un_telechargement_tue(tmp_path, monkeypat
     assert updater.download(URL, tmp_path / "n.exe", fetch=Fetch(EXE)).exists()  # verrou rendu
 
 
+def test_cleanup_efface_l_ancienne_version_apres_un_remplacement(tmp_path, monkeypatch):
+    for name in ("WTSoundboard-ancien.exe", "WTSoundboard-ancien-2.exe", "WTSoundboard.exe",
+                 "WTSoundboard-ancien.txt", "WTSoundboard-ancienne-copie.exe",
+                 "WTSoundboard-nouveau.exe.verifie"):
+        (tmp_path / name).write_bytes(b"MZ")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "WTSoundboard.exe"))
+    assert updater.cleanup(tmp_path) == 2
+    assert names(tmp_path) == ["WTSoundboard-ancien.txt", "WTSoundboard-ancienne-copie.exe",
+                               "WTSoundboard-nouveau.exe.verifie", "WTSoundboard.exe"]
+    # le joueur a relancé l'ancienne version lui-même : on n'efface pas ce qui tourne
+    (tmp_path / "WTSoundboard-ancien.exe").write_bytes(b"MZ")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "WTSoundboard-ancien.exe"))
+    assert updater.cleanup(tmp_path) == 0
+    assert (tmp_path / "WTSoundboard-ancien.exe").exists()
+
+
+# ================================================================== updater.start_swap
+
+class FakePopen:
+    """Faux ``subprocess.Popen`` : note la commande, peut refuser les premiers essais."""
+
+    def __init__(self, refuse: int = 0):
+        self.calls: list[dict] = []
+        self.refuse = refuse
+
+    def __call__(self, command, **kwargs):
+        self.calls.append({"command": command, **kwargs})
+        if len(self.calls) <= self.refuse:
+            raise PermissionError(5, "Accès refusé")
+        return types.SimpleNamespace(pid=1234)
+
+
+def _two_exes(folder: Path) -> tuple[Path, Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    old, new = folder / "WTSoundboard.exe", folder / "WTSoundboard-nouveau.exe"
+    old.write_bytes(b"MZ ancienne")
+    new.write_bytes(b"MZ nouvelle")
+    return old, new
+
+
+def test_start_swap_prepare_le_relais(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, new = _two_exes(tmp_path / "Clément & 100% (jeux)")
+    (old.parent / "WTSoundboard-ancien.exe").write_bytes(b"MZ reste d'avant")
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", r"C:\Temp\_MEI123")
+    monkeypatch.setenv("_MEIPASS2", r"C:\Temp\_MEI123")
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "_MEI123"), raising=False)
+    monkeypatch.setenv("TCL_LIBRARY", str(tmp_path / "_MEI123" / "tcl"))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "_MEI123"), "/usr/bin"]))
+    popen = FakePopen()
+    script = updater.start_swap(new, running=old, wait_pids=[111, 222], popen=popen)
+    assert len(popen.calls) == 1
+    call = popen.calls[0]
+    env = call["env"]
+    assert env["WTSB_OLD"] == str(old) and env["WTSB_NEW"] == str(new)
+    assert env["WTSB_BACKUP"] == str(old.parent / "WTSoundboard-ancien.exe")
+    assert env["WTSB_PIDS"] == "111 222" and env["WTSB_ARGS"] == "--apres-mise-a-jour"
+    assert env["WTSB_WAIT"] == "30" and env["WTSB_TRIES"] == "15"
+    # la nouvelle version ne doit pas se croire le second programme de l'ancienne
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert "_PYI_APPLICATION_HOME_DIR" not in env and "_MEIPASS2" not in env
+    assert "TCL_LIBRARY" not in env and env["PATH"] == "/usr/bin"
+    assert call["cwd"] == str(old.parent)
+    assert call["creationflags"] & 0x08000000  # pas de fenêtre noire
+    assert call["command"].endswith(f'/d /s /c ""{script}""')
+    assert call["executable"].lower().endswith("cmd.exe")
+    raw = script.read_bytes()
+    raw.decode("ascii")  # aucun accent dans le script : les chemins passent à part
+    assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n")
+    assert str(old.parent).encode("utf-8") not in raw
+    assert not (old.parent / "WTSoundboard-ancien.exe").exists()  # reste d'avant enlevé
+    assert old.read_bytes() == b"MZ ancienne" and new.read_bytes() == b"MZ nouvelle"
+
+
+def test_start_swap_attend_ce_programme_et_son_lanceur(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, new = _two_exes(tmp_path / "jeu")
+
+    class Parent:
+        pid = 4321
+
+        def exe(self):
+            return str(old)
+
+    fake = types.ModuleType("psutil")
+    fake.Process = lambda pid: Parent()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psutil", fake)
+    popen = FakePopen()
+    updater.start_swap(new, running=old, popen=popen)
+    assert popen.calls[0]["env"]["WTSB_PIDS"] == f"{os.getpid()} 4321"
+    Parent.exe = lambda self: r"C:\Windows\explorer.exe"  # lancé depuis l'Explorateur
+    updater.start_swap(new, running=old, popen=popen)
+    assert popen.calls[1]["env"]["WTSB_PIDS"] == str(os.getpid())
+
+
+def test_start_swap_hors_du_job_si_possible(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    old, new = _two_exes(tmp_path / "jeu")
+    popen = FakePopen(refuse=1)  # sortir du « job » est refusé : on lance sans
+    updater.start_swap(new, running=old, wait_pids=[], popen=popen)
+    assert popen.calls[0]["creationflags"] & 0x01000000
+    assert not popen.calls[1]["creationflags"] & 0x01000000
+
+
+def test_start_swap_refuse_proprement(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path / "temp"))
+    (tmp_path / "temp").mkdir()
+    old, new = _two_exes(tmp_path / "jeu")
+    other = tmp_path / "ailleurs" / "WTSoundboard-nouveau.exe"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    not_exe = old.parent / "pas-un-exe.exe"
+    not_exe.write_bytes(b"<html>")
+    cases = [(other, old), (new, None), (old, old), (not_exe, old), (tmp_path / "absent.exe", old),
+             (new, tmp_path / "absent.exe"), (None, old)]
+    monkeypatch.setattr(sys, "executable", "")
+    for candidate, running in cases:
+        popen = FakePopen()
+        with pytest.raises(updater.UpdateError) as caught:
+            updater.start_swap(candidate, running=running, popen=popen)  # type: ignore[arg-type]
+        assert "Ferme-la, puis lance" in str(caught.value) and popen.calls == []
+    popen = FakePopen(refuse=2)  # Windows refuse de lancer le script
+    with pytest.raises(updater.UpdateError, match="« WTSoundboard-nouveau.exe »"):
+        updater.start_swap(new, running=old, wait_pids=[], popen=popen)
+    assert names(tmp_path / "temp") == []  # script effacé
+    assert names(old.parent) == ["WTSoundboard-nouveau.exe", "WTSoundboard.exe", "pas-un-exe.exe"]
+
+
+def test_can_swap_seulement_pour_l_exe_windows(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    assert updater.can_swap() is False
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert updater.can_swap() is (sys.platform == "win32")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="script cmd de Windows")
+def test_start_swap_vrai_relais_sous_windows(tmp_path, monkeypatch):
+    """Vrai cmd.exe : attend la fin du programme donné, échange les fichiers, relance."""
+    psutil = pytest.importorskip("psutil")
+    ping = Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE"
+    folder = tmp_path / "Clément & 100% (jeux)"
+    folder.mkdir()
+    old, new = folder / "WTSoundboard.exe", folder / "WTSoundboard-nouveau.exe"
+    import shutil
+    shutil.copyfile(ping, old)
+    shutil.copyfile(ping, new)
+    old_id, new_id = os.stat(old).st_ino, os.stat(new).st_ino
+    sleeper = subprocess.Popen([PY, "-c", "import time; time.sleep(4)"])
+    started = time.monotonic()
+    script = updater.start_swap(new, running=old, wait_pids=[sleeper.pid],
+                                args=["-n", "8", "127.0.0.1"])
+    backup = folder / "WTSoundboard-ancien.exe"
+    try:
+        while not backup.exists() and time.monotonic() - started < 40:
+            time.sleep(0.05)
+        swapped_at = time.monotonic() - started
+        assert sleeper.poll() is not None, "renommé avant la fin du programme attendu"
+        assert 3.5 <= swapped_at < 40
+        deadline = time.monotonic() + 20
+        relaunched = []
+        while not relaunched and time.monotonic() < deadline:
+            relaunched = [p for p in psutil.process_iter(["exe", "cmdline"])
+                          if (p.info["exe"] or "").lower() == str(old).lower()]
+            time.sleep(0.1)
+        assert relaunched and relaunched[0].info["cmdline"][1:] == ["-n", "8", "127.0.0.1"]
+        assert os.stat(old).st_ino == new_id and os.stat(backup).st_ino == old_id
+        assert not new.exists()
+        deadline = time.monotonic() + 10
+        while script.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not script.exists()  # le script s'efface tout seul
+    finally:
+        sleeper.wait(10)
+        for proc in psutil.process_iter(["exe"]):
+            if (proc.info["exe"] or "").lower().startswith(str(folder).lower()):
+                proc.kill()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="script cmd de Windows")
+def test_start_swap_remet_l_ancienne_si_la_nouvelle_ne_peut_pas_prendre_sa_place(tmp_path,
+                                                                                monkeypatch):
+    psutil = pytest.importorskip("psutil")
+    ping = Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE"
+    old, new = tmp_path / "WTSoundboard.exe", tmp_path / "WTSoundboard-nouveau.exe"
+    import shutil
+    shutil.copyfile(ping, old)
+    shutil.copyfile(ping, new)
+    old_id = os.stat(old).st_ino
+    monkeypatch.setattr(updater, "SWAP_RENAME_TRIES", 3)
+    held = open(new, "rb")  # Python n'autorise pas le renommage d'un fichier ouvert
+    try:
+        script = updater.start_swap(new, running=old, wait_pids=[],
+                                    args=["-n", "8", "127.0.0.1"])
+        deadline = time.monotonic() + 30
+        while script.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not script.exists()  # le script est allé au bout
+        # l'ancienne est remise à sa place et relancée sans les arguments de la nouvelle
+        # (PING sans arguments s'arrête aussitôt : on ne peut pas le voir tourner ici)
+        assert os.stat(old).st_ino == old_id and new.exists()
+        assert not (tmp_path / "WTSoundboard-ancien.exe").exists()
+        assert not [p for p in psutil.process_iter(["exe", "cmdline"])
+                    if "-n" in (p.info["cmdline"] or [])
+                    and (p.info["exe"] or "").lower() == str(old).lower()]
+    finally:
+        held.close()
+        for proc in psutil.process_iter(["exe"]):
+            if (proc.info["exe"] or "").lower().startswith(str(tmp_path).lower()):
+                proc.kill()
+
+
 @pytest.mark.parametrize("url", [
     "http://github.com/a/b/releases/latest/download/WTSoundboard.exe",
     "https://exemple.invalid/WTSoundboard.exe",
@@ -1706,6 +1917,7 @@ def test_textes_pour_l_interface(tmp_path):
     # un exe « un seul fichier » renommé pendant qu'il tourne s'arrête net : on le dit
     assert "Ferme toujours l'appli avant de renommer ou de déplacer le fichier" in hint
     assert "Ferme l'appli, puis lance ce nouveau fichier" in hint
+    assert "redémarre" in updater.SWAP_QUESTION and "gardés" in updater.SWAP_QUESTION
     assert updater.download_url("a/b") == "https://github.com/a/b/releases/latest/download/WTSoundboard.exe"
 
 
