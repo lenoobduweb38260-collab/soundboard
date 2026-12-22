@@ -20,7 +20,7 @@ from wt_soundboard.config import Config
 from wt_soundboard.inputs import InputManager, PushToTalk
 from wt_soundboard.inputs import normalize as normalize_key
 from wt_soundboard.library import LibraryError
-from wt_soundboard.nations import NATIONS, event_label, nation_label
+from wt_soundboard.nations import EVENTS, NATIONS, event_label, nation_label
 from wt_soundboard.wt_api import AIR, WTApi, unreachable
 
 log = logging.getLogger(__name__)
@@ -110,6 +110,10 @@ API_FAILS_BEFORE_SLOW = 3
 API_SOURCE = "API du jeu"  # source de la nation quand c'est le jeu qui la donne
 LAST_TIME = "la dernière fois"  # source de la nation reprise du lancement d'avant
 CONFIRMED_SOURCES = ("manuel", API_SOURCE)  # nations sûres, gardées dans « last_nation »
+# Sons du tir et « canon prêt » de la nation décodés à l'avance, dans un fil : le premier tir
+# n'a plus à décoder pendant que le joueur vise (le décodage fait saccader la souris).
+PRELOAD_MAX_FILES = 40  # par événement
+PRELOAD_MAX_BYTES = 5_000_000  # un fichier plus gros (longue musique) n'est pas préchargé
 GFN_SILENT = 30.0  # GeForce Now vu devant et jeu muet depuis ce temps : la nation ne viendra pas
 
 
@@ -171,6 +175,9 @@ class Engine:
         self.started_at = time.time()
         self._nation_candidate: tuple[str | None, int] = (None, 0)
         self._capture_request = threading.Event()
+        self._preload_lock = threading.Lock()
+        self._preload_want: str | None = None
+        self._preload_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -187,6 +194,7 @@ class Engine:
         if self.audio.error:
             self.post("log", f"Audio : {self.audio.error}")
         self._stop.clear()
+        self.preload(self.nation)
         self._api_wake.clear()
         self._api_since = time.monotonic()
         self._api_thread = threading.Thread(target=self._api_loop, name="wt-api", daemon=True)
@@ -210,6 +218,7 @@ class Engine:
         self.library.clear_cache()
         self.library.root = self.cfg.sounds_path
         self.audio.start()
+        self.preload(self.nation)  # le cache vient d'être vidé
         self._no_output_said = False
         if self._dead_outputs:
             self._dead_outputs = []
@@ -369,8 +378,65 @@ class Engine:
             return
         self.nation = nation
         self.nation_source = source
+        self.preload(nation)
         self.post("nation", (nation, source))
         self.post("log", f"Nation : {nation_label(nation)} ({source})")
+
+    # ------------------------------------------------------------ préchargement
+    def _preload_targets(self) -> list:
+        """Sorties ouvertes (faux micro, casque) : chacune a sa fréquence et ses canaux."""
+        out = []
+        for name in ("cable", "monitor"):
+            mixer = getattr(self.audio, name, None)
+            rate, channels = getattr(mixer, "samplerate", None), getattr(mixer, "channels", None)
+            if isinstance(rate, int) and isinstance(channels, int) and rate > 0 and channels > 0:
+                out.append(mixer)
+        return out
+
+    def preload(self, nation: str | None) -> threading.Thread | None:
+        """Décode à l'avance (fil « wt-prechargement ») les sons du tir et « canon prêt » de
+        ``nation`` (ou ceux de secours). Rien si aucune sortie n'est ouverte. Rend le fil."""
+        if not self._preload_targets():
+            return None
+        with self._preload_lock:
+            self._preload_want = nation
+            if self._preload_thread is not None:  # celui qui tourne prendra la nouvelle nation
+                return self._preload_thread
+            thread = threading.Thread(target=self._preload_run, name="wt-prechargement",
+                                      daemon=True)
+            self._preload_thread = thread
+        thread.start()
+        return thread
+
+    def _preload_run(self) -> None:
+        done: object = object()  # aucune nation encore préchargée
+        while True:
+            with self._preload_lock:
+                want = self._preload_want
+                if want == done or self._stop.is_set():
+                    self._preload_thread = None
+                    return
+            try:
+                self._preload_now(want)
+            except Exception:  # le préchargement n'est qu'un bonus
+                log.debug("Préchargement des sons", exc_info=True)
+            done = want
+
+    def _preload_now(self, nation: str | None) -> None:
+        for event in EVENTS:
+            for path in self.library.files(nation, event)[:PRELOAD_MAX_FILES]:
+                if self._stop.is_set():
+                    return
+                try:
+                    if path.stat().st_size > PRELOAD_MAX_BYTES:
+                        continue
+                except OSError:
+                    continue
+                for mixer in self._preload_targets():
+                    try:
+                        self.library.load(path, mixer.samplerate, mixer.channels)
+                    except LibraryError:
+                        break  # illisible : il sera signalé quand il sera tiré au sort
 
     def cycle_nation(self) -> None:
         keys = list(NATIONS)

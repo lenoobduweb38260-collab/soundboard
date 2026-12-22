@@ -1167,3 +1167,44 @@ def test_geforce_now_without_game_api_is_noticed(tmp_path, monkeypatch):
     eng._api_since = time.monotonic() - engine_mod.GFN_SILENT - 1
     eng.api_ever_answered = True  # le jeu a répondu : il est sur ce PC
     assert not eng.gfn_without_api
+
+
+def test_the_nation_sounds_are_decoded_before_the_first_shot(tmp_path, monkeypatch):
+    cfg, eng, now = _engine2(tmp_path)
+    assert eng.preload("uk") is None  # faux son des essais : aucune sortie, rien à faire
+    eng.audio = AudioEngine(cfg, eng.library)
+    eng.audio.cable = OutputMixer(None, 1.0, samplerate=22050, channels=1, open_stream=False)
+    eng.audio.monitor = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    _write_wav(tmp_path / "sounds" / "germany" / "reload" / "nachladen.wav")
+    _write_wav(tmp_path / "sounds" / "germany" / "ready" / "bereit.wav")
+    _write_wav(tmp_path / "sounds" / "common" / "ready" / "pret.wav")
+    _write_wav(tmp_path / "sounds" / "germany" / "reload" / "longue.wav", seconds=30.0, rate=48000)
+    monkeypatch.setattr(engine_mod, "PRELOAD_MAX_BYTES", 1_000_000)  # « longue » fait 2,8 Mo
+    loaded: list[tuple[str, int, int]] = []
+    threads: list[str] = []
+    real_load = eng.library.load
+
+    def spy(path, rate, channels):
+        loaded.append((path.name, rate, channels))
+        threads.append(threading.current_thread().name)
+        return real_load(path, rate, channels)
+
+    eng.library.load = spy
+    eng.set_nation("germany", "manuel")
+    assert _wait(lambda: eng._preload_thread is None and len(loaded) == 4)
+    assert sorted(loaded) == [("bereit.wav", 22050, 1), ("bereit.wav", 48000, 2),
+                              ("nachladen.wav", 22050, 1), ("nachladen.wav", 48000, 2)]
+    assert set(threads) == {"wt-prechargement"}  # pas dans le fil du moteur
+    loaded.clear()
+    eng.set_nation("germany", "manuel")  # même nation : rien à refaire
+    time.sleep(0.05)
+    assert eng._preload_thread is None and loaded == []
+    eng.set_nation(None, "")  # nation inconnue : les sons de secours
+    assert _wait(lambda: eng._preload_thread is None and len(loaded) == 2)
+    assert sorted(loaded) == [("pret.wav", 22050, 1), ("pret.wav", 48000, 2)]
+    # le premier tir trouve son son déjà prêt : rien à décoder
+    loaded.clear()
+    eng.set_nation("germany", "manuel")
+    assert _wait(lambda: eng._preload_thread is None and len(loaded) == 4)
+    key = (str(tmp_path / "sounds" / "germany" / "reload" / "nachladen.wav"), 22050, 1)
+    assert key in eng.library._cache
