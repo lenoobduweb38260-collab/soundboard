@@ -187,12 +187,14 @@ class App(tk.Tk):
     ``network=False`` : ni vérification de mise à jour ni synchro GitHub au démarrage.
     ``listen=False`` : pas d'écoute globale du clavier et de la souris (essais).
     ``strict_threads=True`` : lève dès qu'un fil autre que le principal touche à tkinter (essais).
+    ``notes`` : messages à montrer au démarrage (dits avant l'ouverture de la fenêtre par ``main``).
     """
 
     theme = theme
 
     def __init__(self, base: Path | str | None = None, *, network: bool = True,
-                 listen: bool = True, strict_threads: bool = False):
+                 listen: bool = True, strict_threads: bool = False,
+                 notes: tuple[str, ...] | list[str] = ()):
         boot = time.perf_counter()
         self.boot_times: list[tuple[str, float]] = []  # (étape, secondes) : où part le démarrage
 
@@ -211,6 +213,7 @@ class App(tk.Tk):
         mark("fenêtre")
         self.errors: list[str] = []  # erreurs attrapées dans les rappels (utile aux essais)
         self.network = network
+        self._notes = [str(n) for n in notes if n]
         self._closing = False
         self._closed = False
         self._calls: queue.SimpleQueue = queue.SimpleQueue()
@@ -270,6 +273,7 @@ class App(tk.Tk):
                 self._open_window(strict_threads)
         mark("thème")
         self.title(APP_NAME)
+        set_window_icon(self)
         # 1060 × 720 à l'échelle de l'écran, sans jamais dépasser un petit écran de portable
         screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight() - px(80)
         width, height = min(px(1060), screen_w), min(px(720), screen_h)
@@ -395,6 +399,9 @@ class App(tk.Tk):
         problem = logsetup.problem()
         if problem:
             self.log(problem)
+        for note in self._notes:  # dits par main() avant la fenêtre (appli lancée depuis un zip…)
+            self.log(note)
+            self.toast(note, "warn", 0)
         locked = folder_problem(self.cfg.base)
         if locked:  # dossier protégé (Program Files…) : rien ne pourra être enregistré
             self.log(locked)
@@ -1654,22 +1661,40 @@ class App(tk.Tk):
 
 
 # ================================================================ avant d'ouvrir la fenêtre
-ZIP_TEXT = ("Tu as lancé l'appli depuis le fichier zip : tes sons et tes réglages seraient perdus.\n\n"
-            "Fais un clic droit sur le zip, puis « Extraire tout ». Lance ensuite WTSoundboard.exe "
-            "depuis le dossier extrait.")
+# l'exe tourne dans le dossier temporaire (double-clic DANS le zip) : les sons et réglages sont à
+# l'abri dans le profil, mais une mise à jour téléchargée à côté de l'exe y serait effacée
+ZIP_TEXT = ("L'appli tourne depuis un dossier temporaire (dans un fichier zip ?). Tes sons sont à "
+            "l'abri, mais pose WTSoundboard.exe sur ton Bureau et lance-le de là : sinon les mises "
+            "à jour seront perdues.")
 ALREADY_OPEN_TEXT = "L'appli est déjà ouverte. Regarde dans la barre des tâches, en bas de l'écran."
+# le nouvel exe d'une mise à jour, lancé pendant que l'ancien tourne encore
+OLD_STILL_OPEN_TEXT = ("L'ancienne version de l'appli est encore ouverte. Ferme-la d'abord (croix "
+                       "en haut à droite, puis « Quitter »), puis relance celle-ci.")
+# dossier des données dans le programme (ancienne installation, ou depuis le code source)
 READ_ONLY_TEXT = ("Je ne peux rien enregistrer dans le dossier de l'appli ({folder}). Déplace "
                   "WTSoundboard.exe sur ton Bureau ou dans Documents, "
                   "puis relance-le.")
+# dossier des données dans le profil de Windows : déplacer l'exe n'y changerait rien
+READ_ONLY_PROFILE_TEXT = ("Windows m'empêche d'écrire dans {folder}. Redémarre le PC, puis relance "
+                          "l'appli. Si ça continue : Aide, « Copier le journal ».")
+OLD_INSTALL_TEXT = ("J'ai trouvé tes sons et tes réglages de l'ancienne version, ici :\n{folder}\n\n"
+                    "Je les reprends ? Je les copie : rien n'est effacé là-bas.")
+OLD_INSTALL_FAILED_TEXT = ("Je n'ai pas pu tout reprendre. Tes sons sont toujours dans {folder}.")
+_ERROR_ACCESS_DENIED = 5  # Windows : le verrou existe, mais il appartient à un autre compte
 _ERROR_ALREADY_EXISTS = 183  # Windows : le mutex nommé existe déjà
+_SYNCHRONIZE = 0x00100000
+LOCK_NAME = "Local\\WTSoundboard"  # « une seule appli » pour l'exe, quel que soit son dossier
+LOCK_WAIT = 8.0  # secondes laissées à une appli qui se ferme pour rendre le verrou
+LOCK_RETRY = 0.25
 
 
 def launched_from_temp(base: Path, *, frozen: bool | None = None, windows: bool | None = None,
                        temp: str | None = None) -> bool:
     """Vrai si l'exe tourne dans le dossier temporaire de Windows (double-clic DANS le zip).
 
-    Ses sons y seraient écrits, puis effacés au prochain ménage de Windows. Seulement pour
-    l'exe compilé (``sys.frozen``) sous Windows : depuis le code source, rien n'est vérifié.
+    ``base`` : le dossier du PROGRAMME (``exe_dir()``) ; les données, elles, sont dans le profil.
+    Seulement pour l'exe compilé (``sys.frozen``) sous Windows : depuis le code source, rien
+    n'est vérifié.
     """
     import tempfile
 
@@ -1685,47 +1710,164 @@ def launched_from_temp(base: Path, *, frozen: bool | None = None, windows: bool 
     return bool(tmp) and here[:len(tmp)] == tmp
 
 
-def single_instance(base: Path, *, kernel32: Any = None,
-                    last_error: Callable[[], int] | None = None) -> tuple[bool, Any]:
-    """Une seule appli à la fois par dossier (Windows : mutex nommé d'après le dossier).
-
-    Rend ``(True, poignée)`` (poignée à garder jusqu'à la fin, None si rien n'a pu être vérifié)
-    ou ``(False, None)`` si l'appli tourne déjà sur ce dossier. Le nom dépend du dossier :
-    l'auto-test, lancé dans un dossier temporaire, n'est pas gêné par une appli ouverte.
-    """
+def folder_lock_name(folder: Path) -> str:
+    """Nom du verrou d'un dossier (celui des versions 2.0.0 et 2.0.1, et des essais)."""
     import hashlib
 
+    key = os.path.normcase(str(Path(folder).resolve())).lower()
+    return "Local\\WTSoundboard-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+def single_instance(base: Path, *, kernel32: Any = None,
+                    last_error: Callable[[], int] | None = None, per_folder: bool = True,
+                    others: tuple[Path, ...] = ()) -> tuple[bool, Any]:
+    """Une seule appli à la fois (Windows : mutex nommé).
+
+    Rend ``(True, poignées)`` (à garder jusqu'à la fin ; None si rien n'a pu être vérifié) ou
+    ``(False, None)`` si une appli tourne déjà.
+
+    - ``per_folder=True`` (essais, auto-test, ``WT_SOUNDBOARD_DIR``) : verrou nommé d'après le
+      dossier des données ; une appli ouverte sur un autre dossier ne gêne pas.
+    - ``per_folder=False`` (l'appli du joueur) : verrou au nom fixe, quel que soit le dossier
+      (nouvel exe posé ailleurs, lancé « en administrateur »…), PLUS celui du dossier, pris aussi
+      pour que les anciennes versions (2.0.0, 2.0.1) voient celle-ci et inversement. ``others`` :
+      dossiers d'anciennes installations dont on regarde seulement si une appli y tourne.
+
+    Un verrou qui existe mais appartient à un autre compte de la même session (accès refusé)
+    compte comme « déjà ouverte ».
+    """
     if kernel32 is None:
         if not sys.platform.startswith("win"):
             return True, None
         try:
             import ctypes
+            from ctypes import wintypes
 
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
             kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.OpenMutexW.restype = ctypes.c_void_p
+            kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
             last_error = ctypes.get_last_error  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 - impossible de vérifier : on démarre quand même
             return True, None
-    try:
-        folder = os.path.normcase(str(Path(base).resolve())).lower()
-        name = "Local\\WTSoundboard-" + hashlib.sha1(folder.encode("utf-8")).hexdigest()[:12]
-        handle = kernel32.CreateMutexW(None, False, name)
-        if not handle:
-            return True, None
-        if last_error is not None and last_error() == _ERROR_ALREADY_EXISTS:
+
+    def error() -> int:
+        try:
+            return int(last_error()) if last_error is not None else 0
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def close(handles: list) -> None:
+        for handle in handles:
             try:
                 kernel32.CloseHandle(handle)
             except Exception:  # noqa: BLE001
                 pass
-            return False, None
-        return True, handle
+
+    held: list = []
+    try:
+        names = [folder_lock_name(base)] if per_folder else [LOCK_NAME, folder_lock_name(base)]
+        for name in names:
+            handle = kernel32.CreateMutexW(None, False, name)
+            if not handle:
+                if error() == _ERROR_ACCESS_DENIED:  # pris par un autre compte
+                    close(held)
+                    return False, None
+                continue  # rien pu vérifier pour ce nom
+            held.append(handle)
+            if error() == _ERROR_ALREADY_EXISTS:
+                close(held)
+                return False, None
+        if not per_folder:
+            for folder in others:
+                name = folder_lock_name(folder)
+                if name in names:
+                    continue
+                handle = kernel32.OpenMutexW(_SYNCHRONIZE, False, name)
+                if handle:  # une ancienne version tourne sur ce dossier
+                    close(held + [handle])
+                    return False, None
+                if error() == _ERROR_ACCESS_DENIED:
+                    close(held)
+                    return False, None
+        return True, (held or None)
     except Exception:  # noqa: BLE001
         log.debug("Vérification « une seule appli » impossible", exc_info=True)
+        close(held)
         return True, None
 
 
-def folder_problem(base: Path) -> str:
-    """Phrase à montrer si rien ne peut être écrit dans le dossier de l'appli (sinon vide)."""
+def show_existing_window(*, user32: Any = None) -> bool:
+    """Windows : remet devant la fenêtre de l'appli déjà ouverte (réduite : restaurée).
+
+    Vrai si elle est passée au premier plan ; faux si elle n'est pas trouvée (appli en train de
+    se fermer : sa fenêtre est déjà cachée) ou si Windows refuse (elle clignote alors dans la
+    barre des tâches).
+    """
+    if user32 is None and not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        if user32 is None:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+            for fn in ("IsWindowVisible", "IsIconic", "SetForegroundWindow"):
+                getattr(user32, fn).argtypes = [wintypes.HWND]
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.FlashWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            # InternalGetWindowText ne demande rien à la fenêtre : une appli occupée ne bloque pas
+            user32.InternalGetWindowText.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                        ctypes.POINTER(wintypes.DWORD)]
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        found: list = []
+        mine = os.getpid()
+
+        def visit(hwnd: Any, _param: Any) -> bool:
+            name = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, name, 64)
+            if name.value != "TkTopLevel" or not user32.IsWindowVisible(hwnd):
+                return True
+            title = ctypes.create_unicode_buffer(128)
+            user32.InternalGetWindowText(hwnd, title, 128)
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if title.value == APP_NAME and pid.value != mine:
+                found.append(hwnd)
+            return True
+
+        user32.EnumWindows(callback_type(visit), 0)
+        if not found:
+            return False
+        hwnd = found[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if user32.SetForegroundWindow(hwnd):
+            return True
+        user32.FlashWindow(hwnd, True)
+        return False
+    except Exception:  # noqa: BLE001 - pas grave : le message « déjà ouverte » suit
+        log.debug("Fenêtre déjà ouverte non ramenée", exc_info=True)
+        return False
+
+
+def is_new_download(executable: str | None = None, *, frozen: bool | None = None) -> bool:
+    """Le programme lancé est-il le nouvel exe d'une mise à jour (« WTSoundboard-nouveau.exe ») ?"""
+    if not (getattr(sys, "frozen", False) if frozen is None else frozen):
+        return False
+    return "nouveau" in Path(executable or sys.executable).stem.lower()
+
+
+def folder_problem(base: Path, *, program: Path | None = None) -> str:
+    """Phrase à montrer si rien ne peut être écrit dans le dossier des données (sinon vide).
+
+    Le conseil dépend du dossier : à côté du programme (ancienne installation), déplacer l'exe
+    aide ; dans le profil de Windows (``%LOCALAPPDATA%``), ça ne changerait rien.
+    """
     import uuid
 
     probe = Path(base) / f".wt_essai_{uuid.uuid4().hex[:8]}.tmp"
@@ -1740,7 +1882,11 @@ def folder_problem(base: Path) -> str:
             probe.unlink(missing_ok=True)
         except OSError:
             pass
-        return READ_ONLY_TEXT.format(folder=base)
+        try:
+            beside = Path(base).resolve() == Path(program or exe_dir()).resolve()
+        except (OSError, RuntimeError, ValueError):
+            beside = True
+        return (READ_ONLY_TEXT if beside else READ_ONLY_PROFILE_TEXT).format(folder=base)
 
 
 def close_splash() -> None:
@@ -1755,6 +1901,42 @@ def close_splash() -> None:
         pass
 
 
+def set_window_icon(root: tk.Misc) -> None:
+    """L'icône de l'appli sur la fenêtre et dans la barre des tâches (pas la plume de Tk).
+
+    Dans l'exe : l'icône rangée dans l'exe lui-même (option --icon de PyInstaller) ; toutes les
+    fenêtres et boîtes de dialogue en héritent. Depuis le code source : ``assets/icon.ico`` s'il
+    existe. Rien de grave si ça rate (vieille version de l'exe sans icône…).
+    """
+    if not sys.platform.startswith("win"):
+        return
+    if getattr(sys, "frozen", False):
+        icon = Path(sys.executable)
+    else:
+        icon = Path(__file__).resolve().parent.parent.parent / "assets" / "icon.ico"
+        if not icon.is_file():
+            return
+    try:
+        root.iconbitmap(default=str(icon))
+    except tk.TclError:
+        log.debug("Icône non posée", exc_info=True)
+
+
+def _set_app_id() -> None:
+    """Depuis le code source : un bouton à elle dans la barre des tâches (pas rangée avec Python).
+
+    Pas dans l'exe : un raccourci épinglé par le joueur ferait sinon un second bouton.
+    """
+    if not sys.platform.startswith("win") or getattr(sys, "frozen", False):
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("WTSoundboard.Appli")
+    except Exception:  # noqa: BLE001
+        log.debug("Identifiant de l'appli non posé", exc_info=True)
+
+
 def _tell_before_start(text: str, kind: str = "info") -> None:
     """Petit message Windows avant la création de la fenêtre (rien ne s'affiche si pas d'écran)."""
     close_splash()  # elle reste au-dessus de tout : le message serait caché dessous
@@ -1763,6 +1945,7 @@ def _tell_before_start(text: str, kind: str = "info") -> None:
 
         root = tk.Tk()
         root.withdraw()
+        set_window_icon(root)
         try:
             (messagebox.showwarning if kind == "warn" else messagebox.showinfo)(
                 APP_NAME, text, parent=root)
@@ -1772,32 +1955,99 @@ def _tell_before_start(text: str, kind: str = "info") -> None:
         log.warning("Message non affiché : %s", text)
 
 
+def _ask_before_start(text: str) -> bool:
+    """Question Oui / Non avant la création de la fenêtre (faux si pas d'écran)."""
+    close_splash()
+    try:
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        set_window_icon(root)
+        try:
+            return bool(messagebox.askyesno(APP_NAME, text, parent=root))
+        finally:
+            root.destroy()
+    except Exception:  # noqa: BLE001 - pas d'écran du tout
+        log.warning("Question non posée : %s", text)
+        return False
+
+
+def _offer_old_install(old: Path, base: Path) -> None:
+    """Premier lancement de cette version, ancienne installation trouvée : propose de la reprendre."""
+    from wt_soundboard import config as config_mod
+
+    log.info("Ancienne installation trouvée : %s", old)
+    if not _ask_before_start(OLD_INSTALL_TEXT.format(folder=old)):
+        log.info("Ancienne installation : le joueur ne la reprend pas")
+        return
+    try:
+        copied = config_mod.copy_old_install(old, base)
+        log.info("Ancienne installation reprise : %d fichiers copiés", copied)
+    except (OSError, ValueError) as exc:
+        log.warning("Reprise de l'ancienne installation incomplète : %s", exc)
+        _tell_before_start(OLD_INSTALL_FAILED_TEXT.format(folder=old), "warn")
+
+
+def _wait_for_lock(base: Path, per_folder: bool, others: tuple[Path, ...]) -> tuple[bool, Any]:
+    """L'appli déjà ouverte se ferme peut-être (fenêtre déjà cachée) : on attend son verrou."""
+    end = time.monotonic() + LOCK_WAIT
+    while time.monotonic() < end:
+        time.sleep(LOCK_RETRY)
+        alone, instance = single_instance(base, per_folder=per_folder, others=others)
+        if alone:
+            return alone, instance
+    return False, None
+
+
 def main() -> None:
     """Point d'entrée de l'appli (``python run.py`` ou le .exe).
 
     Variables d'environnement pour les essais : ``WT_SOUNDBOARD_DIR`` (dossier de l'appli à la
     place de celui du programme), ``WT_SOUNDBOARD_OFFLINE=1`` (aucun accès à Internet au démarrage).
     """
-    from wt_soundboard.config import app_dir
+    from wt_soundboard import config as config_mod
 
-    env_dir = os.environ.get("WT_SOUNDBOARD_DIR", "").strip()
-    base = Path(env_dir) if env_dir else app_dir()
-    if not env_dir and launched_from_temp(base):
-        # (avant le journal : rien n'est écrit dans le dossier temporaire)
-        _tell_before_start(ZIP_TEXT, "warn")
-        raise SystemExit(0)
-    logsetup.setup(base)
-    alone, instance = single_instance(base)
-    if not alone:
-        log.info("Deuxième lancement sur le même dossier : refusé")
-        _tell_before_start(ALREADY_OPEN_TEXT)
-        logsetup.shutdown()
-        raise SystemExit(0)
-    logsetup.enable_crash_log(base)
+    # avant tout message : sinon Windows agrandit les boîtes en flou à 125 / 150 %
     theme.enable_dpi_awareness()
+    _set_app_id()
+    env_dir = os.environ.get("WT_SOUNDBOARD_DIR", "").strip()
+    base = Path(env_dir) if env_dir else config_mod.app_dir()
+    notes: list[str] = []
+    if not env_dir and launched_from_temp(exe_dir()):
+        notes.append(ZIP_TEXT)  # les données sont à l'abri : on démarre, en le disant
+    logsetup.setup(base)
+    per_folder = bool(env_dir)
+    others: tuple[Path, ...] = ()
+    fresh = not env_dir and not (base / "config.json").exists()
+    old = None
+    if fresh:
+        try:
+            old = config_mod.find_old_install(data=base)
+        except Exception:  # noqa: BLE001 - recherche impossible : on démarre comme une appli neuve
+            log.warning("Recherche de l'ancienne installation impossible", exc_info=True)
+        others = (old,) if old is not None else ()
+    alone, instance = single_instance(base, per_folder=per_folder, others=others)
+    if not alone:
+        newer = is_new_download()
+        shown = show_existing_window()
+        if shown and not newer:
+            log.info("Deuxième lancement : la fenêtre déjà ouverte est remise devant")
+            logsetup.shutdown()
+            raise SystemExit(0)
+        if not shown:
+            alone, instance = _wait_for_lock(base, per_folder, others)
+        if not alone:
+            log.info("Deuxième lancement : refusé")
+            _tell_before_start(OLD_STILL_OPEN_TEXT if newer else ALREADY_OPEN_TEXT)
+            logsetup.shutdown()
+            raise SystemExit(0)
+    if old is not None:
+        _offer_old_install(old, base)
+    logsetup.enable_crash_log(base)
     try:
         app = App(base if env_dir else None,
-                  network=os.environ.get("WT_SOUNDBOARD_OFFLINE", "") != "1")
+                  network=os.environ.get("WT_SOUNDBOARD_OFFLINE", "") != "1", notes=notes)
     except Exception:
         log.exception("L'appli n'a pas pu démarrer")
         close_splash()
@@ -1821,7 +2071,7 @@ def main() -> None:
                 log.exception("Fermeture")
         logsetup.disable_crash_log()
         logsetup.shutdown()
-        del instance  # (la poignée du mutex est gardée jusqu'ici ; Windows la rend à la sortie)
+        del instance  # (les poignées du verrou sont gardées jusqu'ici ; Windows les rend à la sortie)
 
 
 if __name__ == "__main__":

@@ -67,6 +67,136 @@ def app_dir(*, frozen: bool | None = None, program: Path | None = None,
     return Path(root) / DATA_FOLDER
 
 
+# ce qu'une ancienne installation (2.0.0 : tout à côté de l'exe) range dans son dossier
+OLD_INSTALL_FOLDERS = ("sounds", "captures", "calibration")
+OLD_INSTALL_MAX_FILES = 20000  # garde-fou : un dossier énorme n'est pas une installation de l'appli
+
+
+def _known_folders(home: Path | None = None) -> list[Path]:
+    """Bureau, Téléchargements, Documents (aussi ceux de OneDrive), là où on pose un exe."""
+    places: list[Path] = []
+    if home is None and sys.platform.startswith("win"):
+        try:  # vrais dossiers de Windows (déplacés vers OneDrive ou un autre disque, par exemple)
+            import ctypes
+            import uuid as uuid_mod
+            from ctypes import wintypes
+
+            class GUID(ctypes.Structure):  # noqa: D106
+                _fields_ = [("data", ctypes.c_ubyte * 16)]
+
+            shell32 = ctypes.WinDLL("shell32")  # type: ignore[attr-defined]
+            ole32 = ctypes.WinDLL("ole32")  # type: ignore[attr-defined]
+            get = shell32.SHGetKnownFolderPath
+            get.argtypes = [ctypes.POINTER(GUID), wintypes.DWORD, wintypes.HANDLE,
+                            ctypes.POINTER(ctypes.c_wchar_p)]
+            ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            for folder_id in ("B4BFCC3A-DB2C-424C-B029-7FE99A87C641",  # Bureau
+                              "374DE290-123F-4565-9164-39C4925E467B",  # Téléchargements
+                              "FDD39AD0-238F-46AF-ADB4-6C85480369C7"):  # Documents
+                guid = GUID()
+                guid.data[:] = uuid_mod.UUID(folder_id).bytes_le
+                out = ctypes.c_wchar_p()
+                if get(ctypes.byref(guid), 0, None, ctypes.byref(out)) == 0 and out.value:
+                    places.append(Path(out.value))
+                ole32.CoTaskMemFree(ctypes.cast(out, ctypes.c_void_p))
+        except Exception:  # noqa: BLE001 - on se rabat sur les noms habituels
+            log.debug("Dossiers de Windows illisibles", exc_info=True)
+    root = home if home is not None else Path.home()
+    for name in ("Desktop", "Downloads", "Documents", "OneDrive/Desktop", "OneDrive/Bureau",
+                 "OneDrive/Documents", "Bureau", "Téléchargements"):
+        places.append(root / name)
+    unique: list[Path] = []
+    for place in places:
+        if place not in unique:
+            unique.append(place)
+    return unique
+
+
+def _looks_like_old_install(folder: Path) -> bool:
+    """config.json + dossier sounds/ à côté d'un WTSoundboard*.exe (version 2.0.0)."""
+    try:
+        return ((folder / "config.json").is_file() and (folder / "sounds").is_dir()
+                and any(p.is_file() for p in folder.glob("WTSoundboard*.exe")))
+    except OSError:
+        return False
+
+
+def find_old_install(*, data: Path | None = None, frozen: bool | None = None,
+                     places: list[Path] | None = None, program: Path | None = None) -> Path | None:
+    """Dossier d'une ancienne installation à reprendre, sinon None.
+
+    Seulement pour l'exe, et seulement quand le dossier des données de cette version est encore
+    vide (pas de config.json) : premier lancement d'un joueur qui avait la 2.0.0, avec ses sons
+    et réglages à côté de l'ancien exe, et qui a posé le nouveau ailleurs. Cherche dans le
+    Bureau, les Téléchargements et les Documents (et leurs sous-dossiers directs). Si plusieurs
+    conviennent : le plus récemment utilisé.
+    """
+    if not (getattr(sys, "frozen", False) if frozen is None else frozen):
+        return None
+    data = Path(data) if data is not None else app_dir()
+    if (data / "config.json").exists():
+        return None
+    skip = {Path(data).resolve(), Path(program or exe_dir()).resolve()}
+    found: list[tuple[float, Path]] = []
+    for place in (places if places is not None else _known_folders()):
+        try:
+            if not place.is_dir():
+                continue
+            folders = [place] + sorted(p for p in place.iterdir() if p.is_dir())[:500]
+        except OSError:
+            continue
+        for folder in folders:
+            try:
+                if folder.resolve() in skip or not _looks_like_old_install(folder):
+                    continue
+                found.append(((folder / "config.json").stat().st_mtime, folder))
+            except OSError:
+                continue
+    if not found:
+        return None
+    found.sort(key=lambda item: item[0], reverse=True)
+    return found[0][1]
+
+
+def copy_old_install(old: Path, data: Path) -> int:
+    """Copie (jamais déplace) les réglages et les sons d'une ancienne installation.
+
+    Rien n'est écrasé dans ``data`` ; l'ancien dossier n'est pas touché. Rend le nombre de
+    fichiers copiés. Lève OSError si une copie échoue, ValueError si le dossier est énorme.
+    """
+    import shutil
+
+    old, data = Path(old), Path(data)
+    data.mkdir(parents=True, exist_ok=True)
+    folders = list(OLD_INSTALL_FOLDERS)
+    try:  # dossier de sons à un autre nom (relatif) dans l'ancienne config
+        sounds_dir = json.loads((old / "config.json").read_text("utf-8-sig")).get("sounds_dir")
+        if isinstance(sounds_dir, str) and sounds_dir.strip() and not Path(sounds_dir).is_absolute() \
+                and ".." not in Path(sounds_dir).parts and sounds_dir not in folders:
+            folders.append(sounds_dir)
+    except (OSError, ValueError, AttributeError):
+        pass
+    files: list[tuple[Path, Path]] = []
+    for name in folders:
+        src = old / name
+        if not src.is_dir():
+            continue
+        for path in src.rglob("*"):
+            if path.is_file():
+                files.append((path, data / path.relative_to(old)))
+                if len(files) > OLD_INSTALL_MAX_FILES:
+                    raise ValueError("trop de fichiers dans l'ancien dossier")
+    files.append((old / "config.json", data / "config.json"))  # en dernier : la copie est finie
+    copied = 0
+    for src, dest in files:
+        if dest.exists():
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        copied += 1
+    return copied
+
+
 DEFAULTS: dict[str, Any] = {
     "config_version": CONFIG_VERSION,
     "enabled": True,

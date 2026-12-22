@@ -360,3 +360,64 @@ def test_source_code_keeps_its_data_next_to_the_code():
     from wt_soundboard import config as config_mod
 
     assert config_mod.app_dir(frozen=False) == Path(config_mod.__file__).resolve().parent.parent
+
+
+def _old_install(folder: Path, *, exe: bool = True, cooldown: float = 7.0) -> Path:
+    (folder / "sounds" / "germany" / "reload").mkdir(parents=True)
+    (folder / "sounds" / "germany" / "reload" / "ma_voix.wav").write_bytes(b"RIFF")
+    (folder / "calibration").mkdir()
+    (folder / "calibration" / "gate_x.png").write_bytes(b"PNG")
+    (folder / "config.json").write_text(json.dumps({"cooldown": cooldown}), "utf-8")
+    if exe:
+        (folder / "WTSoundboard.exe").write_bytes(b"MZ")
+    return folder
+
+
+def test_old_install_is_found_only_for_a_fresh_exe(tmp_path):
+    """Joueur venu de la 2.0.0 qui pose la nouvelle version ailleurs : son ancien dossier (Bureau,
+    Téléchargements, Documents ou un de leurs sous-dossiers) est retrouvé."""
+    data = tmp_path / "Local" / "WT Soundboard"
+    desktop, downloads = tmp_path / "Desktop", tmp_path / "Downloads"
+    desktop.mkdir()
+    old = _old_install(downloads / "WTSoundboard")
+    _old_install(desktop / "pas_l_appli", exe=False)  # config.json sans exe : pas l'appli
+    places = [desktop, downloads, tmp_path / "absent"]
+    find = config_mod.find_old_install
+    assert find(data=data, frozen=True, places=places, program=desktop) == old
+    assert find(data=data, frozen=False, places=places) is None  # depuis le code source : rien
+    newer = _old_install(desktop / "WTSoundboard 2")
+    import os
+
+    os.utime(newer / "config.json", (time.time() + 60, time.time() + 60))
+    assert find(data=data, frozen=True, places=places, program=desktop) == newer  # la plus récente
+    data.mkdir(parents=True)
+    (data / "config.json").write_text("{}", "utf-8")
+    assert find(data=data, frozen=True, places=places) is None  # déjà installée : plus rien
+    # le dossier du programme lui-même n'est pas une « ancienne installation »
+    other = tmp_path / "autre"
+    assert find(data=other, frozen=True, places=[downloads], program=old) is None
+    # sans dossiers donnés : les dossiers habituels du profil, sans planter
+    assert isinstance(config_mod._known_folders(tmp_path), list)
+    assert tmp_path / "Downloads" in config_mod._known_folders(tmp_path)
+
+
+def test_old_install_is_copied_never_moved_nor_overwritten(tmp_path):
+    old = _old_install(tmp_path / "ancien")
+    (old / "voix").mkdir()
+    (old / "voix" / "a.wav").write_bytes(b"A")
+    cfg = json.loads((old / "config.json").read_text("utf-8"))
+    cfg["sounds_dir"] = "voix"
+    (old / "config.json").write_text(json.dumps(cfg), "utf-8")
+    (old / "wt_soundboard.log").write_text("journal", "utf-8")
+    data = tmp_path / "Local" / "WT Soundboard"
+    (data / "sounds" / "germany" / "reload").mkdir(parents=True)
+    (data / "sounds" / "germany" / "reload" / "ma_voix.wav").write_bytes(b"NEUF")
+    copied = config_mod.copy_old_install(old, data)
+    assert copied == 3  # calibration, voix/a.wav, config.json (ma_voix.wav existait déjà)
+    assert (data / "sounds" / "germany" / "reload" / "ma_voix.wav").read_bytes() == b"NEUF"
+    assert (data / "calibration" / "gate_x.png").read_bytes() == b"PNG"
+    assert (data / "voix" / "a.wav").read_bytes() == b"A"
+    assert not (data / "wt_soundboard.log").exists()  # le journal reste là-bas
+    assert Config(data / "config.json")["cooldown"] == 7.0
+    assert (old / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()  # rien n'est déplacé
+    assert config_mod.copy_old_install(old, data) == 0  # deuxième fois : rien à faire

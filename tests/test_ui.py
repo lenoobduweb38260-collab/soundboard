@@ -2016,34 +2016,91 @@ def test_exe_started_inside_the_zip_is_detected(tmp_path):
     assert not app_mod.launched_from_temp(inside, frozen=True, windows=False, temp=str(temp))
 
 
-def test_main_refuses_to_run_inside_the_zip(tmp_path, monkeypatch):
+class _FakeApp:
+    """Remplace App dans les essais de main() : retient comment elle a été créée."""
+
+    made: list = []
+
+    def __init__(self, base=None, **kwargs):
+        self.base, self.kwargs, self._closed = base, kwargs, False
+        _FakeApp.made.append(self)
+
+    def mainloop(self, n: int = 0) -> None:
+        pass
+
+    def close(self) -> None:
+        self._closed = True
+
+
+def test_main_inside_the_zip_starts_and_says_it(tmp_path, monkeypatch):
+    """Exe lancé depuis le dossier temporaire : les données sont dans le profil, donc à l'abri.
+    L'appli démarre (ne bloque plus le joueur) et le dit ; c'est le dossier du PROGRAMME qui compte."""
     from wt_soundboard import config as config_mod
 
+    data = tmp_path / "donnees"
     monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
-    monkeypatch.setattr(config_mod, "app_dir", lambda: tmp_path)
-    monkeypatch.setattr(app_mod, "launched_from_temp", lambda base: True)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    looked: list = []
+    monkeypatch.setattr(app_mod, "exe_dir", lambda: tmp_path / "Temp" / "WTSoundboard")
+    monkeypatch.setattr(app_mod, "launched_from_temp",
+                        lambda folder: looked.append(folder) or True)
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: None)
     told: list = []
     monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": told.append(text))
-    monkeypatch.setattr(app_mod.App, "__init__", lambda *a, **k: pytest.fail("fenêtre créée"))
-    with pytest.raises(SystemExit) as exit_info:
-        app_mod.main()
-    assert exit_info.value.code == 0 and told == [app_mod.ZIP_TEXT]
-    assert "Extraire tout" in app_mod.ZIP_TEXT
-    assert list(tmp_path.iterdir()) == []  # rien écrit dans le dossier temporaire
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert looked == [tmp_path / "Temp" / "WTSoundboard"]  # le programme, pas les données
+    assert told == []  # aucune boîte bloquante
+    made = _FakeApp.made[0]
+    assert made.kwargs["notes"] == [app_mod.ZIP_TEXT] and made._closed
+    assert "Bureau" in app_mod.ZIP_TEXT and "à l'abri" in app_mod.ZIP_TEXT
+
+
+def test_zip_note_is_shown_in_the_window(tmp_path):
+    application = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True,
+                              notes=[app_mod.ZIP_TEXT])
+    try:
+        pump(application, 0.15)
+        settle(application)
+        kept = [t for t in application.toasts.toasts if t.text == app_mod.ZIP_TEXT]
+        assert kept and kept[0].kind == "warn"
+        assert app_mod.ZIP_TEXT in [text for _, text in application.activity]
+    finally:
+        application.close()
 
 
 class FakeKernel32:
-    """Faux Windows pour le mutex : se souvient des noms déjà pris."""
+    """Faux Windows pour le mutex : se souvient des noms déjà pris.
+
+    ``other_account`` : noms pris par un autre compte de la session (accès refusé)."""
 
     def __init__(self):
         self.names: set = set()
+        self.other_account: set = set()
         self.closed: list = []
         self.last = 0
+        self.count = 100
 
     def CreateMutexW(self, _attrs, _owner, name):  # noqa: N802 (nom de Windows)
+        if name in self.other_account:
+            self.last = 5
+            return 0
         self.last = 183 if name in self.names else 0
         self.names.add(name)
-        return len(self.names) + 100
+        self.count += 1
+        return self.count
+
+    def OpenMutexW(self, _access, _inherit, name):  # noqa: N802
+        if name in self.other_account:
+            self.last = 5
+            return 0
+        if name in self.names:
+            self.last = 0
+            self.count += 1
+            return self.count
+        self.last = 2  # introuvable
+        return 0
 
     def CloseHandle(self, handle):  # noqa: N802
         self.closed.append(handle)
@@ -2064,17 +2121,145 @@ def test_single_instance_per_folder(tmp_path):
         assert app_mod.single_instance(one) == (True, None)
 
 
-def test_main_second_launch_says_already_open(tmp_path, monkeypatch):
+def test_single_instance_has_one_fixed_name_for_the_player(tmp_path):
+    """L'exe du joueur : un seul verrou quel que soit le dossier (nouvel exe posé ailleurs,
+    appli lancée avec le compte d'un parent…), et les anciennes versions sont vues."""
+    k = FakeKernel32()
+    one, two = tmp_path / "a", tmp_path / "b"
+    first = app_mod.single_instance(one, kernel32=k, last_error=lambda: k.last, per_folder=False)
+    assert first[0] is True and len(first[1]) == 2
+    assert app_mod.LOCK_NAME in k.names and app_mod.folder_lock_name(one) in k.names
+    # autre dossier des données : refusé quand même
+    assert app_mod.single_instance(two, kernel32=k, last_error=lambda: k.last,
+                                   per_folder=False) == (False, None)
+    # verrou pris par un autre compte de la même session : accès refusé = déjà ouverte
+    k2 = FakeKernel32()
+    k2.other_account.add(app_mod.LOCK_NAME)
+    assert app_mod.single_instance(one, kernel32=k2, last_error=lambda: k2.last,
+                                   per_folder=False) == (False, None)
+    # une 2.0.1 ouverte sur le même dossier (verrou par dossier seulement) : vue
+    k3 = FakeKernel32()
+    app_mod.single_instance(one, kernel32=k3, last_error=lambda: k3.last)  # comme la 2.0.1
+    assert app_mod.single_instance(one, kernel32=k3, last_error=lambda: k3.last,
+                                   per_folder=False) == (False, None)
+    # une 2.0.0 ouverte dans son ancien dossier (posé ailleurs) : vue aussi
+    k4 = FakeKernel32()
+    old = tmp_path / "Telechargements" / "WTSoundboard"
+    app_mod.single_instance(old, kernel32=k4, last_error=lambda: k4.last)  # comme la 2.0.0
+    assert app_mod.single_instance(one, kernel32=k4, last_error=lambda: k4.last,
+                                   per_folder=False, others=(old,)) == (False, None)
+    assert k4.closed  # rien n'est gardé ouvert pour rien
+    # personne d'autre : on démarre, et les essais (verrou par dossier) ne sont pas gênés
+    k5 = FakeKernel32()
+    assert app_mod.single_instance(one, kernel32=k5, last_error=lambda: k5.last,
+                                   per_folder=False, others=(old,))[0] is True
+    assert app_mod.single_instance(two, kernel32=k5, last_error=lambda: k5.last)[0] is True
+
+
+def _second_launch(tmp_path, monkeypatch, *, shown=False, frees_after=None, newer=False):
+    """main() alors qu'une appli tient déjà le verrou ; rend (messages, applis créées)."""
     monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
-    monkeypatch.setattr(app_mod, "single_instance", lambda base: (False, None))
+    calls = {"n": 0}
+
+    def fake_lock(base, **kwargs):
+        calls["n"] += 1
+        free = frees_after is not None and calls["n"] > frees_after
+        return (True, None) if free else (False, None)
+
+    monkeypatch.setattr(app_mod, "single_instance", fake_lock)
+    monkeypatch.setattr(app_mod, "show_existing_window", lambda: shown)
+    monkeypatch.setattr(app_mod, "is_new_download", lambda: newer)
+    monkeypatch.setattr(app_mod, "LOCK_WAIT", 0.6)
+    monkeypatch.setattr(app_mod, "LOCK_RETRY", 0.05)
     told: list = []
     monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": told.append(text))
-    monkeypatch.setattr(app_mod.App, "__init__", lambda *a, **k: pytest.fail("fenêtre créée"))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
     hook_before = sys.excepthook
-    with pytest.raises(SystemExit) as exit_info:
+    code = None
+    try:
         app_mod.main()
-    assert exit_info.value.code == 0 and told == [app_mod.ALREADY_OPEN_TEXT]
+    except SystemExit as exc:
+        code = exc.code
     assert sys.excepthook is hook_before
+    return code, told, _FakeApp.made, calls["n"]
+
+
+def test_main_second_launch_says_already_open(tmp_path, monkeypatch):
+    code, told, made, tries = _second_launch(tmp_path, monkeypatch)
+    assert code == 0 and told == [app_mod.ALREADY_OPEN_TEXT] and made == []
+    assert tries > 3  # on a laissé à l'autre le temps de se fermer avant d'abandonner
+
+
+def test_main_second_launch_brings_the_window_back(tmp_path, monkeypatch):
+    """Double-clic de trop : la fenêtre déjà ouverte revient devant, sans message à fermer."""
+    code, told, made, tries = _second_launch(tmp_path, monkeypatch, shown=True)
+    assert code == 0 and told == [] and made == [] and tries == 1
+
+
+def test_main_waits_for_an_app_that_is_closing(tmp_path, monkeypatch):
+    """L'ancienne appli se ferme (fenêtre déjà cachée) : la nouvelle attend son verrou et démarre."""
+    code, told, made, _tries = _second_launch(tmp_path, monkeypatch, frees_after=3)
+    assert code is None and told == [] and len(made) == 1
+
+
+def test_main_new_download_says_to_close_the_old_version(tmp_path, monkeypatch):
+    assert app_mod.is_new_download("C:/x/WTSoundboard-nouveau.exe", frozen=True)
+    assert not app_mod.is_new_download("C:/x/WTSoundboard.exe", frozen=True)
+    assert not app_mod.is_new_download("C:/x/WTSoundboard-nouveau.exe", frozen=False)
+    code, told, made, _tries = _second_launch(tmp_path, monkeypatch, shown=True, newer=True)
+    assert code == 0 and told == [app_mod.OLD_STILL_OPEN_TEXT] and made == []
+
+
+def test_show_existing_window_is_harmless_without_windows():
+    if not sys.platform.startswith("win"):
+        assert app_mod.show_existing_window() is False
+
+
+def test_main_offers_to_take_back_the_old_install(tmp_path, monkeypatch):
+    """Joueur venu de la 2.0.0 qui pose la nouvelle version ailleurs : on lui propose de reprendre
+    ses sons et réglages (copiés), une seule fois."""
+    from wt_soundboard import config as config_mod
+
+    data = tmp_path / "LocalAppData" / "WT Soundboard"
+    old = tmp_path / "Bureau" / "WTSoundboard"
+    (old / "sounds" / "germany" / "reload").mkdir(parents=True)
+    (old / "sounds" / "germany" / "reload" / "ma_voix.wav").write_bytes(b"RIFF")
+    (old / "config.json").write_text('{"cooldown": 7.0, "manual_nation": "germany"}', "utf-8")
+    (old / "WTSoundboard.exe").write_bytes(b"MZ")
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install",
+                        lambda data=None, **k: old if not (data / "config.json").exists() else None)
+    asked: list = []
+    monkeypatch.setattr(app_mod, "_ask_before_start", lambda text: asked.append(text) or True)
+    monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": pytest.fail(text))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert len(asked) == 1 and str(old) in asked[0] and "rien n'est effacé" in asked[0]
+    assert (data / "sounds" / "germany" / "reload" / "ma_voix.wav").read_bytes() == b"RIFF"
+    assert json.loads((data / "config.json").read_text("utf-8"))["cooldown"] == 7.0
+    assert (old / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()  # copié, pas déplacé
+    app_mod.main()  # config.json est là maintenant : plus de question
+    assert len(asked) == 1
+
+
+def test_main_old_install_refused_is_left_alone(tmp_path, monkeypatch):
+    from wt_soundboard import config as config_mod
+
+    data = tmp_path / "donnees"
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: tmp_path / "ancien")
+    monkeypatch.setattr(app_mod, "_ask_before_start", lambda text: False)
+    monkeypatch.setattr(config_mod, "copy_old_install", lambda *a: pytest.fail("copié"))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+    app_mod.main()
+    assert len(_FakeApp.made) == 1
 
 
 def test_read_only_folder_is_said_at_start(tmp_path, monkeypatch):
@@ -2088,6 +2273,26 @@ def test_read_only_folder_is_said_at_start(tmp_path, monkeypatch):
         assert "Documents" in kept[0].text
     finally:
         application.close()
+
+
+def test_read_only_text_says_what_helps(tmp_path, monkeypatch):
+    """Dossier protégé : « déplace l'exe » seulement quand les données sont à côté de lui."""
+    import pathlib
+
+    blocked = tmp_path / "bloque"
+
+    def refuse(self, *a, **k):
+        if blocked in self.parents or self == blocked:
+            raise PermissionError("refusé")
+        return real_write(self, *a, **k)
+
+    real_write = pathlib.Path.write_bytes
+    monkeypatch.setattr(pathlib.Path, "write_bytes", refuse)
+    beside = app_mod.folder_problem(blocked, program=blocked)
+    assert beside == app_mod.READ_ONLY_TEXT.format(folder=blocked) and "Déplace" in beside
+    profile = app_mod.folder_problem(blocked, program=tmp_path / "Bureau")
+    assert profile == app_mod.READ_ONLY_PROFILE_TEXT.format(folder=blocked)
+    assert "Déplace" not in profile and "Redémarre le PC" in profile
 
 
 def test_folder_problem_on_a_writable_folder(tmp_path):
