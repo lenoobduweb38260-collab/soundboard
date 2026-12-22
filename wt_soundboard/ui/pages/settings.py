@@ -141,13 +141,16 @@ DEFAULT_IS_CABLE_TEXT = ("Windows envoie le son de ton PC dans le faux micro : t
                          "le son ».")
 
 
-def monitor_missing_reason(audio: Any) -> str:
-    """Pourquoi le casque n'est pas utilisé alors que « M'entendre dans le casque » est coché."""
-    if getattr(audio, "default_is_cable", False):
-        return str(getattr(audio_mod, "DEFAULT_IS_CABLE_TEXT", DEFAULT_IS_CABLE_TEXT))
+def monitor_missing_reason(audio: Any, chosen: str = "") -> str:
+    """Pourquoi le casque n'est pas utilisé alors que « M'entendre dans le casque » est coché.
+
+    ``chosen`` : le casque choisi dans la liste (vide = « Automatique »). La sortie de Windows
+    n'explique un casque absent qu'en « Automatique » : c'est alors elle que l'appli prend."""
     missing = getattr(audio_mod, "MONITOR_MISSING_TEXT", "")
     if missing and missing in list(getattr(audio, "part_problems", None) or ()):
-        return missing  # le casque choisi ne s'ouvre pas
+        return missing  # le casque ne s'ouvre pas : c'est la vraie panne, même si Windows…
+    if not chosen and getattr(audio, "default_is_cable", False):
+        return str(getattr(audio_mod, "DEFAULT_IS_CABLE_TEXT", DEFAULT_IS_CABLE_TEXT))
     return "Aucun casque ni haut-parleur trouvé."
 
 
@@ -739,7 +742,8 @@ class SettingsPage(Page):
         mic_name = whole_name(str(getattr(audio, "mic_name", "") or ""), devices["input"])
         monitor_on, mic_on = bool(cfg.get("monitor_enabled")), bool(cfg.get("mic_passthrough"))
         missing = {key: box.get().endswith(MISSING) for key, box in self.device_boxes.items()}
-        no_monitor = monitor_missing_reason(audio) if monitor_on and not monitor_name else ""
+        no_monitor = (monitor_missing_reason(audio, str(cfg.get("monitor_device", "") or ""))
+                      if monitor_on and not monitor_name else "")
         state = (error, cable, cable_name, monitor_name, mic_name, monitor_on, mic_on,
                  self._restarting, tuple(app.audio_problem), tuple(missing.values()), no_monitor)
         if state == self._audio_state and not force:

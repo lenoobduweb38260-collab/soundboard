@@ -501,10 +501,21 @@ def test_headset_missing_gives_the_real_reason(app, page, monkeypatch):
     monkeypatch.setattr(audio, "part_problems", [audio_mod.MONITOR_MISSING_TEXT], raising=False)
     page._show_audio_state()  # l'état a changé : redessiné sans forcer
     assert dot.kind == "warn" and dot.text == audio_mod.MONITOR_MISSING_TEXT
+    # les deux à la fois : la vraie panne est le casque qui ne s'ouvre pas
+    monkeypatch.setattr(audio, "default_is_cable", True, raising=False)
+    page._show_audio_state()
+    assert dot.text == audio_mod.MONITOR_MISSING_TEXT
     # vraiment rien de branché
     monkeypatch.setattr(audio, "part_problems", [], raising=False)
+    monkeypatch.setattr(audio, "default_is_cable", False, raising=False)
     page._show_audio_state()
     assert dot.text == "Aucun casque ni haut-parleur trouvé."
+    # un casque choisi dans la liste : la sortie de Windows n'y est pour rien
+    monkeypatch.setattr(audio, "default_is_cable", True, raising=False)
+    monkeypatch.setitem(app.cfg, "monitor_device", "Casque USB [MME]")
+    assert settings.monitor_missing_reason(audio, "Casque USB [MME]") == \
+        "Aucun casque ni haut-parleur trouvé."
+    assert settings.monitor_missing_reason(audio).startswith("Windows envoie le son de ton PC")
 
 
 def test_device_names_cut_by_windows_are_shown_whole(app, page):
