@@ -219,7 +219,13 @@ def nation_step(mode: str, nation: str | None, counts: Counts, next_key: str = "
         key = f" (ou appuie sur {key_label(next_key)})" if next_key else ""
         return Step("ok", f"Choisie par toi : {nation_label(nation)}. Si tu changes de nation "
                           f"en jeu, change de drapeau ici{key}.", "", "manual")
-    if nation and "dernière" in (source or "").lower():
+    last = bool(nation) and "dernière" in (source or "").lower()
+    if last and cloud:  # GeForce Now : la nation de la dernière fois ne changera jamais seule
+        return Step("warn", "Tu joues avec GeForce Now : l'appli ne peut pas voir ta nation. "
+                            f"Elle joue tes sons de {nation_label(nation)} (ta dernière nation). "
+                            "Si ce n'est pas la bonne, clique sur ton drapeau.",
+                    "choisis ton drapeau", "cloud")
+    if last:
         return Step("info", f"Auto : pas encore trouvée. En attendant, l'appli joue tes sons de "
                             f"{nation_label(nation)} (ta dernière nation). Si ce n'est pas la "
                             "bonne, clique sur ton drapeau.", "", "last")

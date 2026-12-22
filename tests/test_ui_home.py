@@ -362,6 +362,14 @@ def test_nation_step_says_last_nation_and_geforce_now():
     assert step.text.startswith("Tu joues avec GeForce Now")
     assert home.nation_step("auto", None, counts(common=2, ready=5, total=5)).kind == "info"
     assert home.nation_step("manual", "france", counts(), cloud=True).kind == "ok"
+    # GeForce Now et la nation de la dernière fois : elle ne changera jamais toute seule
+    step = home.nation_step("auto", "germany", counts(own=2, ready=2, total=2), "",
+                            engine_mod.LAST_TIME, cloud=True)
+    assert (step.kind, step.todo, step.mode) == ("warn", "choisis ton drapeau", "cloud")
+    assert step.text.startswith("Tu joues avec GeForce Now")
+    assert "Allemagne (ta dernière nation)" in step.text and "clique sur ton drapeau" in step.text
+    # (une nation lue à l'écran reste « trouvée », même avec GeForce Now)
+    assert home.nation_step("auto", "germany", counts(), "", "écran", cloud=True).mode == "found"
 
 
 def test_refused_shot_text():
