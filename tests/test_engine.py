@@ -680,7 +680,8 @@ class FakePTT:
         self.held = None
         self.calls: list[tuple] = []
 
-    def hold(self, name, duration):
+    def hold(self, name, duration, *, replace=False):
+        assert replace  # le moteur donne toujours la fin de tout ce qui joue
         self.held = name
         self.calls.append(("hold", name, round(duration, 2)))
 
@@ -1252,6 +1253,42 @@ def test_push_to_talk_is_held_until_the_longest_sound_ends(tmp_path):
     now[0] = 102.0
     assert eng.play_pad(pad["id"]) and eng._playing == ("pad", 102.5)
     assert eng.ptt.calls[-1] == ("hold", "v", 0.65)
+
+
+def test_a_cut_sound_no_longer_keeps_the_real_push_to_talk_key_down(tmp_path, monkeypatch):
+    """Un bouton coupe une musique de 30 s (« un son à la fois ») : la vraie touche pour parler
+    est relâchée à la fin du son court, pas 30 s plus tard (micro ouvert pour rien)."""
+    import types
+
+    from wt_soundboard import inputs as inputs_mod
+
+    pressed: list[tuple] = []
+    controller = types.SimpleNamespace(press=lambda k: pressed.append(("down", k)),
+                                       release=lambda k: pressed.append(("up", k)))
+    monkeypatch.setattr(inputs_mod, "keyboard", types.SimpleNamespace(
+        Key=types.SimpleNamespace(), KeyCode=types.SimpleNamespace(from_char=lambda c: c),
+        Controller=lambda: controller))
+    monkeypatch.setattr(inputs_mod, "mouse", types.SimpleNamespace(Button=type("B", (), {})))
+    monkeypatch.setattr(inputs_mod, "WINDOWS", False)
+    cfg, eng, now = _engine2(tmp_path, ptt_key="v", one_at_a_time=True)
+    eng.ptt = inputs_mod.PushToTalk()
+    eng.ptt.player_holds = lambda name: False
+    eng.ptt.key_is_down = lambda key: None
+    _write_wav(cfg.pads_path / "long.wav")
+    pad = cfg.add_pad("Musique", "pads/long.wav")
+    try:
+        eng.audio.duration = 30.0
+        assert eng.play_pad(pad["id"])
+        now[0] = 101.0
+        eng.audio.duration = 0.2
+        assert eng.play_pad(pad["id"])  # coupe la musique
+        assert eng.ptt.held and pressed == [("down", "v")]
+        deadline = time.monotonic() + 3
+        while eng.ptt.held and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not eng.ptt.held and pressed == [("down", "v"), ("up", "v")]
+    finally:
+        eng.ptt.shutdown()
 
 
 def test_auto_starts_with_the_last_sure_nation(tmp_path):

@@ -625,7 +625,9 @@ class Engine:
         else:
             self._playing = (event, end)
         if self.cfg["ptt_key"] and duration > 0:
-            self.ptt.hold(self.cfg["ptt_key"], end - now + 0.15)
+            # ``end`` est la fin de tout ce qui joue : un son long que le moteur vient de couper
+            # (« un son à la fois », le tir qui coupe « canon prêt ») ne tient plus la touche
+            self.ptt.hold(self.cfg["ptt_key"], end - now + 0.15, replace=True)
         self.stats["total"] += 1
         self.stats[event] = self.stats.get(event, 0) + 1
         self.last_played = LastPlayed(path, nation, event, time.time())

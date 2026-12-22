@@ -434,7 +434,13 @@ class PushToTalk:
         tenue par le joueur au début du son)"""
         return self._held is not None
 
-    def hold(self, name: str, duration: float) -> None:
+    def hold(self, name: str, duration: float, *, replace: bool = False) -> None:
+        """Tient la touche ``name`` pendant ``duration`` s (l'appuie si besoin).
+
+        Par défaut, un son plus long déjà en cours garde la touche jusqu'à sa fin à lui.
+        ``replace=True`` : ``duration`` est la fin de TOUT ce qui joue (le moteur le sait, et
+        le son long vient peut-être d'être coupé) ; elle remplace l'ancienne, même plus courte.
+        """
         if self._closed:
             return
         key = self._resolve(name)
@@ -465,7 +471,7 @@ class PushToTalk:
                 self._ours = True
                 self._press(self._held)
                 self._write_marker(self._held)
-            if self._end and end <= self._end:
+            if self._end and end <= self._end and not replace:
                 return  # un son plus long tient déjà la touche : on la garde jusqu'à sa fin
             self._end = end
             self._start_timer(end - now)

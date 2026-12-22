@@ -244,6 +244,19 @@ def _wait(cond, timeout=5.0):
     return cond()
 
 
+def test_push_to_talk_can_be_shortened_after_a_cut(monkeypatch):
+    """Le moteur coupe une musique et lance un son court : ``replace=True`` raccourcit la touche
+    (sinon elle restait appuyée jusqu'à l'ancienne fin, micro ouvert pour rien)."""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    ptt = inputs_mod.PushToTalk()
+    ptt.hold("v", 30.0)  # une musique
+    ptt.hold("v", 0.05, replace=True)  # coupée par un son court
+    assert ptt.held and pressed == [("down", "v")]  # pas relâchée puis rappuyée entre les deux
+    assert _wait(lambda: not ptt.held, timeout=2.0)
+    assert pressed == [("down", "v"), ("up", "v")]
+
+
 def test_push_to_talk_stays_down_until_the_longest_sound_ends(monkeypatch):
     """Deux sons qui se chevauchent : la touche était relâchée à la fin du plus court."""
     pressed: list[tuple] = []
