@@ -32,6 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = "windows-essai.yml"
+DEFAULT_REF = "medal_dev/loving-gates-wka0yr"  # branche principale du dépôt
 LIMIT = 60000  # GitHub refuse plus de 65 535 caractères pour l'ensemble des champs
 
 
@@ -54,11 +55,11 @@ def repo_name() -> str:
     return f"{match.group(1)}/{match.group(2)}"
 
 
-def local_diff() -> bytes:
-    """Les modifications locales (fichiers suivis et nouveaux fichiers) par rapport à la branche envoyée."""
-    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"]).strip()
-    base = f"origin/{branch}"
-    run(["git", "fetch", "-q", "origin", branch], check=False)
+def local_diff(ref: str) -> bytes:
+    """Les modifications locales (commits pas encore envoyés, fichiers modifiés et nouveaux)
+    par rapport à la branche ``ref`` telle qu'elle est sur GitHub."""
+    base = f"origin/{ref}"
+    run(["git", "fetch", "-q", "origin", ref], check=False)
     parts = [subprocess.run(["git", "diff", "--binary", base], capture_output=True, cwd=ROOT).stdout]
     others = run(["git", "ls-files", "--others", "--exclude-standard"]).split("\n")
     for name in filter(None, others):
@@ -82,7 +83,8 @@ def main() -> int:
     parser.add_argument("script")
     parser.add_argument("--args", default="", help="arguments passés au script")
     parser.add_argument("--with-diff", action="store_true",
-                        help="applique d'abord les modifications locales pas encore envoyées")
+                        help="applique d'abord les modifications locales pas encore envoyées "
+                             "(commits locaux compris, par rapport à la branche sur GitHub)")
     parser.add_argument("--vbcable", action="store_true", help="installe le faux micro VB-Cable")
     parser.add_argument("--timeout", type=int, default=1800, help="attente maximale en secondes")
     parser.add_argument("--ref", default="", help="branche à essayer (défaut : la branche courante)")
@@ -93,6 +95,13 @@ def main() -> int:
 
     repo = repo_name()
     ref = opts.ref or run(["git", "rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    if opts.with_diff and not opts.ref:
+        # branche locale (copie de travail d'un agent) absente de GitHub : on part de la branche
+        # principale du dépôt, et on envoie tout ce qui diffère d'elle
+        known = subprocess.run(["git", "ls-remote", "--exit-code", "--heads", "origin", ref],
+                               capture_output=True, cwd=ROOT).returncode == 0
+        if not known:
+            ref = DEFAULT_REF
     tag = uuid.uuid4().hex[:10]
     inputs = {"tag": tag, "script_b64": pack(Path(opts.script).read_bytes()), "args": opts.args,
               "vbcable": "true" if opts.vbcable else "false"}
@@ -101,7 +110,7 @@ def main() -> int:
             raise SystemExit("--resolution s'écrit comme 1920x1080")
         inputs["resolution"] = opts.resolution
     if opts.with_diff:
-        diff = local_diff()
+        diff = local_diff(ref)
         if diff.strip():
             inputs["patch_b64"] = pack(diff)
     size = sum(len(str(v)) for v in inputs.values())
