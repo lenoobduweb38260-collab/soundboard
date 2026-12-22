@@ -1703,6 +1703,9 @@ def test_textes_pour_l_interface(tmp_path):
     assert updater.progress_text(50, 40) == "0,0 Mo sur 0,0 Mo (100 %)"
     hint = updater.install_hint(tmp_path / "WTSoundboard-nouveau.exe")
     assert "WTSoundboard-nouveau.exe" in hint and str(tmp_path) not in hint
+    # un exe « un seul fichier » renommé pendant qu'il tourne s'arrête net : on le dit
+    assert "Ferme toujours l'appli avant de renommer ou de déplacer le fichier" in hint
+    assert "Ferme l'appli, puis lance ce nouveau fichier" in hint
     assert updater.download_url("a/b") == "https://github.com/a/b/releases/latest/download/WTSoundboard.exe"
 
 

@@ -368,6 +368,10 @@ def download(url: str, dest: Path,
       si le serveur annonce déjà une autre taille, on s'arrête avant de télécharger ;
     - en cas de problème : ``UpdateError`` (et rien d'autre) avec une phrase en français,
       rien n'est laissé sur le disque et un ancien fichier ``dest`` n'est pas touché ;
+      seule exception : un fichier complet et vérifié (empreinte connue) que l'antivirus
+      tient encore est gardé (``<dest>.verifie`` ou ``.part``) pour le clic suivant ;
+    - si ``dest`` (ou ce fichier gardé) est déjà exactement l'exe annoncé (taille et
+      empreinte), il n'est pas retéléchargé ;
     - ``url`` doit mener au dépôt officiel ``UPDATE_REPO`` : toute autre adresse est
       refusée, même sur GitHub.
     """
@@ -669,4 +673,5 @@ def install_hint(path: Path) -> str:
     """Explique au joueur quoi faire du fichier téléchargé."""
     return (f"La nouvelle version est prête : « {Path(path).name} », rangée dans le même "
             "dossier que l'appli. Ferme l'appli, puis lance ce nouveau fichier. Tes sons et "
-            "tes réglages sont gardés. Quand tout marche, tu peux supprimer l'ancien fichier.")
+            "tes réglages sont gardés. Ferme toujours l'appli avant de renommer ou de "
+            "déplacer le fichier. Quand tout marche, tu peux supprimer l'ancien fichier.")
