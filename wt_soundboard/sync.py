@@ -4,7 +4,8 @@ Les sons déposés sur GitHub dans ``sounds/<nation>/<événement>/`` sont copi�
 dossier local ``sounds``. Seuls les fichiers nouveaux ou modifiés sont téléchargés.
 
 Un son que tu as créé ou modifié n'est jamais écrasé ni effacé : au pire il part dans
-``sounds/.corbeille/`` (voir ``sync_sounds``).
+``sounds/.corbeille/`` (voir ``sync_sounds``). Un son que tu as supprimé n'est jamais remis
+(liste des refusés, ``sounds/.github_refus.json``).
 """
 
 from __future__ import annotations
@@ -25,8 +26,12 @@ from wt_soundboard.library import (
     _WINDOWS_RESERVED,
     AUDIO_EXTS,
     TRASH,
+    LibraryError,
+    read_refused,
     unique_path,
+    update_refused,
 )
+from wt_soundboard.nations import COMMON, NATIONS, PADS, folder_label
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +88,47 @@ def _safe_rel(rel: str) -> bool:
                 or part.split(".", 1)[0].strip().lower() in _WINDOWS_RESERVED):
             return False
     return True
+
+
+def _where(rel: str) -> str:
+    """« voix_1 (Suède) » : un son nommé pour le joueur, sans dossier ni extension."""
+    parts = str(rel).split("/")
+    stem = parts[-1].rsplit(".", 1)[0] if "." in parts[-1] else parts[-1]
+    return f"{stem} ({folder_label(parts[0])})" if len(parts) > 1 else stem
+
+
+def _local_paths(remote: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """Chemins du dépôt -> chemins dans le dossier de sons, sans deux noms qui se confondent.
+
+    Un dossier de nation écrit avec des majuscules (« USA/ ») va dans celui de l'appli
+    (« usa/ »). Deux sons dont les chemins ne diffèrent que par les majuscules ne font qu'un
+    fichier sous Windows : un seul est gardé (d'abord celui rangé dans le bon dossier, puis
+    l'ordre alphabétique), partout pareil.
+    Renvoie ({chemin local : chemin du dépôt}, chemins du dépôt ignorés).
+    """
+    known = {name.casefold(): name for name in (*NATIONS, COMMON, PADS)}
+    local: dict[str, str] = {}
+    seen: set[str] = set()
+    skipped: list[str] = []
+    for rel in sorted(remote, key=lambda r: (r.partition("/")[0] not in known.values(), r)):
+        head, sep, rest = rel.partition("/")
+        mine = known.get(head.casefold(), head) + sep + rest if sep else rel
+        if mine.casefold() in seen:
+            skipped.append(rel)
+            continue
+        seen.add(mine.casefold())
+        local[mine] = rel
+    return local, skipped
+
+
+def _write_manifest(manifest_path: Path, manifest: dict[str, str]) -> None:
+    """Écriture atomique du manifeste (.part puis remplacement)."""
+    tmp = manifest_path.with_name(f"{MANIFEST}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        tmp.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        tmp.replace(manifest_path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _local_sha(path: Path) -> str | None:
@@ -174,13 +220,19 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
     - Un téléchargement qui n'est pas le fichier annoncé par GitHub (abîmé, périmé) n'est pas
       installé : il sera redemandé à la prochaine synchro.
     - Un fichier qui pose problème (nom impossible, disque) est laissé de côté ; les autres
-      sons arrivent quand même. Seule une panne de réseau arrête tout (elle lève).
+      sons arrivent quand même. Seule une panne de réseau arrête tout (elle lève) ; ce qui
+      est déjà arrivé est alors noté quand même (sinon ces sons passeraient pour « à toi »).
+    - Un son que tu as supprimé (refusé, voir ``library.read_refused``) n'est jamais remis, même
+      si le dépôt le renomme (même empreinte, même dossier, nom nouveau).
+    - Un dossier de nation écrit en majuscules sur le dépôt (« USA/ ») est rangé dans celui de
+      l'appli (« usa/ ») ; deux sons du dépôt dont les noms ne diffèrent que par les majuscules
+      (un seul fichier sous Windows) : seul le premier est gardé.
     - Les réglages par son (désactivé, volume) ne sont pas touchés : un son GitHub que tu as
       désactivé reste désactivé. Avec ``library`` (la bibliothèque de l'appli), les réglages
       d'un son à toi mis à la corbeille le suivent, et le son de GitHub arrive neuf.
     Résumé : ``downloaded``, ``unchanged``, ``removed``, ``total``, ``kept`` (tes versions
-    gardées), ``trashed`` (fichiers à toi mis à la corbeille) et ``failed`` (sons de GitHub
-    laissés de côté cette fois-ci).
+    gardées), ``trashed`` (fichiers à toi mis à la corbeille), ``failed`` (sons de GitHub
+    laissés de côté cette fois-ci) et ``refused`` (sons que tu as supprimés, pas remis).
     """
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -194,11 +246,17 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
 
     progress("Recherche des sons sur GitHub…")
     branch, listed = remote_sounds(repo, branch, fetch=fetch)
-    files = {rel: sha for rel, sha in listed.items() if _safe_rel(rel)}
-    for rel in sorted(set(listed) - set(files)):
-        progress(f"Ignoré (nom de fichier impossible sur ce PC) : {rel}")
+    safe = {rel: sha for rel, sha in listed.items() if _safe_rel(rel)}
+    for rel in sorted(set(listed) - set(safe)):
+        log.info("Synchro : %r ignoré (nom impossible sur ce PC)", rel)
+        progress(f"Ignoré (nom de fichier impossible sur ce PC) : {_where(rel)}")
+    remote_of, twins = _local_paths(safe)
+    for rel in twins:
+        log.info("Synchro : %s ignoré (même nom qu'un autre son, aux majuscules près)", rel)
+        progress(f"Ignoré : deux sons du dépôt portent le même nom ({_where(rel)})")
+    files = {mine: safe[rel] for mine, rel in remote_of.items()}
     stats = {"downloaded": 0, "unchanged": 0, "removed": 0, "total": len(files),
-             "kept": 0, "trashed": 0, "failed": 0}
+             "kept": 0, "trashed": 0, "failed": 0, "refused": 0}
     manifest = dict(files)
 
     def not_done(rel: str) -> None:
@@ -212,10 +270,15 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
         stats["failed"] += 1
         not_done(rel)
         log.warning("Synchro : %s laissé de côté (%s)", rel, why)
-        progress(f"Laissé de côté pour cette fois : {rel}")
+        progress(f"Laissé de côté pour cette fois : {_where(rel)}")
 
+    refused = _refused_now(dest, files, previous)
     todo: list[str] = []
     for rel, sha in files.items():
+        if rel in refused:  # supprimé par le joueur : jamais remis
+            stats["refused"] += 1
+            not_done(rel)
+            continue
         try:
             state = _state(dest / rel, sha, previous.get(rel))
         except OSError as exc:  # un seul fichier impossible ne bloque pas les autres
@@ -228,67 +291,47 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
         else:
             todo.append(rel)
 
-    for i, rel in enumerate(todo, 1):
-        progress(f"Téléchargement {i}/{len(todo)} : {rel}")
-        sha = files[rel]
-        url = f"{RAW}/{repo}/{urllib.parse.quote(branch)}/sounds/{urllib.parse.quote(rel)}"
-        try:
-            data = fetch(url)  # une panne de réseau arrête toute la synchro (elle lève)
-        except urllib.error.HTTPError as exc:
-            if exc.code != 404:
-                raise
-            failed(rel, "introuvable sur GitHub")  # retiré entre la liste et le téléchargement
-            continue
-        if not isinstance(data, (bytes, bytearray)) or git_blob_sha(bytes(data)) != sha:
-            # pas le fichier annoncé (périmé, abîmé, page d'erreur) : on ne l'installe pas,
-            # sinon il passerait ensuite pour « ta version » et ne serait plus jamais réparé
-            failed(rel, "téléchargement différent du fichier annoncé")
-            continue
-        local = dest / rel
-        tmp: Path | None = None
-        try:
-            local.parent.mkdir(parents=True, exist_ok=True)
-            tmp = local.with_name(f".{uuid.uuid4().hex[:8]}.part")
-            tmp.write_bytes(data)
-            # le fichier a pu changer pendant le téléchargement : on le regarde MAINTENANT
-            state = _state(local, sha, previous.get(rel))
-            if state == "same":
-                stats["unchanged"] += 1
+    current = 0  # premier son de ``todo`` pas encore traité
+    try:
+        for current, rel in enumerate(todo):
+            where = f" ({folder_label(rel.split('/', 1)[0])})" if "/" in rel else ""
+            log.info("Synchro : téléchargement %d/%d : %s", current + 1, len(todo), rel)
+            progress(f"Récupération des voix : {current + 1} sur {len(todo)}{where}")
+            sha = files[rel]
+            url = (f"{RAW}/{repo}/{urllib.parse.quote(branch)}/sounds/"
+                   f"{urllib.parse.quote(remote_of[rel])}")
+            try:
+                data = fetch(url)  # une panne de réseau arrête toute la synchro (elle lève)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                failed(rel, "introuvable sur GitHub")  # retiré entre la liste et le téléchargement
                 continue
-            if state == "kept":
-                stats["kept"] += 1
+            if not isinstance(data, (bytes, bytearray)) or git_blob_sha(bytes(data)) != sha:
+                # pas le fichier annoncé (périmé, abîmé, page d'erreur) : on ne l'installe pas,
+                # sinon il passerait ensuite pour « ta version » et ne serait plus jamais réparé
+                failed(rel, "téléchargement différent du fichier annoncé")
                 continue
-            if state == "mine":
-                try:
-                    target = _to_trash(dest, rel)
-                except OSError:  # pas de corbeille possible : on ne touche pas à ton fichier
-                    stats["kept"] += 1
-                    not_done(rel)
-                    progress(f"Gardé tel quel (impossible de le mettre de côté) : {rel}")
-                    continue
-                stats["trashed"] += 1
-                if rel not in previous:  # un son à toi : ses réglages partent avec lui
-                    _settings_follow(library, local, target)
-                state = "absent"
-            if state == "stale":
-                tmp.replace(local)  # copie intacte de l'ancienne version : simple mise à jour
-            else:
-                try:
-                    _move_new(tmp, local)  # la place est libre : on pose sans rien remplacer
-                except FileExistsError:  # un son vient d'apparaître ici : il reste
-                    stats["kept"] += 1
-                    not_done(rel)
-                    progress(f"Gardé tel quel (créé pendant la synchro) : {rel}")
-                    continue
-            stats["downloaded"] += 1
-        except OSError as exc:
-            failed(rel, exc)
-        finally:
-            if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            if rel in read_refused(dest):  # supprimé par le joueur pendant le téléchargement
+                stats["refused"] += 1
+                not_done(rel)
+                continue
+            _install(dest, rel, bytes(data), sha, previous.get(rel), library, stats,
+                     not_done, failed, progress)
+        current = len(todo)
+    except BaseException:
+        # coupure en route : seuls les sons vraiment installés sont notés comme venus de
+        # GitHub (le reste garde ce que disait l'ancien manifeste), et l'écriture du
+        # manifeste ne doit pas cacher l'erreur d'origine
+        for rel in todo[current:]:
+            not_done(rel)
+        for rel, old_sha in previous.items():
+            manifest.setdefault(rel, old_sha)
+        try:
+            _write_manifest(manifest_path, manifest)
+        except Exception:  # noqa: BLE001
+            log.exception("Synchro : manifeste non enregistré après la coupure")
+        raise
 
     # sons supprimés de GitHub : on retire seulement ceux qu'on avait téléchargés
     folded = {rel.casefold(): rel for rel in files}
@@ -316,13 +359,76 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
             stats["kept"] += 1
             manifest[rel] = old_sha  # on réessaiera à la prochaine synchro
 
-    tmp_manifest = manifest_path.with_name(f"{MANIFEST}.{uuid.uuid4().hex[:8]}.part")
-    try:
-        tmp_manifest.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
-        tmp_manifest.replace(manifest_path)
-    finally:
-        tmp_manifest.unlink(missing_ok=True)
+    _write_manifest(manifest_path, manifest)
     return stats
+
+
+def _refused_now(dest: Path, files: dict[str, str], previous: dict[str, str]) -> dict[str, str]:
+    """Les sons refusés par le joueur. Un son refusé que le dépôt a seulement renommé (nom
+    nouveau, même empreinte, même dossier) est refusé lui aussi, et noté."""
+    refused = read_refused(dest)
+    pairs = {(rel.rsplit("/", 1)[0], sha) for rel, sha in refused.items()}
+    renamed = {rel: sha for rel, sha in files.items()
+               if rel not in refused and rel not in previous
+               and (rel.rsplit("/", 1)[0], sha) in pairs and not os.path.lexists(dest / rel)}
+    if not renamed:
+        return refused
+    try:
+        return update_refused(dest, add=renamed)
+    except LibraryError as exc:  # pas noté pour la prochaine fois, mais pas remis cette fois-ci
+        log.warning("Synchro : liste des sons refusés non enregistrée (%s)", exc)
+        return {**refused, **renamed}
+
+
+def _install(dest: Path, rel: str, data: bytes, sha: str, old: str | None, library: Any,
+             stats: dict[str, int], not_done: Callable[[str], None],
+             failed: Callable[[str, object], None], progress: Callable[[str], None]) -> None:
+    """Pose le son téléchargé ``data`` à ``dest/rel`` sans jamais perdre un son à toi."""
+    local = dest / rel
+    tmp: Path | None = None
+    try:
+        local.parent.mkdir(parents=True, exist_ok=True)
+        tmp = local.with_name(f".{uuid.uuid4().hex[:8]}.part")
+        tmp.write_bytes(data)
+        # le fichier a pu changer pendant le téléchargement : on le regarde MAINTENANT
+        state = _state(local, sha, old)
+        if state == "same":
+            stats["unchanged"] += 1
+            return
+        if state == "kept":
+            stats["kept"] += 1
+            return
+        if state == "mine":
+            try:
+                target = _to_trash(dest, rel)
+            except OSError:  # pas de corbeille possible : on ne touche pas à ton fichier
+                stats["kept"] += 1
+                not_done(rel)
+                progress(f"Gardé tel quel (impossible de le mettre de côté) : {_where(rel)}")
+                return
+            stats["trashed"] += 1
+            if old is None:  # un son à toi : ses réglages partent avec lui
+                _settings_follow(library, local, target)
+            state = "absent"
+        if state == "stale":
+            tmp.replace(local)  # copie intacte de l'ancienne version : simple mise à jour
+        else:
+            try:
+                _move_new(tmp, local)  # la place est libre : on pose sans rien remplacer
+            except FileExistsError:  # un son vient d'apparaître ici : il reste
+                stats["kept"] += 1
+                not_done(rel)
+                progress(f"Gardé tel quel (créé pendant la synchro) : {_where(rel)}")
+                return
+        stats["downloaded"] += 1
+    except OSError as exc:
+        failed(rel, exc)
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def upload_url(repo: str, branch: str, nation: str, event: str = "reload") -> str:

@@ -472,24 +472,54 @@ def test_trash_error_is_shown(app, page, monkeypatch):
     assert len(shown_rows(page)) == 3
 
 
-def test_github_sound_is_only_disabled(app, page):
+def test_github_sound_goes_to_the_trash_for_good(app, page):
+    """🗑 sur une voix toute prête : elle part vraiment à la corbeille et ne reviendra pas."""
     lib = app.engine.library
     row = row_named(page, "Obus engagé")
     path = row.entry.path
-    manifest = {path.relative_to(app.cfg.sounds_path).as_posix(): "abc"}
-    (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps(manifest), encoding="utf-8")
+    rel = path.relative_to(app.cfg.sounds_path).as_posix()
+    (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps({rel: "abc"}), encoding="utf-8")
     lib.clear_cache()
     page.reload()
     wait(app, lambda: loaded(page) and str(row.origin.cget("text")) == "GitHub")
     row.trash.invoke()
-    assert path.exists() and lib.is_enabled(path) is False and lib.trash() == []
-    assert any("vient de GitHub" in text and "décoché" in text for _, text in toasts(app))
-    # (« mise à jour » veut dire ailleurs la nouvelle version de l'appli : pas ici)
-    assert any("récupères les sons de GitHub" in text for _, text in toasts(app))
-    assert not any("mise à jour" in text for _, text in toasts(app))
-    wait(app, lambda: loaded(page) and row.enabled.get() is False)
+    assert not path.exists() and len(lib.trash()) == 1 and lib.refused_count() == 1
+    assert ("info", "« Obus engagé » est dans la corbeille : il ne reviendra pas.") in toasts(app)
+    assert not any("GitHub" in text or "décoché" in text for _, text in toasts(app))
+    wait(app, lambda: loaded(page) and len(shown_rows(page)) == 2)
+    assert str(page.trash_button.cget("text")) == "🗑 Corbeille (1)"
     toast_button(app, "Annuler").invoke()
-    assert lib.is_enabled(path) is True
+    assert path.exists() and lib.trash() == [] and lib.refused_count() == 0
+    wait(app, lambda: loaded(page) and len(shown_rows(page)) == 3)
+
+
+def test_trash_emptied_by_hand_can_still_bring_back_the_voices(app, page):
+    """Corbeille vidée dans l'Explorateur : « Tout remettre » fait revenir les voix toutes
+    prêtes supprimées (elles arriveront à la prochaine récupération)."""
+    lib = app.engine.library
+    path = row_named(page, "Obus engagé").entry.path
+    rel = path.relative_to(app.cfg.sounds_path).as_posix()
+    (app.cfg.sounds_path / ".github_sync.json").write_text(json.dumps({rel: "abc"}), encoding="utf-8")
+    lib.clear_cache()
+    gone = lib.remove(path)
+    gone.unlink()  # effacé à la main
+    app.refresh_library()
+    wait(app, lambda: loaded(page) and len(shown_rows(page)) == 2 and page._refused == 1)  # noqa: SLF001
+    assert str(page.trash_button.cget("text")) == "🗑 Corbeille (vide)"
+    assert page.trash_button.instate(["!disabled"])
+    page.trash_button.invoke()
+    dlg = widgets.Dialog.current
+    pump(app, 0.1)
+    assert dlg.all_button.instate(["!disabled"]) and dlg.lines == {}
+    assert "« Tout remettre » les fera revenir" in str(dlg.empty.cget("text"))
+    app.toasts.clear()
+    dlg.restore_all()
+    wait(app, lambda: lib.refused_count() == 0, what="les refus oubliés")
+    wait(app, lambda: any("reviendront à la prochaine récupération" in text
+                          for _, text in toasts(app)), what="le message")
+    pump(app, 0.05)
+    assert dlg.all_button.instate(["disabled"])
+    dlg.close()
 
 
 def test_trash_window_restores(app, page, monkeypatch):

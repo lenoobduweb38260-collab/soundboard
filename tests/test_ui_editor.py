@@ -39,6 +39,7 @@ if not _has_display():
 import soundfile as sf  # noqa: E402
 
 from wt_soundboard import clips, fx  # noqa: E402
+from wt_soundboard import library as library_mod  # noqa: E402
 from wt_soundboard.library import LibraryError  # noqa: E402
 from wt_soundboard.ui import app as app_mod, theme, widgets  # noqa: E402
 from wt_soundboard.ui.dialogs import editor  # noqa: E402
@@ -1052,9 +1053,12 @@ def test_replace_a_pad_sound_keeps_its_button(app, audio):
     assert app.cfg["pads"] == [pad] and pad["file"] == "pads/Rire.wav" and pad["key"] == "num1"
 
 
-def test_replace_a_github_sound_only_disables_it(app, audio):
+def test_replace_a_github_sound_keeps_its_name(app, audio):
+    """« Remplacer » une voix toute prête : l'ancienne part à la corbeille (et ne reviendra
+    pas), la nouvelle garde le même nom (pas « Rechargez_2 »)."""
     lib = app.engine.library
     old = existing(app)
+    before = old.read_bytes()
     (app.cfg.sounds_path / ".github_sync.json").write_text(
         json.dumps({"usa/reload/Rechargez.wav": "abc"}), encoding="utf-8")
     assert lib.source_of(old) == "github"
@@ -1062,9 +1066,11 @@ def test_replace_a_github_sound_only_disables_it(app, audio):
     widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
     edited.save_button.invoke()
     wait_idle(app, edited)
-    assert edited.result == old.with_name("Rechargez_2.wav")
-    assert old.is_file() and lib.is_enabled(old) is False and lib.trash() == []
-    assert any("GitHub" in t and "désactivé" in t for t in toasts(app))
+    assert edited.result == old and old.read_bytes() != before
+    assert [p.read_bytes() for p in lib.trash()] == [before]
+    assert "usa/reload/Rechargez.wav" in library_mod.read_refused(app.cfg.sounds_path)
+    assert any("corbeille" in t for t in toasts(app))
+    assert not any("GitHub" in t or "désactivé" in t for t in toasts(app))
 
 
 def test_replace_when_old_cannot_be_removed(app, audio, monkeypatch):

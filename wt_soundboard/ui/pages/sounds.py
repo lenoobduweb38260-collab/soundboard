@@ -70,6 +70,20 @@ def place_label(nation: str, event: str = "") -> str:
     return f"{name} · {EVENT_LABELS.get(event, event)}" if event else name
 
 
+def _refused_count(lib: Any) -> int:
+    """Voix toutes prêtes supprimées par le joueur (0 si la bibliothèque ne le sait pas)."""
+    count = getattr(lib, "refused_count", None)
+    try:
+        return int(count()) if callable(count) else 0
+    except Exception:  # noqa: BLE001 - ce n'est qu'un compteur affiché
+        return 0
+
+
+def _forget_refused(lib: Any) -> int:
+    forget = getattr(lib, "forget_refused", None)
+    return int(forget()) if callable(forget) else 0
+
+
 def duration_text(seconds: float) -> str:
     """« 1,4 s », « 1 min 05 », ou un tiret si la durée n'est pas connue."""
     if not seconds or seconds <= 0:
@@ -269,6 +283,7 @@ class SoundsPage(Page):
         self._ticks = 0
         self._counts: dict[str, dict[str, int]] = {}
         self._trash_count = 0
+        self._refused = 0  # voix toutes prêtes supprimées (« Tout remettre » les fait revenir)
         self._menu_row: _Row | None = None
         self._opening = False  # un son est lu (ou un bruitage fabriqué) pour l'éditeur
         self._flag: Any = None
@@ -446,7 +461,8 @@ class SoundsPage(Page):
         nation, event, lib = self.nation, self.event, self.app.engine.library
 
         def work() -> tuple:
-            return nation, event, lib.entries(nation, event), lib.counts(), len(lib.trash())
+            return (nation, event, lib.entries(nation, event), lib.counts(), len(lib.trash()),
+                    _refused_count(lib))
 
         self.app.run_bg(work, self._loaded, self._load_failed)
 
@@ -457,7 +473,7 @@ class SoundsPage(Page):
 
     def _loaded(self, result: tuple) -> None:
         self._loading = False
-        nation, event, entries, counts, trash = result
+        nation, event, entries, counts, trash, refused = result
         if (nation, event) != (self.nation, self.event):
             self.reload()
             return
@@ -465,8 +481,8 @@ class SoundsPage(Page):
         changed = entries != self.entries or not self._loaded_once
         self._loaded_once = True
         self.entries = entries
-        if counts != self._counts or trash != self._trash_count:
-            self._counts, self._trash_count = counts, trash
+        if counts != self._counts or (trash, refused) != (self._trash_count, self._refused):
+            self._counts, self._trash_count, self._refused = counts, trash, refused
             self._show_counts()
         if changed:
             self._fill()
@@ -579,7 +595,7 @@ class SoundsPage(Page):
                                 for nation in (*NATIONS, COMMON)})
         n = self._trash_count
         self.trash_button.configure(text=f"🗑 Corbeille ({n})" if n else "🗑 Corbeille (vide)")
-        self.trash_button.state(["!disabled"] if n else ["disabled"])
+        self.trash_button.state(["!disabled"] if n or self._refused else ["disabled"])
 
     def _show_info(self) -> None:
         """La phrase sous les boutons : ce que l'appli fera avec ces sons."""
@@ -846,7 +862,7 @@ class SoundsPage(Page):
             action(row)
 
     def remove_sound(self, row: _Row) -> None:
-        """Corbeille (récupérable). Un son de GitHub est seulement désactivé."""
+        """Corbeille (récupérable). Un son de GitHub y part aussi, et ne revient pas tout seul."""
         entry = row.take()
         if entry is None:
             return
@@ -874,14 +890,14 @@ class SoundsPage(Page):
 
         # la liste suit tout de suite (sans attendre la relecture du dossier) : un 2e clic
         # arrive sur une ligne qui montre déjà le bon son, et ``take`` l'ignore
-        if dest == entry.path:
+        if dest == entry.path:  # (bibliothèque qui n'a fait que le décocher)
             self.entries = [dataclasses.replace(e, enabled=False) if e.path == entry.path else e
                             for e in self.entries]
-            text = (f"« {entry.name} » vient de GitHub : je l'ai seulement décoché. Supprimé, il "
-                    "reviendrait la prochaine fois que tu récupères les sons de GitHub.")
+            text = f"« {entry.name} » est décoché."
         else:
             self.entries = [e for e in self.entries if e.path != entry.path]
-            text = f"« {entry.name} » est dans la corbeille."
+            text = (f"« {entry.name} » est dans la corbeille : il ne reviendra pas."
+                    if entry.source == "github" else f"« {entry.name} » est dans la corbeille.")
         self._fill()
         self._show_info()
         self.app.toast(text, "info", UNDO_MS, action=("Annuler", undo))
@@ -910,11 +926,7 @@ class SoundsPage(Page):
         new = moved[-1]
         if new != entry.path:
             self._after_move(entry.path, new)
-            if entry.source == "github":
-                self.app.toast(f"« {entry.name} » vient de GitHub : j'en ai fait une copie à toi, "
-                               f"« {new.stem} », et j'ai décoché l'original.", "info", 7000)
-            else:
-                self.app.toast(f"Renommé : « {new.stem} ».", "ok")
+            self.app.toast(f"Renommé : « {new.stem} ».", "ok")
         self.app.refresh_library()
         self.reload(focus=new)
 
@@ -975,7 +987,9 @@ class SoundsPage(Page):
         """Fenêtre « Corbeille » : écouter et remettre à leur place les sons supprimés.
 
         La corbeille ne fait que grossir (rien n'est jamais effacé) : ses lignes sont créées par
-        petits paquets, et « Tout remettre » travaille dans un fil de fond.
+        petits paquets, et « Tout remettre » travaille dans un fil de fond. « Tout remettre »
+        rend aussi les voix toutes prêtes supprimées dont le fichier n'est plus dans la
+        corbeille (effacé à la main) : elles reviendront à la prochaine récupération.
         """
         app, lib = self.app, self.app.engine.library
         dlg = widgets.Dialog(self, "Corbeille")
@@ -990,6 +1004,7 @@ class SoundsPage(Page):
         lines: dict[Path, ttk.Frame] = {}
         pending: list[Path] = list(reversed(lib.trash()))  # (lignes pas encore créées, à l'envers)
         busy = [False]  # « Tout remettre » est en route
+        refused = [_refused_count(lib)]  # voix toutes prêtes supprimées (la synchro ne les remet pas)
 
         def where(path: Path) -> str:
             try:
@@ -1001,6 +1016,10 @@ class SoundsPage(Page):
         def refresh_empty() -> None:
             if not lines and not pending and not empty.winfo_manager():
                 empty.pack(anchor="w", pady=px(8))
+            if not lines and not pending:
+                empty.configure(text="La corbeille est vide." if not refused[0] else
+                                "La corbeille est vide. Tu as supprimé des voix toutes prêtes : "
+                                "« Tout remettre » les fera revenir.")
             hidden = len(pending) if len(lines) >= MAX_TRASH_LINES else 0
             if hidden:
                 more.configure(text=f"… et {hidden} autre{'s' if hidden > 1 else ''} "
@@ -1010,7 +1029,8 @@ class SoundsPage(Page):
                     more.pack(fill="x", pady=(px(6), 0))
             elif more.winfo_manager():
                 more.pack_forget()
-            all_button.state(["disabled"] if busy[0] or not (lines or pending) else ["!disabled"])
+            all_button.state(["disabled"] if busy[0] or not (lines or pending or refused[0])
+                             else ["!disabled"])
 
         def drop_line(path: Path, timers: bool = True) -> None:
             line = lines.pop(path, None)
@@ -1042,12 +1062,12 @@ class SoundsPage(Page):
             if busy[0]:
                 return
             paths = [*lines, *reversed(pending)]
-            if not paths:
+            if not paths and not refused[0]:
                 return
             busy[0] = True
             refresh_empty()
 
-            def work() -> tuple[list[Path], list[str]]:
+            def work() -> tuple[list[Path], list[str], int]:
                 back: list[Path] = []
                 errors: list[str] = []
                 for path in paths:
@@ -1057,11 +1077,18 @@ class SoundsPage(Page):
                         errors.append(str(exc))
                     else:
                         back.append(path)
-                return back, errors
+                forgotten = 0
+                if not errors:  # tout est remis : les voix effacées de la corbeille reviendront
+                    try:
+                        forgotten = _forget_refused(lib)
+                    except LibraryError as exc:
+                        errors.append(str(exc))
+                return back, errors, forgotten
 
-            def done(result: tuple[list[Path], list[str]]) -> None:
+            def done(result: tuple[list[Path], list[str], int]) -> None:
                 busy[0] = False
-                back, errors = result
+                back, errors, forgotten = result
+                refused[0] = _refused_count(lib)
                 if not dlg.closed:
                     widgets.cancel_timers(zone.inner)  # (une fois pour toutes les lignes)
                     for path in back:
@@ -1071,6 +1098,9 @@ class SoundsPage(Page):
                 if n:
                     app.toast("1 son est revenu à sa place." if n == 1 else
                               f"{n} sons sont revenus à leur place.", "ok")
+                if forgotten:
+                    app.toast("Les voix toutes prêtes que tu avais supprimées reviendront à la "
+                              "prochaine récupération.", "ok", 6000)
                 if errors:
                     more = f" (et {len(errors) - 1} autre(s))" if len(errors) > 1 else ""
                     app.toast(errors[0] + more, "error", 7000)
@@ -1130,7 +1160,7 @@ class SoundsPage(Page):
         dlg.add_button("📁 Ouvrir le dossier", lambda: app.open_folder(lib.trash_dir), side="left")
         dlg.lines, dlg.pending = lines, pending  # type: ignore[attr-defined]
         dlg.restore, dlg.restore_all = restore, restore_all  # type: ignore[attr-defined]
-        dlg.all_button = all_button  # type: ignore[attr-defined]
+        dlg.all_button, dlg.empty = all_button, empty  # type: ignore[attr-defined]
         dlg.on_closed = lambda _result: app.engine.audio.stop_preview()
         add_lines(TRASH_FIRST_LINES)
         dlg.show()

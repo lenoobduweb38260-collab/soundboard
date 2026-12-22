@@ -171,8 +171,8 @@ def write_sound(lib: Any, y: np.ndarray, sr: int, nation: str, event: str, name:
                 mode: str = "new", old: Path | None = None) -> Stored:
     """Écrit le son dans la bibliothèque, jamais par-dessus un autre. Aucun tkinter ici.
 
-    ``mode`` "replace" : l'ancien son ``old`` part ensuite à la corbeille (un son GitHub est
-    seulement désactivé) et le nouveau reprend son nom s'il est libre. Lève LibraryError si le
+    ``mode`` "replace" : l'ancien son ``old`` part ensuite à la corbeille (un son GitHub aussi :
+    il ne revient pas) et le nouveau reprend son nom s'il est libre. Lève LibraryError si le
     nouveau son ne peut pas être écrit ; dans ce cas rien n'a bougé.
     """
     new = lib.add_array(y, sr, nation, event, name)  # d'abord le nouveau : rien n'est perdu
@@ -191,8 +191,8 @@ def write_sound(lib: Any, y: np.ndarray, sr: int, nation: str, event: str, name:
         stored.notes.append(f"L'ancien son est resté à sa place : {exc}")
         return stored
     stored.retarget = True
-    if _same_file(Path(gone), old):
-        stored.notes.append("L'ancien son vient de GitHub : il est seulement désactivé.")
+    if _same_file(Path(gone), old):  # (bibliothèque qui n'a fait que le décocher)
+        stored.notes.append("L'ancien son est décoché.")
         return stored
     stored.notes.append("L'ancien son est dans la corbeille.")
     wanted = library_mod.safe_stem(library_mod.strip_audio_ext(name))

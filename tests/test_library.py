@@ -528,18 +528,64 @@ def _github(root, *rels):
     (root / ".github_sync.json").write_text(json.dumps({r: "sha" for r in rels}), encoding="utf-8")
 
 
-def test_github_sounds_are_disabled_instead_of_removed(tmp_path):
+def test_github_sound_goes_to_the_trash_and_is_refused(tmp_path):
+    """🗑 sur une voix de GitHub : vraie corbeille, et la synchro ne la remettra pas."""
     root, lib = _tree(tmp_path)
     a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
     _github(root, "germany/reload/a.wav")
     assert lib.source_of(a) == "github" and lib.source_of(b) == "local"
     assert [e.source for e in lib.entries("germany", "reload")] == ["github", "local"]
+    lib.set_volume(a, 1.3)
     result = lib.remove(a)
-    assert result == a and a.exists() and lib.trash() == []  # resté en place, sinon retéléchargé
-    assert not lib.is_enabled(a)
+    assert result == root / ".corbeille" / "germany" / "reload" / "a.wav" and not a.exists()
+    assert lib.trash() == [result] and [e.name for e in lib.entries("germany", "reload")] == ["b"]
+    assert library.read_refused(root) == {"germany/reload/a.wav": "sha"} and lib.refused_count() == 1
     assert {lib.pick("germany", "reload").name for _ in range(10)} == {"b.wav"}
-    assert lib.restore(a) == a and lib.is_enabled(a)  # « récupérer » = réactiver
-    assert lib.remove(b).parent.parent.parent.name == ".corbeille"  # un son local part à la corbeille
+    back = lib.restore(result)  # « Remettre » : à sa place, de nouveau suivi par la synchro
+    assert back == a and lib.volume_of(a) == 1.3 and lib.source_of(a) == "github"
+    assert library.read_refused(root) == {} and not (root / library.REFUSED_FILE).exists()
+    assert lib.remove(b).parent.parent.parent.name == ".corbeille"  # un son local : pas de refus
+    assert library.read_refused(root) == {}
+
+
+def test_github_sound_restored_beside_another_stays_refused(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    _github(root, "germany/reload/a.wav")
+    gone = lib.remove(a)
+    _wav(a, value=0.1)  # un autre son a pris la place entre-temps
+    back = lib.restore(gone)
+    assert back.name == "a_2.wav" and "germany/reload/a.wav" in library.read_refused(root)
+    assert lib.forget_refused() == 1 and lib.refused_count() == 0  # « tout remettre »
+    assert lib.forget_refused() == 0
+
+
+def test_refused_list_damaged_or_missing_never_crashes(tmp_path):
+    root, lib = _tree(tmp_path)
+    assert library.read_refused(root) == {} and lib.refused_count() == 0
+    for content in ("pas du json", "[1, 2]", '{"sounds": [1]}', '{"sounds": {"a.wav": 3}}',
+                    "[" * 100_000):
+        (root / library.REFUSED_FILE).write_text(content, encoding="utf-8")
+        assert library.read_refused(root) == {}
+    library.update_refused(root, add={"usa/reload/x.wav": "s1"})
+    assert library.read_refused(root) == {"usa/reload/x.wav": "s1"}  # le fichier abîmé est remplacé
+    assert not list(root.glob("*.tmp"))
+
+
+def test_missing_github_sound_keeps_its_settings_at_load(tmp_path):
+    """Voix décochée effacée à la main : la synchro la remet, elle doit rester décochée."""
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    _github(root, "germany/reload/a.wav")
+    lib.set_enabled(a, False)
+    lib.set_enabled(b, False)
+    a.unlink()
+    b.unlink()
+    again = SoundLibrary(root)
+    assert again._meta == {"germany/reload/a.wav": {"enabled": False}}  # (b : son à toi, oublié)
+    _wav(a)
+    _wav(b)
+    assert not again.is_enabled(a) and again.is_enabled(b)
 
 
 def test_github_manifest_changes_are_noticed(tmp_path):
@@ -554,19 +600,23 @@ def test_github_manifest_changes_are_noticed(tmp_path):
     assert lib.source_of(a) == "local"
 
 
-def test_github_sound_rename_and_move_make_a_local_copy(tmp_path):
+def test_github_sound_rename_and_move_refuse_the_old_name(tmp_path):
+    """Renommer / ranger ailleurs une voix de GitHub : un seul fichier, l'ancien nom est refusé
+    (sinon la synchro le remettrait et la voix existerait en double)."""
     root, lib = _tree(tmp_path)
     a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
     _github(root, "germany/reload/a.wav", "germany/reload/b.wav")
+    before = a.read_bytes()
     lib.set_volume(a, 1.4)
     new = lib.rename(a, "Feuer")
-    assert a.exists() and new.exists() and new.read_bytes() == a.read_bytes()
-    assert not lib.is_enabled(a)  # l'original reste (sinon retéléchargé) mais ne joue plus
+    assert not a.exists() and new.read_bytes() == before
     entry = lib.entry(new)
     assert (entry.source, entry.enabled, entry.volume) == ("local", True, 1.4)
     moved = lib.move(b, "usa", "reload")
-    assert b.exists() and moved == root / "usa" / "reload" / "b.wav" and not lib.is_enabled(b)
-    assert {lib.pick("germany", "reload").name for _ in range(10)} == {"Feuer.wav"}
+    assert not b.exists() and moved == root / "usa" / "reload" / "b.wav"
+    assert lib.entry(moved).source == "local" and lib.entry(moved).enabled
+    assert sorted(library.read_refused(root)) == ["germany/reload/a.wav", "germany/reload/b.wav"]
+    assert [e.name for e in lib.entries("germany", "reload")] == ["Feuer"]
     assert not [p for p in root.rglob("*.part")]
 
 
@@ -593,9 +643,9 @@ def test_real_sync_then_library_sees_github_sources(tmp_path):
     assert lib.entry(a).source == "github" and lib.entry(mine).source == "local"
     lib.remove(a)
     stats = sync.sync_sounds("me/sb", root, fetch=fake_fetch)
-    assert stats["downloaded"] == 0 and a.exists()
-    assert lib.pick("usa", "reload") == mine  # le son GitHub « supprimé » ne revient pas
-    assert (root / "library.json").exists() and mine.exists()  # la synchro n'y touche pas
+    assert stats["downloaded"] == 0 and stats["refused"] == 1 and not a.exists()
+    assert lib.pick("usa", "reload") == mine  # le son GitHub supprimé ne revient pas
+    assert (root / library.REFUSED_FILE).exists() and mine.exists()  # la synchro n'y touche pas
 
 
 # ------------------------------------------------------------------ pads
@@ -825,18 +875,39 @@ def test_remove_succeeds_even_if_settings_cannot_be_saved(tmp_path, monkeypatch)
     assert lib.is_enabled(c) and lib.volume_of(c) == 1.0 and lib.entry(c).enabled
 
 
-def test_github_rename_does_not_leave_two_active_copies_when_settings_fail(tmp_path, monkeypatch):
+def test_github_sound_does_not_move_when_its_refusal_cannot_be_saved(tmp_path, monkeypatch):
+    """Sans refus enregistré, la synchro remettrait la voix : alors rien ne bouge."""
     root, lib = _tree(tmp_path)
     a = root / "germany" / "reload" / "a.wav"
     _github(root, "germany/reload/a.wav")
 
-    def full_disk(self):
+    def full_disk(*args, **kwargs):
         raise LibraryError("Impossible d'enregistrer le réglage (disque plein).")
 
-    monkeypatch.setattr(SoundLibrary, "_save_meta", full_disk)
+    monkeypatch.setattr(library, "update_refused", full_disk)
+    for action in (lambda: lib.rename(a, "copie"), lambda: lib.move(a, "usa", "reload"),
+                   lambda: lib.remove(a)):
+        with pytest.raises(LibraryError):
+            action()
+        assert a.exists() and lib.is_enabled(a) and lib.trash() == []
+    assert not (a.parent / "copie.wav").exists() and not (root / "usa" / "reload" / "a.wav").exists()
+
+
+def test_github_sound_refusal_is_undone_when_the_move_fails(tmp_path, monkeypatch):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    _github(root, "germany/reload/a.wav")
+    real_rename = type(a).rename
+
+    def locked(self, target):
+        if self == a:
+            raise PermissionError(13, "Fichier ouvert ailleurs")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(type(a), "rename", locked)
     with pytest.raises(LibraryError):
-        lib.rename(a, "copie")
-    assert a.exists() and lib.is_enabled(a) and not (a.parent / "copie.wav").exists()
+        lib.remove(a)
+    assert a.exists() and library.read_refused(root) == {}
 
 
 @pytest.mark.parametrize("x", [np.zeros((100, 0), np.float32), [[0.1, 0.2], [0.3]], "son", None,
