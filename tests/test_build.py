@@ -158,10 +158,17 @@ def _pyinstaller_args(text: str, bat: bool) -> list[str]:
                 break
         words = " ".join(parts).split()
         return words[1:words.index("run.py")]
-    yaml = pytest.importorskip("yaml")
-    steps = yaml.safe_load(text)["jobs"]["build"]["steps"]
-    run = next(step["run"] for step in steps if step.get("name") == "Compilation")
-    words = run.split()
+    # lu sans PyYAML (absent des machines Windows de la CI : l'essai y tourne aussi)
+    start = next(i for i, line in enumerate(lines) if line.strip() == "- name: Compilation")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    block = []
+    for line in lines[start + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break  # étape suivante
+        block.append(line)
+    at = next(i for i, line in enumerate(block) if line.strip() == "run: >-")
+    words = " ".join(line.strip() for line in block[at + 1:]
+                     if line.strip() and not line.strip().startswith("#")).split()
     assert words[0] == "pyinstaller" and words[-1] == "run.py"
     return words[1:-1]
 
