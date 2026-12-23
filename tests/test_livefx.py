@@ -21,7 +21,7 @@ from wt_soundboard.livefx import RadioVoice
 ROOT = Path(__file__).resolve().parent.parent
 REAL_CLIP = ROOT / "sounds" / "france" / "reload" / "voix_2.mp3"  # une vraie voix livrée avec l'appli
 SR = 48000
-HOLD = livefx.GATE_HOLD   # maintien de la porte après la dernière syllabe (0,6 s)
+HOLD = livefx.GATE_HOLD   # maintien de la porte après la dernière syllabe (0,7 s)
 AFTER = HOLD + 0.25       # maintien + « pschit » (~105 ms) + marge : plus rien ensuite
 
 
@@ -401,7 +401,7 @@ def test_gate_hold_bridges_short_pauses_and_closes_after_hold():
     assert not flags[t <= a].any()
     assert flags[(t > a + int(0.03 * SR)) & (t <= b)].all()  # ne retombe pas entre les syllabes
     closed_at = t[np.flatnonzero(flags)[-1]] - b
-    assert (HOLD - 0.05) * SR < closed_at < (HOLD + 0.07) * SR   # maintien ~0,6 s
+    assert (HOLD - 0.05) * SR < closed_at < (HOLD + 0.07) * SR   # maintien ~0,7 s
     assert not flags[t > b + int((HOLD + 0.1) * SR)].any()
 
 
