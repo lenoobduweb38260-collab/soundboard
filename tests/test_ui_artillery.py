@@ -963,6 +963,64 @@ def test_overlay_warns_about_bans_before_turning_on(app, page, overlay_answer):
     assert len(overlay_answer.asked) == 4 and not page.overlay.shown and not app.cfg["arty_overlay"]
 
 
+def test_overlay_question_from_the_game(app, page, monkeypatch):
+    """Touche de saisie rapide en jeu, 1re fois (mesuré sous Windows) : un Entrée réflexe ne
+    répond pas « oui » à l'avertissement, et le clavier revient au jeu après la réponse."""
+    GAME, APP = 111, 999
+    front = [GAME]
+    given: list = []
+
+    def give(hwnd):
+        given.append(hwnd)
+        if hwnd:
+            front[0] = hwnd
+        return bool(hwnd)
+
+    monkeypatch.setattr(overlay_mod, "foreground_window", lambda: front[0])
+    monkeypatch.setattr(overlay_mod, "give_keyboard", give)
+    answer = [False]
+    seen: list[bool] = []
+
+    def reply(dlg) -> None:
+        dlg.event_generate("<Return>")  # le joueur tape sa distance puis Entrée sans lire
+        dlg.update()
+        seen.append(dlg.closed)
+        front[0] = APP  # Windows donne le clavier à l'appli quand la question s'affiche
+        dlg.close(True) if answer[0] else dlg.cancel()
+
+    widgets.Dialog.auto = reply
+    app.engine.post("hotkey", "arty_quick")
+    assert pump_until(app, lambda: len(seen) == 1)
+    pump(app, 0.2)
+    assert seen == [False]  # Entrée n'a pas allumé la mini-fenêtre
+    assert app.cfg["arty_overlay"] is False and app.cfg.get("arty_overlay_ok") is not True
+    assert given[-1] == GAME and front[0] == GAME  # « Annuler » : le clavier revient au jeu
+
+    answer[0] = True
+    app.engine.post("hotkey", "arty_quick")
+    assert pump_until(app, lambda: page.overlay is not None and page.overlay.quick)
+    assert seen == [False, False] and app.cfg["arty_overlay_ok"] is True
+    assert front[0] != APP and page.overlay._previous == GAME  # après Entrée : retour au jeu
+    page.overlay.entry_var.set("850")
+    page.overlay.end_quick()
+    assert given[-1] == GAME and front[0] == GAME
+
+
+def test_overlay_question_keeps_a_reduced_app_reduced(app, page):
+    """Appli réduite pendant la partie : elle s'affiche pour la question, puis se réduit de nouveau."""
+    states: list[str] = []
+    widgets.Dialog.auto = lambda dlg: (states.append(str(app.state())), dlg.cancel())
+    app.iconify()
+    pump(app, 0.2)
+    if app.state() != "iconic":
+        pytest.skip("pas de gestionnaire de fenêtres pour réduire l'appli")
+    app.engine.post("hotkey", "arty_quick")
+    assert pump_until(app, lambda: states)
+    pump(app, 0.2)
+    assert states == ["normal"] and app.state() == "iconic"
+    app.deiconify()
+
+
 def test_overlay_on_from_before_the_warning_is_turned_off(tmp_path, overlay_answer):
     """Allumée avec une version d'avant (sans l'avertissement) : éteinte, et on dit pourquoi."""
     a, page = _app_with_config(tmp_path, {"arty_overlay": True})

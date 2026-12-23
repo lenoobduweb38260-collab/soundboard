@@ -18,6 +18,7 @@ from typing import Any
 from wt_soundboard import artillery
 from wt_soundboard.ui import theme, widgets
 from wt_soundboard.ui.dialogs import mapmeasure
+from wt_soundboard.ui import overlay as overlay_mod
 from wt_soundboard.ui.overlay import Overlay
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
@@ -125,6 +126,8 @@ class ArtilleryPage(Page):
         self._app_hidden = False
         self._hide_job: str | None = None
         self._quick_wait_job: str | None = None
+        # Windows : la fenêtre (le jeu) qui avait le clavier avant la question de la mini-fenêtre
+        self._give_back_to: int | None = None
         self._table_gun = ""
         self._table_cells: list[tuple[int, ttk.Label, ttk.Label]] = []
         self._table_mark: int | None = None
@@ -755,17 +758,21 @@ class ArtilleryPage(Page):
         if self._asking_overlay:
             return False
         self._asking_overlay = True
+        # (Windows : touche en jeu, le jeu a le clavier ; on le lui rend après la réponse)
+        before = overlay_mod.foreground_window()
+        was = ""
         try:
             try:  # (raccourci en jeu : l'appli peut être derrière le jeu, la question doit se voir)
-                if self.app.state() in ("withdrawn", "iconic"):
+                was = str(self.app.state())
+                if was in ("withdrawn", "iconic"):
                     self.app.deiconify()
                 self.app.lift()
             except tk.TclError:
                 pass
-            sure = widgets.confirm(self, OVERLAY_RISK_TITLE, OVERLAY_RISK_ASK,
-                                   ok_text=OVERLAY_RISK_OK, cancel_text="Annuler", danger=True)
+            sure = self._ask_overlay_risk()
         finally:
             self._asking_overlay = False
+        self._give_back(before, was)
         if not sure or not self._built:
             self.overlay_switch.set(bool(self.overlay_var.get()))
             return bool(self.overlay_var.get())
@@ -776,6 +783,29 @@ class ArtilleryPage(Page):
             self.overlay_off_label.pack_forget()
         self.overlay_var.set(True)
         return True
+
+    def _ask_overlay_risk(self) -> bool:
+        """La question avant d'allumer la mini-fenêtre. Entrée ne répond PAS « oui » : en jeu, le
+        joueur tape peut-être sa distance puis Entrée sans avoir vu la question (mesuré sous Windows)."""
+        dlg = widgets.Dialog(self, OVERLAY_RISK_TITLE)
+        ttk.Label(dlg.body, text=widgets.fr(OVERLAY_RISK_ASK), wraplength=px(420),
+                  justify="left").pack(anchor="w")
+        dlg.add_button(OVERLAY_RISK_OK, lambda: dlg.close(True), style="Danger.TButton")
+        dlg.add_button("Annuler", dlg.cancel)
+        return bool(dlg.wait())
+
+    def _give_back(self, before: int | None, was: str) -> None:
+        """Après la question : le clavier revient à la fenêtre qui l'avait (le jeu, si la question
+        vient de la touche en jeu), et l'appli redevient réduite si elle l'était."""
+        self._give_back_to = before
+        if not self._built:
+            return
+        if was == "iconic":
+            try:
+                self.app.iconify()
+            except tk.TclError:
+                pass
+        overlay_mod.give_keyboard(before)
 
     def _overlay_moved(self, x: int, y: int) -> None:
         self.app.cfg["arty_overlay_pos"] = [int(x), int(y)]
@@ -820,6 +850,11 @@ class ArtilleryPage(Page):
 
     def _quick_after_ask(self) -> None:
         self._quick_wait_job = None
+        # (Windows active l'appli quand la question se ferme : le jeu doit avoir le clavier quand
+        # la saisie commence, pour le récupérer après Entrée)
+        before, self._give_back_to = self._give_back_to, None
+        if before and overlay_mod.foreground_window() != before:
+            overlay_mod.give_keyboard(before)
         self.quick_entry()
 
     def _cancel_quick_wait(self) -> None:
