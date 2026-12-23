@@ -408,6 +408,8 @@ class App(tk.Tk):
         self.audio_restarting = False  # une relance du son est en cours
         self.audio_recovering = False  # le moteur relance le son tout seul (appareil coupé)
         self.audio_gave_up = False  # … et il a abandonné : il faut cliquer « Relancer le son »
+        # textes des messages « le son s'est arrêté, clique… » (restent jusqu'à ce qu'on les ferme)
+        self._click_restart_texts: set[str] = {AUDIO_STOPPED_TEXT}
         self._updating = False
         self._has_sound = True
         self._sound_total = 0
@@ -1338,6 +1340,7 @@ class App(tk.Tk):
             self.audio_restarting = False
             self.audio_problem = []
             self.audio_recovering = self.audio_gave_up = False  # le joueur a repris la main
+            self._drop_audio_toasts()  # « clique sur Relancer » : c'est fait
             self._refresh_band(force=True)
             audio = self.engine.audio
             if audio.error:
@@ -1560,6 +1563,7 @@ class App(tk.Tk):
                            action=("Relancer le son", self.restart_audio))
             elif was and not self.audio_restarting and not self.audio_recovering:
                 # (relance demandée : done() le dit ; relance automatique : « back » le dit)
+                self._drop_audio_toasts()
                 self.toast(AUDIO_BACK_TEXT, "ok")
         self._emit(kind, payload)
 
@@ -1569,10 +1573,9 @@ class App(tk.Tk):
         « stopped » (le joueur a relancé lui-même)."""
         info = payload if isinstance(payload, dict) else {}
         state, text = info.get("state"), str(info.get("text") or "").strip()
-        if state in ("back", "failed", "stopped"):  # « je le relance… » n'est plus vrai
-            for toast in list(getattr(self.toasts, "toasts", [])):
-                if getattr(toast, "text", "") == AUTO_RESTART_TEXT:
-                    self.toasts.dismiss(toast)
+        if state in ("trying", "back", "failed", "stopped"):
+            # « je le relance… » ou « clique sur Relancer » d'avant : ce n'est plus vrai
+            self._drop_audio_toasts(keep_trying=state == "trying")
         if state == "trying":
             self.audio_recovering, self.audio_gave_up = True, False
         elif state == "back":
@@ -1580,11 +1583,23 @@ class App(tk.Tk):
             self.toast(text or AUDIO_BACK_TEXT, "ok")
         elif state == "failed":
             self.audio_recovering, self.audio_gave_up = False, True
-            self.toast(text or AUDIO_STOPPED_TEXT, "warn", 0,
-                       action=("Relancer le son", self.restart_audio))
+            text = text or AUDIO_STOPPED_TEXT
+            self._click_restart_texts.add(text)
+            self.toast(text, "warn", 0, action=("Relancer le son", self.restart_audio))
         elif state == "stopped":
             self.audio_recovering = self.audio_gave_up = False
         self._refresh_band(force=True)
+
+    def _drop_audio_toasts(self, keep_trying: bool = False) -> None:
+        """Enlève les messages sur le son coupé qui ne sont plus vrais : « je le relance tout
+        seul… » (sauf ``keep_trying``) et « clique sur Relancer le son » (ceux-là restent
+        affichés jusqu'à ce qu'on les ferme : sans ça, ils resteraient après le retour du son)."""
+        texts = set(self._click_restart_texts)
+        if not keep_trying:
+            texts.add(AUTO_RESTART_TEXT)
+        for toast in list(getattr(self.toasts, "toasts", [])):
+            if getattr(toast, "text", "") in texts:
+                self.toasts.dismiss(toast)
 
     def _release_leftover_ptt(self) -> None:
         """Touche pour parler restée appuyée par une appli tuée ou plantée pendant un son

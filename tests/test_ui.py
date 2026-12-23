@@ -2788,6 +2788,46 @@ def test_automatic_sound_restart_is_said_simply(app, monkeypatch):
     app.toasts.clear()
 
 
+def test_old_click_to_restart_message_goes_away_when_the_sound_is_back(app, monkeypatch):
+    """« Le son ne repart pas tout seul… clique » reste affiché tant qu'on ne le ferme pas : il
+    doit partir quand le son revient (appareil rebranché, clic sur le bouton du bandeau), et
+    ne pas s'empiler d'une panne à l'autre."""
+    post = app.engine.post
+    fake_audio_ok(app, monkeypatch)
+    app.toasts.clear()
+
+    def give_up():
+        post("audio_recovery", {"state": "trying", "text": engine_mod.AUTO_TRYING})
+        post("audio_problem", ["cable"])
+        post("audio_problem", [])
+        post("audio_recovery", {"state": "failed", "text": engine_mod.AUTO_FAILED_CABLE})
+        assert wait_for(app, lambda: app.audio_gave_up)
+        pump(app, 0.2)
+
+    give_up()
+    assert [t.text for t in app.toasts.toasts] == [engine_mod.AUTO_FAILED_CABLE]
+    give_up()  # dix minutes plus tard, nouvelle panne, nouvel abandon : un seul message
+    assert [t.text for t in app.toasts.toasts] == [engine_mod.AUTO_FAILED_CABLE]
+    # VB-Cable rebranché : le moteur l'a pris tout seul
+    post("audio_recovery", {"state": "back", "text": engine_mod.AUTO_BACK})
+    assert wait_for(app, lambda: not app.audio_gave_up)
+    pump(app, 0.2)
+    assert [t.text for t in app.toasts.toasts] == [app_mod.AUDIO_BACK_TEXT]
+    app.toasts.clear()
+    # même chose pour l'ancien message (relance automatique coupée), puis clic du bandeau
+    post("audio_problem", ["monitor"])
+    assert wait_for(app, lambda: app_mod.AUDIO_STOPPED_TEXT in [t.text for t in app.toasts.toasts])
+    give_up()
+    monkeypatch.setattr(app.engine, "restart_audio", lambda: None)
+    app._restart_button.invoke()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    pump(app, 0.2)
+    texts = [t.text for t in app.toasts.toasts]
+    assert engine_mod.AUTO_FAILED_CABLE not in texts and app_mod.AUDIO_STOPPED_TEXT not in texts
+    assert texts == [app_mod.RESTARTED_TEXT]
+    app.toasts.clear()
+
+
 def test_live_error_message_is_shown_as_is():
     from wt_soundboard.audio import LiveError
 
