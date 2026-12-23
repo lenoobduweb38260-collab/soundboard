@@ -15,6 +15,10 @@ Ce qu'il faut savoir (lu dans le code de proc-tap 1.1.1, ``_native.cpp`` et ``co
   « tout le son du PC ». On le vérifie (``is_process_specific``) et on refuse : sinon le jeu
   partirait dans le micro. proc-tap 1.1.1 exige Windows 11 (numéro de version 20438 ou plus) ;
 * rien n'arrive quand l'appli ne joue rien : le tampon se vide et ``read`` rend des zéros ;
+  baissée ou coupée dans le mélangeur de Windows, elle arrive baissée ou muette (pour les
+  coéquipiers aussi : ``silent`` le dit au bout de 3 s) ;
+* le fil de lecture de proc-tap se réveille toutes les millisecondes : on ne le lance pas, on
+  lit nous-mêmes son lecteur interne (``_backend``) toutes les 5 ms, pour toutes les captures ;
 * ouvrir une capture prend jusqu'à ~0,75 s la première fois, mais Python n'est figé qu'une
   petite partie de ce temps (42 ms au plus mesuré sous Windows, 5 ms pour les ouvertures
   suivantes) : le rappel audio du faux micro peut attendre autant, la voix peut avoir un tout
@@ -65,6 +69,11 @@ _FADE = 64               # échantillons de fondu à la reprise et à la coupure
 _DRIFT_GAIN = 0.05       # correction de vitesse par seconde d'écart de remplissage
 _DRIFT_MAX = 0.005       # jamais plus de 0,5 % (inaudible)
 _DRIFT_TAU = 2.0         # secondes de lissage de la mesure de remplissage
+_READ_INTERVAL = 0.005   # secondes entre deux lectures des captures (notre propre fil, voir _reader)
+_SOUND_PEAK = 1e-4       # crête (-80 dBFS) au-dessus de laquelle une capture « reçoit du son »
+_SILENT_AFTER = 3.0      # secondes branché sans aucun son : on dit que rien ne joue
+_QUIET_SWAP = 10.0       # plus de _MAX_CAPTURES lancements : capture muette depuis ça -> on essaie un autre
+_BENCH = 60.0            # … et celle qu'on a lâchée attend ce temps avant d'être réessayée
 
 _MSG_NOT_WINDOWS = "La musique d'une application ne marche que sous Windows."
 _MSG_OLD_WINDOWS = ("Ton Windows est trop ancien : il faut Windows 11 pour reprendre le son "
@@ -73,6 +82,11 @@ _MSG_NOT_SPECIFIC = ("Windows n'a pas voulu donner le son de cette seule applica
                      "Windows 11). La musique reste coupée pour ne pas envoyer tout le son du PC "
                      "dans ton micro.")
 _MSG_NO_APP = "Aucune application n'est choisie pour la musique."
+
+
+def _msg_silent(name: str) -> str:
+    return (f"{name} ne joue rien en ce moment (en pause, ou baissé à zéro dans le volume de "
+            "Windows). Tes coéquipiers n'entendent pas de musique.")
 _MSG_SELF = "Tu ne peux pas choisir cette appli elle-même : le son tournerait en boucle."
 _MSG_GAME = ("C'est le jeu : son son partirait dans ton micro. Choisis une autre application "
              "(Spotify, navigateur…).")
@@ -368,8 +382,13 @@ def _clean_subtrees(psutil: Any, table: dict[int, _Proc], pids: Iterable[int], o
 
 
 def _plan(psutil: Any, table: dict[int, _Proc], exe: str, *, own_pid: int, allow_game: bool,
-          audio: Callable[[], _Audio | None], current: Iterable[int] = ()) -> _Plan:
+          audio: Callable[[], _Audio | None], current: Iterable[int] = (),
+          quiet: Iterable[int] = (), benched: Iterable[int] = ()) -> _Plan:
     """Décide quels processus capter pour ce programme (ou pourquoi on refuse).
+
+    Plus de ``_MAX_CAPTURES`` lancements : ``quiet`` = captures en cours qui ne reçoivent que du
+    silence depuis ``_QUIET_SWAP`` (on préfère essayer un autre lancement), ``benched`` =
+    lancements lâchés pour ça il y a peu (essayés en dernier).
 
     ``audio`` n'est appelé que s'il le faut (arbre du programme qui contient le jeu ou cette
     appli, ou programme lancé plus de fois qu'on ne peut en suivre) : il dit quels processus ont
@@ -428,15 +447,24 @@ def _plan(psutil: Any, table: dict[int, _Proc], exe: str, *, own_pid: int, allow
                 plan.targets[pid] = sub.born
                 plan.members[pid] = frozenset(sub.members)
     if len(plan.targets) > _MAX_CAPTURES:
-        # On ne peut pas tout suivre : d'abord ceux qui jouent, puis ceux qu'on capte déjà,
-        # puis ceux qui ont du son ouvert, puis les plus anciens (le tri garde l'ordre).
+        # On ne peut pas tout suivre : d'abord ceux qui jouent, puis ceux qu'on capte déjà et
+        # qui reçoivent du son, puis les autres, puis ceux qu'on capte mais qui restent muets
+        # (Windows dit « joue » même pour un flux qui n'envoie que du silence), puis ceux qu'on
+        # vient de lâcher pour ça ; à égalité ceux qui ont du son ouvert, puis les plus anciens.
         order = list(plan.targets)
         found = heard()
+        kept, mute, bench = set(current), set(quiet), set(benched)
+
+        def rank(pid: int) -> int:
+            if pid in kept:
+                return 2 if pid in mute else 0
+            return 3 if pid in bench else 1
+
         if found is not None:
-            kept = set(current)
-            order.sort(key=lambda pid: (not (plan.members[pid] & found.playing),
-                                        pid not in kept,
+            order.sort(key=lambda pid: (not (plan.members[pid] & found.playing), rank(pid),
                                         not (plan.members[pid] & found.open)))
+        elif mute or bench:
+            order.sort(key=lambda pid: rank(pid) // 2)  # sans Windows : seulement les muets
         chosen = set(order[:_MAX_CAPTURES])
         plan.targets = {pid: born for pid, born in plan.targets.items() if pid in chosen}
         plan.members = {pid: plan.members[pid] for pid in plan.targets}
@@ -775,6 +803,7 @@ class _Stream:
         self.overruns = 0    # trop de son d'un coup : le plus vieux a été jeté
         self.drift_gain = _DRIFT_GAIN
         self.last_data = time.monotonic()
+        self.last_sound = self.last_data   # dernier paquet qui n'était pas du silence
         self._meter = meter
         self._resampler = _LinearResampler(SOURCE_RATE, self.rate)
         self._buf = np.zeros(self.capacity, dtype=np.float32)
@@ -806,8 +835,11 @@ class _Stream:
         if not np.isfinite(mono).all():
             mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
         np.clip(mono, -1.0, 1.0, out=mono)
+        peak = float(np.abs(mono).max()) if len(mono) else 0.0
+        if peak > _SOUND_PEAK:
+            self.last_sound = self.last_data
         if self._meter is not None:
-            self._meter.feed(float(np.abs(mono).max()))
+            self._meter.feed(peak)
         with self._lock:
             speed = self._speed(len(mono))
         out = self._resampler.process(mono, speed)
@@ -942,6 +974,20 @@ def _quiet_stop(capture: Any) -> None:
         log.debug("arrêt de capture : %s", exc)
 
 
+def _backend_of(capture: Any) -> Any | None:
+    """Le lecteur interne de proc-tap (``_backend`` : start, read, stop), ou None s'il a changé.
+
+    On le lit nous-mêmes (``_reader``) au lieu de lancer le fil de proc-tap : celui-ci se
+    réveille toutes les millisecondes (~2 % d'un cœur par capture, mesuré sous Windows).
+    """
+    backend = getattr(capture, "_backend", None)
+    if backend is None:
+        return None
+    if all(callable(getattr(backend, name, None)) for name in ("start", "read", "stop")):
+        return backend
+    return None
+
+
 @dataclass
 class _Capture:
     capture: Any
@@ -950,6 +996,7 @@ class _Capture:
     opened: float
     checked: float    # dernier moment où on a vérifié qu'il est normal de ne rien recevoir
     idle_wait: float  # secondes de silence avant la prochaine vérification
+    backend: Any = None  # lu par notre fil de lecture (None : proc-tap lit lui-même)
 
 
 class AppAudioSource:
@@ -971,10 +1018,15 @@ class AppAudioSource:
     ``max_latency`` est la taille du tampon : le retard de la musique est d'environ 40 % de
     cette durée, et les blocs demandés doivent rester bien plus courts qu'elle.
 
-    À savoir : au moment où la capture s'ouvre (programme trouvé, ou relancé), tout Python est
-    figé le temps que Windows réponde, rappel audio compris : la voix peut avoir un petit trou.
-    Cela n'arrive qu'à ce moment-là ; ``last_open_seconds`` dit combien de temps ça a duré et
-    ``open_count`` combien de fois c'est arrivé (les deux sont aussi écrits dans le journal).
+    À savoir : au moment où la capture s'ouvre (programme trouvé, ou relancé), Python peut être
+    figé un court instant pendant que Windows répond (42 ms au plus mesurés, aucun trou mesuré
+    dans le faux micro) : on ouvre donc le moins souvent possible. ``last_open_seconds`` dit
+    combien de temps l'ouverture a duré et ``open_count`` combien de fois c'est arrivé (les
+    deux sont aussi écrits dans le journal).
+
+    Les captures ouvertes sont lues par UN fil de l'appli (``_reader``, toutes les 5 ms), pas
+    par le fil de proc-tap (un par capture, réveillé toutes les millisecondes). ``silent`` dit
+    quand l'application, branchée, ne donne que du silence (en pause, coupée dans Windows).
     """
 
     def __init__(self, exe: str, target_rate: int, *, max_latency: float = 0.2,
@@ -998,6 +1050,13 @@ class AppAudioSource:
         self._ctl = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop: threading.Event | None = None
+        self._live: tuple[_Stream, ...] = ()   # flux des captures en cours (sans ceux en fondu)
+        # lecture des captures par notre propre fil (voir _backend_of)
+        self._read_lock = threading.Lock()
+        self._readers: tuple[tuple[Any, _Stream], ...] = ()
+        self._wake = threading.Event()
+        self._reader_thread: threading.Thread | None = None
+        self.read_errors = 0               # lectures ratées (diagnostic)
 
     # -- état
     @property
@@ -1016,11 +1075,34 @@ class AppAudioSource:
         return self._pids
 
     @property
+    def silent_for(self) -> float:
+        """Secondes depuis le dernier son (non muet) reçu de l'application ; 0 si pas branché.
+
+        Le son est mesuré tel que Windows le donne, avant le volume de la musique et la baisse :
+        programme en pause, coupé ou mis à zéro dans le mélangeur de Windows -> silence.
+        """
+        live = self._live
+        if not self.attached or not live:
+            return 0.0
+        try:
+            last = max(stream.last_sound for stream in live)
+        except ValueError:
+            return 0.0
+        return max(0.0, time.monotonic() - last)
+
+    @property
+    def silent(self) -> bool:
+        """Branché, mais rien n'est arrivé depuis ``_SILENT_AFTER`` secondes."""
+        return self.silent_for > _SILENT_AFTER
+
+    @property
     def status(self) -> str:
         """Une phrase simple pour l'interface."""
         if self.error:
             return self.error
         if self.attached:
+            if self.silent:
+                return _msg_silent(self.name)
             return f"{self.name} : branché, tes coéquipiers entendent la musique."
         if self.running:
             return f"En attente de {self.name}… Lance-le et mets de la musique."
@@ -1044,24 +1126,31 @@ class AppAudioSource:
             stop = threading.Event()
             thread = threading.Thread(target=self._run, args=(stop, psutil, proctap),
                                       name="appaudio-surveillance", daemon=True)
-            self._stop, self._thread = stop, thread
+            reader = threading.Thread(target=self._reader, args=(stop,),
+                                      name="appaudio-lecture", daemon=True)
+            self._stop, self._thread, self._reader_thread = stop, thread, reader
+            self._wake.clear()
             thread.start()
+            reader.start()
 
     def close(self) -> None:
         """Arrête tout proprement. ``read`` finit en fondu (64 échantillons) puis rend des zéros."""
         with self._ctl:
-            thread, stop = self._thread, self._stop
-            self._thread, self._stop = None, None
+            thread, stop, reader = self._thread, self._stop, self._reader_thread
+            self._thread, self._stop, self._reader_thread = None, None, None
             for stream in self._streams:
                 stream.closed = True   # on les garde : la lecture en cours s'éteint en douceur
-            self._pids, self.attached = (), False
+            self._pids, self.attached, self._live = (), False, ()
         self._meter.reset()
         if stop is not None:
             stop.set()
+        self._wake.set()
         if thread is not None and thread is not threading.current_thread():
             thread.join(_CLOSE_TIMEOUT)
             if thread.is_alive():
                 log.warning("la surveillance de %s met du temps à s'arrêter", self.exe)
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(_CLOSE_TIMEOUT)
 
     # -- lecture (fil audio)
     def read(self, frames: int) -> np.ndarray:
@@ -1076,6 +1165,46 @@ class AppAudioSource:
                 out += stream.read(frames)
             np.clip(out, -1.0, 1.0, out=out)
         return out
+
+    # -- lecture des captures (fil à part, toutes les 5 ms ; jamais dans le rappel audio)
+    def _reader(self, stop: threading.Event) -> None:
+        """Vide le tampon de Windows de chaque capture et range le son dans son flux.
+
+        Un seul fil pour toutes les captures, réveillé toutes les ``_READ_INTERVAL`` (le tampon
+        de Windows garde bien plus que ça). Sans capture, il dort.
+        """
+        failed: set[int] = set()
+        while not stop.is_set():
+            readers = self._readers
+            if not readers:
+                self._wake.wait(0.5)
+                self._wake.clear()
+                continue
+            with self._read_lock:   # _drop attend la fin de ce tour avant d'arrêter une capture
+                for backend, stream in self._readers:
+                    try:
+                        for _ in range(64):     # jamais sans fin, même si Windows en rend trop
+                            data = backend.read()
+                            if not data:
+                                break
+                            stream.on_data(data)
+                    except Exception as exc:
+                        self.read_errors += 1
+                        if id(backend) not in failed:
+                            failed.add(id(backend))
+                            log.warning("lecture de la capture de %s : %s", self.exe, exc)
+            time.sleep(_READ_INTERVAL)
+
+    def _add_reader(self, backend: Any, stream: _Stream) -> None:
+        with self._read_lock:
+            self._readers = self._readers + ((backend, stream),)
+        self._wake.set()
+
+    def _remove_reader(self, backend: Any) -> None:
+        if backend is None:
+            return
+        with self._read_lock:   # après ça, plus aucune lecture en cours de ce lecteur
+            self._readers = tuple(r for r in self._readers if r[0] is not backend)
 
     # -- surveillance (fil à part : c'est lui seul qui ouvre et ferme les captures)
     def _run(self, stop: threading.Event, psutil: Any, proctap: Any) -> None:
@@ -1127,18 +1256,19 @@ class AppAudioSource:
             self._streams = (tuple(c.stream for c in captures.values())
                              + tuple(stream for stream, _since in fading))
             self._pids = tuple(captures)
+            self._live = tuple(c.stream for c in captures.values())
             self.attached = bool(captures)
             if not final:
                 self.error = error
 
-    @staticmethod
-    def _drop(captures: dict[int, _Capture], pid: int, state: dict[str, Any]) -> None:
+    def _drop(self, captures: dict[int, _Capture], pid: int, state: dict[str, Any]) -> None:
         item = captures.pop(pid, None)
         if item is None:
             return
         item.stream.closed = True  # les rappels en retard seront ignorés
         if not item.stream.finished:
             state["fading"].append((item.stream, time.monotonic()))
+        self._remove_reader(item.backend)
         _quiet_stop(item.capture)
 
     def _guard(self, psutil: Any, captures: dict[int, _Capture],
@@ -1169,9 +1299,19 @@ class AppAudioSource:
                 asked.append(_audio_state(self._key, table))
             return asked[0]
 
-        plan = _plan(psutil, table, self._key, own_pid=_own_pid(), allow_game=self.allow_game,
-                     audio=audio, current=tuple(captures))
         now = time.monotonic()
+        bench: dict[int, float] = state.setdefault("bench", {})
+        for pid in [p for p, since in bench.items() if now - since >= _BENCH]:
+            del bench[pid]
+        quiet = tuple(pid for pid, item in captures.items()
+                      if now - max(item.opened, item.stream.last_sound) > _QUIET_SWAP)
+        plan = _plan(psutil, table, self._key, own_pid=_own_pid(), allow_game=self.allow_game,
+                     audio=audio, current=tuple(captures), quiet=quiet, benched=tuple(bench))
+        for pid in quiet:
+            if pid not in plan.targets and plan.error is None:
+                bench[pid] = now  # lâchée parce que muette : réessayée plus tard, en dernier
+                log.info("capture de %s (pid %s) muette depuis %.0f s : on essaie un autre "
+                         "lancement", self.exe, pid, _QUIET_SWAP)
         idle: dict[int, float] = state["idle"]
         for pid, item in list(captures.items()):
             born = plan.targets.get(pid)
@@ -1257,8 +1397,12 @@ class AppAudioSource:
                 # (un essai raté qui a duré longtemps a figé la voix tout ce temps : un seul suffit)
                 state["gave_up"] = True
             return _MSG_NOT_SPECIFIC
+        backend = _backend_of(capture)
         try:
-            capture.start()
+            if backend is not None:
+                backend.start()     # notre fil la lira (pas le fil de proc-tap, trop gourmand)
+            else:
+                capture.start()     # proc-tap a changé : on le laisse lire lui-même
         except Exception as exc:
             log.warning("démarrage de la capture de %s impossible : %s", self.exe, exc)
             _quiet_stop(capture)
@@ -1266,7 +1410,9 @@ class AppAudioSource:
         state["not_specific"] = 0
         now = time.monotonic()
         captures[pid] = _Capture(capture, stream, born, now, now,
-                                 state["idle"].pop(pid, _IDLE_REOPEN))
+                                 state["idle"].pop(pid, _IDLE_REOPEN), backend)
+        if backend is not None:
+            self._add_reader(backend, stream)
         return None
 
     def _opened_in(self, pid: int, seconds: float) -> None:

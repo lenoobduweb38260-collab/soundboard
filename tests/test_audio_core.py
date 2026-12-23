@@ -945,3 +945,26 @@ def test_listen_without_the_fake_mic_uses_the_same_automatic_threshold():
     assert audio_mod.voice_auto_level(None, top) == top
     assert 20 * np.log10(audio_mod.voice_auto_level(floor, top)) == pytest.approx(-55.0, abs=1.0)
     assert audio_mod.voice_auto_level(10 ** (-46 / 10), top) == top
+
+
+def test_music_status_says_when_the_app_plays_nothing(tmp_path):
+    """MUSIQUE-1 : la source est branchée mais ne reçoit que du silence : music_status le dit
+    (``silent``) et sa phrase n'annonce plus que les coéquipiers entendent la musique."""
+    from wt_soundboard import appaudio
+    cfg, engine = _bare_audio(tmp_path, monitor=False)
+    cfg.data.update(music_enabled=True, music_app="Spotify.exe")
+    engine._music_avail = (True, "")
+    source = appaudio.AppAudioSource("Spotify.exe", 48000)
+    source.attached = True
+    stream = appaudio._Stream(48000, 0.2)
+    source._live = (stream,)
+    engine._music = source
+    status = engine.music_status()
+    assert status["attached"] and status["silent"] is False
+    assert status["status"] == "Spotify : branché, tes coéquipiers entendent la musique."
+    stream.last_sound -= 4.0  # plus aucun son depuis 4 s (coupé dans le mélangeur de Windows)
+    status = engine.music_status()
+    assert status["attached"] and status["silent"] is True
+    assert status["status"] == appaudio._msg_silent("Spotify")
+    stream.on_data(np.full(960, 0.2, np.float32).tobytes())  # la musique reprend
+    assert engine.music_status()["silent"] is False

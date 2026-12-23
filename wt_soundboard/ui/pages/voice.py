@@ -77,6 +77,11 @@ DUCK_SOUND_TEXT = "Baisser la musique quand un son joue"
 DUCK_VOICE_TEXT = "Baisser la musique quand je parle"
 DUCK_AMOUNT_TEXT = "De combien"
 DUCK_HINT = "Elle remonte toute seule quand tu te tais."
+MUSIC_SUBTITLE = "Tes coéquipiers entendront la musique d'une de tes applications, derrière ta voix."
+# Baisser l'appli de musique (dans l'appli ou dans le volume de Windows) la baisse AUSSI pour
+# les coéquipiers : l'appli reprend le son tel que Windows le donne. On ne promet rien d'autre.
+METER_HINT = ("Ce que tes coéquipiers reçoivent. Si tu baisses ta musique dans l'application "
+              "ou dans Windows, elle baisse aussi pour eux : règle plutôt « Volume » ici.")
 
 
 def _duck_db(value: Any) -> float:
@@ -131,6 +136,9 @@ def music_view(status: dict[str, Any], problem: str = "") -> tuple[str, str]:
     if status.get("error"):
         return "error", str(status["error"])
     if status.get("attached"):
+        if status.get("silent"):  # branché, mais rien ne part : pas de vert trompeur
+            name = appaudio.pretty_name(str(status.get("app") or "")) or "L'application"
+            return "warn", text if "ne joue rien" in text else appaudio._msg_silent(name)
         return "ok", text
     if not status.get("app"):
         return "warn", text or "Aucune application n'est choisie pour la musique."
@@ -272,10 +280,7 @@ class VoicePage(Page):
         self.listen_dot.pack(fill="x", pady=(px(12), 0))
 
     def _build_music(self) -> None:
-        card = self.music_card = self.card(
-            "Musique de fond",
-            subtitle="Tes coéquipiers entendront cette musique. Toi, tu l'entends déjà "
-                     "normalement.")
+        card = self.music_card = self.card("Musique de fond", subtitle=MUSIC_SUBTITLE)
         body = card.body
         self.music_switch = ttk.Checkbutton(
             body, text="Mettre le son d'une application derrière ma voix",
@@ -352,8 +357,8 @@ class VoicePage(Page):
         ttk.Label(row, text="Musique", style="Muted.TLabel").pack(side="left")
         self.music_meter = widgets.VuMeter(row, width=110, height=10)
         self.music_meter.pack(side="left", padx=(px(10), 0))
-        widgets.WrapLabel(right, text="Ce que tes coéquipiers reçoivent.",
-                          style="Small.TLabel").pack(fill="x", pady=(px(6), 0))
+        self.meter_hint = widgets.WrapLabel(right, text=METER_HINT, style="Small.TLabel")
+        self.meter_hint.pack(fill="x", pady=(px(6), 0))
 
     # ------------------------------------------------------------------ rendez-vous du socle
     def on_show(self) -> None:

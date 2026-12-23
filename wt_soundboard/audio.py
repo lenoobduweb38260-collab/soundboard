@@ -1763,7 +1763,9 @@ class AudioEngine:
         ``available`` / ``reason`` : possible sur ce PC, sinon pourquoi ; ``enabled`` : cochée ;
         ``app`` : programme choisi (« Spotify.exe ») ; ``attached`` : son repris en ce moment ;
         ``level`` : niveau du son de l'application (0..1, avant ton volume) ; ``error`` :
-        message s'il y a un problème ; ``status`` : une phrase à afficher.
+        message s'il y a un problème ; ``status`` : une phrase à afficher. Quand la source
+        tourne, ``silent`` en plus : branché, mais l'application ne donne que du silence depuis
+        3 s (en pause, ou baissée à zéro dans Windows) ; tes coéquipiers n'entendent rien.
         """
         self.poll_live()
         avail = self._music_avail
@@ -1789,14 +1791,19 @@ class AudioEngine:
         elif source is None:
             status = "La musique se prépare…"
         else:
+            silent = False
             try:
                 error = source.error
                 attached = bool(source.attached) and cable.alive
                 level = float(source.level)
+                silent = attached and bool(getattr(source, "silent", False))
                 status = str(source.status)
             except Exception:
                 log.exception("État de la musique illisible")
                 status = error = MUSIC_PROBLEM
+            return {"available": bool(avail[0]), "reason": avail[1], "enabled": enabled,
+                    "app": app, "attached": attached, "level": level, "error": error,
+                    "status": status, "silent": silent}
         return {"available": bool(avail[0]), "reason": avail[1], "enabled": enabled, "app": app,
                 "attached": attached, "level": level, "error": error, "status": status}
 

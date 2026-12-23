@@ -243,6 +243,23 @@ def test_music_view_gives_a_dot_and_a_sentence():
                  "status": "Raté."}) == ("error", "Raté.")
     assert view({"available": False, "reason": OLD_WINDOWS, "status": OLD_WINDOWS}) == (
         "warn", OLD_WINDOWS)
+
+
+def test_music_view_is_not_green_when_nothing_plays():
+    """MUSIQUE-1 : branché, mais Spotify ne joue rien (pause, coupé ou baissé à zéro dans le
+    mélangeur de Windows). Avant : pastille verte « tes coéquipiers entendent la musique »."""
+    view = voice_mod.music_view
+    silent = appaudio._msg_silent("Spotify")
+    assert view({"available": True, "enabled": True, "app": "Spotify.exe", "attached": True,
+                 "silent": True, "status": silent}) == ("warn", silent)
+    # même si le texte du cœur n'a pas suivi : jamais de vert
+    kind, text = view({"available": True, "enabled": True, "app": "Spotify.exe",
+                       "attached": True, "silent": True,
+                       "status": "Spotify : branché, tes coéquipiers entendent la musique."})
+    assert kind == "warn" and text == silent
+    assert "ne joue rien" in text and "n'entendent pas" in text
+    assert view({"available": True, "enabled": True, "app": "Spotify.exe", "attached": True,
+                 "silent": False, "status": "ok"})[0] == "ok"
     assert view({"available": True, "enabled": False, "status": "Musique coupée."},
                 "Musique en panne.") == ("error", "Musique en panne.")
     assert view({})[1]
@@ -587,6 +604,12 @@ def test_refresh_lists_the_apps_in_background(app, live, monkeypatch):
     live.music["attached"] = True
     assert wait_for(app, lambda: page.music_dot.kind == "ok")
     assert page.music_dot.text == "Google Chrome : branché, tes coéquipiers entendent la musique."
+    live.music["silent"] = True  # Chrome en pause, ou coupé dans le mélangeur de Windows
+    live.music["status"] = appaudio._msg_silent("Google Chrome")
+    assert wait_for(app, lambda: page.music_dot.kind == "warn")
+    assert page.music_dot.text.startswith("Google Chrome ne joue rien en ce moment")
+    live.music["silent"], live.music["status"] = False, ""
+    assert wait_for(app, lambda: page.music_dot.kind == "ok")
     live.music["error"] = "Impossible de reprendre le son de Google Chrome pour l'instant. Je réessaie."
     assert wait_for(app, lambda: page.music_dot.kind == "error")
     assert page.music_dot.text == live.music["error"]
@@ -938,3 +961,13 @@ def test_closing_during_replay_does_not_crash(tmp_path, monkeypatch):
         a.close()
     assert a.live_threads() == [] and errors == [] and violations == []
     assert fake.stopped == 1  # la réécoute est arrêtée en quittant
+
+
+def test_music_card_says_lowering_the_app_lowers_it_for_the_team_too(app, live):
+    """MUSIQUE-1 : baisser Spotify (dans Spotify ou dans Windows) la baisse aussi pour les
+    coéquipiers. La carte ne dit plus « Toi, tu l'entends déjà normalement » (qui faisait
+    croire à deux réglages séparés) et le dit sous le vumètre de la musique."""
+    page = open_page(app)
+    assert "déjà normalement" not in page.music_card.subtitle_label.cget("text")
+    hint = page.meter_hint.cget("text").replace("\u00a0", " ")
+    assert "baisse aussi pour eux" in hint and "Windows" in hint and "Volume" in hint
