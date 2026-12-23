@@ -11,9 +11,22 @@ from tkinter import ttk
 from typing import Any
 
 from wt_soundboard.ui.pages.base import Page
-from wt_soundboard.ui.pages.home import CABLE_HINT, SOUND_SETTINGS
+from wt_soundboard.ui.pages.home import CABLE_HINT, SOUND_SETTINGS, SQUAD_ONLY
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import WrapLabel, key_label
+
+# Portables : F1 à F12 règlent souvent d'abord le son ou la lumière ; Windows reçoit alors
+# « volume » et pas F9 (mesuré sous Windows). Le même texte que le LISEZ-MOI.
+LAPTOP_TIP = ("Sur un ordinateur portable, appuie sur Fn en même temps que F9. Ou choisis "
+              "d'autres touches dans Réglages, onglet « Raccourcis ».")
+# Jeu lancé en administrateur : l'appli n'entend plus le tir ni les raccourcis, et sa touche
+# pour parler n'arrive nulle part (mesuré sous Windows). Le même titre que le LISEZ-MOI.
+ADMIN_QUESTION = ("Les touches (tir, F8, F9, touche pour parler) ne marchent pas pendant que je "
+                  "joue.")
+# GeForce Now : seul Ctrl+G (son menu, sous Windows) est dit par NVIDIA ; rien ne dit que le
+# micro y est coupé au départ, d'où « vérifie ».
+GFN_MIC = ("Dans GeForce Now, vérifie aussi que le micro est allumé : Ctrl+G, pendant la "
+           "partie, ouvre son menu.")
 
 # (nom du raccourci dans la config, ce qu'il fait)
 KEYS: list[tuple[str, str]] = [
@@ -27,6 +40,7 @@ KEYS: list[tuple[str, str]] = [
 
 PROBLEMS: list[tuple[str, str]] = [
     ("Mes coéquipiers n'entendent pas les sons.",
+     f"{SQUAD_ONLY} "
      "Dans War Thunder ou Discord, le micro doit être « CABLE Output ». Regarde aussi le haut de "
      "la fenêtre : il doit dire « Prêt ». S'il dit « Le faux micro n'est pas le bon », va dans "
      "Réglages, onglet « Audio », et remets « Automatique » dans « Faux micro (là où partent "
@@ -41,10 +55,13 @@ PROBLEMS: list[tuple[str, str]] = [
      "bataille et reviens sur l'Accueil : si la carte « 4. En jeu » dit « Dernier tir entendu… "
      "pas de son », la raison est écrite juste après. Sinon, décoche « Jouer seulement en "
      "bataille » (même onglet) et tire au hangar : si le son part, c'est la détection de la "
-     "bataille qui bloque."),
+     "bataille qui bloque. Si rien ne marche pendant que tu joues, ton jeu est peut-être lancé "
+     "en administrateur : regarde la réponse « Les touches (tir, F8, F9, touche pour parler) "
+     "ne marchent pas », plus bas."),
     ("Il y a trop de sons.",
      "Dans Réglages, onglet « Déclenchement », augmente « Temps minimum entre deux sons », ou "
-     "baisse « Chance de jouer »."),
+     "baisse « Chance de jouer ». Au départ, un son part à chaque tir. Trop de sons peut agacer "
+     "ton escouade : tu peux être signalé, rendu muet, ou exclu d'un serveur Hell Let Loose."),
     ("Je parle avec une touche (push-to-talk).",
      "Dans Réglages, onglet « Audio », règle « Touche pour parler » : l'appli la tiendra "
      "appuyée pendant le son."),
@@ -54,16 +71,18 @@ PROBLEMS: list[tuple[str, str]] = [
     ("La musique de fond ne marche pas.",
      "Il faut Windows 11, et l'application (Spotify…) doit être lancée et jouer. La page "
      "« Ma voix » dit ce qui manque. Sous Windows 10, elle donne une autre solution."),
-    ("Les touches F8, F9… ne marchent pas pendant que je joue.",
+    (ADMIN_QUESTION,
      # (le même texte que le LISEZ-MOI)
-     "Ça arrive quand le jeu est lancé en administrateur. Dans ce cas seulement : ferme "
-     "l'appli, puis relance-la avec un clic droit → « Exécuter en tant qu'administrateur ». Si "
-     "Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : "
-     "l'appli s'ouvrirait sans tes sons ni tes réglages."),
+     f"{LAPTOP_TIP} Si l'appli n'entend aucune de tes touches pendant que tu joues (ni tes "
+     "tirs, ni F8), ton jeu est sans doute lancé en administrateur. Alors ta touche pour parler "
+     "n'arrive pas non plus, ni au jeu ni à Discord. Dans ce cas seulement : ferme l'appli, "
+     "puis relance-la avec un clic droit → « Exécuter en tant qu'administrateur ». Si Windows "
+     "demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli "
+     "s'ouvrirait sans tes sons ni tes réglages."),
     ("Je joue avec GeForce Now.",
      f"Tout marche pareil. Dans Windows, choisis « CABLE Output » comme micro : "
-     f"{SOUND_SETTINGS} → Entrée. Puis choisis ta nation sur l'Accueil : l'appli ne peut pas "
-     "la deviner toute seule (sauf si tu règles l'onglet « Détection à l'écran », dans "
+     f"{SOUND_SETTINGS} → Entrée. {GFN_MIC} Puis choisis ta nation sur l'Accueil : l'appli "
+     "ne peut pas la deviner toute seule (sauf si tu règles l'onglet « Détection à l'écran », dans "
      "Réglages). Elle ne voit pas non plus quand tu es en avion : en avion, mets-la en pause "
      "(F9), et remets-la quand tu reviens dans ton char."),
     ("Mon antivirus dit que l'appli est un virus.",
@@ -75,6 +94,19 @@ PROBLEMS: list[tuple[str, str]] = [
 ]
 
 PAUSE_KEY = "(F9)"  # dans une réponse : remplacé par la vraie touche de pause du joueur
+# nom de la touche « Couper tous les sons » dans Réglages (app.HOTKEY_LABELS["stop"])
+STOP_KEY_NAME = "Couper tous les sons"
+
+
+def stop_text(hotkeys: Any) -> str:
+    """Comment couper un son de bouton (une musique…) en jeu, avec la touche vraiment réglée."""
+    key = hotkeys.get("stop", "") if isinstance(hotkeys, dict) else ""
+    key = key.strip() if isinstance(key, str) else ""
+    if key:
+        return (f"Pour couper un son en jeu (une musique…), appuie sur {key_label(key)}. Dans "
+                "l'appli, « ⏹ Tout couper » fait pareil.")
+    return ("« ⏹ Tout couper » arrête tous les sons. Pour couper un son en jeu (une musique…), "
+            f"donne une touche à « {STOP_KEY_NAME} » dans Réglages, onglet « Raccourcis ».")
 
 
 def with_keys(answer: str, hotkeys: Any) -> str:
@@ -93,10 +125,33 @@ TRUST: list[str] = [
     "Sur Internet, elle ne va que sur GitHub : pour les voix toutes prêtes et les mises à "
     "jour. Tu peux couper les deux dans Réglages.",
     "Elle lit seulement ce que War Thunder donne lui-même sur ce PC : elle ne touche pas au "
-    "jeu. Elle ne prend une photo de l'écran que si tu le demandes (modèle d'image, "
-    "artillerie), et ne l'envoie nulle part.",
+    "jeu (ni sa mémoire, ni ses fichiers).",
+    # (« plusieurs fois » et pas un nombre : la vitesse se règle)
+    "L'écran : si tu crées un modèle d'image (« Détection à l'écran »), elle regarde ces coins "
+    "de ton écran plusieurs fois par seconde. Sinon, elle ne prend une photo que quand tu le "
+    "demandes (artillerie, F7). Elle n'envoie aucune photo.",
     "Tes sons et tes réglages sont dans le dossier de l'appli (bouton « Ouvrir le dossier de "
     "l'appli », en bas). Pour tout effacer : ferme l'appli, puis supprime ce dossier.",
+]
+
+# Les règles des jeux : rien n'est promis. Aucune règle de Gaijin, Team17, BattlEye ou Easy
+# Anti-Cheat ne parle des soundboards (recherche du 23/12/2026). Pour Hell Let Loose, Team17 a
+# banni des joueurs pour un calculateur d'artillerie affiché par-dessus le jeu (fil Steam de
+# mai 2023, réponse du support : « permanent ban »).
+RISK_TITLE = "Est-ce que je risque d'être banni ?"
+RISK_TEXT = ("L'appli ne touche pas au jeu : elle ne lit pas sa mémoire et ne change aucun de ses "
+             "fichiers. Elle n'appuie que sur ta touche pour parler. Mais ni Gaijin (War Thunder) "
+             "ni Team17 (Hell Let Loose) ne l'ont approuvée : personne ne peut te promettre zéro "
+             "risque.")
+OVERLAY_WARNING = ("Attention : dans Hell Let Loose, des joueurs ont été bannis pour de bon à "
+                   "cause d'un calculateur affiché par-dessus le jeu. Si tu ne veux prendre "
+                   "aucun risque, n'allume pas cette mini-fenêtre : fais ton calcul dans "
+                   "l'appli, avec Alt+Tab ou sur un autre écran.")
+RISK_TIPS: list[str] = [
+    "Le plus sûr : laisse l'appli reconnaître tes tirs avec ta « Touche de tir », sans "
+    "« Détection à l'écran ».",
+    "Dans Hell Let Loose, n'allume pas la mini-fenêtre d'artillerie par-dessus le jeu.",
+    "Pas trop de sons : ton escouade peut te signaler ou te rendre muet.",
 ]
 
 # raccourcis en haut de la page : (clé de la carte, texte du lien)
@@ -131,8 +186,9 @@ class HelpPage(Page):
 
         card = self.card("Comment ça marche ?")
         self._text(card, "Quand tu tires, ton char recharge. À ce moment-là, l'appli joue un son "
-                         "de ta nation dans ton micro : tes coéquipiers l'entendent, en plus de "
-                         "ta voix.")
+                         "de ta nation dans ton micro : ceux qui t'entendent l'entendent aussi, "
+                         "en plus de ta voix.")
+        self._text(card, SQUAD_ONLY, muted=True, top=6)
 
         card = self.sections["first"] = self.card("La première fois : le faux micro")
         self._steps(card, [
@@ -204,8 +260,9 @@ class HelpPage(Page):
             "« ➕ Nouveau bouton » : choisis un fichier, enregistre ta voix ou fabrique un "
             "bruitage.",
             "Sur chaque bouton : « Touche » pour le lancer en jeu, « Volume », « ✏ Modifier » et "
-            "« Enlever ». « ⏹ Tout couper » arrête tous les sons.",
+            "« Enlever ».",
         ], top=8)
+        self._stop_text = self._text(card, "", top=6)  # rempli par _refresh_keys (la touche)
         self._link(card, "Ouvrir « Boutons »", "pads")
 
         card = self.card("Ma voix : radio et musique")
@@ -214,9 +271,9 @@ class HelpPage(Page):
             "« Force de l'effet » et « Grésillement », puis « M'écouter 5 secondes » pour "
             "t'entendre (toi seul).",
             "« Mettre le son d'une application derrière ma voix » : choisis l'« Application » "
-            "(Spotify…) et son « Volume ». Tes coéquipiers entendent la musique. Elle baisse "
-            "toute seule quand tu parles et pendant un son (« De combien » règle la baisse). "
-            "Il faut Windows 11 (sous Windows 10, la page donne une autre solution).",
+            "(Spotify…) et son « Volume ». Ceux qui t'entendent entendent aussi la musique. "
+            "Elle baisse toute seule quand tu parles et pendant un son (« De combien » règle "
+            "la baisse). Il faut Windows 11 (sous Windows 10, la page donne une autre solution).",
             "Pour que ça marche, « Envoyer ma voix dans le faux micro » doit être allumé "
             "(Réglages, onglet « Audio »).",
         ])
@@ -232,7 +289,7 @@ class HelpPage(Page):
             "ton écran, tu cliques sur ta pièce, puis sur la cible. L'appli ne lit pas le ping "
             "toute seule : tu cliques dessus. Le jeu doit être en « fenêtré sans bordure ».",
             "« Garder le résultat au-dessus du jeu » montre une mini-fenêtre par-dessus le jeu "
-            "(jeu en fenêtré sans bordure).",
+            "(jeu en fenêtré sans bordure). " + OVERLAY_WARNING,
             "Les chiffres viennent de calculateurs de la communauté : vérifie-les en jeu.",
         ], top=8)
         self._link(card, "Ouvrir « Artillerie »", "artillery")
@@ -240,8 +297,10 @@ class HelpPage(Page):
         card = self.sections["keys"] = self.card("Les touches")
         self._keys_box = ttk.Frame(card.body)
         self._keys_box.pack(fill="x")
-        self._text(card, "Elles marchent même quand le jeu est au premier plan. Tu peux les "
-                         "changer dans Réglages, onglet « Raccourcis ».", muted=True, top=8)
+        self._text(card, "Elles marchent même quand le jeu est au premier plan (sauf si le jeu "
+                         "est lancé en administrateur : voir « Ça ne marche pas ? »). Sur un "
+                         "ordinateur portable, appuie aussi sur Fn. Tu peux les changer dans "
+                         "Réglages, onglet « Raccourcis ».", muted=True, top=8)
 
         card = self.sections["problems"] = self.card("Ça ne marche pas ?")
         self._answers: list[tuple[WrapLabel, str]] = []  # (texte, réponse) : touches à jour
@@ -255,6 +314,10 @@ class HelpPage(Page):
 
         card = self.sections["trust"] = self.card("Ce que l'appli fait sur ton PC")
         self._bullets(card, TRUST)
+
+        card = self.sections["risk"] = self.card(RISK_TITLE)
+        self._text(card, RISK_TEXT)
+        self._bullets(card, RISK_TIPS, top=8)
 
         card = self.card("Toujours bloqué ?")
         self._text(card, "Copie le journal de l'appli et envoie-le à la personne qui t'aide : "
@@ -305,6 +368,7 @@ class HelpPage(Page):
                  "puis tu les ranges avec tes sons. Ça marche aussi avec GeForce Now.")
         for label, answer in self._answers:
             label.configure(text=with_keys(answer, hotkeys))
+        self._stop_text.configure(text=stop_text(hotkeys))
         for name, what in KEYS:
             key = hotkeys.get(name, "") if isinstance(hotkeys, dict) else ""
             row = ttk.Frame(self._keys_box)
