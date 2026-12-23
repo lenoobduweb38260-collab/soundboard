@@ -10,8 +10,8 @@ passerait donc au vert. Ici, l'exe est lancé SANS option, sur un profil vide :
 3. la fermeture comme par la croix (message WM_CLOSE de Windows) doit finir avec le code 0 ;
 4. le journal ne doit pas dire « n'a pas pu démarrer » ni contenir d'erreur grave.
 
-Usage : ``python tools/check_start.py DOSSIER [--dossier-appli] -- COMMANDE…``
-  ex. ``python tools/check_start.py demarrage_out -- dist/WTSoundboard.exe``
+Usage : ``python tools/check_start.py DOSSIER [--dossier-appli] [--] COMMANDE…``
+  ex. ``python tools/check_start.py demarrage_out dist/WTSoundboard.exe``
 ``--dossier-appli`` (depuis le code source : ``python run.py``) : les données vont dans
 DOSSIER/donnees par WT_SOUNDBOARD_DIR (sinon elles iraient dans le dossier du code).
 Sans faux micro sur la machine (sinon la croix demande « Réduire ou quitter ? »).
@@ -178,7 +178,7 @@ def check(command: list[str], out: Path, *, source: bool = False,
     report: dict[str, Any] = {"command": command, "data": str(data), "ok": False, "problems": []}
     problems: list[str] = report["problems"]
     started = time.monotonic()
-    proc = subprocess.Popen(command, env=env, cwd=str(out))
+    proc = subprocess.Popen(command, env=env)
     try:
         ready = wait_for(lambda: READY_TEXT in read_log(log_path) or proc.poll() is not None,
                          ready_timeout)
@@ -244,10 +244,14 @@ def second_launch(command: list[str], env: dict[str, str], log_path: Path,
 
 
 def parse(argv: list[str]) -> tuple[Path, bool, list[str]]:
-    if "--" not in argv:
-        raise SystemExit(__doc__)
-    cut = argv.index("--")
-    head, command = argv[:cut], argv[cut + 1:]
+    """``DOSSIER [--dossier-appli] [--] COMMANDE…`` (« -- » facultatif : PowerShell l'avale)."""
+    if "--" in argv:
+        cut = argv.index("--")
+        head, command = argv[:cut], argv[cut + 1:]
+    else:
+        head, command = argv[:1], argv[1:]
+        while command and command[0] == "--dossier-appli":
+            head.append(command.pop(0))
     source = "--dossier-appli" in head
     rest = [a for a in head if a != "--dossier-appli"]
     if len(rest) != 1 or not command:
@@ -257,8 +261,6 @@ def parse(argv: list[str]) -> tuple[Path, bool, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     out, source, command = parse(sys.argv[1:] if argv is None else argv)
-    if command and not os.path.isabs(command[0]) and Path(command[0]).exists():
-        command[0] = str(Path(command[0]).resolve())  # (lancé depuis DOSSIER)
     report = check(command, out, source=source)
     for problem in report["problems"]:
         print("ÉCHEC :", problem)

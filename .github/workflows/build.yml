@@ -131,7 +131,7 @@ jobs:
       - name: Vrai démarrage de l'exe
         # double-clic sur un profil vide : dossier %LOCALAPPDATA%, une seule appli à la fois,
         # fenêtre « Bienvenue », fermeture par la croix (l'auto-test ne passe pas par là)
-        run: python tools/check_start.py demarrage_out -- dist/WTSoundboard.exe
+        run: python tools/check_start.py demarrage_out dist/WTSoundboard.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:

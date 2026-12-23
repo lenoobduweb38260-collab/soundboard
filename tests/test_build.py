@@ -247,7 +247,8 @@ def test_ci_selftest_needs_internet_and_the_real_start_is_checked():
     assert selftest["env"]["WT_SELFTEST_RESEAU"] == "1"
     assert "--selftest" in selftest["run"]
     start = steps[names.index("Vrai démarrage de l'exe")]
-    assert start["run"].split() == ["python", "tools/check_start.py", "demarrage_out", "--",
+    # (sans « -- » : PowerShell, le shell de la CI sous Windows, peut l'avaler)
+    assert start["run"].split() == ["python", "tools/check_start.py", "demarrage_out",
                                     "dist/WTSoundboard.exe"]
     assert names.index("Compilation") < names.index("Auto-test de l'exe") \
         < names.index("Vrai démarrage de l'exe") < names.index("Paquet")
@@ -336,7 +337,10 @@ def test_check_start_reads_its_command_line(tmp_path):
         tmp_path.resolve(), False, ["dist/WTSoundboard.exe"])
     assert tool.parse(["x", "--dossier-appli", "--", "python", "run.py"])[1:] == (
         True, ["python", "run.py"])
-    for bad in ([], ["x"], ["x", "--"], ["a", "b", "--", "c"]):
+    assert tool.parse(["x", "dist/a.exe"])[1:] == (False, ["dist/a.exe"])
+    assert tool.parse(["x", "--dossier-appli", "python", "run.py"])[1:] == (
+        True, ["python", "run.py"])
+    for bad in ([], ["x"], ["x", "--"], ["a", "b", "--", "c"], ["x", "--dossier-appli"]):
         with pytest.raises(SystemExit):
             tool.parse(bad)
     assert tool.bad_lines("2026 INFO    [M] x: ok\n2026 ERROR   [M] x: aïe\n"
