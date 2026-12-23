@@ -1070,6 +1070,34 @@ def test_sound_comes_back_by_itself_even_after_giving_up(tmp_path, monkeypatch):
     now[0] += 3600
     assert not eng.recover_tick() and len(starts) == n  # reparti : plus aucun essai
     audio.stop()
+    # le faux micro revient, mais pas le micro : les sons repartent, les essais muets
+    # s'arrêtent (ils couperaient les sons), et le message dit ce qui manque encore
+    sd, audio, eng, now, starts = _auto_engine(tmp_path / "c", monkeypatch,
+                                               [CABLE_IN, HEADSET, MIC])
+    assert audio.mic is not None
+    audio.cable.stream.active = False
+    cable, mic = sd.devices.pop(0), sd.devices.pop()
+    eng.check_outputs()
+    for _ in range(1000):
+        now[0] += 0.5
+        eng.recover_tick()
+        if eng._gave_up:
+            break
+    _drain(eng)
+    sd.devices.insert(0, cable)
+    for _ in range(int(engine_mod.AUTO_QUIET_MAX / 0.5) + 2):
+        now[0] += 0.5
+        eng.recover_tick()
+        if audio.cable is not None:
+            break
+    assert audio.cable is not None and audio.mic is None
+    assert _recoveries(_drain(eng)) == [{"state": "failed", "text": engine_mod.AUTO_FAILED_MIC}]
+    n = len(starts)
+    for _ in range(2000):
+        now[0] += 0.5
+        eng.recover_tick()
+    assert len(starts) == n and _drain(eng) == []
+    audio.stop()
     # seul le casque manque (les sons partent) : pas d'essai muet, il couperait les sons
     sd, audio, eng, now, starts = _auto_engine(
         tmp_path / "b", monkeypatch, [CABLE_IN, HEADSET, MIC],

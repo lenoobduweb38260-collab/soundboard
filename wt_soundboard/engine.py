@@ -164,6 +164,15 @@ def _called_back(part: Any) -> bool:
     return not isinstance(last, (int, float)) or last > 0.0
 
 
+def _failed_text(missing: set[str]) -> str:
+    """Message d'abandon de la relance automatique : ce qui ne revient pas, en mots simples."""
+    if "cable" in missing:
+        return AUTO_FAILED_CABLE
+    if "mic" in missing:
+        return AUTO_FAILED_BOTH if "monitor" in missing else AUTO_FAILED_MIC
+    return AUTO_FAILED_MONITOR
+
+
 def _plugged(old: Any, new: Any) -> bool:
     """Un appareil de son est apparu entre les deux listes de ``audio.device_signature``
     (sorties, entrées). Un appareil retiré ne compte pas : il ne peut rien faire revenir, et
@@ -560,23 +569,24 @@ class Engine:
                 self._recover = None  # rien de mieux : pas d'autre essai pour cet appareil
                 log.info("Appareil branché : le son est relancé, il manque encore %s",
                          sorted(missing))
-            elif r.get("quiet"):  # après l'abandon : rien ne part encore, on réessaiera
+            elif r.get("quiet") and "cable" in missing:  # après l'abandon : rien ne part encore
                 r["wait"] = min(AUTO_QUIET_MAX, r["wait"] * 2)
                 r["next"] = now + r["wait"]
+            elif r.get("quiet"):
+                # les sons repartent, mais pas tout : plus d'essai muet (il couperait les sons)
+                self._recover = None
+                text = _failed_text(missing)
+                post += [("log", text), ("audio_recovery", {"state": "failed", "text": text})]
             elif (r["tries"] >= len(AUTO_RESTART_DELAYS)
                   or (missing <= {"monitor"} and r["tries"] >= AUTO_MONITOR_TRIES)):
                 self._recover = None
                 self._gave_up = True
                 self._recent_tries = (len(AUTO_RESTART_DELAYS), now + AUTO_RESTART_PAUSE)
                 if "cable" in missing:
-                    text = AUTO_FAILED_CABLE
                     # rien ne part : réessayer ne coupe rien (le joueur peut aussi cliquer)
                     self._recover = {"want": r["want"], "tries": r["tries"], "quiet": True,
                                      "wait": AUTO_QUIET_FIRST, "next": now + AUTO_QUIET_FIRST}
-                elif "mic" in missing:
-                    text = AUTO_FAILED_BOTH if "monitor" in missing else AUTO_FAILED_MIC
-                else:
-                    text = AUTO_FAILED_MONITOR
+                text = _failed_text(missing)
                 post += [("log", text), ("audio_recovery", {"state": "failed", "text": text})]
             else:
                 r["next"] = now + self._delay(r["tries"])
