@@ -14,6 +14,7 @@ rem nom et version du fichier : Propriétés, onglet Détails. L exe fait ici re
 .venv\Scripts\python tools\write_build_info.py --version-seule || (pause & exit /b 1)
 .venv\Scripts\pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard --splash assets/splash.png ^
   --icon assets/icon.ico --version-file wt_soundboard/_version_info.txt ^
+  --add-data assets/wt_soundboard_exe.txt:. ^
   --collect-data sv_ttk --collect-submodules pynput --hidden-import scipy.signal ^
   --hidden-import pyaudiowpatch --collect-all proctap --collect-submodules pycaw ^
   --collect-submodules comtypes --hidden-import psutil ^

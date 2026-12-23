@@ -39,7 +39,7 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any, Callable
 
-from wt_soundboard import __version__, logsetup, updater
+from wt_soundboard import __version__, logsetup, tempclean, updater
 from wt_soundboard.config import DEFAULTS, Config, exe_dir
 from wt_soundboard import engine as engine_mod
 from wt_soundboard.engine import HOTKEY_NAMES, Engine
@@ -2569,6 +2569,9 @@ def main() -> None:
     """
     from wt_soundboard import config as config_mod
 
+    # l'exe tient son dossier dans %TEMP% dès le début, même s'il s'arrête sur un message (« déjà
+    # ouverte »…) : une autre copie qui fait le ménage n'y touche pas (tempclean.py)
+    tempclean.protect()
     # avant tout message : sinon Windows agrandit les boîtes en flou à 125 / 150 %
     theme.enable_dpi_awareness()
     _set_app_id()
@@ -2614,6 +2617,8 @@ def main() -> None:
     if old is not None:
         _offer_old_install(old, base)
     logsetup.enable_crash_log(base)
+    # restes d'anciens lancements de l'exe coupé net dans %TEMP% : effacés en fond, plus tard
+    tempclean.start_in_background()
     try:
         app = App(base if env_dir else None,
                   network=os.environ.get("WT_SOUNDBOARD_OFFLINE", "") != "1", notes=notes)
