@@ -35,6 +35,16 @@ def _unpacked(temp: Path, name: str, *, ours: bool = True, age: float = OLD,
     return folder
 
 
+@pytest.fixture
+def held(monkeypatch):
+    """Les fichiers témoins gardés ouverts par hold() pendant l'essai : refermés à la fin."""
+    opened: list = []
+    monkeypatch.setattr(tempclean, "_held", opened)
+    yield opened
+    for marker in opened:
+        marker.close()
+
+
 def _make_old(folder: Path, age: float) -> None:
     when = time.time() - age
     for path in [*folder.rglob("*"), folder]:
@@ -150,6 +160,14 @@ def test_rename_comes_before_any_deletion(tmp_path, monkeypatch):
     assert not folder.exists()
 
 
+def test_hold_keeps_the_marker_open(tmp_path, held):
+    folder = _unpacked(tmp_path, "_MEI5151")
+    assert tempclean.hold(folder)
+    assert not tempclean.hold(tmp_path / "absent")
+    assert [Path(f.name) for f in held] == [folder / tempclean.MARKER_NAME]
+    assert not held[0].closed
+
+
 def test_clean_never_raises(tmp_path):
     assert tempclean.clean(tmp_path / "absent", None) == []
     _unpacked(tmp_path, "_MEI1")
@@ -184,7 +202,7 @@ def test_nothing_happens_outside_windows(monkeypatch, tmp_path):
     assert tempclean.start_in_background(delay=0) is None
 
 
-def test_the_exe_cleans_its_temp_folder_in_a_background_thread(monkeypatch, tmp_path):
+def test_the_exe_cleans_its_temp_folder_in_a_background_thread(monkeypatch, tmp_path, held):
     mine = _unpacked(tmp_path, "_MEI999")
     old = _unpacked(tmp_path, "_MEI111")
     other = _unpacked(tmp_path, "_MEI222", ours=False)
@@ -195,9 +213,12 @@ def test_the_exe_cleans_its_temp_folder_in_a_background_thread(monkeypatch, tmp_
     assert thread is not None and thread.daemon and thread.name == "wt-menage-temp"
     thread.join(10)
     assert not old.exists() and mine.is_dir() and other.is_dir()
+    # son fichier témoin reste ouvert tant qu'elle tourne (les autres copies n'y touchent pas)
+    assert [Path(f.name) for f in held] == [mine / tempclean.MARKER_NAME]
+    assert not held[0].closed
 
 
-def test_the_background_thread_waits_before_working(monkeypatch, tmp_path):
+def test_the_background_thread_waits_before_working(monkeypatch, tmp_path, held):
     """Le démarrage n'est pas ralenti : rien ne se passe avant le délai."""
     mine = _unpacked(tmp_path, "_MEI999")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
@@ -235,24 +256,33 @@ def test_windows_refuses_to_rename_a_folder_with_an_open_file(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="DLL chargée : Windows")
-def test_windows_refuses_to_rename_a_folder_with_a_loaded_dll(tmp_path):
-    """Comme une autre copie de l'appli qui tourne : ses DLL et .pyd sont chargées."""
+def test_windows_a_loaded_dll_alone_does_not_protect_but_the_held_marker_does(tmp_path, held):
+    """Mesuré sous Windows : un dossier dont une DLL est chargée se renomme quand même (puis
+    l'effacement retire tout ce qui n'est pas tenu). C'est le fichier témoin gardé ouvert par
+    l'appli qui tourne (hold) qui protège son dossier."""
     import ctypes
     import ctypes.wintypes
 
-    held = _unpacked(tmp_path, "_MEI7003")
     source = Path(sys.base_prefix) / "DLLs" / "sqlite3.dll"
     if not source.is_file():
         pytest.skip("pas de sqlite3.dll à copier")
-    shutil.copy2(source, held / "copie_sqlite3.dll")
-    _make_old(held, OLD)
-    before = _files(held)
-    handle = ctypes.WinDLL(str(held / "copie_sqlite3.dll"))
+    kernel32 = ctypes.WinDLL("kernel32")  # (à part : ne change pas ctypes.windll)
+    kernel32.FreeLibrary.argtypes = [ctypes.wintypes.HMODULE]
+    folders = {}
+    for name in ("_MEI7003", "_MEI7004"):
+        folders[name] = _unpacked(tmp_path, name)
+        shutil.copy2(source, folders[name] / "copie_sqlite3.dll")
+        _make_old(folders[name], OLD)
+    before = _files(folders["_MEI7004"])
+    handles = [ctypes.WinDLL(str(f / "copie_sqlite3.dll")) for f in folders.values()]
     try:
-        assert tempclean.clean(tmp_path, None) == []
-        assert _files(held) == before
+        assert tempclean.hold(folders["_MEI7004"])
+        assert tempclean.clean(tmp_path, None) == []  # 7003 renommé, mais sa DLL reste tenue
+        assert not folders["_MEI7003"].exists()
+        assert _files(folders["_MEI7004"]) == before  # tenu : rien n'est effacé
     finally:
-        kernel32 = ctypes.WinDLL("kernel32")  # (à part : ne change pas ctypes.windll)
-        kernel32.FreeLibrary.argtypes = [ctypes.wintypes.HMODULE]
-        kernel32.FreeLibrary(handle._handle)
-    assert tempclean.clean(tmp_path, None) == ["_MEI7003"]
+        for handle in handles:
+            kernel32.FreeLibrary(handle._handle)
+        for marker in held:
+            marker.close()
+    assert sorted(tempclean.clean(tmp_path, None)) == ["_MEI7003", "_MEI7004"]

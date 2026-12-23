@@ -14,10 +14,12 @@ Règles (chacune a son essai dans ``tests/test_tempclean.py``) :
 - jamais le dossier de l'appli en train de tourner (``sys._MEIPASS``) ;
 - jamais un dossier récent (:data:`MIN_AGE_S`) : une autre copie est peut-être en train de se
   déballer ;
-- le dossier est d'abord RENOMMÉ, puis effacé : sous Windows, un dossier dont un fichier est
-  ouvert ou chargé (une autre copie de l'appli qui tourne encore) ne peut pas être renommé. Le
-  renommage échoue sans bruit et on n'efface rien du tout (effacer directement aurait pu retirer
-  une partie de ses fichiers avant de buter sur ceux qui sont tenus) ;
+- jamais le dossier d'une autre copie de l'appli qui tourne encore : chaque copie garde son
+  fichier témoin OUVERT tant qu'elle tourne (:func:`hold`), et le dossier est d'abord RENOMMÉ,
+  puis effacé. Sous Windows, un dossier dont un fichier est ouvert ne peut pas être renommé : le
+  renommage échoue sans bruit et on n'efface rien du tout (effacer directement aurait retiré une
+  partie de ses fichiers avant de buter sur ceux qui sont tenus). Les DLL chargées ne suffisent
+  pas : mesuré sous Windows, un dossier dont une DLL est chargée se renomme quand même ;
 - un dossier renommé (:data:`TRASH_SUFFIX`) mais pas fini d'effacer (appli fermée en plein
   milieu) est fini au lancement suivant.
 
@@ -125,6 +127,19 @@ def clean(temp: Path, own: Path | None, *, min_age: float = MIN_AGE_S,
     return removed
 
 
+_held: list = []  # fichier témoin de l'appli en cours, gardé ouvert jusqu'à sa fermeture
+
+
+def hold(folder: Path) -> bool:
+    """Garde ouvert le fichier témoin de ``folder`` (le dossier de l'appli qui tourne) : les
+    autres copies ne peuvent alors pas renommer ce dossier, donc ne l'effacent pas."""
+    try:
+        _held.append(open(Path(folder) / MARKER_NAME, "rb"))  # noqa: SIM115 - ouvert exprès
+    except OSError:
+        return False
+    return True
+
+
 def own_folder() -> Path | None:
     """Le dossier où l'exe en cours s'est déballé (``None`` depuis le code source)."""
     here = getattr(sys, "_MEIPASS", None)
@@ -136,6 +151,7 @@ def start_in_background(*, delay: float = START_DELAY_S) -> threading.Thread | N
     own = own_folder()
     if own is None or not sys.platform.startswith("win"):
         return None
+    hold(own)  # tout de suite (rapide), pas dans le fil : pour les copies lancées après
 
     def work() -> None:
         time.sleep(delay)
