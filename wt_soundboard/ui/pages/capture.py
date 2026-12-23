@@ -38,6 +38,8 @@ RETRY_TEXT = "Nouvel essai tout seul dans quelques secondes."
 LISTEN_KEY = "capture_listen"  # l'écoute était allumée : on la relance au prochain lancement
 RESUME_MS = 1500  # délai avant de relancer l'écoute au démarrage de l'appli
 AUTO_DEVICE = "Automatique (celui que Windows utilise)"
+FAKE_MIC = "Faux micro (ce que tes coéquipiers entendent)"  # nom montré pour VB-Cable
+THE_FAKE_MIC = "le faux micro (ce que tes coéquipiers entendent)"
 FILE_TYPES = [("Sons", "*.wav *.mp3 *.ogg *.flac"), ("Tous les fichiers", "*.*")]
 
 
@@ -48,6 +50,39 @@ def whole_seconds(value: float) -> str:
 def new_name() -> str:
     """Nom d'une nouvelle capture (valide sous Windows : pas de « : »)."""
     return time.strftime("Capture %d-%m-%Y %Hh%Mm%S")
+
+
+def is_fake_mic(name: str) -> bool:
+    """Cette sortie est-elle le faux micro (VB-Cable : « Speakers (VB-Audio…) », « CABLE In… ») ?"""
+    if not name:
+        return False
+    try:
+        from wt_soundboard import audio as audio_mod
+
+        return bool(audio_mod.is_virtual_cable_input(str(name)))
+    except Exception:  # noqa: BLE001 - module du son absent : on se contente du nom
+        low = str(name).lower()
+        return "vb-audio" in low or "cable in" in low
+
+
+def device_label(name: str) -> str:
+    """Nom d'une sortie tel qu'on le montre au joueur (le faux micro n'est pas « Speakers »)."""
+    return FAKE_MIC if is_fake_mic(name) else str(name)
+
+
+def device_choices(names: list[str]) -> dict[str, str]:
+    """Libellés de la liste « Quel appareil écouter ? » → vrais noms (la config garde le vrai).
+
+    Les vraies sorties d'abord, dans l'ordre donné ; le ou les faux micros à la fin."""
+    real = [n for n in names if n and not is_fake_mic(n)]
+    fake = [n for n in names if n and is_fake_mic(n)]
+    out: dict[str, str] = {}
+    for name in real:
+        out.setdefault(name, name)
+    for i, name in enumerate(fake, 1):
+        label = FAKE_MIC if i == 1 else FAKE_MIC.replace("Faux micro", f"Faux micro {i}", 1)
+        out[label] = name
+    return out
 
 
 def _clamp_seconds(value: Any) -> float:
@@ -172,6 +207,7 @@ class CapturePage(Page):
         self._mode: bool | None = None  # la partie haute est construite pour « capture possible »
         self._show_new = False  # après la prochaine relecture : amener la liste à l'écran
         self._opening = False  # une capture est en train de s'ouvrir dans l'éditeur
+        self._moved_from: str | None = None  # Windows a changé de sortie : on écoutait celle-ci
 
         self._seconds = app.var("capture_seconds", tk.DoubleVar, on_change=self._refresh_texts,
                                 transform=_clamp_seconds)
@@ -209,8 +245,22 @@ class CapturePage(Page):
         WrapLabel(self.body, text="Ces enregistrements sont pour ton usage perso.",
                   style="Small.TLabel").pack(fill="x")
         self._refresh_texts()
+        self._wire_own_sounds()
         if app.capture is not None and app.cfg.get(LISTEN_KEY, False):
             self.after(RESUME_MS, self._resume_listening)
+
+    def _wire_own_sounds(self) -> None:
+        """Les sons que l'appli joue elle-même au casque (tir, « Canon prêt », petits sons) ne
+        doivent pas finir dans les captures : le son donne une copie de chaque bloc à
+        ``own_sound_tap`` (``LoopbackCapture.feed_reference``), qui les retire ensuite."""
+        feed = getattr(self.app.capture, "feed_reference", None)
+        audio = getattr(getattr(self.app, "engine", None), "audio", None)
+        if audio is None or not callable(feed) or getattr(audio, "own_sound_tap", None) == feed:
+            return
+        try:
+            audio.own_sound_tap = feed
+        except Exception:  # noqa: BLE001 - faux moteur des essais : sans gravité
+            log.debug("Copie des sons de l'appli non branchée", exc_info=True)
 
     def _build_top(self) -> None:
         """Partie haute : le mode d'emploi et l'écoute, ou l'explication si elle est impossible."""
@@ -357,8 +407,16 @@ class CapturePage(Page):
         elif running:
             device = str(getattr(cap, "device", "") or "").strip()
             kind = "ok"
-            text = (f"J'écoute ce que joue ton PC sur « {device} »." if device
-                    else "J'écoute ce que joue ton PC.")
+            if is_fake_mic(device) and self.app.cfg.get("capture_device"):
+                kind = "warn"  # choisi à la main : il n'y aura pas le jeu, seulement ta voix
+                text = (f"J'écoute {THE_FAKE_MIC}, pas ton casque : tes "
+                        "captures auront ta voix, pas le jeu. Choisis ton casque avec "
+                        "« Changer d'appareil ».")
+            elif is_fake_mic(device):
+                text = f"J'écoute ce que joue ton PC sur {THE_FAKE_MIC}."
+            else:
+                text = (f"J'écoute ce que joue ton PC sur « {device} »." if device
+                        else "J'écoute ce que joue ton PC.")
         elif self._cap_want:
             problem = str(cap.error or "L'écoute ne démarre pas.").strip()
             kind, text = "error", f"{problem} {RETRY_TEXT}"
@@ -389,6 +447,7 @@ class CapturePage(Page):
         self._cap_retry_at = 0.0
         if not on:
             self._cap_said = ""
+            self._moved_from = None  # plus de suivi en cours : rien à annoncer au prochain départ
         self._reconcile()
         self._refresh_state()
         self._arm_watch()
@@ -423,6 +482,11 @@ class CapturePage(Page):
             if self._cap_said:
                 self._cap_said = ""
                 self.app.toast("L'écoute du son du PC est repartie.", "ok")
+            if (getattr(cap, "default_moved", False) is True and not self._cap_restart
+                    and not self.app.cfg.get("capture_device")):
+                # « Automatique » et Windows a changé de sortie (casque branché) : on suit
+                self._moved_from = str(getattr(cap, "device", "") or "")
+                self._cap_restart = True
             return
         problem = str(cap.error or "").strip()
         if problem and problem != self._cap_said:
@@ -445,6 +509,7 @@ class CapturePage(Page):
                 return
             self._cap_op = "start"
             self._cap_restart = False
+            self._wire_own_sounds()
             cap.seconds = max(MAX_KEEP, self._keep_seconds())  # de la marge : le curseur peut bouger
             cap.device_name = self.app.cfg.get("capture_device", "") or None
 
@@ -460,6 +525,14 @@ class CapturePage(Page):
         cap = self.app.capture
         if op == "start" and cap is not None and not cap.running:
             self._cap_retry_at = time.monotonic() + RETRY_SECONDS
+        elif op == "start" and cap is not None and self._moved_from is not None:
+            before, self._moved_from = self._moved_from, None
+            now = str(getattr(cap, "device", "") or "")
+            if now and now != before:
+                text = (f"L'écoute passe sur « {device_label(now)} » : c'est là que Windows "
+                        "envoie le son maintenant.")
+                self.app.log(text)
+                self.app.toast(text, "info", 5000)
         self._check_health()
         self._reconcile()
         self._refresh_state()
@@ -500,14 +573,16 @@ class CapturePage(Page):
     def _device_dialog(self, names: list[str]) -> None:
         app = self.app
         current = str(app.cfg.get("capture_device", "") or "")
-        values = [AUTO_DEVICE] + [n for n in names if n]
-        if current and current not in values:
-            values.append(current)
+        if current and current not in names:
+            names = names + [current]
+        labels = device_choices(names)  # libellé montré → vrai nom gardé dans la config
+        values = [AUTO_DEVICE] + list(labels)
+        shown = next((label for label, name in labels.items() if name == current), current)
         dlg = widgets.Dialog(self, "Quel appareil écouter ?")
         WrapLabel(dlg.body, wraplength=px(420),
                   text="L'appli garde le son qui sort de cet appareil (casque, haut-parleurs…). "
                        "Laisse « Automatique » si tu ne sais pas.").pack(fill="x")
-        choice = tk.StringVar(master=dlg, value=current or AUTO_DEVICE)
+        choice = tk.StringVar(master=dlg, value=shown or AUTO_DEVICE)
         combo = ttk.Combobox(dlg.body, state="readonly", values=values, textvariable=choice,
                              width=46)
         combo.pack(fill="x", pady=(px(12), 0))
@@ -515,14 +590,20 @@ class CapturePage(Page):
             WrapLabel(dlg.body, style="Muted.TLabel", wraplength=px(420),
                       text="Je ne trouve aucun autre appareil pour l'instant.").pack(
                 fill="x", pady=(px(8), 0))
+        if any(is_fake_mic(name) for name in labels.values()):
+            WrapLabel(dlg.body, style="Muted.TLabel", wraplength=px(420),
+                      text="Le faux micro, c'est ce que tes coéquipiers entendent : ta voix et les "
+                           "sons de l'appli. Le jeu n'y est pas : ne le choisis pas pour garder "
+                           "des répliques.").pack(fill="x", pady=(px(8), 0))
 
         def accept() -> None:
             picked = choice.get()
-            dlg.close("" if picked == AUTO_DEVICE else picked)
+            dlg.close("" if picked == AUTO_DEVICE else labels.get(picked, picked))
 
         dlg.add_button("Enregistrer", accept, style="Accent.TButton")
         dlg.add_button("Annuler", dlg.cancel)
         dlg.combo, dlg.var, dlg.accept = combo, choice, accept  # type: ignore[attr-defined]
+        dlg.labels = labels  # type: ignore[attr-defined]
         result = dlg.wait()
         if result is None or result == current:
             return
@@ -538,13 +619,35 @@ class CapturePage(Page):
         app.toast("C'est noté. L'écoute utilisera cet appareil.", "ok")
 
     # ------------------------------------------------------------------ garder
+    def _in_front(self) -> bool:
+        """Tu vois cette page en ce moment : elle est affichée ET la fenêtre est devant (pas
+        réduite pendant que tu joues)."""
+        if not self.visible:
+            return False
+        try:
+            return self.app.focus_displayof() is not None
+        except (tk.TclError, KeyError):
+            return True
+
+    def _beep(self, what: str) -> None:
+        """Petit son dans le casque pour F6 en jeu : « keep » (gardé) ou « keep_fail » (rien
+        gardé). Le socle ne le joue que si la fenêtre n'est pas devant (sinon le message suffit)."""
+        feedback = getattr(self.app, "_feedback", None)
+        if callable(feedback):
+            try:
+                feedback(what)
+            except Exception:  # noqa: BLE001 - un petit son raté ne doit rien casser
+                log.debug("Petit son « %s » raté", what, exc_info=True)
+
     def keep_now(self) -> None:
         """Range les dernières secondes dans ``captures/`` (bouton ou raccourci, page cachée ou non)."""
         app = self.app
         cap = app.capture
+        see = None if self.visible else ("Voir", lambda: app.show_page("capture"))
         if cap is None:
             reason = app.capture_reason or "La capture du son du PC ne marche pas ici."
             app.toast(f"Rien n'est gardé. {reason}", "warn", 6000)
+            self._beep("keep_fail")
             return
         if not cap.running:
             problem = str(cap.error or "").strip() or (self._cap_said if self._cap_want else "")
@@ -553,12 +656,18 @@ class CapturePage(Page):
             elif self._cap_want:
                 app.toast("L'écoute démarre. Réessaie dans un instant.", "warn")
             else:
-                # éteinte : rien à garder cette fois, mais on l'allume pour la prochaine
-                app.log("Rien n'est gardé : l'écoute du son du PC était arrêtée. Je la lance.")
+                # éteinte : rien à garder cette fois. On l'allume (et on le garde : sinon le
+                # premier appui serait perdu à chaque lancement), mais on le dit clairement, avec
+                # de quoi l'arrêter. Page cachée : le message attend que tu reviennes.
+                app.log("Rien n'est gardé : l'écoute du son du PC était arrêtée. Je l'allume, "
+                        "elle se rallumera à chaque lancement.")
                 app.toast("Rien n'est gardé cette fois : l'écoute du son du PC était arrêtée. "
-                          "Je viens de la lancer : la prochaine fois, ce sera gardé.", "warn", 8000,
-                          action=None if self.visible else ("Voir", lambda: app.show_page("capture")))
+                          "Je viens de l'allumer : la prochaine fois, ce sera gardé. Elle se "
+                          "rallumera à chaque lancement de l'appli.", "warn",
+                          8000 if self._in_front() else 0,
+                          action=("Arrêter l'écoute", lambda: self.set_listening(False)))
                 self.set_listening(True)
+            self._beep("keep_fail")
             return
         if self._keeping:
             return
@@ -567,27 +676,30 @@ class CapturePage(Page):
         folder = app.cfg.captures_path
         stem = new_name()
 
-        def work() -> tuple[str, Path | None, float]:
+        def work() -> tuple[str, Path | None, float, str]:
+            device = str(getattr(cap, "device", "") or "").strip()  # ce qui a été écouté
             x, sr = cap.snapshot(seconds)
             if len(x) == 0 or not sr:
-                return "empty", None, 0.0
+                return "empty", None, 0.0, device
             if clips.peak_level_db(x) <= SILENT_DB:
-                return "silent", None, 0.0
+                return "silent", None, 0.0, device
             try:
                 folder.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 raise clips.ClipError("Impossible d'écrire dans le dossier des captures "
                                       f"({exc.strerror or exc}).") from exc
             out = clips.save_clip(clips.unique_path(folder, stem), x, int(sr), overwrite=False)
-            return "ok", out, len(x) / float(sr)
+            return "ok", out, len(x) / float(sr), device
 
-        def done(result: tuple[str, Path | None, float]) -> None:
+        def done(result: tuple[str, Path | None, float, str]) -> None:
             self._keeping = False
-            state, out, length = result
+            state, out, length, device = result
+            # (après la copie du son : le petit son ne peut pas finir dans cette capture)
+            self._beep("keep" if state == "ok" and out is not None else "keep_fail")
             if state == "empty":
                 app.toast("Il n'y a encore rien à garder : l'écoute vient de démarrer.", "warn")
             elif state == "silent":
-                app.toast("Rien n'est gardé : aucun son ne sortait de ton PC.", "warn", 6000)
+                app.toast(self._silent_text(device), "warn", 8000, action=see)
             elif out is not None:
                 app.log(f"Son du jeu gardé : {out.name}")
                 self._show_new = True
@@ -596,15 +708,25 @@ class CapturePage(Page):
                               "ok", 5000)
                 else:
                     app.toast(f"Gardé : {widgets.seconds(length)}. Ça t'attend dans « Son du jeu ».",
-                              "ok", 6000, action=("Voir", lambda: app.show_page("capture")))
+                              "ok", 6000, action=see)
                 self.reload()
 
         def failed(exc: BaseException) -> None:
             self._keeping = False
             log.warning("Capture non enregistrée", exc_info=exc)
+            self._beep("keep_fail")
             app.toast(f"La capture n'est pas gardée. {app.error_text(exc)}", "error", 6000)
 
         app.run_bg(work, done, failed)
+
+    def _silent_text(self, device: str) -> str:
+        """« Rien entendu » : dit QUELLE sortie a été écoutée et où en changer (le jeu peut sortir
+        ailleurs, par exemple dans un casque branché après coup)."""
+        where = THE_FAKE_MIC if is_fake_mic(device) else (f"« {device} »" if device else "ton PC")
+        how = ("choisis-le avec « Changer d'appareil »" if self.visible else
+               "choisis-le dans « Son du jeu », avec « Changer d'appareil »")
+        return (f"Rien n'est gardé : je n'ai rien entendu sur {where}. Si ton jeu sort ailleurs "
+                f"(un casque, par exemple), {how}.")
 
     # ------------------------------------------------------------------ liste des captures
     def reload(self) -> None:
