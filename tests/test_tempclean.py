@@ -285,4 +285,6 @@ def test_windows_a_loaded_dll_alone_does_not_protect_but_the_held_marker_does(tm
             kernel32.FreeLibrary(handle._handle)
         for marker in held:
             marker.close()
-    assert sorted(tempclean.clean(tmp_path, None)) == ["_MEI7003", "_MEI7004"]
+    # DLL libérées, plus rien n'est tenu : le reste renommé et le dossier libéré partent
+    assert sorted(tempclean.clean(tmp_path, None)) == [
+        "_MEI7003" + tempclean.TRASH_SUFFIX, "_MEI7004"]
