@@ -114,8 +114,90 @@ def can_press(name: str | None) -> bool:
 
 
 TYPING_WARNING = ("Attention : {key} sert aussi à écrire. Le son partira aussi quand tu écris "
-                  "dans Discord ou le tchat du jeu. Mieux vaut F1 à F12 ou le pavé numérique.")
+                  "dans Discord ou le tchat du jeu. Mieux vaut F5 à F11 ou le pavé numérique.")
 CANNOT_PRESS = "L'appli ne sait pas appuyer sur la touche {key} pour toi. Choisis-en une autre."
+# L'appli ne garde jamais une touche pour elle : le jeu la reçoit aussi (et fait son action)
+GAME_GETS_KEY = "Le jeu reçoit aussi cette touche : prends-en une qui ne sert pas dans ton jeu."
+# touches d'origine des jeux (sites de joueurs, vérifiés) : prévenir quand on les choisit
+GAME_KEY_WARNINGS: dict[str, str] = {
+    **{f"f{n}": "Attention : dans Hell Let Loose, F1 à F3 changent ta place dans le char. "
+                "Le jeu reçoit aussi la touche : tu changerais de place en même temps."
+       for n in (1, 2, 3)},
+    "f12": "Attention : F12 prend une photo de l'écran dans War Thunder et dans Steam. "
+           "Le jeu reçoit aussi la touche : tu prendrais une photo en même temps.",
+}
+
+
+def _and_list(items: list[str]) -> str:
+    """« a », « a et b », « a, b et c »."""
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " et " + items[-1]
+
+
+def key_clash(app: Any, key: str | None, me: str | None = None) -> str:
+    """Ce qui se passe VRAIMENT quand ``key`` sert à plusieurs choses (texte simple, ou « »).
+
+    ``me`` : qui reçoit la touche (``"hotkey:<nom>"``, ``"pad:<id>"``, ``"fire_key"``…), ou
+    ``None`` pour un simple constat. Mêmes règles que l'écoute du clavier : les raccourcis de
+    l'appli passent avant les boutons de soundboard (dans l'ordre des réglages), puis le
+    premier bouton de la liste ; la touche de tir, elle, compte le tir ET lance l'autre chose.
+    """
+    if not key or not hasattr(app, "key_users"):
+        return ""
+    name = key_label(key)
+    others = [(who, label) for who, label in app.key_users(key) if who != me]
+    if not others:
+        return ""
+    if me == "ptt_key" or any(who == "ptt_key" for who, _ in others):
+        labels = _and_list([label for _, label in others])
+        return f"{name} sert aussi pour {labels}. Change l'une des deux."
+    cfg = getattr(app, "cfg", None) or {}
+    try:
+        from wt_soundboard.engine import HOTKEY_NAMES
+    except Exception:  # noqa: BLE001 - pragma: no cover - par prudence
+        HOTKEY_NAMES = ()  # noqa: N806
+    hotkeys = cfg.get("hotkeys") if hasattr(cfg, "get") else None
+    hotkey_order = list(hotkeys) if isinstance(hotkeys, dict) else []
+    pads = cfg.get("pads") if hasattr(cfg, "get") else None
+    pad_order = [str(p.get("id")) for p in pads or () if isinstance(p, dict)]
+
+    def rank(who: str | None) -> tuple[int, int] | None:
+        """Plus petit = gagne. ``None`` : ne lance rien (le tir, ou inconnu)."""
+        if not who:
+            return None
+        if who.startswith("hotkey:"):
+            hotkey = who[len("hotkey:"):]
+            if hotkey in HOTKEY_NAMES:
+                return 0, HOTKEY_NAMES.index(hotkey)
+            return 1, hotkey_order.index(hotkey) if hotkey in hotkey_order else len(hotkey_order)
+        if who.startswith("pad:"):
+            pad = who[len("pad:"):]
+            return 2, pad_order.index(pad) if pad in pad_order else len(pad_order)
+        return None
+
+    mine = "ce bouton" if (me or "").startswith("pad:") else "ce raccourci"
+    actions = [(rank(who), who, label) for who, label in others if rank(who) is not None]
+    if rank(me) is not None:
+        actions.append((rank(me), me, mine))
+    fire = me == "fire_key" or any(who == "fire_key" for who, _ in others)
+    labels = _and_list([label for _, label in others])
+    parts = [f"{name} sert aussi pour {labels}." if me else f"{name} sert pour {labels}."]
+    actions.sort(key=lambda item: item[0])
+    winner = actions[0] if actions else None
+    losers = actions[1:]
+    if winner is not None and losers:
+        lost = " ni ".join(label for _, _, label in losers)
+        parts.append(f"Avec {name}, c'est {winner[2]} qui marchera, pas {lost}.")
+    if fire and winner is not None:
+        what = winner[2]
+        if me == "fire_key" or winner[1] == me:
+            parts.append(f"Chaque tir lancera aussi {what}.")
+        else:
+            parts.append(f"{name} est aussi ta touche de tir : chaque tir lancera {what}.")
+        if winner[1].startswith("pad:"):
+            parts.append("Et ton son de tir risque de ne plus partir, car un son joue déjà.")
+    return " ".join(parts)
 
 
 def fr(text: str) -> str:
@@ -1493,6 +1575,11 @@ class KeyPicker(ttk.Frame):
     ``must_press=True`` (touche pour parler) : refuse une touche que l'appli ne sait pas
     appuyer pour le joueur. ``warn_typing=True`` (raccourci qui joue un son, bouton de
     soundboard) : prévient quand la touche sert aussi à écrire (lettre, chiffre, Espace).
+    ``who`` : à qui est la touche (``"hotkey:play"``, ``"pad:<id>"``, ``"fire_key"``…), pour dire
+    laquelle des deux choses marchera quand la touche sert déjà ailleurs (``key_clash``). Sans
+    lui, on le devine (variable ``app.var("hotkeys.…")``, ou bouton de soundboard parent).
+    ``warn_game`` (par défaut : clavier seul, donc un raccourci de l'appli) : prévient quand la
+    touche fait déjà quelque chose dans le jeu (F1 à F3 dans Hell Let Loose, F12 : photo).
     Échap, ou un clic sur « Annuler », arrête l'attente sans rien changer.
     Dans une carte étroite, les boutons restent entiers : c'est le texte qui se raccourcit.
     """
@@ -1503,9 +1590,12 @@ class KeyPicker(ttk.Frame):
     def __init__(self, parent: tk.Misc, app: Any, variable: tk.StringVar, *,
                  on_change: Callable[[str], None] | None = None, exclusive: bool = False,
                  allow_clear: bool = True, mouse: bool = False, compact: bool = False,
-                 width: int | None = None, must_press: bool = False, warn_typing: bool = False):
+                 width: int | None = None, must_press: bool = False, warn_typing: bool = False,
+                 who: str | None = None, warn_game: bool | None = None):
         super().__init__(parent)
         self.app = app
+        self.who = who
+        self.warn_game = (not mouse) if warn_game is None else warn_game
         self.variable = variable
         self.on_change = on_change
         self.exclusive = exclusive
@@ -1560,11 +1650,26 @@ class KeyPicker(ttk.Frame):
             name = self.variable.get()
         except tk.TclError:
             name = ""
+        game = (" " + GAME_GETS_KEY) if self.warn_game else ""
         if self.listening:
-            return "Appuie sur la touche voulue (Échap pour annuler)."
+            return "Appuie sur la touche voulue (Échap pour annuler)." + game
         if not name:
-            return "Pas de touche. Clique, puis appuie sur la touche voulue."
-        return f"Touche : {key_label(name)}. Clique pour la changer."
+            return "Pas de touche. Clique, puis appuie sur la touche voulue." + game
+        return f"Touche : {key_label(name)}. Clique pour la changer." + game
+
+    def owner(self) -> str | None:
+        """À qui est cette touche (voir ``key_clash``) : donné, ou deviné."""
+        if self.who:
+            return self.who
+        for key, bound in (getattr(self.app, "_vars", None) or {}).items():
+            if bound is self.variable:
+                if key in ("fire_key", "ptt_key"):
+                    return key
+                if key.startswith("hotkeys."):
+                    return "hotkey:" + key[len("hotkeys."):]
+                return None
+        pad_id = getattr(self.master, "pad_id", None)  # case d'un bouton de soundboard
+        return f"pad:{pad_id}" if isinstance(pad_id, str) and pad_id else None
 
     def _prompt(self) -> str:
         """Phrase d'attente : la plus longue qui tient dans la place du texte."""
@@ -1739,17 +1844,23 @@ class KeyPicker(ttk.Frame):
             app.toast(CANNOT_PRESS.format(key=key_label(name)), "error", 6000)
             return False
         users: list[tuple[str, str]] = []
+        me = self.owner()
         if name and hasattr(app, "key_users"):
-            users = list(app.key_users(name))
+            users = [(who, label) for who, label in app.key_users(name) if who != me]
         if users:
-            names = ", ".join(label for _, label in users)
+            names = _and_list([label for _, label in users])
             if self.exclusive or any(who == "ptt_key" for who, _ in users):
                 app.toast(f"{key_label(name)} sert déjà pour {names}. Choisis une autre touche.",
                           "error", 6000)
                 return False
-            app.toast(f"Attention : {key_label(name)} sert aussi pour {names}.", "warn", 6000)
+            # dire laquelle des deux choses marchera vraiment (pas seulement « sert aussi »)
+            clash = key_clash(app, name, me or "?")
+            app.toast("Attention : " + (clash or f"{key_label(name)} sert aussi pour {names}."),
+                      "warn", 9000)
         if self.warn_typing and is_typing_key(name):
             app.toast(TYPING_WARNING.format(key=key_label(name)), "warn", 9000)
+        elif self.warn_game and name in GAME_KEY_WARNINGS:
+            app.toast(GAME_KEY_WARNINGS[name], "warn", 9000)
         self.variable.set(name)
         if hasattr(app, "rebind_inputs"):
             app.rebind_inputs()
@@ -1797,10 +1908,26 @@ class Dialog(tk.Toplevel):
                                        padding=(pad, pad, pad, 0))
         if heading and title:
             self.heading_label.pack(side="top", fill="x")
-        self.body = ttk.Frame(self, padding=(pad, px(12) if heading and title else pad, pad, px(16)))
+        # le contenu est posé dans un canevas : d'habitude il le remplit simplement ; si la fenêtre
+        # ne tient pas dans l'écran (petit écran, grande taille d'interface), il défile dedans
+        # (voir fit_screen). Le canevas ne reçoit aucun réglage tant qu'il ne sert pas à défiler :
+        # un réglage lui ferait reprendre sa taille par défaut au lieu de celle du contenu.
+        self.holder = tk.Canvas(self, highlightthickness=0, borderwidth=0, width=1, height=1)
+        self.holder.pack(side="top", fill="both", expand=True)
+        self.body = ttk.Frame(self.holder,
+                              padding=(pad, px(12) if heading and title else pad, pad, px(16)))
         self.body.pack(side="top", fill="both", expand=True)
+        self.scrolling = False  # le contenu défile (la fenêtre entière ne tenait pas)
+        self.initial_focus: tk.Misc | None = None  # qui a le clavier à l'ouverture (sinon la fenêtre)
+        self._vbar: ttk.Scrollbar | None = None
+        self._hbar: ttk.Scrollbar | None = None
+        self._item: int | None = None
+        self._wide = False
+        self._fit_job: str | None = None
+        self._last_size: tuple[int, int] = (0, 0)
         self.protocol("WM_DELETE_WINDOW", self.cancel)
         self.bind("<Escape>", lambda _e: self.cancel(), add="+")
+        self.bind("<Configure>", self._on_resized, add="+")
         try:
             self.transient(self._parent_top)
         except tk.TclError:
@@ -1813,12 +1940,11 @@ class Dialog(tk.Toplevel):
         return button
 
     def show(self) -> None:
-        """Affiche la fenêtre, centrée sur l'appli."""
+        """Affiche la fenêtre, centrée sur l'appli, toujours entière dans l'écran."""
         Dialog.current = self
         self.update_idletasks()
         try:
-            x, y = self._place()
-            self.geometry(f"+{x}+{y}")
+            self.fit_screen()
         except tk.TclError:
             pass
         self.deiconify()
@@ -1831,22 +1957,188 @@ class Dialog(tk.Toplevel):
             except tk.TclError:
                 pass
         try:
-            self.focus_set()
+            (self.initial_focus or self).focus_set()
         except tk.TclError:
             pass
         if Dialog.auto is not None:
             auto = Dialog.auto
             self.after(30, lambda: auto(self) if not self.closed else None)
 
-    def _place(self) -> tuple[int, int]:
+    def _room(self) -> tuple[int, int, int, int, int, int]:
+        """``(gauche, haut, droite, bas, largeur, hauteur)`` : place du CONTENU de la fenêtre
+        dans la zone de travail, une fois comptés son cadre et sa barre de titre."""
+        left, upper, right, bottom = work_area(self._parent_top)
+        extra_w, extra_h = frame_extra(self)
+        return (left, upper, right, bottom, max(px(120), right - left - extra_w),
+                max(px(120), bottom - upper - extra_h))
+
+    def fit_screen(self) -> bool:
+        """Garde la fenêtre entière dans la zone de travail (barre de titre et ✕ compris).
+
+        Plus haute ou plus large que la place : la fenêtre prend la place qu'il y a, ses
+        boutons du bas restent visibles et le contenu défile (barre + molette). Rend vrai si le
+        contenu défile. Appelée par ``show`` (et toute seule quand la fenêtre grandit).
+        """
+        self.update_idletasks()
+        _l, _u, _r, _b, room_w, room_h = self._room()
+        if not self.scrolling:
+            want_w, want_h = self.winfo_reqwidth(), self.winfo_reqheight()
+            if want_w <= room_w and want_h <= room_h:
+                x, y = self._place()
+                self.geometry(f"+{x}+{y}")
+                return False
+            self._start_scrolling()
+        want_w, want_h = self._natural_size()
+        bar_w = self._vbar.winfo_reqwidth() if self._vbar is not None else 0
+        bar_h = self._hbar.winfo_reqheight() if self._hbar is not None else 0
+        wide = want_w > room_w
+        tall = want_h + (bar_h if wide else 0) > room_h
+        if tall and not wide:  # la barre verticale prend un peu de largeur
+            wide = want_w + bar_w > room_w
+            tall = want_h + (bar_h if wide else 0) > room_h
+        width = min(want_w + (bar_w if tall else 0), room_w)
+        height = min(want_h + (bar_h if wide else 0), room_h)
+        self._wide = wide
+        self._show_bars(tall, wide)
+        # la taille demandée reste celle du contenu entier (barres comprises, pas en plus) : ce
+        # que la fenêtre voudrait, comme avant ; c'est la taille donnée ci-dessous qui la borne
+        self.holder.configure(width=max(1, self.body.winfo_reqwidth() - (bar_w if tall else 0)),
+                              height=max(1, self.body.winfo_reqheight() - (bar_h if wide else 0)))
+        self._fit_item()
+        x, y = self._place(width, height)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self._last_size = (width, height)
+        return True
+
+    def _natural_size(self) -> tuple[int, int]:
+        """Taille qu'aurait le contenu de la fenêtre sans défilement (sans les barres)."""
+        self.update_idletasks()
+        body_w, body_h = self.body.winfo_reqwidth(), self.body.winfo_reqheight()
+        around_h = self.buttons.winfo_reqheight()
+        if self.heading_label.winfo_manager():
+            around_h += self.heading_label.winfo_reqheight()
+            body_w = max(body_w, self.heading_label.winfo_reqwidth())
+        return max(body_w, self.buttons.winfo_reqwidth()), body_h + around_h
+
+    def _start_scrolling(self) -> None:
+        """Le contenu passe dans le canevas, qui défile (une fois pour toutes)."""
+        self.scrolling = True
+        holder = self.holder
+        holder.configure(background=theme.colors["bg"], yscrollincrement=px(20),
+                         xscrollincrement=px(20),
+                         width=self.body.winfo_reqwidth(), height=self.body.winfo_reqheight())
+        self.body.pack_forget()
+        self._vbar = ttk.Scrollbar(self, orient="vertical", command=holder.yview)
+        self._hbar = ttk.Scrollbar(self, orient="horizontal", command=holder.xview)
+        holder.configure(yscrollcommand=self._vbar.set, xscrollcommand=self._hbar.set)
+        self._item = holder.create_window(0, 0, window=self.body, anchor="nw")
+        self.body.bind("<Configure>", lambda _e: self._update_region(), add="+")
+        holder.bind("<Configure>", lambda _e: self._fit_item(), add="+")
+        self.bind("<<ThemeChanged>>", lambda _e: holder.configure(background=theme.colors["bg"]),
+                  add="+")
+        for widget in (holder, self.body):
+            widget._wt_scroll = self  # noqa: SLF001 - repère pour la molette (install_wheel)
+        install_wheel(self)
+
+    def _show_bars(self, vertical: bool, horizontal: bool) -> None:
+        if self._vbar is None or self._hbar is None:
+            return
+        self._vbar.pack_forget()
+        self._hbar.pack_forget()
+        # placées avant le canevas : s'il manque de la place, c'est le canevas qui rétrécit
+        if vertical:
+            self._vbar.pack(side="right", fill="y", before=self.holder)
+        if horizontal:
+            self._hbar.pack(side="bottom", fill="x", before=self.holder)
+
+    def _fit_item(self) -> None:
+        """Le contenu prend la largeur visible (sauf s'il est plus large : il défile alors)."""
+        if self._item is None:
+            return
+        width = self.holder.winfo_width()
+        if self._wide or width <= 1:
+            width = max(width, self.body.winfo_reqwidth())
+        self.holder.itemconfigure(self._item, width=width)
+        self._update_region()
+
+    def _update_region(self) -> None:
+        if self._item is None:
+            return
+        try:
+            self.holder.configure(scrollregion=(0, 0, self.body.winfo_reqwidth()
+                                                if self._wide else self.holder.winfo_width(),
+                                                self.body.winfo_reqheight()))
+        except tk.TclError:
+            pass
+
+    def can_scroll(self) -> bool:
+        """(molette) Le contenu défile-t-il en ce moment ?"""
+        if not self.scrolling:
+            return False
+        first, last = self.holder.yview()
+        return first > 0.0 or last < 1.0
+
+    def scroll(self, steps: int) -> None:
+        """(molette) Défile de ``steps`` crans (négatif = vers le haut)."""
+        self.holder.yview_scroll(int(steps) * 3, "units")
+
+    def see(self, widget: tk.Misc) -> None:
+        """Fait défiler, si besoin, pour que ``widget`` (dans ``.body``) soit visible."""
+        if not self.scrolling:
+            return
+        self.update_idletasks()
+        try:
+            y = widget.winfo_rooty() - self.body.winfo_rooty()
+            height = widget.winfo_height()
+        except tk.TclError:
+            return
+        total = max(1, self.body.winfo_reqheight())
+        top = self.holder.canvasy(0)
+        if y < top or y + height > top + self.holder.winfo_height():
+            self.holder.yview_moveto(max(0.0, (y - px(12)) / total))
+
+    def _on_resized(self, event: tk.Event) -> None:
+        """La fenêtre a changé de taille toute seule (contenu qui grandit) : on revérifie
+        qu'elle tient dans l'écran, une fois que tout est posé."""
+        if event.widget is not self or self.closed or self._fit_job is not None:
+            return
+        size = (event.width, event.height)
+        if size == self._last_size or not self.winfo_ismapped():
+            return  # (une fenêtre déplacée par le joueur n'est jamais ramenée de force)
+        self._last_size = size
+
+        def check() -> None:
+            self._fit_job = None
+            if self.closed or not self.winfo_exists():
+                return
+            try:
+                left, upper, right, bottom, room_w, room_h = self._room()
+                w, h = self.winfo_width(), self.winfo_height()
+                if self.scrolling or w > room_w or h > room_h:
+                    self.fit_screen()
+                    return
+                # elle tient encore : on la pousse juste assez pour qu'elle rentre dans l'écran
+                extra_w, extra_h = frame_extra(self)
+                x, y = self.winfo_rootx(), self.winfo_rooty()
+                new_x = max(left, min(x, right - w - extra_w))
+                new_y = max(upper, min(y, bottom - h - extra_h))
+                if x + w > right or y + h > bottom:
+                    self.geometry(f"+{new_x}+{new_y}")
+            except tk.TclError:
+                pass
+
+        self._fit_job = self.after_idle(check)
+
+    def _place(self, w: int | None = None, h: int | None = None) -> tuple[int, int]:
         """Coin haut-gauche du cadre : centrée sur l'appli, mais toujours entière à l'écran.
 
         Le bas de la fenêtre (ses boutons) ne doit jamais passer sous la barre des tâches : on
         compte la zone de travail de Windows ET la barre de titre, que ``winfo_reqheight`` ne
-        compte pas.
+        compte pas. ``w`` × ``h`` : taille du contenu (par défaut, celle qu'il demande).
         """
         top = self._parent_top
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        w = self.winfo_reqwidth() if w is None else w
+        h = self.winfo_reqheight() if h is None else h
         x = top.winfo_rootx() + (top.winfo_width() - w) // 2
         y = top.winfo_rooty() + (top.winfo_height() - h) // 3
         left, upper, right, bottom = work_area(top)
@@ -1994,14 +2286,30 @@ def theme_window(window: tk.Misc) -> None:
 
 def confirm(parent: tk.Misc, title: str, message: str, *, ok_text: str = "Oui",
             cancel_text: str = "Annuler", danger: bool = False) -> bool:
-    """Question oui / non. Vrai si le joueur accepte."""
+    """Question oui / non. Vrai si le joueur accepte.
+
+    ``danger=True`` (le bouton rouge efface ou jette quelque chose) : Entrée choisit TOUJOURS le
+    bouton sûr (``cancel_text``), qui a le clavier dès l'ouverture. Seul un clic (ou Espace
+    après avoir choisi le bouton rouge avec Tab) fait la chose dangereuse : un Échap puis
+    Entrée par réflexe ne jette plus rien.
+    """
     dlg = Dialog(parent, title)
     ttk.Label(dlg.body, text=fr(message), wraplength=px(420), justify="left").pack(anchor="w")
     ok = dlg.add_button(ok_text, lambda: dlg.close(True),
                         style="Danger.TButton" if danger else "Accent.TButton")
-    dlg.add_button(cancel_text, dlg.cancel)
-    dlg.bind("<Return>", lambda _e: dlg.close(True), add="+")
+    safe = dlg.add_button(cancel_text, dlg.cancel)
+    if danger:
+        # c'est la liaison de la fenêtre qui décide ce que fait Entrée (pas le bouton qui a le
+        # clavier) ; le clavier sur le bouton sûr montre seulement au joueur lequel Entrée choisit
+        for sequence in ("<Return>", "<KP_Enter>"):
+            dlg.bind(sequence, lambda _e: dlg.cancel(), add="+")
+            # même si le bouton rouge a le clavier (Tab) : Entrée ne l'appuie pas
+            ok.bind(sequence, lambda _e: (dlg.cancel(), "break")[1])
+        dlg.initial_focus = safe
+    else:
+        dlg.bind("<Return>", lambda _e: dlg.close(True), add="+")
     dlg.ok_button = ok  # type: ignore[attr-defined]
+    dlg.cancel_button = safe  # type: ignore[attr-defined]
     return bool(dlg.wait())
 
 
