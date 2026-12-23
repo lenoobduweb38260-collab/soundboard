@@ -698,3 +698,65 @@ def test_note_and_moved_text_after_taking_the_old_install(tmp_path):
     assert config_mod.leave_moved_note(old, data)
     text = (old / config_mod.MOVED_NOTE).read_text("utf-8")
     assert str(data) in text and "copiés" in text
+
+
+def test_one_unreadable_sound_does_not_stop_the_settings_coming_back(tmp_path, monkeypatch):
+    """Un seul fichier illisible là-bas (OneDrive pas synchronisé, fichier occupé…) : les autres
+    sons ET les réglages sont repris ; la reprise est dite incomplète (reproposée), et la fois
+    d'après le fichier manquant arrive. Le disque plein, lui, arrête tout de suite."""
+    import shutil
+
+    old = _old_install(tmp_path / "ancien")
+    (old / "config.json").write_text(json.dumps({"cooldown": 7.0, "ptt_key": "v"}), "utf-8")
+    (old / "sounds" / "germany" / "reload" / "autre.wav").write_bytes(b"RIFF-AUTRE")
+    data = tmp_path / "Local" / "WT Soundboard"
+    real = shutil.copyfile
+
+    def locked(src, dst, *a, **k):
+        if Path(src).name == "ma_voix.wav":
+            raise PermissionError(13, "fichier occupé")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(shutil, "copyfile", locked)
+    with pytest.raises(config_mod.PartialCopy):
+        config_mod.copy_old_install(old, data)
+    assert (data / "sounds" / "germany" / "reload" / "autre.wav").read_bytes() == b"RIFF-AUTRE"
+    assert (data / "calibration" / "gate_x.png").exists()
+    assert Config(data / "config.json")["ptt_key"] == "v"  # réglages repris quand même
+    assert not (data / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()
+    monkeypatch.setattr(shutil, "copyfile", real)
+    config_mod.copy_old_install(old, data)
+    assert (data / "sounds" / "germany" / "reload" / "ma_voix.wav").read_bytes() == b"RIFF"
+    # disque plein : on n'essaie pas tous les autres fichiers
+    tried: list[str] = []
+
+    def full(src, dst, *a, **k):
+        tried.append(Path(src).name)
+        raise OSError(28, "No space left on device")
+
+    other = tmp_path / "Local2"
+    monkeypatch.setattr(shutil, "copyfile", full)
+    with pytest.raises(OSError) as exc:
+        config_mod.copy_old_install(old, other)
+    assert not isinstance(exc.value, config_mod.PartialCopy) and len(tried) == 1
+    assert not (other / "config.json").exists()
+
+
+def test_second_try_does_not_bring_back_a_sound_deleted_meanwhile(tmp_path):
+    """Après une reprise ratée, le joueur supprime ici un son déjà repris (il part dans la
+    corbeille) : la reprise suivante ne le remet pas. Mais un son que l'ancienne version avait
+    à la fois dans sa corbeille et à sa place revient bien à sa place."""
+    old = _old_install(tmp_path / "ancien")
+    reload_dir = old / "sounds" / "germany" / "reload"
+    (reload_dir / "garde.wav").write_bytes(b"RIFF-GARDE")
+    (old / "sounds" / ".corbeille" / "germany" / "reload").mkdir(parents=True)
+    (old / "sounds" / ".corbeille" / "germany" / "reload" / "garde.wav").write_bytes(b"RIFF-GARDE")
+    data = tmp_path / "Local" / "WT Soundboard"
+    config_mod.copy_old_install(old, data, with_settings=False)
+    here = data / "sounds" / "germany" / "reload"
+    trash = data / "sounds" / ".corbeille" / "germany" / "reload"
+    (here / "ma_voix.wav").rename(trash / "ma_voix.wav")  # 🗑 dans la nouvelle version
+    (here / "garde.wav").unlink()  # pas encore copié la première fois (panne)
+    config_mod.copy_old_install(old, data)
+    assert not (here / "ma_voix.wav").exists() and (trash / "ma_voix.wav").exists()
+    assert (here / "garde.wav").read_bytes() == b"RIFF-GARDE"

@@ -1322,6 +1322,11 @@ class App(tk.Tk):
             log.warning("Reprise de l'ancienne version incomplète : %s", exc)
             if self._closing:
                 return
+            if isinstance(exc, config_mod.PartialCopy):  # quelques sons seulement : les
+                try:  # réglages sont quand même repris
+                    self._merge_old_settings(folder)
+                except (OSError, ValueError) as again:
+                    log.warning("Réglages de l'ancienne version non repris : %s", again)
             self.cfg["old_install_dir"] = str(folder)
             self.cfg["old_install_done"] = False
             self.cfg["old_install_refused"] = False
@@ -1361,9 +1366,16 @@ class App(tk.Tk):
         Seulement dans l'exe (``current`` / ``remove`` : pour les essais)."""
         if self._closing or (current is None and not getattr(sys, "frozen", False)):
             return
+        if self.grab_current() is not None:  # une autre question est ouverte : après elle
+            self.after(OLD_EXE_DELAY_MS, lambda: self.offer_old_exe_removal(remove=remove,
+                                                                             current=current))
+            return
         current = Path(current or sys.executable)
         kept = {str(p) for p in self.cfg.get("old_exe_kept", []) if isinstance(p, str)}
-        folders = [current.parent, self.cfg.get("old_install_dir") or None]
+        # le dossier de l'ancienne version : seulement une fois tout repris (sinon son exe est
+        # encore le seul moyen de retrouver ses sons, et la reprise ne serait plus reproposée)
+        taken = self.cfg.get("old_install_done") is True
+        folders = [current.parent, (self.cfg.get("old_install_dir") or None) if taken else None]
         olds = [p for p in find_old_exes(folders, current) if str(p) not in kept]
         if not olds:
             return

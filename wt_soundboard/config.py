@@ -517,7 +517,9 @@ def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
     entier) ; l'ancien dossier n'est pas touché. Chaque fichier est copié à côté puis renommé.
     Réglages : ``config.json`` copié s'il n'y en a pas encore ; sinon (reprise refaite après
     une panne) fusionné avec ceux de cette version (``merge_old_settings``). Rend le nombre
-    de fichiers copiés. Lève OSError si une copie échoue, ValueError si le dossier est énorme.
+    de fichiers copiés. Un son déjà mis à la corbeille ici n'est pas recopié. Disque plein :
+    OSError tout de suite. Quelques fichiers illisibles : les autres (et les réglages) sont
+    copiés, puis ``PartialCopy`` (une OSError). ValueError si le dossier est énorme.
     """
     old, data = Path(old), Path(data)
     data.mkdir(parents=True, exist_ok=True)
@@ -529,38 +531,106 @@ def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
             folders.append(sounds_dir)
     except (OSError, ValueError, AttributeError):
         pass
-    files: list[tuple[Path, Path]] = []
+    files: list[tuple[Path, Path, Path | None]] = []
     for name in folders:
         src = old / name
         if not src.is_dir():
             continue
+        # corbeille de cette version : un son repris puis supprimé ici n'est pas recopié
+        trash = data / name / TRASH_FOLDER if name not in ("captures", "calibration") else None
         for path in src.rglob("*"):
             if path.is_file() and not path.name.endswith(".part"):
-                files.append((path, data / path.relative_to(old)))
+                files.append((path, data / path.relative_to(old),
+                              trash / path.relative_to(src) if trash is not None else None))
                 if len(files) > OLD_INSTALL_MAX_FILES:
                     raise ValueError("trop de fichiers dans l'ancien dossier")
     copied = 0
-    for src, dest in files:
-        if dest.exists() and not _truncated_copy(src, dest):
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        _copy_content(src, dest)
-        copied += 1
-    if not with_settings:
-        return copied
-    # en dernier : la copie des sons est finie
+    missed: list[OSError] = []
+    for src, dest, trashed in files:
+        try:
+            if dest.exists() and not _truncated_copy(src, dest):
+                continue
+            if (not dest.exists() and trashed is not None
+                    and _in_trash(src, trashed, old / trashed.relative_to(data))):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _copy_content(src, dest)
+            copied += 1
+        except OSError as exc:
+            if _disk_full(exc):
+                raise  # inutile d'essayer les autres : rien ne passera
+            # un seul fichier illisible (OneDrive pas synchronisé, fichier occupé…) : les autres
+            # sons et les réglages sont quand même repris ; la reprise sera reproposée
+            log.warning("Reprise : %s non copié (%s)", src.name, exc)
+            missed.append(exc)
+    if with_settings:
+        # en dernier : la copie des sons est finie
+        copied += _take_old_settings(old, data)
+    if missed:
+        raise PartialCopy(missed[0].errno, f"{len(missed)} fichier(s) non copié(s) : {missed[0]}",
+                          copied=copied)
+    return copied
+
+
+class PartialCopy(OSError):
+    """Reprise incomplète : quelques fichiers n'ont pas pu être copiés, le reste l'a été
+    (réglages compris si demandés). ``copied`` : nombre de fichiers copiés."""
+
+    def __init__(self, code: int | None, text: str, copied: int = 0):
+        super().__init__(code, text)
+        self.copied = copied
+
+
+TRASH_FOLDER = ".corbeille"  # (= library.TRASH : la corbeille du dossier des sons)
+
+
+def _disk_full(exc: OSError) -> bool:
+    import errno
+
+    return exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112)
+
+
+def _in_trash(src: Path, trashed: Path, old_trashed: Path) -> bool:
+    """Vrai si la corbeille de cette version a déjà une copie identique de ``src`` (même nom,
+    ou nom_2… : le joueur l'a supprimée ici après une première reprise). Une copie qui vient de
+    la corbeille de l'ancienne version (``old_trashed`` : même place là-bas) ne compte pas."""
+    import filecmp
+
+    try:
+        folder = trashed.parent
+        if not folder.is_dir():
+            return False
+        stem, suffix = trashed.stem.casefold(), trashed.suffix.casefold()
+        size = src.stat().st_size
+        for item in folder.iterdir():
+            name = item.name.casefold()
+            if not (name.startswith(stem) and name.endswith(suffix) and item.is_file()
+                    and item.stat().st_size == size and filecmp.cmp(src, item, shallow=False)):
+                continue
+            twin = old_trashed.parent / item.name
+            if twin.is_file() and filecmp.cmp(twin, item, shallow=False):
+                continue  # recopiée depuis la corbeille de l'ancienne version
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _take_old_settings(old: Path, data: Path) -> int:
+    """Réglages de l'ancienne installation : ``config.json`` copié s'il n'y en a pas encore ;
+    sinon fusionné (``merge_old_settings``). Rend 1 si quelque chose a été écrit."""
     target = data / "config.json"
     if not target.exists():
         _write_synced_replace(target, (old / "config.json").read_bytes())
-        return copied + 1
+        return 1
     before, now = _read_raw(old / "config.json"), _read_raw(target)
     if before is None or now is None:
-        return copied  # l'un des deux est abîmé : on ne mélange rien
+        return 0  # l'un des deux est abîmé : on ne mélange rien
     merged = merge_old_settings(before, now)
     if merged != now:
         write_safely(target, json.dumps(merged, indent=2, ensure_ascii=False).encode("utf-8"))
-        copied += 1
-    return copied
+        return 1
+    return 0
 
 
 def _write_synced_replace(path: Path, data: bytes) -> None:

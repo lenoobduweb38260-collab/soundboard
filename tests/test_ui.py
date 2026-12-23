@@ -3426,6 +3426,32 @@ def test_take_old_install_button_merges_and_says_to_restart(tmp_path, monkeypatc
         application.close()
 
 
+def test_take_old_install_button_keeps_the_settings_when_one_sound_fails(tmp_path, monkeypatch):
+    """Bouton des Réglages, un seul son illisible là-bas : les réglages sont quand même repris,
+    et la reprise reste « à refaire » (le joueur est prévenu)."""
+    from wt_soundboard import config as config_mod
+
+    old = _v2_install(tmp_path / "ailleurs" / "WTSoundboard")
+    data = tmp_path / "data"
+    data.mkdir()
+
+    def partial(*_a, **_k):
+        raise config_mod.PartialCopy(13, "1 fichier(s) non copié(s)", copied=3)
+
+    monkeypatch.setattr(config_mod, "copy_old_install", partial)
+    application = make_app(data)
+    try:
+        auto_answer(lambda d: d.close(True))
+        application.take_old_install(old)
+        assert wait_for(application, lambda: application.cfg.get("old_install_dir") == str(old), 10)
+        settle(application)
+        assert application.cfg["ptt_key"] == "v"
+        assert application.cfg["old_install_done"] is False
+    finally:
+        widgets.Dialog.auto = None
+        application.close()
+
+
 def test_old_exe_is_offered_to_the_recycle_bin_once(tmp_path):
     """MIGRATION-3 : l'ancien WTSoundboard.exe à côté (mise à jour de la 2.0.x) : proposé à la
     corbeille ; « Non » : plus demandé pour ce fichier."""
@@ -3452,6 +3478,43 @@ def test_old_exe_is_offered_to_the_recycle_bin_once(tmp_path):
         auto_answer(lambda d: d.close(True))
         application.offer_old_exe_removal(current=current, remove=lambda p: removed.append(p) or True)
         assert removed == [old_exe]
+    finally:
+        widgets.Dialog.auto = None
+        application.close()
+
+
+def test_old_exe_question_waits_for_the_other_questions(tmp_path, monkeypatch):
+    """La question sur l'ancien exe ne s'ouvre pas par-dessus une autre (premier lancement…) :
+    elle attend qu'elle soit fermée. Le dossier de l'ancienne version n'est regardé qu'une
+    fois tout repris (sinon son exe est encore le seul moyen de retrouver ses sons)."""
+    monkeypatch.setattr(app_mod, "OLD_EXE_DELAY_MS", 50)
+    folder = tmp_path / "WTSoundboard"
+    folder.mkdir()
+    old_exe, current = folder / "WTSoundboard.exe", tmp_path / "WTSoundboard-2.2.exe"
+    old_exe.write_bytes(b"MZ ancien")
+    current.write_bytes(b"MZ nouveau")
+    os.utime(old_exe, (time.time() - 86400, time.time() - 86400))
+    application = make_app(tmp_path / "data")
+    try:
+        asked: list = []
+        application.cfg["old_install_dir"] = str(folder)
+        application.cfg["old_install_done"] = False  # reprise ratée : on n'y touche pas
+        auto_answer(lambda d: asked.append(1) or d.cancel())
+        application.offer_old_exe_removal(current=current, remove=lambda p: True)
+        pump(application, 0.2)
+        assert asked == []
+        application.cfg["old_install_done"] = True
+        widgets.Dialog.auto = None
+        other = widgets.Dialog(application, "Premier lancement")
+        other.show()
+        pump(application, 0.1)
+        application.offer_old_exe_removal(current=current, remove=lambda p: True)
+        auto_answer(lambda d: asked.append(1) or d.cancel())
+        pump(application, 0.3)
+        assert asked == []  # l'autre fenêtre est encore ouverte
+        other.cancel()
+        assert wait_for(application, lambda: asked == [1], 3.0)
+        assert application.cfg["old_exe_kept"] == [str(old_exe)]
     finally:
         widgets.Dialog.auto = None
         application.close()
