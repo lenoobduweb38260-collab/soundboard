@@ -56,10 +56,13 @@ MUSIC_DUCK_RELEASE = 0.4  # secondes pour la remonter
 # « tu parles » (pour baisser la musique) : le niveau moyen (RMS) du vrai micro passe le seuil
 # de radio_threshold_db pendant VOICE_ATTACK de suite (un clic de clavier ou le souffle du micro
 # ne suffisent pas), puis on reste « en train de parler » VOICE_HOLD après le dernier bout de
-# voix (pas de pompage entre les mots). Pendant le maintien, 6 dB de moins suffisent à tenir.
+# voix (pas de pompage entre les mots). Pendant le maintien, 6 dB de moins suffisent à tenir,
+# mais seulement VOICE_KEEP_MAX après la dernière fois au-dessus du seuil : un micro qui souffle
+# juste sous le seuil ne garde pas la musique baissée pour toujours.
 VOICE_ATTACK = 0.03
 VOICE_HOLD = 0.5
 VOICE_KEEP = 0.5  # seuil × 0,5 (-6 dB) pour prolonger le maintien
+VOICE_KEEP_MAX = 1.0  # secondes au plus de prolongation par une voix faible
 MUSIC_FADE = 0.05  # secondes pour que le volume de la musique passe de 0 à 1 (pas de clic)
 LIVE_SETTLE = 0.15  # attente maximale d'un fondu fait par le rappel audio
 CALLBACK_STALL = 2.0  # flux « actif » mais sans rappel depuis ce temps : il ne tourne plus
@@ -578,6 +581,7 @@ class OutputMixer:
         self.voice_threshold = 0.01  # niveau (RMS) du micro à partir duquel « tu parles » (-40 dB)
         self._voice_run = 0.0  # secondes de suite au-dessus du seuil
         self._voice_hold = 0.0  # secondes de maintien restantes (> 0 : tu parles)
+        self._voice_quiet = 0.0  # secondes depuis le dernier bloc au-dessus du seuil
         self.music_on = True  # False : la musique descend à zéro (avant de la débrancher)
         self._music_gain = 0.0  # volume réellement appliqué (rejoint music_volume en douceur)
         self._duck = 1.0  # baisse pendant un son (1 = aucune)
@@ -787,11 +791,14 @@ class OutputMixer:
         threshold = self.voice_threshold
         if not rms >= threshold:  # (un NaN compte comme du silence)
             self._voice_run = 0.0
-            if self._voice_hold > 0.0 and rms >= threshold * VOICE_KEEP:
+            self._voice_quiet += seconds
+            if (self._voice_hold > 0.0 and rms >= threshold * VOICE_KEEP
+                    and self._voice_quiet <= VOICE_KEEP_MAX):
                 self._voice_hold = VOICE_HOLD  # voix qui faiblit en fin de mot : on tient
             else:
                 self._voice_hold = max(0.0, self._voice_hold - seconds)
             return
+        self._voice_quiet = 0.0
         self._voice_run += seconds
         if self._voice_run >= VOICE_ATTACK - 1e-9 or self._voice_hold > 0.0:
             self._voice_hold = VOICE_HOLD
@@ -799,7 +806,7 @@ class OutputMixer:
     @property
     def talking(self) -> bool:
         """Le vrai micro entend que tu parles (avec le maintien ``VOICE_HOLD``)."""
-        return self._voice_hold > 0.0
+        return self.mic is not None and self._voice_hold > 0.0
 
     def _add_music(self, out: np.ndarray, block: np.ndarray, frames: int, playing: bool) -> None:
         """Ajoute la musique : volume lissé, baissée en douceur pendant un son de soundboard
@@ -809,7 +816,9 @@ class OutputMixer:
         per_second = frames / float(self.samplerate)
         g0, d0 = self._music_gain, self._duck
         g1 = _slew(g0, float(self.music_volume) if self.music_on else 0.0, per_second / MUSIC_FADE)
-        talking = self.music_duck_voice and self.mic is not None and self._voice_hold > 0.0
+        # voix coupée (volume de ta voix à 0) : personne ne t'entend, rien à laisser passer
+        talking = (self.music_duck_voice and self.mic is not None and self.mic_volume > 0.0
+                   and self._voice_hold > 0.0)
         low = (self.music_duck and playing) or talking
         floor = min(1.0, max(0.0, float(self.music_duck_gain)))
         d1 = _slew(d0, floor if low else 1.0, per_second * max(0.05, 1.0 - floor)

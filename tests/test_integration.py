@@ -488,6 +488,43 @@ def test_voice_detection_costs_nothing_without_a_mic():
     assert not cable.talking
     cable._voice_hold = 1.0  # même un état resté « tu parles » ne baisse rien sans micro
     assert np.allclose(run(cable, 5)[:, 0], 0.5)
+    assert not cable.talking  # et personne ne parle dans un micro débranché
+
+
+def test_music_comes_back_with_mic_noise_just_under_the_threshold():
+    """Micro qui souffle à -44 dB (ventilateur, PC bruyant) : sous le seuil de -40 dB, mais
+    au-dessus de la marge de maintien (-46 dB). La musique doit quand même remonter quand tu te
+    tais (avant : elle restait baissée pour toujours après la première phrase)."""
+    cable = _music_and_mic(0.5)
+    low = 0.5 * audio_mod.MUSIC_DUCK_GAIN
+    rng = np.random.default_rng(7)
+    noise = lambda s: (0.0063 * rng.standard_normal(int(s * RATE))).astype(np.float32)  # noqa: E731
+    assert np.allclose(_music_part(cable, noise(1.0)), 0.5, atol=1e-6)  # le souffle seul : rien
+    phrase = _talk(1.2, 0.0)
+    music = _music_part(cable, phrase + noise(1.2))
+    assert music[-1] == pytest.approx(low, abs=1e-4)  # tu parles : elle baisse
+    after = _music_part(cable, noise(4.0))
+    # dernière syllabe finie à 1,05 s : on tient encore un peu (voix qui faiblit)…
+    assert after[int(0.3 * RATE)] == pytest.approx(low, abs=1e-4)
+    # …mais au plus VOICE_KEEP_MAX + VOICE_HOLD, puis elle remonte en MUSIC_DUCK_RELEASE
+    back = (audio_mod.VOICE_KEEP_MAX + audio_mod.VOICE_HOLD + audio_mod.MUSIC_DUCK_RELEASE
+            - 0.15 + 0.05)  # (0,15 s de silence déjà passées dans la phrase)
+    assert back < 2.0
+    assert np.allclose(after[int(back * RATE):], 0.5, atol=1e-4)
+    assert not cable.talking and np.all(np.diff(after) >= -1e-7)
+
+
+def test_muted_voice_does_not_duck_the_music():
+    """Volume de ta voix à 0 (Réglages) : tes coéquipiers ne t'entendent pas, la musique ne
+    baisse donc pas quand tu parles (elle baisse toujours pendant un son)."""
+    cable = _music_and_mic(0.5)
+    cable.mic_volume = 0.0
+    voice = _talk(0.6, 0.0)
+    music = run(cable, len(voice) // BLOCK, voice=voice)[:, 0]  # (ta voix n'y est pas)
+    assert np.allclose(music, 0.5, atol=1e-6) and cable.talking
+    cable.play(np.zeros((int(0.3 * RATE), 2), np.float32))
+    assert _music_part(cable, np.zeros(int(0.2 * RATE), np.float32))[-1] == pytest.approx(
+        0.5 * audio_mod.MUSIC_DUCK_GAIN, abs=1e-4)
 
 
 # ====================================================================== effet radio dans le mixeur
