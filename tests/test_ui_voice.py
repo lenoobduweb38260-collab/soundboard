@@ -971,3 +971,5 @@ def test_music_card_says_lowering_the_app_lowers_it_for_the_team_too(app, live):
     assert "déjà normalement" not in page.music_card.subtitle_label.cget("text")
     hint = page.meter_hint.cget("text").replace("\u00a0", " ")
     assert "baisse aussi pour eux" in hint and "Windows" in hint and "Volume" in hint
+    # « l'application » se lirait comme cette appli-ci, où « Volume » est justement le bon réglage
+    assert "Spotify" in hint and "l'application" not in hint

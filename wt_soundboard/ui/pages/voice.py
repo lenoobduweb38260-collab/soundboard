@@ -80,8 +80,9 @@ DUCK_HINT = "Elle remonte toute seule quand tu te tais."
 MUSIC_SUBTITLE = "Tes coéquipiers entendront la musique d'une de tes applications, derrière ta voix."
 # Baisser l'appli de musique (dans l'appli ou dans le volume de Windows) la baisse AUSSI pour
 # les coéquipiers : l'appli reprend le son tel que Windows le donne. On ne promet rien d'autre.
-METER_HINT = ("Ce que tes coéquipiers reçoivent. Si tu baisses ta musique dans l'application "
-              "ou dans Windows, elle baisse aussi pour eux : règle plutôt « Volume » ici.")
+METER_HINT = ("Ce que tes coéquipiers reçoivent. Si tu baisses ta musique dans ton lecteur "
+              "(Spotify…) ou dans Windows, elle baisse aussi pour eux. Pour régler ce qu'ils "
+              "entendent, utilise plutôt « Volume » ici.")
 
 
 def _duck_db(value: Any) -> float:
