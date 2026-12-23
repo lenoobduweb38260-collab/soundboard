@@ -126,6 +126,18 @@ def tidy_ci_desktop(user32=None, kernel32=None) -> list[str]:
     return [title for _hwnd, title in found]
 
 
+def pytest_runtest_setup(item):
+    """Avant chaque essai (fil principal) : les objets Tk de l'essai d'avant (images, variables
+    d'une appli déjà fermée, pris dans des cycles) sont rendus MAINTENANT. Rendus plus tard par
+    le ramasse-miettes dans un fil de travail de l'essai suivant (fabrication des bruitages…),
+    ils attendaient pour toujours l'interpréteur Tk déjà détruit : l'essai suivant se figeait
+    (vu avec test_ui_home : la fabrication des bruitages ne finissait jamais)."""
+    if "tkinter" in sys.modules:
+        import gc
+
+        gc.collect()
+
+
 def pytest_sessionstart(session):
     """Sous Windows, la toute première fenêtre Tk d'un programme rate parfois (l'antivirus tient
     encore les fichiers de Tcl) : on en ouvre une ici, avec patience, avant les essais. L'appli
