@@ -705,6 +705,10 @@ def test_note_and_moved_text_after_taking_the_old_install(tmp_path):
     assert config_mod.leave_moved_note(old, data)
     text = (old / config_mod.MOVED_NOTE).read_text("utf-8")
     assert str(data) in text and "copiés" in text
+    raw = (old / config_mod.MOVED_NOTE).read_bytes()  # fins de ligne propres (pas de \r\r\n)
+    assert b"\r\r" not in raw and raw.count(b"\n") == 5
+    if sys.platform == "win32":
+        assert raw.count(b"\r\n") == 5
 
 
 def test_one_unreadable_sound_does_not_stop_the_settings_coming_back(tmp_path, monkeypatch):

@@ -216,10 +216,11 @@ OLD_INSTALL_FOLDERS = ("sounds", "captures", "calibration")
 OLD_INSTALL_MAX_FILES = 20000  # garde-fou : un dossier énorme n'est pas une installation de l'appli
 OLD_INSTALL_PREFIX = "wtsoundboard"  # dossiers où l'on regarde un niveau plus bas (zip de la 1.0.0)
 MOVED_NOTE = "Tes sons ont déménagé.txt"  # laissé dans l'ancien dossier après une reprise réussie
-MOVED_NOTE_TEXT = ("Tes sons et tes réglages de WT Soundboard ont été copiés ici :\r\n{data}\r\n\r\n"
-                   "La nouvelle version travaille là-bas, même si tu la lances depuis ce dossier.\r\n"
-                   "Ce dossier-ci n'est plus utilisé : garde-le comme copie de secours, ou "
-                   "supprime-le si tu veux.\r\n")
+# (des \n seuls : Windows les écrit en fins de ligne à lui, que le Bloc-notes lit bien)
+MOVED_NOTE_TEXT = ("Tes sons et tes réglages de WT Soundboard ont été copiés dans ce dossier :\n"
+                   "{data}\n\n"
+                   "La nouvelle version les prend là-bas, même si tu la lances depuis ici.\n"
+                   "Les sons de ce dossier-ci ne servent plus : garde-les comme copie de secours.\n")
 
 
 def _known_folders(home: Path | None = None) -> list[Path]:
