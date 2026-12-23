@@ -144,6 +144,245 @@ def test_batch_files_keep_windows_line_ends_whoever_copies_them():
         assert body.count(b"\n") == body.count(b"\r\n") > 0, name
 
 
+# ---------------------------------------------------------------- recette de l'exe
+def _pyinstaller_args(text: str, bat: bool) -> list[str]:
+    """Les options données à pyinstaller dans build.yml (pliée par « >- ») ou build_exe.bat
+    (lignes finies par « ^ »)."""
+    lines = text.splitlines()
+    if bat:
+        start = next(i for i, line in enumerate(lines) if "\\Scripts\\pyinstaller " in line)
+        parts = []
+        for line in lines[start:]:
+            parts.append(line.rstrip().rstrip("^"))
+            if not line.rstrip().endswith("^"):
+                break
+        words = " ".join(parts).split()
+        return words[1:words.index("run.py")]
+    # lu sans PyYAML (absent des machines Windows de la CI : l'essai y tourne aussi)
+    start = next(i for i, line in enumerate(lines) if line.strip() == "- name: Compilation")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    block = []
+    for line in lines[start + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break  # étape suivante
+        block.append(line)
+    at = next(i for i, line in enumerate(block) if line.strip() == "run: >-")
+    words = " ".join(line.strip() for line in block[at + 1:]
+                     if line.strip() and not line.strip().startswith("#")).split()
+    assert words[0] == "pyinstaller" and words[-1] == "run.py"
+    return words[1:-1]
+
+
+def _options(words: list[str]) -> set[tuple[str, str]]:
+    found, i = set(), 0
+    while i < len(words):
+        if words[i] in ("--noconfirm", "--clean", "--onefile", "--windowed"):
+            found.add((words[i], ""))
+            i += 1
+        else:
+            found.add((words[i], words[i + 1]))
+            i += 2
+    return found
+
+
+EXCLUDED = ("setuptools", "pytest", "_pytest", "pygments", "pluggy", "iniconfig",
+            "_distutils_hack", "comtypes.test")
+
+
+def test_both_recipes_build_the_same_exe_without_test_tools():
+    """build.yml et build_exe.bat : mêmes options. Les outils des essais (pytest, pygments,
+    setuptools…), installés avec requirements-lock.txt, restent hors de l'exe : 5 Mo de moins
+    à chaque mise à jour, et plus d'« import setuptools » à chaque lancement (EXE-2)."""
+    ci = _options(_pyinstaller_args(WORKFLOW.read_text("utf-8"), bat=False))
+    home = _options(_pyinstaller_args((ROOT / "build_exe.bat").read_text("utf-8"), bat=True))
+    assert ci == home, ci ^ home
+    for module in EXCLUDED:
+        assert ("--exclude-module", module) in ci, module
+    # rien dont l'appli a besoin n'est exclu (l'auto-test de l'exe le vérifie aussi)
+    excluded = {value for option, value in ci if option == "--exclude-module"}
+    assert excluded == set(EXCLUDED)
+    assert ("--manifest", "assets/wt_soundboard.manifest") in ci
+    assert ("--splash", "assets/splash.png") in ci
+
+
+def test_the_exe_manifest_keeps_pyinstaller_s_and_adds_dpi_awareness():
+    """Sans « dpiAware », l'image « Démarrage en cours… » est agrandie en flou par Windows à
+    125 % / 150 % (mesuré : fenêtre de 690 x 285 pour une image de 460 x 190). Le manifeste
+    remplace celui de PyInstaller : il doit en garder tout le reste (ECRAN-3)."""
+    import xml.dom.minidom
+
+    data = (ROOT / "assets" / "wt_soundboard.manifest").read_bytes()
+    assert data.isascii()  # (le lecteur de manifestes de Windows est pointilleux)
+    dom = xml.dom.minidom.parseString(data)
+    root = dom.documentElement
+    assert (root.tagName, root.namespaceURI) == ("assembly", "urn:schemas-microsoft-com:asm.v1")
+
+    def tags(name):
+        return dom.getElementsByTagName(name)
+
+    assert tags("requestedExecutionLevel")[0].getAttribute("level") == "asInvoker"
+    assert len(tags("supportedOS")) == 5  # Vista à Windows 10/11
+    assert tags("longPathAware")[0].firstChild.data == "true"
+    dpi = tags("dpiAware")
+    assert len(dpi) == 1 and dpi[0].firstChild.data == "true"  # mode « système », comme l'appli
+    assert dpi[0].getAttribute("xmlns") == "http://schemas.microsoft.com/SMI/2005/WindowsSettings"
+    assert not tags("dpiAwareness")  # (le mode « par écran » changerait l'appli elle-même)
+    common = [a for a in tags("assemblyIdentity")
+              if a.getAttribute("name") == "Microsoft.Windows.Common-Controls"]
+    assert len(common) == 1 and common[0].getAttribute("version") == "6.0.0.0"
+
+
+def test_splash_is_drawn_for_125_percent():
+    """L'exe dpiAware montre l'image pixel pour pixel : elle est dessinée à 1,25 (la taille
+    d'avant à 125 %, nette partout). PyInstaller réduit une image de plus de 760 x 480."""
+    tool = _load_tool("make_splash")
+    data = (ROOT / "assets" / "splash.png").read_bytes()
+    width, height = struct.unpack(">II", data[16:24])
+    assert (width, height) == (575, 238)
+    assert width <= 760 and height <= 480
+    assert tool.size() == (width, height) and tool.SCALE == 1.25
+
+
+# ---------------------------------------------------------------- auto-test et vrai démarrage
+def test_ci_selftest_needs_internet_and_the_real_start_is_checked():
+    """EXE-1 : l'auto-test de la CI doit réussir l'étape Internet (voix, mise à jour).
+    EXE-3 : l'exe est ensuite lancé comme par un double-clic (tools/check_start.py)."""
+    yaml = pytest.importorskip("yaml")
+    steps = yaml.safe_load(WORKFLOW.read_text("utf-8"))["jobs"]["build"]["steps"]
+    names = [step.get("name", "") for step in steps]
+    selftest = steps[names.index("Auto-test de l'exe")]
+    assert selftest["env"]["WT_SELFTEST_RESEAU"] == "1"
+    assert "--selftest" in selftest["run"]
+    start = steps[names.index("Vrai démarrage de l'exe")]
+    # (sans « -- » : PowerShell, le shell de la CI sous Windows, peut l'avaler)
+    assert start["run"].split() == ["python", "tools/check_start.py", "demarrage_out",
+                                    "dist/WTSoundboard.exe"]
+    assert names.index("Compilation") < names.index("Auto-test de l'exe") \
+        < names.index("Vrai démarrage de l'exe") < names.index("Paquet")
+    uploads = " ".join(str(s.get("with", {}).get("path", "")) for s in steps)
+    assert "demarrage_out/demarrage.json" in uploads
+
+
+FAKE_APP = """
+import os, signal, sys, time
+from pathlib import Path
+mode = sys.argv[1]
+data = os.environ.get("WT_SOUNDBOARD_DIR") or os.path.join(os.environ["LOCALAPPDATA"], "WT Soundboard")
+Path(data).mkdir(parents=True, exist_ok=True)
+def say(level, text):
+    with open(os.path.join(data, "wt_soundboard.log"), "a", encoding="utf-8") as f:
+        f.write(f"2026-12-23 12:00:00 {level:<7} [MainThread] wt_soundboard.ui.app: {text}\\n")
+say("INFO", "=== Démarrage ===")
+if mode == "plante":
+    say("ERROR", "L'appli n'a pas pu démarrer")
+    sys.exit(1)
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(3 if mode == "mauvais_code" else 0))
+if mode != "jamais":
+    say("INFO", "Interface prête, version dev")
+if mode == "erreur":
+    say("ERROR", "Erreur dans la page Accueil")
+while True:
+    time.sleep(0.05)
+"""
+
+
+def _check_fake(tmp_path, mode, **kwargs):
+    tool = _load_tool("check_start")
+    app = tmp_path / "fausse_appli.py"
+    app.write_text(FAKE_APP, encoding="utf-8")
+    out = tmp_path / f"out_{mode}"
+    kwargs.setdefault("settle", 0.1)
+    report = tool.check([sys.executable, str(app), mode], out, second=False, **kwargs)
+    assert json.loads((out / "demarrage.json").read_text("utf-8")) == report
+    return report, out
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="fermeture par SIGTERM (hors Windows)")
+def test_check_start_passes_a_normal_start(tmp_path):
+    report, out = _check_fake(tmp_path, "ok")
+    assert report["ok"] and report["problems"] == [] and report["exit_code"] == 0, report
+    # l'exe range ses données dans %LOCALAPPDATA%\WT Soundboard : un profil neuf, à part
+    assert report["data"] == str(out / "profil" / "AppData" / "Local" / "WT Soundboard")
+    assert "Interface prête" in (out / "wt_soundboard.log").read_text("utf-8")
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="fermeture par SIGTERM (hors Windows)")
+@pytest.mark.parametrize("mode, problem", [
+    ("plante", "s'est arrêtée toute seule au démarrage (code 1)"),
+    ("jamais", "fenêtre pas prête"),
+    ("erreur", "erreur dans le journal"),
+    ("mauvais_code", "fermeture avec le code 3"),
+])
+def test_check_start_catches_a_broken_start(tmp_path, mode, problem):
+    report, _out = _check_fake(tmp_path, mode, ready_timeout=3.0)
+    assert not report["ok"] and any(problem in p for p in report["problems"]), report
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="fermeture par SIGTERM (hors Windows)")
+def test_check_start_waits_for_the_welcome_window(tmp_path, monkeypatch):
+    """L'exe sur un profil vide ouvre « Bienvenue » 0,7 s après sa fenêtre : check_start
+    l'attend (au lieu d'un temps fixe, trop court sur une machine lente) et exige qu'elle
+    vienne : c'est le premier lancement du joueur (ask_first_run, jamais vu par l'auto-test)."""
+    tool = _load_tool("check_start")
+    app = tmp_path / "fausse_appli.py"
+    app.write_text(FAKE_APP, encoding="utf-8")
+    monkeypatch.setattr(tool, "WELCOME_TIMEOUT", 0.5)
+    monkeypatch.setattr(tool, "windows_of", lambda pid: [(1, "WT Soundboard")])
+    report = tool.check([sys.executable, str(app), "ok"], tmp_path / "sans", second=False,
+                        welcome=True, ready_timeout=10.0)
+    assert not report["ok"] and report["welcome"] is False, report
+    assert any("« Bienvenue » ne s'ouvre pas" in p for p in report["problems"]), report
+    seen = []
+
+    def windows(pid):
+        seen.append(pid)  # la fenêtre « Bienvenue » arrive un peu après
+        return [(1, "WT Soundboard")] + ([(2, "Bienvenue")] if len(seen) > 2 else [])
+
+    monkeypatch.setattr(tool, "WELCOME_TIMEOUT", 10.0)
+    monkeypatch.setattr(tool, "windows_of", windows)
+    report = tool.check([sys.executable, str(app), "ok"], tmp_path / "avec", second=False,
+                        welcome=True, ready_timeout=10.0)
+    assert report["ok"] and report["welcome"] is True, report
+    assert report["windows"] == ["WT Soundboard", "Bienvenue"]
+
+
+def test_check_start_catches_a_real_start_that_the_selftest_would_not_see(tmp_path):
+    """Le vrai démarrage (run.py → gui.main) cassé, ici « une seule appli à la fois » :
+    l'auto-test passait quand même (il crée l'appli lui-même). check_start le voit."""
+    tool = _load_tool("check_start")
+    broken = tmp_path / "demarrage_casse.py"
+    broken.write_text(
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "from wt_soundboard.ui import app\n"
+        "def boom(*a, **k):\n    raise RuntimeError('cassé exprès')\n"
+        "app.single_instance = boom\n"
+        f"sys.argv = [{str(ROOT / 'run.py')!r}]\n"
+        f"runpy.run_path({str(ROOT / 'run.py')!r}, run_name='__main__')\n", encoding="utf-8")
+    report = tool.check([sys.executable, str(broken)], tmp_path / "out", source=True,
+                        ready_timeout=60.0, second=False)
+    assert not report["ok"]
+    assert "s'est arrêtée toute seule au démarrage (code 1)" in report["problems"][0], report
+    assert report["data"] == str(tmp_path / "out" / "donnees")
+
+
+def test_check_start_reads_its_command_line(tmp_path):
+    tool = _load_tool("check_start")
+    assert tool.parse([str(tmp_path), "--", "dist/WTSoundboard.exe"]) == (
+        tmp_path.resolve(), False, ["dist/WTSoundboard.exe"])
+    assert tool.parse(["x", "--dossier-appli", "--", "python", "run.py"])[1:] == (
+        True, ["python", "run.py"])
+    assert tool.parse(["x", "dist/a.exe"])[1:] == (False, ["dist/a.exe"])
+    assert tool.parse(["x", "--dossier-appli", "python", "run.py"])[1:] == (
+        True, ["python", "run.py"])
+    for bad in ([], ["x"], ["x", "--"], ["a", "b", "--", "c"], ["x", "--dossier-appli"]):
+        with pytest.raises(SystemExit):
+            tool.parse(bad)
+    assert tool.bad_lines("2026 INFO    [M] x: ok\n2026 ERROR   [M] x: aïe\n"
+                          "2026 WARNING [M] x: L'appli n'a pas pu démarrer\n") == [
+        "2026 ERROR   [M] x: aïe", "2026 WARNING [M] x: L'appli n'a pas pu démarrer"]
+
+
 # ---------------------------------------------------------------- LISEZ-MOI
 def _constant(module: str, name: str) -> str:
     """Un texte de l'interface, lu dans le code sans l'importer (pas de Tk ici)."""
