@@ -314,7 +314,8 @@ class HelpPage(Page):
             "(Juno Beach) et Afrikakorps (cartes d'Afrique) sont dans la liste des factions.",
             "Par cases : ajoute toujours une sous-case, et si possible deux (exemple : E5-7-3). "
             "Sans elles, la distance peut être fausse de plus de 100 m.",
-            "« Mesurer sur la carte » (ou F4 en jeu, carte ouverte) : l'appli prend une photo de "
+            "« Mesurer sur la carte » (ou ta touche en jeu, carte ouverte, à choisir dans la page "
+            "Artillerie : aucune au départ) : l'appli prend une photo de "
             "ton écran, tu cliques sur ta pièce, puis sur la cible. L'appli ne lit pas le ping "
             "toute seule : tu cliques dessus. Le jeu doit être en « fenêtré sans bordure ».",
             "« Garder le résultat au-dessus du jeu » montre une mini-fenêtre par-dessus le jeu "

@@ -4,7 +4,7 @@ Que du calcul et de l'affichage : cette page n'envoie ni touche ni clic au jeu.
 Clés de config (créées ici) : ``arty_gun``, ``arty_distance``, ``arty_tilt``, ``arty_height``,
 ``arty_scale``, ``arty_map_gun``, ``arty_overlay``, ``arty_overlay_pos``, ``arty_overlay_ok`` (vrai une
 fois que le joueur a lu l'avertissement de la mini-fenêtre et l'a allumée quand même), et les raccourcis
-``hotkeys.arty_map`` (F4) et ``hotkeys.arty_quick`` (aucun).
+``hotkeys.arty_map`` (aucune touche d'office) et ``hotkeys.arty_quick`` (aucun).
 """
 
 from __future__ import annotations
@@ -40,7 +40,11 @@ MAP_HELP_NO_KEY = ("Ouvre ta carte dans le jeu, puis clique sur « Mesurer sur l
                    "prend une photo de ton écran : tu cliques sur ta pièce, puis sur la cible. "
                    "Le jeu doit être en « fenêtré sans bordure ». "
                    "Choisis une touche ci-dessus pour le faire sans quitter le jeu.")
-MAP_DEFAULT_KEY = "f4"
+MAP_DEFAULT_KEY = ""  # aucune touche d'office (voir _free_default_key)
+OLD_MAP_KEY = "f4"  # touche mise d'office par les versions 2.0.0 à 2.1.0
+OLD_F4_DONE = "arty_map_f4_dropped"
+OLD_F4_LOG = ("Artillerie : F4 n'ouvre plus « Mesurer sur la carte » d'office. "
+              "Choisis ta touche dans la page Artillerie si tu t'en sers.")
 MAP_HONEST = "L'appli ne lit pas le ping toute seule : tu cliques dessus."
 GRID_COARSE = ("Sans sous-case, ça peut être faux de 150 m ou plus. Ajoute la sous-case "
                "(par exemple E5-7) ou mesure sur la carte.")
@@ -152,6 +156,7 @@ class ArtilleryPage(Page):
             self.overlay_var.set(False)
             app.log("Artillerie : mini-fenêtre éteinte (avertissement pas encore lu).")
         self._asking_overlay = False
+        self._drop_old_f4()
         self.map_key = app.var("hotkeys.arty_map", default=self._free_default_key(),
                                on_change=self._refresh_map_card)
         self.quick_key = app.var("hotkeys.arty_quick", default="")
@@ -359,18 +364,24 @@ class ArtilleryPage(Page):
             fill="x", pady=(px(8), 0))
 
     def _free_default_key(self) -> str:
-        """F4 pour « Mesurer sur la carte », sauf si F4 sert déjà (un bouton, le tir…) : aucune.
+        """Aucune touche d'office pour « Mesurer sur la carte » : le joueur la choisit.
 
-        Ne compte qu'au premier lancement : ensuite la touche choisie est dans la config.
+        Cette fenêtre couvre tout l'écran et prend les clics : une touche donnée d'office (F4
+        jusqu'à la 2.1.0) l'ouvrait en pleine partie de War Thunder chez qui ne joue pas à Hell
+        Let Loose. Le F4 rangé par ces versions est enlevé une fois (voir ``_drop_old_f4``).
         """
-        hotkeys = self.app.cfg.get("hotkeys")
-        if isinstance(hotkeys, dict) and "arty_map" in hotkeys:
-            return MAP_DEFAULT_KEY  # (sans effet : la valeur rangée est gardée)
-        try:
-            taken = bool(self.app.key_users(MAP_DEFAULT_KEY))
-        except Exception:  # noqa: BLE001 - dans le doute, on ne vole aucune touche
-            taken = True
-        return "" if taken else MAP_DEFAULT_KEY
+        return ""
+
+    def _drop_old_f4(self) -> None:
+        """Enlève une fois le F4 qu'avaient mis d'office les versions 2.0.0 à 2.1.0."""
+        cfg = self.app.cfg
+        if cfg.get(OLD_F4_DONE):
+            return
+        cfg[OLD_F4_DONE] = True
+        hotkeys = cfg.get("hotkeys")
+        if isinstance(hotkeys, dict) and str(hotkeys.get("arty_map", "")).lower() == OLD_MAP_KEY:
+            hotkeys["arty_map"] = ""
+            self.app.log(OLD_F4_LOG)
 
     # ================================================================ valeurs
     @staticmethod

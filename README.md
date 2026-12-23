@@ -150,7 +150,7 @@ Choisis ta faction et ta pièce (artillerie fixe ou canon automoteur), donne la 
 cible : l'appli te dit quel nombre régler sur ton viseur (en millièmes).
 
 - Canadiens (Juno Beach) et Afrikakorps (cartes d'Afrique) sont dans la liste des factions.
-- **Mesurer sur la carte** (ou **F4** en jeu, carte ouverte) : l'appli prend une photo de ton
+- **Mesurer sur la carte** (ou ta touche en jeu, carte ouverte : choisis-la dans la page Artillerie) : l'appli prend une photo de ton
   écran ; tu tires un trait sur une ligne de la grille pour l'échelle, sur plusieurs cases si
   tu peux (c'est plus juste), tu cliques sur ta pièce, puis sur la cible. La place de ta pièce
   est redemandée à chaque nouvelle carte. Le jeu doit être en « fenêtré sans bordure ».
@@ -177,7 +177,7 @@ premiers tirs. Le calcul d'artillerie n'envoie aucune touche ni aucun clic au je
 | **F9** | Pause / reprise |
 | **F10** | Nation suivante |
 | **F6** | Garder les dernières secondes du son du jeu |
-| **F4** | Mesurer sur la carte (artillerie) |
+| (à choisir) | Mesurer sur la carte (artillerie) : aucune touche au départ |
 | **Pause Attn** | Couper tous les sons (une musique de bouton…) |
 | F7 | Photo de l'écran (réglages avancés seulement) |
 
@@ -231,7 +231,7 @@ les informations que War Thunder donne lui-même sur ce PC.
   **Appli**. Elle n'envoie rien de toi.
 - **Écran** : si tu lui as appris une image (**Détection à l'écran**), elle regarde ces coins
   de ton écran plusieurs fois par seconde. Sinon, elle ne prend une photo que quand tu le lui
-  demandes (**Mesurer sur la carte**, **F4**, **F7**). Les photos restent sur ton PC : elle
+  demandes (**Mesurer sur la carte**, sa touche si tu en as choisi une, **F7**). Les photos restent sur ton PC : elle
   n'en envoie aucune.
 - **Tes données** : tout est dans le dossier de l'appli (**Réglages**, onglet **Appli**,
   **📁 Ouvrir le dossier de l'appli**). Pour tout effacer : ferme l'appli et supprime ce

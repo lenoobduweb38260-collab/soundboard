@@ -154,7 +154,7 @@ def test_page_builds_with_defaults(app, page):
     assert isinstance(page, page_mod.ArtilleryPage)
     assert page.title == "Artillerie" and app.errors == []
     assert app.cfg["arty_gun"] == "fixe_us" and app.cfg["arty_distance"] == 400
-    assert app.cfg["hotkeys"]["arty_map"] == "f4" and app.cfg["hotkeys"]["arty_quick"] == ""
+    assert app.cfg["hotkeys"]["arty_map"] == "" and app.cfg["hotkeys"]["arty_quick"] == ""
     assert "arty_map" in app.hotkey_labels and "arty_quick" in app.hotkey_labels
     assert text_of(page.mil_label) == str(artillery.solve("fixe_us", 400).mil_rounded) == "907"
     assert shown(page.unit_label) and not shown(page.message_label)
@@ -416,12 +416,12 @@ def test_settings_are_saved_and_read_back(app, page, tmp_path):
     data = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
     assert (data["arty_gun"], data["arty_distance"], data["arty_tilt"], data["arty_height"]) == (
         "spa_bishop", 612, -7.0, 12.5)
-    assert data["hotkeys"]["arty_map"] == "f4"
+    assert data["hotkeys"]["arty_map"] == ""
     from wt_soundboard.config import Config
 
     again = Config(tmp_path / "config.json")  # relu sans erreur, clés gardées
     assert again.load_error is None and again["arty_gun"] == "spa_bishop"
-    assert again["hotkeys"]["arty_map"] == "f4"
+    assert again["hotkeys"]["arty_map"] == ""
 
 
 def test_damaged_settings_do_not_break_the_page(tmp_path):
@@ -1339,14 +1339,19 @@ def test_f4_is_not_taken_from_a_button_or_the_fire_key(tmp_path, monkeypatch, fa
 
 def test_f4_chosen_before_is_kept(tmp_path):
     a, page = _app_with_config(tmp_path, {"hotkeys": {"arty_map": "f4"},
+                                          page_mod.OLD_F4_DONE: True,
                                           "pads": [{**PAD_RIRE, "key": "f4"}]})
-    try:  # le joueur l'avait choisie : on ne la lui retire pas (le doublon est annoncé ailleurs)
+    try:  # le joueur l'avait choisie (après la 2.1.0) : on ne la lui retire pas (le doublon est annoncé ailleurs)
         assert a.cfg["hotkeys"]["arty_map"] == "f4"
     finally:
         _close(a)
 
 
 def test_help_text_follows_the_map_key(app, page):
+    # aucune touche d'office : la carte dit de cliquer ou d'en choisir une
+    assert text_of(page.map_help) == page_mod.MAP_HELP_NO_KEY.replace("\u00a0", " ")
+    page.map_key.set("f4")
+    pump(app, 0.05)
     assert "appuie sur F4" in text_of(page.map_help)
     # la photo ne marche pas avec un jeu en plein écran : la carte le dit, touche ou pas
     assert "Le jeu doit être en « fenêtré sans bordure »" in text_of(page.map_help)
@@ -1587,3 +1592,25 @@ def test_overlay_drag_cut_by_the_photo_does_not_stay_stuck(app, page, fake_grab)
     measure.close()
     pump(app, 0.1)
     assert over._drag is None and over._top_job is not None
+
+
+# ============================================================================ F4 d'office
+@pytest.mark.parametrize("already_done, expected", [(False, ""), (True, "f4")])
+def test_old_default_f4_is_dropped_once(tmp_path, already_done, expected):
+    """Les versions 2.0.0 à 2.1.0 mettaient F4 d'office : en pleine partie de War Thunder,
+    F4 ouvrait une fenêtre qui couvre l'écran et prend les clics. Il est enlevé une seule fois ;
+    un F4 choisi ensuite par le joueur est gardé."""
+    data = {"hotkeys": {"arty_map": "f4"}}
+    if already_done:
+        data[page_mod.OLD_F4_DONE] = True
+    (tmp_path / "config.json").write_text(json.dumps(data), encoding="utf-8")
+    a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
+    try:
+        a.geometry("+0+0")
+        a.show_page("artillery")
+        pump(a, 0.2)
+        assert a.cfg["hotkeys"]["arty_map"] == expected
+        assert a.cfg[page_mod.OLD_F4_DONE] is True
+        assert a.key_users("f4") == ([] if expected == "" else a.key_users("f4"))
+    finally:
+        _close(a)
