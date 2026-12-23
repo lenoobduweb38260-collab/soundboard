@@ -719,7 +719,10 @@ class RecorderDialog(Dialog):
                 self._skip = float(rec.elapsed)
                 self._set_state("rec")
             else:
-                self.button.set("count", str(max(1, math.ceil(left))))
+                # (jamais plus que le compte de départ : sous Windows, l'horloge avance par pas
+                # de 15 ms, et (début + 3) - début peut valoir 3,0000000000001 : « 4 » s'affichait)
+                shown = min(math.ceil(COUNTDOWN), math.ceil(left - 1e-6))
+                self.button.set("count", str(max(1, shown)))
         elif self.state == "rec":
             rec = self._rec
             if rec is None:

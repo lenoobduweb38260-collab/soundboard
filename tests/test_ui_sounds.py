@@ -1076,6 +1076,28 @@ def test_recorder_countdown_then_records(app, mic, monkeypatch):
     assert float(np.max(np.abs(opened["x"]))) < 0.5
 
 
+def test_recorder_countdown_never_shows_more_than_its_length(app, mic, monkeypatch):
+    """Sous Windows, l'horloge avance par pas de 15 ms : (début + 3) - début pouvait valoir
+    3,0000000000001 et le rond affichait « 4 » au départ d'un compte à rebours de 3 (vu sous
+    Windows : « 31 » pour 30). Horloge figée sur une telle valeur : le rond dit « 3 »."""
+    import types
+
+    frozen = 1021.03127103125  # (frozen + 3) - frozen > 3 en nombres à virgule
+    assert (frozen + record.COUNTDOWN) - frozen > record.COUNTDOWN
+    monkeypatch.setattr(record, "time", types.SimpleNamespace(monotonic=lambda: frozen))
+    monkeypatch.setattr(app, "open_editor", lambda *a, **k: pytest.fail("rien à ouvrir"))
+    dlg = open_dialog(app)
+    dlg.countdown_var.set(True)
+    dlg.toggle()
+    wait(app, lambda: dlg.state == "count")
+    dlg._tick()  # noqa: SLF001 - un tour de l'affichage, à l'heure figée
+    assert dlg.state == "count" and dlg.button.digit == str(record.COUNTDOWN)
+    dlg.button.invoke()  # « Clique pour annuler »
+    wait(app, lambda: dlg.state == "idle" and not dlg._monitor_busy)  # noqa: SLF001
+    dlg.cancel()
+    app.cfg["record_countdown"] = False
+
+
 def test_recorder_countdown_can_be_cancelled(app, mic, monkeypatch):
     monkeypatch.setattr(record, "COUNTDOWN", 30)
     monkeypatch.setattr(app, "open_editor", lambda *a, **k: pytest.fail("rien à ouvrir"))
