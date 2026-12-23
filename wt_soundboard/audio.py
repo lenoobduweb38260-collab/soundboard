@@ -660,7 +660,9 @@ class OutputMixer:
         self._nz_time = 0.0  # secondes dans la fenêtre en cours
         self._nz_mins: collections.deque = collections.deque(maxlen=NOISE_WINDOWS)
         self._nz_floor: float | None = None  # puissance du bruit de fond, None = pas connue
-        self._radio_th_sent: tuple | None = None  # (effet, seuil en dB) déjà donnés à l'effet
+        # (effet, seuil en dB) déjà donnés à l'effet. On garde l'effet lui-même, pas son id() :
+        # un effet coupé puis rallumé est souvent rangé à la même adresse que l'ancien.
+        self._radio_th_sent: tuple | None = None
         self.music_on = True  # False : la musique descend à zéro (avant de la débrancher)
         self._music_gain = 0.0  # volume réellement appliqué (rejoint music_volume en douceur)
         self._duck = 1.0  # baisse pendant un son (1 = aucune)
@@ -903,14 +905,14 @@ class OutputMixer:
         if radio is None:
             return
         db = max(-80.0, min(0.0, round(self.voice_level_db * 2.0) / 2.0))
-        key = (id(radio), db)
-        if key == self._radio_th_sent:
+        sent = self._radio_th_sent
+        if sent is not None and sent[0] is radio and sent[1] == db:
             return
         try:
             radio.set(threshold_db=db)
         except Exception:  # un seuil refusé ne doit pas couper la voix
             pass
-        self._radio_th_sent = key
+        self._radio_th_sent = (radio, db)
 
     def _detect_voice(self, rms: float, frames: int) -> None:
         """Suit « tu parles » d'après le niveau du vrai micro dans ce bloc (sans allocation)."""

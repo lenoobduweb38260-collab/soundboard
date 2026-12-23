@@ -878,6 +878,24 @@ def test_weak_voice_counts_as_talking_once_the_quiet_room_is_known():
     assert _during(active, gate & talk) > 0.97   # voyant et effet d'accord
 
 
+def test_effect_switched_off_then_on_again_gets_the_automatic_threshold_too():
+    """Effet radio coupé puis rallumé : le nouvel effet part du réglage (-40 dB) et doit lui
+    aussi recevoir le seuil automatique. Avant, le mixeur se souvenait de l'id() de l'ancien
+    effet : le nouveau, rangé à la même adresse, gardait -40 dB (la voix faible rebattait)."""
+    import gc
+    from wt_soundboard import livefx
+    cable = _live_cable(radio=True)
+    _feed(cable, _noise(3.5, -65))
+    assert cable.radio.threshold_db == pytest.approx(-55.0, abs=0.6)
+    for k in range(6):
+        cable.radio = None          # comme AudioEngine._reconcile_radio quand on décoche
+        cable.release_radio(0.0)
+        gc.collect()
+        cable.radio = livefx.RadioVoice(RATE, seed=1, threshold_db=-40.0)  # nouvel effet
+        _feed(cable, _noise(0.05, -65, seed=10 + k))
+        assert cable.radio.threshold_db == pytest.approx(cable.voice_level_db, abs=0.5), k
+
+
 def test_fan_noise_never_counts_as_talking():
     """Piège : un ventilateur à -46 dBFS. Un seuil fixe baissé à -46 dB ouvrirait la porte 40 %
     du temps ; le seuil automatique reste à -40 dB (bruit + 10 dB, jamais plus haut que le
