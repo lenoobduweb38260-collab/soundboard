@@ -238,6 +238,8 @@ DEFAULTS: dict[str, Any] = {
     "music_app": "",  # programme choisi, ex. "Spotify.exe"
     "music_volume": 0.25,  # 0..1
     "music_duck": True,  # baisser la musique pendant qu'un son de soundboard joue
+    "music_duck_voice": True,  # baisser la musique pendant que tu parles (voix du micro)
+    "music_duck_db": -12.0,  # de combien elle baisse, en dB (-30..-3)
     # --- déclenchement ---
     "reload_mode": "fire_key",  # fire_key | screen | both
     "battle_detect": "auto",  # auto (API, modèle, ou souris cachée) | off
@@ -317,6 +319,7 @@ _RANGES: dict[str, tuple[float, float]] = {
     "radio_crackle": (0.0, 1.0),
     "radio_threshold_db": (-80.0, 0.0),
     "music_volume": (0.0, 1.0),
+    "music_duck_db": (-30.0, -3.0),
     "ui_scale": (0.5, 3.0),
 }
 PAD_VOLUME_MAX = 2.0

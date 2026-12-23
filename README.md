@@ -120,7 +120,9 @@ Page **Ma voix** :
   t'entendre (toi seul).
 - **Mettre le son d'une application derrière ma voix** : choisis l'application (Spotify,
   navigateur…) et son volume. Tes coéquipiers entendent la musique.
-  **Il faut Windows 11** pour la musique.
+  Elle baisse toute seule quand tu parles (**Baisser la musique quand je parle**) et pendant
+  un son (**Baisser la musique quand un son joue**) ; **De combien** règle la baisse, et elle
+  remonte quand tu te tais. **Il faut Windows 11** pour la musique.
 
 Pour les deux, **Envoyer ma voix dans le faux micro** doit être allumé (**Réglages**, onglet
 **Audio** ; c'est le cas au départ).

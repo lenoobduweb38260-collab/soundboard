@@ -214,8 +214,9 @@ class HelpPage(Page):
             "« Force de l'effet » et « Grésillement », puis « M'écouter 5 secondes » pour "
             "t'entendre (toi seul).",
             "« Mettre le son d'une application derrière ma voix » : choisis l'« Application » "
-            "(Spotify…) et son « Volume ». Tes coéquipiers entendent la musique. Il faut "
-            "Windows 11 (sous Windows 10, la page donne une autre solution).",
+            "(Spotify…) et son « Volume ». Tes coéquipiers entendent la musique. Elle baisse "
+            "toute seule quand tu parles et pendant un son (« De combien » règle la baisse). "
+            "Il faut Windows 11 (sous Windows 10, la page donne une autre solution).",
             "Pour que ça marche, « Envoyer ma voix dans le faux micro » doit être allumé "
             "(Réglages, onglet « Audio »).",
         ])

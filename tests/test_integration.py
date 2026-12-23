@@ -391,15 +391,140 @@ def test_music_ducks_while_a_sound_plays_then_comes_back():
     assert max_jump(np.concatenate([half, again])) < 2e-4 and again[-1] == pytest.approx(low, abs=1e-6)
 
 
-def test_no_ducking_when_the_option_is_off_and_only_real_sounds_duck():
+def test_no_ducking_when_the_options_are_off():
     cable, source, _ = _music_only(0.5)
     cable.music_duck = False
     cable.play(np.zeros((BLOCK * 30, 2), np.float32))
     assert np.allclose(run(cable, 40)[:, 0], 0.5)
     cable.music_duck = True
+    cable.music_duck_voice = False
     cable.mic = make_mic()
-    cable.mic.push(np.full(BLOCK * 30, 0.2, np.float32))  # parler ne baisse pas la musique
+    cable.mic.push(np.full(BLOCK * 30, 0.2, np.float32))  # case décochée : parler ne baisse rien
     assert np.allclose(run(cable, 30)[:, 0], 0.5 + 0.2, atol=1e-6)
+
+
+# ====================================================================== musique : baisse quand tu parles
+def _music_and_mic(volume=0.5):
+    """Faux micro avec la musique (valeur fixe 1,0) déjà montée à ``volume``."""
+    cable = bare_cable()
+    source = FakeSource("Spotify.exe", RATE)
+    cable.music, cable.music_volume = source, volume
+    run(cable, 20, voice=np.zeros(BLOCK * 20, np.float32))
+    assert cable._music_gain == pytest.approx(volume)
+    return cable
+
+
+def _talk(seconds_on, seconds_off, syllable=0.15, level=0.2):
+    """Phrase simulée : syllabes de ``syllable`` s séparées par autant de silence, puis silence."""
+    t = np.arange(int(seconds_on * RATE)) / RATE
+    on = level * np.sin(2 * np.pi * 200 * t) * ((t // syllable) % 2 == 0)
+    return np.concatenate([on, np.zeros(int(seconds_off * RATE))]).astype(np.float32)
+
+
+def _music_part(cable, voice):
+    """Ce que la musique met dans le micro (la voix passe telle quelle : on la retire)."""
+    out = run(cable, len(voice) // BLOCK, voice=voice)[:, 0]
+    return out - voice[:len(out)]
+
+
+def test_music_ducks_while_you_talk_and_comes_back_softly():
+    cable = _music_and_mic(0.5)
+    assert cable.music_duck_voice is True  # allumé par défaut
+    low = 0.5 * audio_mod.MUSIC_DUCK_GAIN
+    voice = _talk(1.2, 1.6)  # 1,2 s de phrase (syllabes hachées), puis 1,6 s de silence
+    music = _music_part(cable, voice)
+    at = lambda s: music[int(s * RATE)]  # noqa: E731
+    assert music.max() <= 0.5 + 1e-6 and music.min() >= low - 1e-6  # jamais hors des bornes
+    assert at(0.005) == pytest.approx(0.5, abs=1e-6)  # le tout début d'un mot ne coupe rien
+    assert at(0.15) == pytest.approx(low, abs=1e-4)  # en bas ~110 ms après le début de la voix
+    assert np.all(np.diff(music[:int(0.15 * RATE)]) <= 1e-7)  # descente sans rebond
+    # entre les syllabes (150 ms de silence) : elle reste en bas, pas de pompage
+    back = 1.05 + audio_mod.VOICE_HOLD  # dernière syllabe finie à 1,05 s, puis le maintien
+    assert np.ptp(music[int(0.15 * RATE):int((back - 0.01) * RATE)]) < 1e-5
+    # fin de la phrase : maintien VOICE_HOLD, puis remontée douce en MUSIC_DUCK_RELEASE
+    rise = music[int(back * RATE):]
+    assert np.all(np.diff(rise) >= -1e-7)
+    assert at(back + audio_mod.MUSIC_DUCK_RELEASE / 2) == pytest.approx((0.5 + low) / 2, abs=0.03)
+    assert at(back + audio_mod.MUSIC_DUCK_RELEASE + 0.03) == pytest.approx(0.5, abs=1e-4)
+    assert music[-1] == pytest.approx(0.5, abs=1e-6) and not cable.talking
+    # aucune marche : la pente reste celle d'une rampe de ~80 ms au plus (pas de clic)
+    assert np.abs(np.diff(music)).max() <= 0.5 * 0.75 / (audio_mod.MUSIC_DUCK_ATTACK * RATE) + 1e-6
+    assert not cable.problems
+
+
+def test_a_click_or_quiet_noise_does_not_duck_the_music():
+    cable = _music_and_mic(0.3)
+    click = np.zeros(BLOCK * 40, np.float32)
+    click[1000:1200] = 0.5  # clic de clavier de ~4 ms
+    noise = (0.004 * np.random.default_rng(1).standard_normal(BLOCK * 40)).astype(np.float32)
+    for voice in (click, noise):  # bruit de fond sous le seuil (-40 dB)
+        assert np.allclose(_music_part(cable, voice), 0.3, atol=1e-6)
+        assert not cable.talking
+
+
+def test_talking_follows_the_threshold_and_the_depth_setting():
+    cable = _music_and_mic(0.8)
+    cable.music_duck_gain = 10 ** (-6 / 20)  # « De combien » réglé à -6 dB
+    music = _music_part(cable, _talk(0.6, 0.0))
+    assert music[-1] == pytest.approx(0.8 * 10 ** (-6 / 20), abs=1e-4)
+    # un seuil plus haut (micro bruyant) : la même voix ne compte plus comme « tu parles »
+    cable = _music_and_mic(0.8)
+    cable.voice_threshold = 10 ** (-10 / 20)
+    assert np.allclose(_music_part(cable, _talk(0.6, 0.0)), 0.8, atol=1e-6)
+
+
+def test_talking_and_a_sound_together_duck_only_once():
+    cable = _music_and_mic(0.5)
+    low = 0.5 * audio_mod.MUSIC_DUCK_GAIN
+    cable.play(np.zeros((int(0.8 * RATE), 2), np.float32))
+    music = _music_part(cable, _talk(1.0, 0.2))
+    assert music.min() >= low - 1e-6 and music[-1] == pytest.approx(low, abs=1e-4)
+    # le son s'arrête mais tu parles encore : elle reste en bas, sans remonter entre les deux
+    assert np.ptp(music[int(0.15 * RATE):]) < 1e-5
+
+
+def test_voice_detection_costs_nothing_without_a_mic():
+    cable, source, _ = _music_only(0.5)
+    assert not cable.talking
+    cable._voice_hold = 1.0  # même un état resté « tu parles » ne baisse rien sans micro
+    assert np.allclose(run(cable, 5)[:, 0], 0.5)
+    assert not cable.talking  # et personne ne parle dans un micro débranché
+
+
+def test_music_comes_back_with_mic_noise_just_under_the_threshold():
+    """Micro qui souffle à -44 dB (ventilateur, PC bruyant) : sous le seuil de -40 dB, mais
+    au-dessus de la marge de maintien (-46 dB). La musique doit quand même remonter quand tu te
+    tais (avant : elle restait baissée pour toujours après la première phrase)."""
+    cable = _music_and_mic(0.5)
+    low = 0.5 * audio_mod.MUSIC_DUCK_GAIN
+    rng = np.random.default_rng(7)
+    noise = lambda s: (0.0063 * rng.standard_normal(int(s * RATE))).astype(np.float32)  # noqa: E731
+    assert np.allclose(_music_part(cable, noise(1.0)), 0.5, atol=1e-6)  # le souffle seul : rien
+    phrase = _talk(1.2, 0.0)
+    music = _music_part(cable, phrase + noise(1.2))
+    assert music[-1] == pytest.approx(low, abs=1e-4)  # tu parles : elle baisse
+    after = _music_part(cable, noise(4.0))
+    # dernière syllabe finie à 1,05 s : on tient encore un peu (voix qui faiblit)…
+    assert after[int(0.3 * RATE)] == pytest.approx(low, abs=1e-4)
+    # …mais au plus VOICE_KEEP_MAX + VOICE_HOLD, puis elle remonte en MUSIC_DUCK_RELEASE
+    back = (audio_mod.VOICE_KEEP_MAX + audio_mod.VOICE_HOLD + audio_mod.MUSIC_DUCK_RELEASE
+            - 0.15 + 0.05)  # (0,15 s de silence déjà passées dans la phrase)
+    assert back < 2.0
+    assert np.allclose(after[int(back * RATE):], 0.5, atol=1e-4)
+    assert not cable.talking and np.all(np.diff(after) >= -1e-7)
+
+
+def test_muted_voice_does_not_duck_the_music():
+    """Volume de ta voix à 0 (Réglages) : tes coéquipiers ne t'entendent pas, la musique ne
+    baisse donc pas quand tu parles (elle baisse toujours pendant un son)."""
+    cable = _music_and_mic(0.5)
+    cable.mic_volume = 0.0
+    voice = _talk(0.6, 0.0)
+    music = run(cable, len(voice) // BLOCK, voice=voice)[:, 0]  # (ta voix n'y est pas)
+    assert np.allclose(music, 0.5, atol=1e-6) and cable.talking
+    cable.play(np.zeros((int(0.3 * RATE), 2), np.float32))
+    assert _music_part(cable, np.zeros(int(0.2 * RATE), np.float32))[-1] == pytest.approx(
+        0.5 * audio_mod.MUSIC_DUCK_GAIN, abs=1e-4)
 
 
 # ====================================================================== effet radio dans le mixeur
@@ -636,6 +761,8 @@ def test_music_status_and_source_lifecycle(tmp_path, fake_apps):
     assert (first.exe, first.target_rate, first.started) == ("Spotify.exe", RATE, True)
     assert engine.cable.music is first and engine.monitor.music is None  # jamais dans le casque
     assert engine.cable.music_volume == 0.4 and engine.cable.music_duck is False
+    assert engine.cable.music_duck_voice is True and engine.cable.music_duck_gain == pytest.approx(
+        10 ** (-12 / 20))
     status = engine.music_status()
     assert status["attached"] and status["level"] == 0.42 and status["status"] == "Spotify : branché, tes coéquipiers entendent la musique."
     first.error, first.attached = "En attente…", False
@@ -916,7 +1043,45 @@ def test_mix_cost_with_everything_on():
     assert best[1] < 0.6, best
 
 
+def test_voice_duck_settings_reach_the_mixer(tmp_path, fake_apps):
+    cfg, engine = bare_engine(tmp_path, music_app="Spotify.exe", music_enabled=True)
+    engine.apply_live_settings()
+    settle(engine)
+    cable = engine.cable
+    assert cable.music is FakeSource.created[0]
+    assert cable.music_duck_voice is True and cable.voice_threshold == pytest.approx(0.01)
+    cfg["music_duck_voice"] = False
+    cfg["music_duck_db"] = -6.0
+    cfg["radio_threshold_db"] = -30.0
+    engine.apply_live_settings()  # pris tout de suite, sans remonter la musique
+    assert FakeSource.created == [cable.music]
+    assert cable.music_duck_voice is False and cable.music_duck_gain == pytest.approx(10 ** (-6 / 20))
+    assert cable.voice_threshold == pytest.approx(10 ** (-30 / 20))
+    cfg["music_duck_db"] = -500  # valeur folle : ramenée à la borne
+    engine.apply_live_settings()
+    assert cable.music_duck_gain == pytest.approx(10 ** (-30 / 20))
+    engine.stop()
+
+
 # ====================================================================== config
+def test_voice_duck_config_defaults_validation_and_save(tmp_path):
+    path = tmp_path / "config.json"
+    cfg = Config(path)
+    assert cfg["music_duck_voice"] is True and cfg["music_duck_db"] == -12.0
+    cfg["music_duck_voice"] = False
+    cfg["music_duck_db"] = -20.0
+    cfg.save()
+    again = Config(path)
+    assert again["music_duck_voice"] is False and again["music_duck_db"] == -20.0
+    path.write_text(json.dumps({"music_duck_voice": "oui", "music_duck_db": -99}), encoding="utf-8")
+    cfg = Config(path)
+    assert cfg["music_duck_voice"] is True and cfg["music_duck_db"] == -30.0
+    path.write_text(json.dumps({"music_duck_db": "fort"}), encoding="utf-8")
+    assert Config(path)["music_duck_db"] == -12.0
+    path.write_text(json.dumps({"music_duck_db": 4}), encoding="utf-8")
+    assert Config(path)["music_duck_db"] == -3.0
+
+
 def test_live_config_keys_defaults_and_validation(tmp_path):
     cfg = Config(tmp_path / "config.json")
     assert [cfg[k] for k in ("radio_enabled", "radio_amount", "radio_crackle", "radio_squelch",

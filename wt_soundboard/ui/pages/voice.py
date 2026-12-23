@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 
 from wt_soundboard import appaudio
-from wt_soundboard.audio import MUSIC_PROBLEM, RADIO_PROBLEM, LiveError
+from wt_soundboard.audio import MUSIC_DUCK_DB, MUSIC_PROBLEM, RADIO_PROBLEM, LiveError
 from wt_soundboard.ui import widgets
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
@@ -61,7 +61,8 @@ WIN10_STEPS = [
     "« VB-Audio Virtual Cable »).",
 ]
 WIN10_LIMITS = ("Tes coéquipiers entendent alors ta musique, au volume de l'application. Mais "
-                "toi, tu ne l'entends plus, et elle ne baisse pas pendant les sons. Pour revenir "
+                "toi, tu ne l'entends plus, et elle ne baisse pas pendant les sons ni quand tu "
+                "parles. Pour revenir "
                 "comme avant, remets « Par défaut » dans « Sortie ».")
 # L'interrupteur est remis à l'arrêt par la page : on dit « rallume », pas « décoche puis recoche ».
 PROBLEM_TEXTS = {
@@ -70,6 +71,27 @@ PROBLEM_TEXTS = {
     MUSIC_PROBLEM: ("La musique de fond a eu un problème : je l'ai coupée, ta voix passe "
                     "normalement. Rallume l'interrupteur pour réessayer."),
 }
+
+
+DUCK_SOUND_TEXT = "Baisser la musique quand un son joue"
+DUCK_VOICE_TEXT = "Baisser la musique quand je parle"
+DUCK_AMOUNT_TEXT = "De combien"
+DUCK_HINT = "Elle remonte toute seule quand tu te tais."
+
+
+def _duck_db(value: Any) -> float:
+    """Valeur du curseur « De combien » -> dB rangés dans la config (entiers, bornés)."""
+    low, high = MUSIC_DUCK_DB
+    return float(min(high, max(low, round(float(value)))))
+
+
+def duck_text(db: Any) -> str:
+    """« −75 % » : de combien la musique baisse, en volume (-12 dB -> le quart du volume)."""
+    try:
+        kept = 10.0 ** (_duck_db(db) / 20.0)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    return f"−{round((1.0 - kept) * 100)} %"
 
 
 def _unit(value: Any) -> float:
@@ -183,7 +205,11 @@ class VoicePage(Page):
         self.music_app = app.var("music_app", on_change=self._music_app_changed)
         self.music_volume = app.var("music_volume", tk.DoubleVar, on_change=self._apply_live,
                                     transform=_unit)
-        self.music_duck = app.var("music_duck", tk.BooleanVar, on_change=self._apply_live)
+        self.music_duck = app.var("music_duck", tk.BooleanVar, on_change=self._duck_changed)
+        self.music_duck_voice = app.var("music_duck_voice", tk.BooleanVar, default=True,
+                                        on_change=self._duck_changed)
+        self.music_duck_db = app.var("music_duck_db", tk.DoubleVar, default=-12.0,
+                                     on_change=self._apply_live, transform=_duck_db)
 
         self._build_notice()
         self._build_radio()
@@ -306,9 +332,21 @@ class VoicePage(Page):
                                             pady=px(4))
         self.volume_slider = widgets.Slider(left, self.music_volume, step=0.05, length=120)
         self.volume_slider.grid(row=0, column=1, sticky="ew", pady=px(4))
-        self.duck_check = ttk.Checkbutton(left, text="Baisser la musique quand un son joue",
-                                          variable=self.music_duck)
+        self.duck_check = ttk.Checkbutton(left, text=DUCK_SOUND_TEXT, variable=self.music_duck)
         self.duck_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+        self.duck_voice_check = ttk.Checkbutton(left, text=DUCK_VOICE_TEXT,
+                                                variable=self.music_duck_voice)
+        self.duck_voice_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
+        ttk.Label(left, text=DUCK_AMOUNT_TEXT).grid(row=3, column=0, sticky="w",
+                                                    padx=(0, px(12)), pady=px(4))
+        # à droite = elle baisse plus (de -3 dB à -30 dB)
+        self.duck_slider = widgets.Slider(left, self.music_duck_db, from_=MUSIC_DUCK_DB[1],
+                                          to=MUSIC_DUCK_DB[0], fmt=duck_text, step=1.0,
+                                          length=120)
+        self.duck_slider.grid(row=3, column=1, sticky="ew", pady=px(4))
+        self.duck_hint = widgets.WrapLabel(left, text=DUCK_HINT, style="Small.TLabel")
+        self.duck_hint.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self._duck_state()
         row = ttk.Frame(right)
         row.pack(fill="x", pady=(px(4), 0))
         ttk.Label(row, text="Musique", style="Muted.TLabel").pack(side="left")
@@ -353,6 +391,15 @@ class VoicePage(Page):
             log.exception("apply_live_settings a échoué")
             self.app.toast(APPLY_FAILED, "error", 6000)
         self._refresh_state()
+
+    def _duck_changed(self) -> None:
+        self._duck_state()
+        self._apply_live()
+
+    def _duck_state(self) -> None:
+        """« De combien » ne sert que si une des deux baisses est cochée."""
+        on = self._enabled("music_duck") or self._enabled("music_duck_voice")
+        self.duck_slider.set_state(on)
 
     def _radio_toggled(self) -> None:
         if self._enabled("radio_enabled"):
