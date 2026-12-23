@@ -1569,6 +1569,10 @@ class App(tk.Tk):
         « stopped » (le joueur a relancé lui-même)."""
         info = payload if isinstance(payload, dict) else {}
         state, text = info.get("state"), str(info.get("text") or "").strip()
+        if state in ("back", "failed", "stopped"):  # « je le relance… » n'est plus vrai
+            for toast in list(getattr(self.toasts, "toasts", [])):
+                if getattr(toast, "text", "") == AUTO_RESTART_TEXT:
+                    self.toasts.dismiss(toast)
         if state == "trying":
             self.audio_recovering, self.audio_gave_up = True, False
         elif state == "back":

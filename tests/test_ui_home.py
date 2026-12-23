@@ -228,6 +228,13 @@ def test_mic_step_says_what_is_wrong():
     assert step.text.startswith("Ta voix ne passe plus : ton micro s'est arrêté")
     assert "Relancer le son" in step.text
     assert home.mic_step(audio, cfg, ["mic", "cable"]).text.startswith("Un appareil de son")
+    # l'appli relance le son toute seule : on ne demande pas de rebrancher ni d'installer
+    for cable in (object(), None):  # (entre deux essais, le faux micro peut manquer)
+        audio.cable = cable
+        step = home.mic_step(audio, cfg, ["cable"], recovering=True)
+        assert (step.kind, step.mode) == ("warn", "stopped")
+        assert step.text == home.RECOVERING_TEXT and "tout seul" in step.text
+        assert "Rebranche" not in step.text and "installé" not in step.text
 
 
 def test_fake_mic_that_refuses_to_start_asks_to_restart_the_sound():
@@ -688,12 +695,14 @@ def test_sound_cut_by_windows_comes_back_without_a_click(app, page, monkeypatch)
         part.stream.active = False  # le flux PortAudio tombe
     assert wait_for(app, lambda: app_mod.AUTO_RESTART_TEXT in toasts(app), 10)
     assert app.status()[1] == app_mod.AUTO_RESTART_TITLE
+    assert wait_for(app, lambda: page.steps["mic"].text == home.RECOVERING_TEXT
+                    or app_mod.AUDIO_BACK_TEXT in toasts(app), 10)
     assert wait_for(app, lambda: app_mod.AUDIO_BACK_TEXT in toasts(app), 10)
     audio = app.engine.audio
     assert audio.cable is not None and audio.cable is not old and audio.cable.alive
     assert audio.mic is not None and app.audio_problem == []
     pump(app, 0.3)
-    assert toasts(app).count(app_mod.AUDIO_BACK_TEXT) == 1  # dit une fois
+    assert toasts(app) == [app_mod.AUDIO_BACK_TEXT]  # dit une fois ; « je le relance » s'en va
     assert app_mod.AUDIO_STOPPED_TEXT not in toasts(app)
     assert toast_button(app, "Relancer le son") is None
     assert not app._restart_button.winfo_manager()

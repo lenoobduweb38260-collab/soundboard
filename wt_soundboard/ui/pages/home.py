@@ -54,6 +54,8 @@ RETRY_TIMEOUT_MS = 30_000  # « Relancer le son » grisé au plus ce temps si la
 CARD_GAP = 10  # espace entre deux cartes de l'Accueil (14 ailleurs) : la page tient sans défiler
 REFUSAL_FRESH = 15 * 60.0  # un tir refusé plus vieux que ça n'est plus montré (secondes)
 RESTARTED_TEXT = "Le son est relancé."  # message du socle après une relance réussie
+RECOVERING_TEXT = ("Le son s'est coupé : je le relance tout seul, attends quelques secondes. "
+                   "Si ça ne repart pas, clique sur « Relancer le son ».")
 NO_CARD = "carte son introuvable"  # erreur du moteur quand le module de son manque
 
 INSTALL_STEPS: list[str] = [
@@ -108,8 +110,12 @@ def count_sounds(library: Any, nation: str | None, ready: dict | None = None,
         total=sum(sum(int(n) for n in events.values()) for events in every.values()))
 
 
-def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None) -> Step:
-    """Étape 1 : le faux micro (VB-Cable)."""
+def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None,
+             recovering: bool = False) -> Step:
+    """Étape 1 : le faux micro (VB-Cable). ``recovering`` : l'appli relance le son toute seule
+    (entre deux essais, le faux micro peut manquer : pas le moment de dire « installe-le »)."""
+    if recovering:
+        return Step("warn", RECOVERING_TEXT, "attends quelques secondes", "stopped")
     error = getattr(audio, "error", None)
     if error:
         reason = str(error).strip().rstrip(".").rstrip()
@@ -643,7 +649,7 @@ class HomePage(Page):
             if self._retry_asked:
                 self._end_retry()
                 self._after_retry()
-        elif kind in ("config", "fx", "audio_problem", "played", "sync"):
+        elif kind in ("config", "fx", "audio_problem", "audio_recovery", "played", "sync"):
             if self.visible:
                 self.refresh()
 
@@ -742,7 +748,7 @@ class HomePage(Page):
             tuple(problems) if isinstance(problems, list) else (),
             getattr(audio, "default_is_cable", False) is True,
             bool(cfg.get("mic_passthrough", True)), str(cfg.get("output_device", "")),
-            tuple(app.audio_problem),
+            tuple(app.audio_problem), bool(getattr(app, "audio_recovering", False)),
             engine.nation, app.nation_mode(), cfg.get("manual_nation"),
             str(getattr(engine, "nation_source", "") or ""),
             self._cloud(),
@@ -776,7 +782,8 @@ class HomePage(Page):
         nation = engine.nation if engine.nation in NATIONS else None
         counts = self._counts
 
-        mic = mic_step(audio, cfg, app.audio_problem)
+        recovering = bool(getattr(app, "audio_recovering", False))
+        mic = mic_step(audio, cfg, app.audio_problem, recovering)
         sounds = sounds_step(counts, nation)
         where = nation_step(app.nation_mode(), nation, counts, str(hotkeys.get("next_nation", "")),
                             str(getattr(engine, "nation_source", "") or ""),

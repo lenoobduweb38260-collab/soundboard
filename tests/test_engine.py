@@ -1058,7 +1058,8 @@ def test_lost_headset_alone_is_not_retried_forever(tmp_path, monkeypatch):
     """Seul le casque manque (les coéquipiers entendent tout) : deux essais, puis le message.
     Chaque essai coupe le son un instant : pas question d'en faire huit pour rien."""
     sd, audio, eng, now, starts = _auto_engine(
-        tmp_path, monkeypatch, [CABLE_IN, HEADSET, MIC], monitor_device="Casque (Realtek(R) Audio) [MME]")
+        tmp_path, monkeypatch, [CABLE_IN, HEADSET, MIC],
+        monitor_device="Casque (Realtek(R) Audio) [MME]")
     assert audio.monitor is not None
     audio.monitor.stream.active = False
     sd.devices[1] = _dev(("Autre chose", 0, 0))  # casque débranché
@@ -1129,8 +1130,8 @@ def test_no_auto_restart_when_the_app_closes_or_when_turned_off(tmp_path, monkey
     eng.restart_audio()  # même un clic arrivé trop tard ne rouvre pas le son
     assert starts == [] and audio.cable is None
     # coupée dans les réglages : on prévient comme avant, sans rien relancer
-    sd2, audio2, eng2, now2, starts2 = _auto_engine(tmp_path / "b", monkeypatch, [CABLE_IN, HEADSET],
-                                                    auto_restart_audio=False)
+    sd2, audio2, eng2, now2, starts2 = _auto_engine(
+        tmp_path / "b", monkeypatch, [CABLE_IN, HEADSET], auto_restart_audio=False)
     audio2.cable.stream.active = False
     eng2.check_outputs()
     events = _drain(eng2)

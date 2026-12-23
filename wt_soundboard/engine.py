@@ -99,8 +99,8 @@ MIC_STOPPED_AUTO = ("Ton micro s'est arrêté (débranché ?) : ta voix ne passe
 # Relance automatique du son (Windows a coupé un appareil : casque débranché, service du son
 # relancé au réveil du PC…). Attente avant chaque essai : l'appareil revient souvent en 1 à 3 s.
 AUTO_RESTART_DELAYS = (2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 60.0, 60.0)  # 8 essais, ~3 min en tout
-AUTO_RESTART_CALM = 60.0  # reparti depuis moins que ça et recoupé : les essais continuent (pas de boucle)
-AUTO_RESTART_PAUSE = 600.0  # après l'abandon : plus d'essai tout seul pendant ce temps (sauf appareil branché)
+AUTO_RESTART_CALM = 60.0  # recoupé moins de 60 s après être reparti : les essais continuent
+AUTO_RESTART_PAUSE = 600.0  # après l'abandon : plus d'essai tout seul (sauf appareil branché)
 AUTO_MONITOR_TRIES = 2  # seul le casque manque (sons et voix passent) : pas plus d'essais que ça
 AUTO_BUSY_RETRY = 2.0  # une relance tourne déjà (le joueur a cliqué) : on regarde de nouveau après
 DEVICE_SETTLE = 1.5  # un appareil vient d'apparaître : on lui laisse ce temps avant de relancer

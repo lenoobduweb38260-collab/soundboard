@@ -2761,7 +2761,8 @@ def test_automatic_sound_restart_is_said_simply(app, monkeypatch):
     post("audio_recovery", {"state": "back", "text": engine_mod.AUTO_BACK})
     assert wait_for(app, lambda: not app.audio_recovering and app.audio_problem == [])
     pump(app, 0.2)
-    assert [t.text for t in app.toasts.toasts].count(app_mod.AUDIO_BACK_TEXT) == 1
+    # « reparti » une seule fois, et « je le relance… » n'est plus affiché (ce n'est plus vrai)
+    assert [t.text for t in app.toasts.toasts] == [app_mod.AUDIO_BACK_TEXT]
     assert engine_mod.AUTO_BACK == app_mod.AUDIO_BACK_TEXT
     assert not app._restart_button.winfo_manager()
     app.toasts.clear()
