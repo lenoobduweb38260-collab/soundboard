@@ -127,6 +127,12 @@ DEVICE_TRIES = 5  # relances pour un appareil branché : pas plus que ça…
 DEVICE_TRIES_WINDOW = 600.0  # … sur ce temps (un appareil qui clignote ne relance pas sans fin)
 AUTO_DEVICE = "Tu as branché un appareil : j'ai relancé le son pour le prendre."
 HOTKEY_NAMES = ("capture", "play", "toggle", "next_nation", "save_capture", "stop")
+# Touche « Couper tous les sons » donnée une fois (installation neuve ou config d'avant 2.2) si
+# le joueur n'en a pas : Pause (Pause/Attn) ne sert ni dans War Thunder, ni dans Hell Let Loose,
+# ni à NVIDIA / GeForce NOW / Steam / au navigateur (F5 recharge la page, F11 plein écran, F12
+# photo, F1-F4 places du char dans HLL, Alt+F9/F10 NVIDIA, F6-F10 déjà pris par l'appli).
+STOP_KEY = "pause"
+PAD_MISSING_EVERY = 3.0  # un bouton sans son martelé : un seul signal toutes les 3 s
 NOT_IN_FRONT = "le jeu n'est pas au premier plan"  # mêmes mots que gamestate.mouse_battle_state
 IN_PLANE = "en avion ou en hélicoptère"
 INTERNAL_ERROR = "Un souci interne est arrivé ; l'appli continue."  # détail dans le fichier journal
@@ -242,6 +248,10 @@ class Engine:
         # (événement, heure de fin dans le faux micro) du son qui finit le plus tard
         self._playing: tuple[str, float] = ("", 0.0)
         self._play_lock = threading.RLock()  # une lecture à la fois (peut durer : décodage)
+        # boutons qui jouent encore : id -> heure (clock) de fin dans le faux micro. Rappuyer sur
+        # la touche d'un bouton qui joue l'arrête (voir press_pad).
+        self._pads_on: dict[str, float] = {}
+        self._pad_missing_said: dict[str, float] = {}  # id -> heure du dernier « introuvable »
         self._timer_lock = threading.Lock()  # minuteries ; jamais gardé longtemps
         self._no_output_said = False  # pour ne pas répéter « le son n'est pas parti »
         self._dead_outputs: list[str] = []  # sorties audio arrêtées, déjà signalées
@@ -275,6 +285,26 @@ class Engine:
         self.last_capture_size: tuple[int, int] | None = None
         self._sizes_said: set[tuple[int, int]] = set()  # tailles d'écran déjà dites au journal
         self._screens_said: set[int] = set()  # écrans introuvables déjà dits au journal
+        self._give_stop_key()
+
+    def _give_stop_key(self) -> None:
+        """Une seule fois : « Couper tous les sons » reçoit la touche Pause si le joueur n'a
+        rien mis et que Pause ne sert à rien d'autre (sans ça, un long bouton lancé en jeu ne
+        s'arrête qu'en sortant du jeu). Un joueur qui l'enlève ensuite ne la revoit pas."""
+        cfg = self.cfg
+        if cfg.get("stop_key_given"):
+            return
+        cfg["stop_key_given"] = True
+        hotkeys = cfg.get("hotkeys")
+        if not isinstance(hotkeys, dict) or normalize_key(str(hotkeys.get("stop") or "")):
+            return
+        taken = {normalize_key(k) for k in hotkeys.values() if isinstance(k, str)}
+        taken |= {normalize_key(str(cfg.get(k) or "")) for k in ("fire_key", "ptt_key")}
+        for pad in cfg.get("pads", []) or []:
+            if isinstance(pad, dict) and isinstance(pad.get("key"), str):
+                taken.add(normalize_key(pad["key"]))
+        if STOP_KEY not in taken:
+            hotkeys["stop"] = STOP_KEY
 
     # ------------------------------------------------------------ cycle de vie
     def start(self) -> None:
@@ -638,6 +668,7 @@ class Engine:
             self.audio.stop_sounds(preview)
             self.ptt.release()
             self._playing = ("", 0.0)
+            self._pads_on.clear()
 
     def hotkey_actions(self) -> dict[str, Callable[[], None]]:
         """Touche -> action, pour tous les raccourcis fixes réglés.
@@ -668,15 +699,21 @@ class Engine:
         self.post("hotkey", name)
 
     def pad_actions(self) -> dict[str, Callable[[], None]]:
-        """Touche -> « jouer ce bouton », pour les pads qui ont une touche.
+        """Touche -> « jouer ce bouton (ou l'arrêter s'il joue) », pour les pads qui ont une touche.
 
-        Deux boutons sur la même touche : le premier de la liste gagne.
+        Deux boutons sur la même touche : le premier de la liste gagne. Un bouton sur la touche
+        pour parler n'est pas branché : l'appli l'appuie elle-même pendant chaque son, le
+        bouton s'arrêterait aussitôt lancé.
         """
+        ptt = normalize_key(str(self.cfg.get("ptt_key") or ""))
         actions: dict[str, Callable[[], None]] = {}
         for pad in self.cfg.get("pads", []):
             key = pad.get("key") if isinstance(pad, dict) else None
-            if isinstance(key, str) and normalize_key(key) and isinstance(pad.get("id"), str):
-                actions.setdefault(normalize_key(key), lambda pad_id=pad["id"]: self.play_pad(pad_id))
+            if not (isinstance(key, str) and normalize_key(key) and isinstance(pad.get("id"), str)):
+                continue
+            if normalize_key(key) == ptt:
+                continue
+            actions.setdefault(normalize_key(key), lambda pad_id=pad["id"]: self.press_pad(pad_id))
         return actions
 
     def key_conflicts(self) -> list[tuple[str, list[str]]]:
@@ -1048,24 +1085,67 @@ class Engine:
         path = Path(file)
         return path if path.is_absolute() else self.cfg.sounds_path / path
 
+    def pad_playing(self, pad_id: Any) -> bool:
+        """Le son de ce bouton joue encore (dans le faux micro ou le casque)."""
+        end = self._pads_on.get(pad_id) if isinstance(pad_id, str) else None
+        if end is None:
+            return False
+        if self.clock() >= end or not self.audio.busy:
+            self._pads_on.pop(pad_id, None)
+            return False
+        return True
+
+    def press_pad(self, pad_id: str) -> str:
+        """Touche (ou clic) d'un bouton : le joue, ou l'ARRÊTE s'il joue encore (comme la
+        plupart des soundboards). Rend ``"played"``, ``"stopped"`` ou ``""``
+        (rien n'est parti : la raison est au journal). ``play_pad`` n'envoie jamais
+        d'exception ; dans le fil des touches, ``InputManager._dispatch`` les attrape de toute façon.
+
+        Arrêter coupe tous les sons du faux micro et du casque (pas l'écoute d'un son dans
+        l'éditeur) et relâche la touche pour parler. Avec « un son à la fois », c'est seulement
+        ce bouton ; sinon, un son lancé en même temps s'arrête aussi.
+        """
+        with self._play_lock:
+            if self.pad_playing(pad_id):
+                pad = self.cfg.pad(pad_id) or {}
+                self.stop_sounds(preview=False)
+                self.post("pad_stopped", {"pad": pad_id, "label": pad.get("label") or "sans nom"})
+                return "stopped"
+            return "played" if self.play_pad(pad_id) else ""
+
+    def _pad_missing(self, pad: dict, label: str, path: Path | None) -> None:
+        """Bouton sans son : dit au journal, et à l'interface (événement ``pad_missing``) pour
+        qu'elle le montre et fasse un petit son dans le casque. Pas plus d'une fois toutes les
+        ``PAD_MISSING_EVERY`` s pour un même bouton (le joueur martèle sa touche en jeu)."""
+        if path is None:
+            self.post("log", f"Le bouton « {label} » n'a pas encore de son.")
+        else:
+            self.post("log", f"Le son du bouton « {label} » est introuvable ({path.name}).")
+        now = self.clock()
+        pad_id = str(pad.get("id") or "")
+        if now - self._pad_missing_said.get(pad_id, float("-inf")) < PAD_MISSING_EVERY:
+            return
+        self._pad_missing_said[pad_id] = now
+        self.post("pad_missing", {"pad": pad_id, "label": label,
+                                  "file": path.name if path is not None else ""})
+
     def play_pad(self, pad_id: str) -> bool:
-        """Joue le son d'un bouton de soundboard. Ne plante jamais ; True si joué."""
+        """Joue le son d'un bouton de soundboard (toujours, même s'il joue déjà : voir
+        ``press_pad`` pour le rappui qui arrête). Ne plante jamais ; True si joué."""
         try:
             pad = self.cfg.pad(pad_id)
             if pad is None:
                 return False
             label = pad.get("label") or "sans nom"
             path = self.pad_path(pad)
-            if path is None:
-                self.post("log", f"Le bouton « {label} » n'a pas encore de son.")
-                return False
-            if not path.is_file():
-                self.post("log", f"Le son du bouton « {label} » est introuvable ({path.name}).")
+            if path is None or not path.is_file():
+                self._pad_missing(pad, label, path)
                 return False
             with self._play_lock:
                 if self.cfg["one_at_a_time"]:
                     self.audio.stop_sounds(preview=False)
                     self._playing = ("", 0.0)
+                    self._pads_on.clear()
                 try:
                     duration = self.audio.play_file(path, volume=pad.get("volume", 1.0))
                 finally:
@@ -1077,6 +1157,7 @@ class Engine:
                     return False
                 self._no_output_said = False
                 self._played(path, "pad", duration, "bouton", None, pad=pad["id"], label=label)
+                self._pads_on[pad["id"]] = self.clock() + self.output_latency() + duration
             return True
         except LibraryError as exc:
             self.post("log", f"Bouton : {exc}")

@@ -7,6 +7,7 @@ et la lecture du dossier (durées comprises) se fait dans un fil de travail.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import random
 import sys
 import time
@@ -22,6 +23,18 @@ from wt_soundboard.nations import COMMON, NATIONS
 from wt_soundboard.ui import flags, theme, widgets
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
+
+
+def _bring_back_pad(app: Any, trashed: Path, back: Path) -> str:
+    """Un son remis depuis la corbeille : s'il est revenu dans « Boutons », son bouton aussi
+    (voir ``pads.bring_back_pad``). Rend la phrase à dire, ou "" si aucun bouton n'a été refait."""
+    from wt_soundboard.ui.pages import pads  # (pas en tête : les pages se chargent à la demande)
+
+    try:
+        return pads.bring_back_pad(app, trashed, back)
+    except Exception:  # noqa: BLE001 - le son, lui, est bien revenu
+        logging.getLogger(__name__).warning("Bouton non refait après la corbeille", exc_info=True)
+        return ""
 
 EVENT_LABELS = widgets.EVENT_LABELS
 SYNC_TEXT = "⟳ Récupérer les voix"  # même nom et symbole que l'Accueil (home.VOICES_TEXT)
@@ -1068,9 +1081,11 @@ class SoundsPage(Page):
                 app.toast(str(exc), "error", 6000)
                 return None
             drop_line(path)
+            pad_text = _bring_back_pad(app, path, back)  # un son des boutons : son bouton aussi
             if not quiet:
                 refused[0] = _refused_count(lib)  # (une voix toute prête n'est plus supprimée)
-                app.toast(f"« {back.stem} » est revenu dans {where(path) or 'tes sons'}.", "ok")
+                app.toast(pad_text or f"« {back.stem} » est revenu dans {where(path) or 'tes sons'}.",
+                          "ok")
                 app.refresh_library()
                 if pending and len(lines) < MAX_TRASH_LINES:
                     add_lines(1)  # une place libre : le son suivant de la corbeille apparaît
@@ -1085,17 +1100,19 @@ class SoundsPage(Page):
                 return
             busy[0] = True
             refresh_empty()
+            put_back: list[tuple[Path, Path]] = []  # (dans la corbeille, remis ici)
 
             def work() -> tuple[list[Path], list[str], int]:
                 back: list[Path] = []
                 errors: list[str] = []
                 for path in paths:
                     try:
-                        lib.restore(path)
+                        where_now = lib.restore(path)
                     except LibraryError as exc:
                         errors.append(str(exc))
                     else:
                         back.append(path)
+                        put_back.append((path, where_now))
                 forgotten = 0
                 if not errors:  # tout est remis : les voix effacées de la corbeille reviendront
                     try:
@@ -1114,9 +1131,13 @@ class SoundsPage(Page):
                         drop_line(path, timers=False)
                     refresh_empty()
                 n = len(back)
+                pads_back = sum(1 for old, new in put_back if _bring_back_pad(app, old, new))
                 if n:
                     app.toast("1 son est revenu à sa place." if n == 1 else
                               f"{n} sons sont revenus à leur place.", "ok")
+                if pads_back:
+                    app.toast("1 bouton est revenu dans « Boutons »." if pads_back == 1 else
+                              f"{pads_back} boutons sont revenus dans « Boutons ».", "ok")
                 if forgotten:
                     app.toast("Les voix toutes prêtes que tu avais supprimées reviendront à la "
                               "prochaine récupération.", "ok", 6000)

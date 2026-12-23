@@ -268,6 +268,11 @@ DEFAULTS: dict[str, Any] = {
     "auto_sync": True,  # télécharger les nouveaux sons au démarrage
     # --- boutons de soundboard (voir new_pad) ---
     "pads": [],
+    # (ajouts du lot « boutons ») la touche Pause a déjà été donnée une fois à « Couper tous les
+    # sons » (Engine._give_stop_key) ; boutons enlevés dont le son est dans la corbeille :
+    # chemin du son dans la corbeille (relatif au dossier de sons) -> le bouton tel qu'il était
+    "stop_key_given": False,
+    "pads_trash": {},
     # --- capture du son du PC ---
     "capture_seconds": 6.0,  # durée gardée quand on appuie sur la touche de capture
     "capture_device": "",  # vide = sortie par défaut
