@@ -616,7 +616,7 @@ def test_stop_during_computation_cancels_the_listening(app, audio, monkeypatch):
     pump(app, 0.1)
     assert dlg.busy and not disabled(dlg.stop_button)
     # pendant le calcul l'interface répond : on peut encore bouger les réglages
-    dlg.volume_var.set(1.4)
+    dlg.volume_var.set(0.8)
     dlg.stop_button.invoke()
     slow.release.set()
     wait_idle(app, dlg)
@@ -1361,3 +1361,281 @@ def test_import_stays_light():
                          cwd=str(Path(__file__).resolve().parents[1]))
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "[]"
+
+
+# ---------------------------------------------------------------- audit 2 (éditeur, niveau)
+def _visible_in_scroller(dlg, widget) -> bool:
+    """Le widget est dans la partie visible de la zone qui défile."""
+    dlg.update_idletasks()
+    canvas = dlg.scroller.canvas
+    top, bottom = canvas.winfo_rooty(), canvas.winfo_rooty() + canvas.winfo_height()
+    y = widget.winfo_rooty()
+    return top <= y and y + widget.winfo_height() <= bottom + 1
+
+
+def test_tiny_screen_scrolls_instead_of_hiding(app, audio, monkeypatch):
+    """ECRAN-1 : à 1366x768 avec « Très grande », l'éditeur passait 62 à 239 px sous la barre
+    des tâches : plus de bouton « Enregistrer ». Maintenant le contenu défile : les boutons du bas
+    restent visibles, et Nation, Effet et Force restent à portée de molette."""
+    normal = open_editor(app)
+    full = normal.winfo_reqheight()
+    normal.close()
+    margin = theme.px(editor.SCREEN_MARGIN)
+    tiny = full + margin - theme.px(260)  # même compacte et forme d'onde au minimum, trop haute
+    monkeypatch.setattr(editor.EditorDialog, "winfo_screenheight", lambda self: tiny)
+    dlg = open_editor(app)
+    assert dlg.compact is True and dlg.scrolling is True
+    assert dlg.winfo_reqheight() + margin <= tiny
+    pump(app, 0.2)
+    assert dlg.save_button.winfo_ismapped() and dlg.cancel_button.winfo_ismapped()
+    for widget in (dlg.nation_box, dlg.amount_slider, dlg.effect_box):
+        dlg.scroller.see(widget)
+        assert _visible_in_scroller(dlg, widget)
+    # nation pas encore choisie : « Enregistrer » montre le champ Nation (il était caché en bas)
+    dlg.scroller.scroll_to_top()
+    dlg.nation_var.set("")
+    pump(app, 0.05)
+    assert not _visible_in_scroller(dlg, dlg.nation_box)
+    dlg.save_button.invoke()
+    pump(app, 0.1)
+    assert dlg.status.kind == "warn" and _visible_in_scroller(dlg, dlg.nation_box)
+    dlg.close()
+
+
+def test_normal_screen_does_not_scroll(app, audio):
+    dlg = open_editor(app)
+    assert dlg.scrolling is False and not dlg.scroller.can_scroll()
+    assert not dlg.scroller.vbar.winfo_ismapped()
+    dlg.close()
+
+
+def test_narrow_screen_shrinks_the_waveform(app, audio, monkeypatch):
+    """La fenêtre plus large que l'écran (46 px de trop mesurés sous Windows) : la forme d'onde
+    se fait moins large, la croix de la fenêtre reste dans l'écran."""
+    normal = open_editor(app)
+    full = normal.winfo_reqwidth()
+    normal.close()
+    narrow = full - theme.px(120)
+    monkeypatch.setattr(editor.EditorDialog, "winfo_screenwidth", lambda self: narrow)
+    dlg = open_editor(app)
+    assert dlg.winfo_reqwidth() <= narrow
+    assert dlg.right_card.grid_info()["row"] == 1  # « Ranger » sous « Volume et effet »
+    assert dlg.save_button.winfo_ismapped()
+    dlg.close()
+
+
+def test_recorder_on_a_tiny_screen_scrolls(app, monkeypatch):
+    """ECRAN-1 (« Enregistrer ma voix ») : passé 157 px sous la barre des tâches. Le contenu défile,
+    « Annuler » reste visible."""
+    from wt_soundboard.ui.dialogs import record
+
+    def open_rec():
+        rec = app.open_recorder(event="reload")
+        wait_for(app, lambda: rec.state in ("idle", "nomic") and not rec._monitor_busy, 10)
+        return rec
+
+    normal = open_rec()
+    full = normal.winfo_reqheight()
+    normal.close(None)
+    margin = theme.px(record.SCREEN_MARGIN)
+    tiny = full + margin - theme.px(300)
+    monkeypatch.setattr(record.RecorderDialog, "winfo_screenheight", lambda self: tiny)
+    rec = open_rec()
+    assert rec.compact is True and rec.fit.scrolling is True
+    assert rec.winfo_reqheight() + margin <= tiny
+    assert rec.cancel_button.winfo_ismapped()
+    rec.close(None)
+    pump(app, 0.3)
+
+
+def test_scene_gets_a_random_version_and_another_one(app, audio, monkeypatch):
+    """EFFETS-3 : chaque son « Coup de canon » commençait par le même tir (graine 0). Une version
+    au hasard est tirée au choix de la scène ; « Autre version » en tire une autre et la fait
+    entendre ; ce qui est enregistré est ce qu'on vient d'écouter."""
+    seeds: list[int] = []
+
+    def scene(x, sr, key, seed=0, intensity=1.0):
+        seeds.append(seed)
+        return np.concatenate([np.full(int(0.2 * sr), 0.1 * (seed + 1), np.float32),
+                               np.asarray(x, np.float32)]), int(sr)
+
+    monkeypatch.setattr(fx, "apply_scene", scene)
+    monkeypatch.setattr(editor.random, "randrange", lambda n: 3)
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Scène : Coup de canon")
+    assert dlg.seed == 3 and dlg.other_button.cget("text") == "Autre version"
+    assert not disabled(dlg.other_button)
+    dlg.effect_button.invoke()
+    wait_idle(app, dlg)
+    assert seeds == [3]
+    dlg.other_button.invoke()  # une autre version, écoutée tout de suite
+    wait_idle(app, dlg)
+    assert len(seeds) == 2 and seeds[1] != 3 and 0 <= seeds[1] < editor.SCENE_VERSIONS
+    assert dlg.changed()
+    heard = audio.previews[-1][0]
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert len(seeds) == 2  # pas recalculé : c'est bien la version écoutée
+    saved, _ = sf.read(str(dlg.result), dtype="float32")
+    assert np.allclose(saved, heard, atol=1e-3)
+    # un style de voix : pas de version, bouton grisé
+    dlg2 = open_editor(app)
+    choose_effect(app, dlg2, "Voix : Radio du char")
+    assert dlg2.seed == 0 and disabled(dlg2.other_button)
+    dlg2.close()
+
+
+def test_volume_stops_at_one_and_a_half_and_warns(app, audio):
+    """EFFETS-4 : au maximum (2), le son partait 6 dB plus fort que les autres, crêtes salies, sans
+    rien dire. Le curseur s'arrête à 1,5 et une phrase prévient dès qu'on dépasse 100 %."""
+    dlg = open_editor(app)
+    assert float(dlg.volume_slider.scale.cget("to")) == pytest.approx(1.5)
+    dlg.volume_var.set(2.0)
+    assert dlg.settings().volume == 1.5
+    pump(app, 0.3)
+    assert dlg.status.kind == "warn" and dlg.status.text == editor.LOUD
+    dlg.volume_var.set(1.0)
+    pump(app, 0.3)
+    assert dlg.status.kind == "info" and dlg.status.text == editor.HINT
+    dlg.close()
+
+
+def test_moving_the_volume_does_not_redo_the_level(app, audio, monkeypatch):
+    """EFFETS-2 : bouger le volume relançait toute la mise au bon niveau (5 à 10 s sur un long
+    son). Le son mis au niveau est gardé : seul le volume est refait."""
+    calls = []
+    real = fx.normalize
+    monkeypatch.setattr(fx, "normalize", lambda *a, **k: calls.append(1) or real(*a, **k))
+    dlg = open_editor(app)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    first = audio.previews[-1][0]
+    dlg.volume_var.set(0.5)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert len(calls) == 1
+    assert np.allclose(audio.previews[-1][0], first * 0.5, atol=1e-6)
+    dlg.close()
+
+
+def test_long_sound_shows_that_it_is_working(app, audio, monkeypatch):
+    """EDITEUR-4 : « Écouter » sur un son de plusieurs minutes, sans effet : 3 à 5 s sans aucun
+    message. Au-delà de 20 s, « Je prépare le son… » et la barre d'attente."""
+    release = threading.Event()
+    real = editor.level
+
+    def slow_level(*a, **k):
+        release.wait(5)
+        return real(*a, **k)
+
+    monkeypatch.setattr(editor, "level", slow_level)
+    x = np.tile(voice(1.0, 0.1, 0.1), 21)
+    dlg = open_editor(app, x)
+    dlg.play_button.invoke()
+    pump(app, 0.2)
+    assert dlg.busy and dlg.progress.winfo_manager()
+    assert dlg.status.kind == "busy" and dlg.status.text == editor.PREPARING
+    release.set()
+    wait_idle(app, dlg)
+    assert not dlg.progress.winfo_manager() and dlg.playing
+    # un son court reste sans indicateur (trop rapide pour en avoir besoin)
+    dlg.close()
+    short = open_editor(app)
+    short.play_button.invoke()
+    assert not short._waiting
+    wait_idle(app, short)
+    short.close()
+
+
+def test_very_long_recording_opens_on_a_piece(app, audio):
+    """EDITEUR-1 : un enregistrement de 10 min s'ouvrait entier, s'écoutait (1,8 Go de mémoire),
+    puis était refusé seulement à « Enregistrer ». Il s'ouvre sur les 30 premières secondes, et
+    garder plus de 5 minutes est dit tout de suite (Écouter et Enregistrer grisés)."""
+    rate = 8000
+    x = (0.2 * np.sin(np.arange(int(301 * rate)) * 0.05)).astype(np.float32)
+    dlg = open_editor(app, x, rate)
+    assert dlg.wave.get_selection() == pytest.approx((0.0, 30.0), abs=0.01)
+    assert dlg.status.kind == "warn" and "30 premières secondes" in dlg.status.text
+    assert not dlg.changed() and not disabled(dlg.save_button)
+    dlg.keep_all()  # « Tout garder » : 5 min 1 s
+    pump(app, 0.3)
+    assert disabled(dlg.play_button) and disabled(dlg.save_button)
+    assert dlg.status.kind == "warn" and "5 minutes au plus" in dlg.status.text
+    dlg.save()  # (ni écrit ni calculé)
+    dlg.listen()
+    assert not dlg.busy and audio.previews == []
+    dlg.wave.set_selection(10.0, 40.0)
+    pump(app, 0.3)
+    assert not disabled(dlg.save_button) and dlg.status.text == editor.HINT
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.closed and dlg.result is not None
+    assert sf.info(str(dlg.result)).duration == pytest.approx(30.0, abs=0.1)
+
+
+@pytest.mark.parametrize("how", ["volume", "silent part"])
+def test_muted_sound_is_not_saved(app, audio, how):
+    """EDITEUR-5 : volume à 0 (ou partie gardée toute silencieuse) : un son muet était rangé avec
+    « Son enregistré ». La fenêtre reste ouverte et le dit."""
+    dlg = open_editor(app, voice(1.0, lead=0.5, tail=0.6))
+    if how == "volume":
+        dlg.volume_var.set(0.0)
+    else:
+        dlg.wave.set_selection(1.6, 2.05)  # dans le silence de la fin
+    folder = app.cfg.sounds_path / "usa" / "reload"
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert not dlg.closed and dlg.status.kind == "error" and dlg.status.text == editor.MUTED
+    assert files_in(folder) == []
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert dlg.status.text == editor.MUTED and audio.previews == []
+    dlg.close()
+
+
+def test_replace_keeps_the_volume_and_the_unchecked_box(app, audio):
+    """EDITEUR-2 : « Remplacer ce son » oubliait le volume réglé dans « Mes sons » (+11 dB) et la
+    case décochée (le son rejouait en partie). Le remplaçant reprend les deux, et le message le dit."""
+    lib = app.engine.library
+    old = existing(app)
+    lib.set_volume(old, 0.4)
+    lib.set_enabled(old, False)
+    assert lib.files("usa", "reload") == []
+    widgets.Dialog.auto = None
+    edited = open_editor(app, voice(0.5), name="Rechargez", nation="usa", source_path=old)
+    assert edited.volume_var.get() == 1.0  # (pas deux fois : le volume reste celui de « Mes sons »)
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    new = edited.result
+    assert new == old and len(lib.trash()) == 1
+    assert lib.volume_of(new) == pytest.approx(0.4) and lib.is_enabled(new) is False
+    assert lib.files("usa", "reload") == []  # toujours pas tiré au sort en partie
+    said = toasts(app)[-1]
+    assert "reste décoché" in said and "40 %" in said
+    # un son coché, au volume normal : rien à dire
+    other = existing(app, "Feu")
+    widgets.Dialog.auto = None
+    edited = open_editor(app, voice(0.5), name="Feu", nation="usa", source_path=other)
+    widgets.Dialog.auto = lambda dlg: dlg.replace_button.invoke()
+    edited.save_button.invoke()
+    wait_idle(app, edited)
+    assert lib.is_enabled(edited.result) and lib.volume_of(edited.result) == 1.0
+    assert "décoché" not in toasts(app)[-1] and "volume" not in toasts(app)[-1]
+
+
+def test_fallback_level_gives_the_same_strength():
+    """EFFETS-5 : sans les effets (scipy absent ou cassé), la règle de secours rendait les sons 3 à
+    11 dB plus faibles. Elle donne maintenant à peu près la même force (mesure BS.1770)."""
+    from wt_soundboard.fx import scenes
+
+    root = Path(__file__).resolve().parents[1] / "sounds"
+    for name in ("china/reload/voix_3", "uk/reload/voix_1", "italy/reload/voix_6"):
+        x, rate = sf.read(str(root / f"{name}.mp3"), dtype="float32")
+        quiet = x * 0.1  # un enregistrement trop faible
+        normal, r1 = editor.render(quiet, rate, editor.Settings(0.0, len(x) / rate))
+        backup, r2 = editor.render(quiet, rate, editor.Settings(0.0, len(x) / rate, use_fx=False))
+        l1, l2 = scenes.lufs(normal, r1), scenes.lufs(backup, r2)
+        assert abs(l1 - fx.TARGET_LUFS) <= 0.3
+        assert abs(l2 - l1) <= 1.5, (name, l1, l2)
+        assert float(np.max(np.abs(backup))) <= 10 ** (editor.CEILING_DB / 20) + 1e-4

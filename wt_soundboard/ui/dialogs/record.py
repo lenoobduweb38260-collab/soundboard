@@ -28,6 +28,7 @@ from wt_soundboard import clips
 from wt_soundboard.nations import COMMON, NATIONS, PADS
 from wt_soundboard.recorder import MicRecorder
 from wt_soundboard.ui import draw, flags, theme, widgets
+from wt_soundboard.ui.dialogs.editor import FitBody
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import Dialog
 
@@ -327,6 +328,9 @@ class RecorderDialog(Dialog):
         self._flag: Any = None
         self._hint = ""
         self.compact = False  # version basse pour petit écran (voir _fit_screen)
+        # le contenu ne défile que si l'écran est vraiment trop petit (voir _fit_screen)
+        self.fit = FitBody(self, SCREEN_MARGIN)
+        self.content = self.fit.inner
         self._build()
         self._fit_screen()
         self.bind("<Destroy>", self._on_destroy, add="+")
@@ -338,7 +342,7 @@ class RecorderDialog(Dialog):
 
     # ------------------------------------------------------------ construction
     def _build(self) -> None:
-        app, body = self.app, self.body
+        app, body = self.app, self.content
         ttk.Frame(body, width=px(450)).pack()  # largeur de la fenêtre
         self.intro_label = widgets.WrapLabel(body, text=INTRO, style="Muted.TLabel",
                                              wraplength=px(450))
@@ -399,11 +403,12 @@ class RecorderDialog(Dialog):
     def _fit_screen(self) -> None:
         """Petit écran (portable de 768 px de haut avec l'affichage agrandi) : la fenêtre se
         fait plus basse pour que le bouton « Annuler » reste visible. D'abord moins de marges et
-        un rond plus petit, puis, s'il le faut encore, sans la phrase d'explication du haut."""
+        un rond plus petit, puis, s'il le faut encore, sans la phrase d'explication du haut ;
+        en dernier, le contenu défile (la place est mesurée dans la zone de travail de Windows,
+        barre des tâches et barre de titre comptées)."""
+        fit = self.fit
         try:
-            self.update_idletasks()
-            room = self.winfo_screenheight() - px(SCREEN_MARGIN)
-            if self.winfo_reqheight() <= room:
+            if fit.too_high() <= 0:
                 return
             self.compact = True
             self.heading_label.pack_forget()  # le titre reste écrit dans la barre de la fenêtre
@@ -416,10 +421,10 @@ class RecorderDialog(Dialog):
             self.time_label.pack_configure(pady=(px(2), px(2)))
             self.countdown_box.pack_configure(pady=(px(6), 0))
             self.message_holder.pack_configure(pady=(px(4), 0))
-            self.update_idletasks()
-            if self.winfo_reqheight() > room:
+            if fit.too_high() > 0:
                 self.intro_label.pack_forget()
-        except tk.TclError:
+            fit.scroll_if_needed()
+        except (tk.TclError, ValueError):
             log.debug("Mesure de l'écran impossible", exc_info=True)
 
     # ------------------------------------------------------------ affichage

@@ -33,6 +33,8 @@ _RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
              *(f"COM{i}" for i in "123456789¹²³"), *(f"LPT{i}" for i in "123456789¹²³")}
 _FORBIDDEN = re.compile(r'[<>:"/\\|?*]')
 _MAX_STEM = 80
+#: au-delà, un son n'est pas ouvert : il prendrait plus d'1 Go de mémoire dans l'éditeur
+MAX_OPEN_SECONDS = 20 * 60.0
 
 
 class ClipError(ValueError):
@@ -97,8 +99,14 @@ def to_mono(x: np.ndarray) -> np.ndarray:
     return a
 
 
+def _too_long(name: str) -> ClipError:
+    return ClipError(f"« {name} » dure plus de {int(MAX_OPEN_SECONDS // 60)} minutes : c'est trop long "
+                     "pour l'ouvrir ici. Coupe-le d'abord avec un autre logiciel.")
+
+
 def load_clip(path: str | os.PathLike[str]) -> tuple[np.ndarray, int]:
-    """Lit un fichier audio -> (mono float32, fréquence). ``ClipError`` s'il est illisible."""
+    """Lit un fichier audio -> (mono float32, fréquence). ``ClipError`` s'il est illisible
+    ou s'il dure plus de ``MAX_OPEN_SECONDS`` (20 minutes : refusé avant d'être lu)."""
     try:
         p = Path(path)
     except TypeError as exc:
@@ -107,10 +115,23 @@ def load_clip(path: str | os.PathLike[str]) -> tuple[np.ndarray, int]:
         raise ClipError(f"Fichier introuvable : {p.name}")
     sf = _soundfile()
     try:
+        with sf.SoundFile(str(p)) as f:
+            sr, frames, channels = int(f.samplerate), int(f.frames), int(f.channels)
+            if sr > 0 and frames / sr > MAX_OPEN_SECONDS:
+                raise _too_long(p.name)
+            if channels > 1 and sr > 0 and frames > 60 * sr:
+                # long son stéréo : lu par morceaux, déjà en mono (pas de copie stéréo entière)
+                parts = [to_mono(block) for block in f.blocks(blocksize=1 << 16, dtype="float32",
+                                                                always_2d=True)]
+                return (np.concatenate(parts) if parts else np.zeros(0, np.float32)), sr
         data, sr = sf.read(str(p), dtype="float32", always_2d=True)
+    except ClipError:
+        raise
     except Exception as exc:  # soundfile lève plusieurs types selon le problème
         raise ClipError(f"Impossible de lire « {p.name} » : ce n'est pas un son "
                         "(ou le fichier est abîmé).") from exc
+    if sr > 0 and len(data) / sr > MAX_OPEN_SECONDS:  # (durée mal annoncée par le fichier)
+        raise _too_long(p.name)
     return to_mono(data), int(sr)
 
 
@@ -347,6 +368,48 @@ def normalize(x: np.ndarray, peak_db: float = -1.5, target_rms_db: float = -18.0
     g_rms = 10 ** (target_rms_db / 20) / rms if rms > 1e-9 else g_peak
     g = min(g_peak, g_rms, 100.0)
     return (a * np.float32(g)).astype(np.float32)
+
+
+#: Niveau visé par ``even_level`` (moyenne des passages utiles, en dB). Réglé une fois, hors de
+#: l'appli, sur les 51 voix livrées et 26 bruitages : il donne à 1 dB près le même niveau perçu que
+#: ``fx.normalize`` (-18 LUFS), qui a besoin de scipy pour le mesurer.
+EVEN_RMS_DB = -17.3
+_EVEN_PUSH_DB = 6.0  # les crêtes passent au plus 6 dB au-dessus du plafond, puis sont arrondies
+_EVEN_KNEE_DB = 4.0  # arrondi des crêtes à partir de 4 dB sous le plafond
+
+
+def _round_peaks(a: np.ndarray, ceiling: float) -> np.ndarray:
+    """Arrondit (tanh) ce qui dépasse le coude, sans jamais dépasser ``ceiling``."""
+    knee = ceiling * 10 ** (-_EVEN_KNEE_DB / 20)
+    width = ceiling - knee
+    mag = np.abs(a)
+    over = mag > knee
+    if over.any():
+        m = mag[over]
+        a[over] = np.sign(a[over]) * (knee + width * np.tanh((m - knee) / width))
+    return a
+
+
+def even_level(x: np.ndarray, peak_db: float = -1.5, target_rms_db: float = EVEN_RMS_DB) -> np.ndarray:
+    """« Mettre au bon niveau » sans scipy (règle de secours de l'éditeur).
+
+    Vise à peu près le même niveau perçu que ``fx.normalize`` : un son faible monte, un son trop
+    fort baisse. Le gain est borné (crêtes au plus 6 dB au-dessus de ``peak_db``, +40 dB au plus),
+    puis les crêtes sont arrondies : la crête ne dépasse jamais ``peak_db``. Un silence est rendu tel
+    quel. ``normalize``, elle, ne dépasse jamais la crête et peut rester bien plus bas.
+    """
+    peak_db = min(0.0, _db(peak_db, -1.5))
+    target_rms_db = _db(target_rms_db, EVEN_RMS_DB)
+    a = to_mono(x).copy()
+    peak = float(np.max(np.abs(a))) if a.size else 0.0
+    if peak <= 1e-6:
+        return a
+    ceiling = 10 ** (peak_db / 20)
+    rms = _active_rms(a)
+    g_rms = 10 ** (target_rms_db / 20) / rms if rms > 1e-9 else ceiling / peak
+    g = min(g_rms, ceiling / peak * 10 ** (_EVEN_PUSH_DB / 20), 100.0)
+    a *= np.float32(g)
+    return _round_peaks(a, ceiling).astype(np.float32, copy=False)
 
 
 def resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:

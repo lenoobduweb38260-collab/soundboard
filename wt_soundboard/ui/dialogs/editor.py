@@ -6,20 +6,22 @@ Ce que la fenêtre enregistre, dans l'ordre : la partie gardée (entre les deux 
 petit fondu aux deux bouts, l'effet choisi, la mise au bon niveau, puis le volume.
 « Écouter » fait entendre exactement ce qui sera enregistré, dans le casque seulement.
 
-Niveau : UNE seule règle pour tout ce que l'éditeur enregistre. Quand les effets sont
-disponibles : ``fx.normalize`` (-16 LUFS, crête -1,5 dB), comme le pack de bruitages et les
-mises en scène. Sinon (scipy absent) : ``clips.normalize`` (crête -1,5 dB).
+Niveau : le même pour tout ce que l'éditeur enregistre, et le même que les voix livrées, le pack
+de bruitages et les mises en scène (``fx.TARGET_LUFS``, -18 LUFS, crête -1,5 dB). Quand les effets
+sont disponibles : ``fx.normalize``. Sinon (scipy absent) : ``clips.even_level``, réglée pour
+donner à peu près la même force sans scipy.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import random
 import threading
 import time
 import tkinter as tk
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import ttk
 from typing import Any, Callable
@@ -36,11 +38,17 @@ from wt_soundboard.ui.widgets import Dialog
 
 log = logging.getLogger(__name__)
 
-TARGET_LUFS = -16.0  # le « bon niveau » : le même que le pack de bruitages et les mises en scène
+TARGET_LUFS = fx.TARGET_LUFS  # le « bon niveau » : celui des voix livrées, du pack et des scènes
 CEILING_DB = -1.5  # crête maximum après mise au bon niveau
-VOLUME_MAX = 2.0
+VOLUME_MAX = 1.5  # au-delà, le son partait 6 dB plus fort que tous les autres, crêtes salies
+LOUD_FROM = 1.05  # volume à partir duquel on prévient
 SCREEN_MARGIN = 90  # barre de titre de la fenêtre + barre des tâches de Windows
 WAVE_MIN_HEIGHT = 48
+WAVE_MIN_WIDTH = 360  # largeur minimum de la forme d'onde sur un écran étroit
+SLOW_SECONDS = 20.0  # au-delà, même sans effet, le calcul se voit : indicateur d'attente
+SCENE_VERSIONS = 6  # les graines 0 à 5 donnent les 6 versions de chaque mise en scène
+LONG_OPEN_KEEP = 30.0  # son plus long que la limite : on ouvre avec les 30 premières secondes
+MUTE_PEAK = 1e-4  # crête en dessous (-80 dB) : le son est muet (un chuchotement passe largement)
 NO_EFFECT = ""
 PAD_USE = "pad"  # choix « Bouton de soundboard » de la zone Ranger
 
@@ -54,6 +62,22 @@ EMPTY_SOUND = "Ce son est vide : il n'y a rien à modifier."
 NATION_MISSING = "Choisis la nation de ce son (liste « Nation ») : il sera joué quand tu la joues."
 NOT_SAVED = ("Ce son n'est pas encore dans tes sons. Pour le garder, appuie sur « Continuer » "
              "puis sur « Enregistrer ».")
+LOUD = "Plus fort que tes autres sons : tes coéquipiers risquent de te couper."
+MUTED = "Ton son est muet : monte le volume ou garde une autre partie."
+OTHER_VERSION = "Autre version"
+PREPARING = "Je prépare le son… Ça peut prendre quelques secondes."
+MAX_MINUTES = int(library_mod.MAX_SECONDS // 60)
+
+
+def too_long_text(seconds: float) -> str:
+    """La partie gardée dépasse la limite d'un son : quoi faire."""
+    return (f"Tu gardes {widgets.seconds(seconds)} : {MAX_MINUTES} minutes au plus. "
+            "Tire les poignées pour en garder moins.")
+
+
+def long_open_text(seconds: float) -> str:
+    return (f"Ton son dure {widgets.seconds(seconds)} : je garde les {int(LONG_OPEN_KEEP)} premières "
+            f"secondes. Tire les poignées pour choisir le bon morceau ({MAX_MINUTES} minutes au plus).")
 
 
 # ---------------------------------------------------------------- calcul (aucun tkinter ici)
@@ -66,12 +90,20 @@ class Settings:
     effect: str = NO_EFFECT  # "" | "style:<clé>" | "scene:<clé>"
     amount: float = 0.5  # force de l'effet, 0..1
     level: bool = True  # mettre au bon niveau
-    volume: float = 1.0  # 0..2
+    volume: float = 1.0  # 0..VOLUME_MAX
     use_fx: bool = True  # les effets (scipy) sont disponibles
+    seed: int = 0  # version d'une mise en scène (0 à 5), tirée au hasard quand on la choisit
 
-    def effect_key(self) -> tuple[float, float, str, float]:
+    def effect_key(self) -> tuple[float, float, str, float, int]:
         """Ce dont dépend l'étape « effet » (la plus longue à calculer)."""
-        return (self.start, self.end, self.effect, self.amount if self.effect else 0.0)
+        scene = self.effect.startswith("scene:")
+        return (self.start, self.end, self.effect, self.amount if self.effect else 0.0,
+                self.seed if scene else 0)
+
+    def level_key(self) -> "Settings":
+        """Ce dont dépend le son mis au bon niveau (tout sauf le volume)."""
+        key = self.effect_key()
+        return replace(self, volume=1.0, amount=key[3], seed=key[4])
 
 
 def effect_choices() -> list[tuple[str, str, str]]:
@@ -94,12 +126,12 @@ def apply_effect(x: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
     if kind == "style":
         return fx.apply_voice_style(part, sr, key, amount=s.amount)
     if kind == "scene":
-        return fx.apply_scene(part, sr, key, intensity=s.amount)
+        return fx.apply_scene(part, sr, key, seed=s.seed, intensity=s.amount)
     return part, sr
 
 
-def finish(y: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
-    """Bon niveau (une seule règle, voir en haut du fichier) puis volume, sans jamais écrêter."""
+def level(y: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
+    """Bon niveau (une seule règle, voir en haut du fichier), sans le volume."""
     y = np.asarray(y, dtype=np.float32)
     if s.level:
         done = False
@@ -109,7 +141,13 @@ def finish(y: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
             except fx.FxError as exc:  # effets tombés en panne en route : règle de secours
                 log.warning("Mise au bon niveau par les effets impossible : %s", exc)
         if not done:
-            y = clips.normalize(y, peak_db=CEILING_DB)
+            y = clips.even_level(y, peak_db=CEILING_DB)
+    return np.ascontiguousarray(y, dtype=np.float32), int(sr)
+
+
+def apply_volume(y: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
+    """Le volume, sans jamais écrêter (le son mis au niveau n'est pas modifié)."""
+    y = np.asarray(y, dtype=np.float32)
     if abs(s.volume - 1.0) > 1e-3:
         y = (y * np.float32(max(0.0, s.volume))).astype(np.float32)
     if len(y) and float(np.max(np.abs(y))) > 1.0:
@@ -117,10 +155,22 @@ def finish(y: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(y, dtype=np.float32), int(sr)
 
 
+def finish(y: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
+    """Bon niveau puis volume, sans jamais écrêter."""
+    y, sr = level(y, sr, s)
+    return apply_volume(y, sr, s)
+
+
 def render(x: np.ndarray, sr: int, s: Settings) -> tuple[np.ndarray, int]:
     """Le son final, tel qu'il sera écouté et enregistré."""
     y, rate = apply_effect(x, sr, s)
     return finish(y, rate, s)
+
+
+def check_audible(y: np.ndarray) -> None:
+    """ClipError si le son final est muet (volume à 0, partie gardée toute silencieuse)."""
+    if len(y) == 0 or float(np.max(np.abs(y))) < MUTE_PEAK:
+        raise clips.ClipError(MUTED)
 
 
 @dataclass
@@ -151,8 +201,10 @@ class _Done:
     job: _Job
     y: np.ndarray
     sr: int
-    effect: tuple[tuple[float, float, str, float], np.ndarray, int] | None
+    effect: tuple[tuple[float, float, str, float, int], np.ndarray, int] | None
+    levelled: tuple[Settings, np.ndarray, int] | None = None  # le son mis au niveau, sans le volume
     played: float = 0.0  # durée de l'écoute lancée (0 : rien ne joue)
+    muted: bool = False  # le son final est muet : ni écouté ni enregistré
     started: float = 0.0  # heure (monotonic) du début de l'écoute
     play_error: str = ""
     stored: Stored | None = None  # pour "save" : le son est écrit
@@ -186,6 +238,9 @@ def write_sound(lib: Any, y: np.ndarray, sr: int, nation: str, event: str, name:
         stored.notes.append("L'ancien son n'était déjà plus là.")
         stored.retarget = not _same_file(old, new)
         return stored
+    # le remplaçant garde les réglages de l'ancien (son volume dans « Mes sons », sa case) :
+    # lus AVANT la corbeille, qui les emporte avec l'ancien son
+    volume, enabled = _old_settings(lib, old)
     try:
         gone = lib.remove(old)
     except LibraryError as exc:
@@ -194,6 +249,7 @@ def write_sound(lib: Any, y: np.ndarray, sr: int, nation: str, event: str, name:
     stored.retarget = True
     if _same_file(Path(gone), old):  # (bibliothèque qui n'a fait que le décocher)
         stored.notes.append("L'ancien son est décoché.")
+        _keep_settings(lib, stored, volume, enabled)
         return stored
     stored.notes.append("L'ancien son est dans la corbeille.")
     wanted = library_mod.safe_stem(library_mod.strip_audio_ext(name))
@@ -202,7 +258,36 @@ def write_sound(lib: Any, y: np.ndarray, sr: int, nation: str, event: str, name:
             stored.path = lib.rename(new, name)
         except LibraryError:
             pass  # nom toujours pris (un autre son) : le nouveau garde son nom en « _2 »
+    _keep_settings(lib, stored, volume, enabled)
     return stored
+
+
+def _old_settings(lib: Any, old: Path) -> tuple[float, bool]:
+    """(volume, coché) du son remplacé ; (1.0, True) si la bibliothèque ne sait pas."""
+    try:
+        volume = float(lib.volume_of(old))
+        enabled = bool(lib.is_enabled(old))
+    except Exception:  # noqa: BLE001 - au pire, le nouveau son part avec les réglages de base
+        log.debug("Réglages de l'ancien son illisibles", exc_info=True)
+        return 1.0, True
+    return (volume if volume == volume else 1.0), enabled
+
+
+def _keep_settings(lib: Any, stored: Stored, volume: float, enabled: bool) -> None:
+    """Remet sur le nouveau son le volume et la case de l'ancien, et le dit."""
+    try:
+        if abs(volume - 1.0) > 1e-6:
+            lib.set_volume(stored.path, volume)
+        if not enabled:
+            lib.set_enabled(stored.path, False)
+    except (LibraryError, OSError, ValueError, TypeError):
+        log.warning("Réglages de l'ancien son non repris", exc_info=True)
+        stored.notes.append("Son volume et sa case n'ont pas pu être repris : regarde dans « Mes sons ».")
+        return
+    if not enabled:
+        stored.notes.append("Le nouveau reste décoché, comme l'ancien.")
+    if abs(volume - 1.0) > 1e-6:
+        stored.notes.append(f"Il garde le volume de l'ancien ({int(round(volume * 100))} %).")
 
 
 def _known_nation(app: Any) -> str:
@@ -241,6 +326,81 @@ def ask_replace(parent: tk.Misc, name: str) -> str | None:
     return dlg.wait()
 
 
+# ---------------------------------------------------------------- place à l'écran
+class FitBody:
+    """Le contenu d'une fenêtre (``inner``), dans une zone qui a sa taille, et qui ne défile que si
+    l'écran est trop petit pour tout montrer. Les boutons du bas de la fenêtre restent visibles et
+    rien n'est caché pour de bon (sert à l'éditeur et à « Enregistrer ma voix »).
+
+    ``margin`` : place gardée pour la barre de titre et la barre des tâches (pixels avant échelle),
+    en plus de la zone de travail de Windows."""
+
+    def __init__(self, dlg: Dialog, margin: int):
+        self.dlg = dlg
+        self.margin = margin
+        self.scroller = widgets.ScrollFrame(dlg.body)
+        self.scroller.pack(fill="both", expand=True)
+        self.inner = self.scroller.inner
+        self.limit: int | None = None  # hauteur maximum de la zone (None : celle du contenu)
+        self.inner.bind("<Configure>", self.sync, add="+")
+
+    @property
+    def scrolling(self) -> bool:
+        return self.limit is not None
+
+    def room(self) -> tuple[int, int]:
+        """(largeur, hauteur) où la fenêtre se voit en entier, cadre et barre de titre comptés."""
+        dlg = self.dlg
+        left, top, right, bottom = widgets.work_area(dlg)
+        extra_w, extra_h = widgets.frame_extra(dlg)
+        height = min(dlg.winfo_screenheight() - px(self.margin), bottom - top - extra_h)
+        return right - left - extra_w, height
+
+    def sync(self, _event: tk.Event | None = None) -> None:
+        """La zone prend la taille du contenu (sans dépasser ``limit`` : alors sa barre apparaît)."""
+        try:
+            height = self.inner.winfo_reqheight()
+            width = self.inner.winfo_reqwidth()
+            bar = self.limit is not None and height > self.limit
+            size = (width, height if self.limit is None else min(height, self.limit))
+            canvas = self.scroller.canvas
+            if (int(canvas.cget("width")), int(canvas.cget("height"))) != size:
+                canvas.configure(width=size[0], height=size[1])
+            self.scroller.columnconfigure(
+                1, minsize=self.scroller.vbar.winfo_reqwidth() if bar else 0)
+        except (tk.TclError, ValueError):
+            pass
+
+    def _measure(self) -> None:
+        self.dlg.update_idletasks()  # tailles voulues du contenu à jour
+        self.sync()
+        self.dlg.update_idletasks()
+
+    def too_wide(self) -> int:
+        """Pixels de trop en largeur (0 ou moins : ça tient)."""
+        self._measure()
+        return self.dlg.winfo_reqwidth() - self.room()[0]
+
+    def too_high(self) -> int:
+        """Pixels de trop en hauteur (0 ou moins : ça tient)."""
+        self._measure()
+        return self.dlg.winfo_reqheight() - self.room()[1]
+
+    def scroll_if_needed(self) -> bool:
+        """Toujours trop haut : la zone s'arrête là où l'écran s'arrête et le contenu défile."""
+        extra = self.too_high()
+        if extra <= 0:
+            return False
+        self.limit = max(px(120), int(self.scroller.canvas.cget("height")) - extra)
+        self._measure()
+        return True
+
+    def see(self, widget: tk.Misc) -> None:
+        """Fait défiler (seulement si la zone défile) pour que ``widget`` soit visible."""
+        if self.scrolling:
+            self.scroller.see(widget)
+
+
 # ---------------------------------------------------------------- la fenêtre
 class EditorDialog(Dialog):
     """L'éditeur de son. ``result`` : chemin du son enregistré, ou None si on a annulé."""
@@ -275,8 +435,12 @@ class EditorDialog(Dialog):
         self._job_count = 0
         self._job: _Job | None = None  # travail de fond en cours
         self._play: tuple[float, float, float, float, bool] | None = None  # écoute en cours
-        self._effect_cache: tuple[tuple[float, float, str, float], np.ndarray, int] | None = None
+        self._effect_cache: tuple[tuple[float, float, str, float, int], np.ndarray, int] | None = None
+        self._level_cache: tuple[Settings, np.ndarray, int] | None = None  # sans le volume
         self._final_cache: tuple[Settings, np.ndarray, int] | None = None
+        self.seed = 0  # version de la mise en scène choisie (Settings.seed)
+        self._notice_key: tuple[bool, bool] = (False, False)  # (trop long, trop fort) déjà montrés
+        self._notice_text = ""
         self._fx_enabled = True
         self._waiting = False  # le travail en cours mérite un indicateur d'attente
         self._ticks = 0
@@ -300,19 +464,32 @@ class EditorDialog(Dialog):
                                        value=folder_label(start_nation) if start_nation else "")
         self._nation_keys = {folder_label(key): key for key in (*NATIONS, COMMON)}
         self.compact = False  # version basse pour petit écran (voir _fit_screen)
+        # tout le contenu est dans une zone qui défile, mais seulement si l'écran est trop petit
+        # (sinon elle a la taille du contenu) : « Enregistrer » et « Annuler » restent toujours
+        # visibles en bas, et rien n'est caché pour de bon (Nation, Effet, Force…)
+        self.fit = FitBody(self, SCREEN_MARGIN)
+        self.scroller, self.content = self.fit.scroller, self.fit.inner
         self._build()
         self._fit_screen()
+        self.long_open = False
+        if not self.broken and self.duration > library_mod.MAX_SECONDS:
+            # trop long pour être gardé entier : on ouvre sur un morceau (avant _signature :
+            # fermer sans rien toucher ne pose pas de question pour rien)
+            self.wave.set_selection(0.0, LONG_OPEN_KEEP)
+            self.long_open = True
         self._initial = self._signature()
         self.bind("<Destroy>", self._on_destroy, add="+")
         # fermetures demandées par le joueur (le socle les envoie sur cancel())
         self.protocol("WM_DELETE_WINDOW", self.ask_close)
         self.bind("<Escape>", lambda _e: self.ask_close())  # remplace la liaison du socle
         self._refresh()
+        if self.long_open:
+            self.set_status("warn", long_open_text(self.duration))
         self._tick()
 
     # ------------------------------------------------------------ construction
     def _build(self) -> None:
-        body = self.body
+        body = self.content
         self.wave = widgets.Waveform(body, height=self.WAVE_HEIGHT)
         self.wave.configure(width=px(self.WAVE_WIDTH))
         self.wave.empty_text = "Ce son est vide"
@@ -345,13 +522,13 @@ class EditorDialog(Dialog):
         self.status = widgets.StatusDot(info, "info", HINT, wrap=True)
         self.status.pack(side="left", fill="x", expand=True, anchor="n")
 
-        columns = ttk.Frame(body)
+        self.columns = columns = ttk.Frame(body)
         columns.pack(fill="x", pady=(px(4), 0))
         columns.columnconfigure(0, weight=1, uniform="col")
         columns.columnconfigure(1, weight=1, uniform="col")
-        left = widgets.Card(columns, "Volume et effet", padding=14)
+        self.left_card = left = widgets.Card(columns, "Volume et effet", padding=14)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, px(6)))
-        right = widgets.Card(columns, "Ranger", padding=14)
+        self.right_card = right = widgets.Card(columns, "Ranger", padding=14)
         right.grid(row=0, column=1, sticky="nsew", padx=(px(6), 0))
         self._build_sound(left.body)
         self._build_store(right.body)
@@ -389,9 +566,15 @@ class EditorDialog(Dialog):
                                              pady=(px(4), 0))
         self.amount_slider = widgets.Slider(parent, self.amount_var, step=0.05, length=120)
         self.amount_slider.grid(row=5, column=1, sticky="ew", pady=(px(4), 0))
-        self.effect_button = ttk.Button(parent, text="🎧 Écouter avec l'effet",
+        actions = ttk.Frame(parent)
+        actions.grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
+        self.effect_button = ttk.Button(actions, text="🎧 Écouter avec l'effet",
                                         command=self._guard(self.listen))
-        self.effect_button.grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
+        self.effect_button.pack(side="left")
+        self.other_button = ttk.Button(actions, text=OTHER_VERSION,
+                                       command=self._guard(self.other_version))
+        self.other_button.pack(side="left", padx=(px(8), 0))
+        widgets.Tooltip(self.other_button, "La même scène, avec d'autres bruits autour de ta voix")
 
     def _build_store(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(1, weight=1)
@@ -423,24 +606,41 @@ class EditorDialog(Dialog):
 
     def _fit_screen(self) -> None:
         """Petit écran (portable de 768 px de haut avec l'affichage agrandi) : la fenêtre se
-        fait plus basse pour que « Enregistrer » et « Annuler » restent visibles."""
+        fait plus basse pour que « Enregistrer » et « Annuler » restent visibles. D'abord moins
+        de marges et une forme d'onde plus basse ; s'il le faut encore, le contenu défile (rien
+        n'est caché pour de bon : Nation, Effet et Force restent à portée de molette)."""
+        fit = self.fit
         try:
-            self.update_idletasks()
-            room = self.winfo_screenheight() - px(SCREEN_MARGIN)
-            if self.winfo_reqheight() <= room:
+            if fit.too_wide() > 0:  # écran étroit : « Ranger » passe sous « Volume et effet »
+                self.columns.columnconfigure(1, weight=0, uniform="")
+                self.left_card.grid_configure(padx=0)
+                self.right_card.grid_configure(row=1, column=0, padx=0, pady=(px(12), 0))
+            extra = fit.too_wide()
+            if extra > 0:  # toujours trop large : forme d'onde moins large
+                width = int(self.wave.cget("width"))
+                self.wave.configure(width=max(px(WAVE_MIN_WIDTH), width - extra))
+            if fit.too_high() <= 0:
                 return
             self.compact = True
             self.heading_label.pack_forget()  # le titre reste écrit dans la barre de la fenêtre
             pad = px(14)
             self.body.configure(padding=(pad, pad, pad, px(8)))
             self.buttons.configure(padding=(pad, 0, pad, pad))
-            self.update_idletasks()
-            extra = self.winfo_reqheight() - room
+            extra = fit.too_high()
             if extra > 0:  # il manque encore de la place : forme d'onde plus basse
                 height = int(self.wave.cget("height"))
                 self.wave.configure(height=max(px(WAVE_MIN_HEIGHT), height - extra))
-        except tk.TclError:
+            fit.scroll_if_needed()  # toujours trop haut : le contenu défile
+        except (tk.TclError, ValueError):
             log.debug("Mesure de l'écran impossible", exc_info=True)
+
+    @property
+    def scrolling(self) -> bool:
+        return self.fit.scrolling
+
+    def show_widget(self, widget: tk.Misc) -> None:
+        """Fait défiler (petit écran) pour que ``widget`` soit visible."""
+        self.fit.see(widget)
 
     def _lines(self, count: int, font: str = "small") -> int:
         """Hauteur de ``count`` lignes de texte."""
@@ -483,7 +683,7 @@ class EditorDialog(Dialog):
                         amount=round(self._number(self.amount_var, 0.5, 0.0, 1.0), 3),
                         level=bool(self.level_var.get()),
                         volume=round(self._number(self.volume_var, 1.0, 0.0, VOLUME_MAX), 3),
-                        use_fx=use_fx)
+                        use_fx=use_fx, seed=self.seed if effect.startswith("scene:") else 0)
 
     def destination(self) -> tuple[str, str]:
         """(nation, événement) où ranger le son ; ("pads", "") pour un bouton."""
@@ -495,8 +695,7 @@ class EditorDialog(Dialog):
 
     def _signature(self) -> tuple[Any, ...]:
         s = self.settings()
-        return (s.start, s.end, s.effect, s.amount if s.effect else 0.0, s.level, s.volume,
-                self.name_var.get().strip(), self.destination())
+        return (*s.effect_key(), s.level, s.volume, self.name_var.get().strip(), self.destination())
 
     def changed(self) -> bool:
         """Le joueur a touché à quelque chose depuis l'ouverture."""
@@ -530,10 +729,46 @@ class EditorDialog(Dialog):
 
     def _effect_chosen(self) -> None:
         effect = self._effect()
+        scene = effect.startswith("scene:")
         # une voix transformée se dose à moitié, une mise en scène se joue à fond
-        self.amount_var.set(1.0 if effect.startswith("scene:") else 0.5)
+        self.amount_var.set(1.0 if scene else 0.5)
+        # une mise en scène : une de ses 6 versions au hasard (sinon tous les sons faits avec
+        # « Coup de canon » commençaient par le même tir) ; « Écouter » fait entendre celle-ci
+        self.seed = random.randrange(SCENE_VERSIONS) if scene else 0
         self.effect_box.selection_clear()
         self._refresh()
+
+    def other_version(self) -> None:
+        """« Une autre version » : la même scène, une autre de ses versions, et on l'écoute."""
+        if self.broken or not self._effect().startswith("scene:"):
+            return
+        self.seed = random.choice([n for n in range(SCENE_VERSIONS) if n != self.seed])
+        if self.busy:
+            return  # le calcul en cours voit le changement et repart avec la nouvelle version
+        self.listen()
+
+    # ------------------------------------------------------------ prévenir (trop long, trop fort)
+    def _too_long(self) -> bool:
+        start, end = self.wave.get_selection()
+        return not self.broken and end - start > library_mod.MAX_SECONDS + 1e-6
+
+    def _loud(self) -> bool:
+        return self._number(self.volume_var, 1.0, 0.0, VOLUME_MAX) > LOUD_FROM
+
+    def _notices(self) -> None:
+        """Dit tout de suite ce qui ne va pas (partie trop longue, volume trop fort), dans la
+        ligne de messages, une seule fois par changement ; l'enlève quand c'est réglé."""
+        key = (self._too_long(), self._loud())
+        if key == self._notice_key or self.busy:  # (pendant un calcul : à la fin)
+            return
+        self._notice_key = key
+        start, end = self.wave.get_selection()
+        text = too_long_text(end - start) if key[0] else LOUD if key[1] else ""
+        if text:
+            self.set_status("warn", text)
+        elif self._notice_text and self.status.text == self._notice_text:
+            self.set_status("info", HINT)
+        self._notice_text = text
 
     def _refresh(self) -> None:
         """Met les boutons et les phrases d'accord avec l'état."""
@@ -551,11 +786,12 @@ class EditorDialog(Dialog):
         def state(widget: Any, on: bool) -> None:
             widget.state(["!disabled"] if on else ["disabled"])
 
-        state(self.play_button, idle)
+        too_long = self._too_long()  # (plus de 5 minutes gardées : ni écoute ni enregistrement)
+        state(self.play_button, idle and not too_long)
         state(self.stop_button, usable and not saving and (self.playing or self.busy))
         state(self.trim_button, usable and not saving)
         state(self.all_button, usable and not saving)
-        state(self.save_button, idle)
+        state(self.save_button, idle and not too_long)
         state(self.level_check, usable and not saving)
         self.volume_slider.set_state(usable and not saving)
         state(self.name_entry, usable and not saving)
@@ -565,7 +801,8 @@ class EditorDialog(Dialog):
         can_fx = usable and fx_ok and not saving
         self.effect_box.configure(state="readonly" if can_fx else "disabled")
         self.amount_slider.set_state(can_fx and effect != NO_EFFECT)
-        state(self.effect_button, idle and fx_ok and effect != NO_EFFECT)
+        state(self.effect_button, idle and fx_ok and effect != NO_EFFECT and not too_long)
+        state(self.other_button, can_fx and effect.startswith("scene:") and not too_long)
         if not fx_ok:
             self.effect_desc.configure(text=FX_MISSING, foreground=theme.colors["warn"])
         else:
@@ -599,6 +836,8 @@ class EditorDialog(Dialog):
             self.progress.pack_forget()
         if self.broken:
             self.set_status("error", EMPTY_SOUND)
+        else:
+            self._notices()
 
     def _regrab(self) -> None:
         """Après une petite fenêtre de question, l'éditeur redevient la fenêtre du dessus."""
@@ -637,6 +876,10 @@ class EditorDialog(Dialog):
         """Calcule le son (en fond) puis le fait entendre dans le casque seulement."""
         if self.broken or self.busy:
             return
+        if self._too_long():
+            self._notice_key = (False, False)  # (redit, même s'il l'était déjà)
+            self._refresh()
+            return
         self._halt_playback()
         self._start_job("play", self.settings())
 
@@ -666,11 +909,16 @@ class EditorDialog(Dialog):
         job = _Job(self._job_count, action, s, threading.Event(), mode)
         self._job = job
         x, sr = self.x, self.sr
-        effect_cache, final_cache = self._effect_cache, self._final_cache
+        effect_cache, level_cache, final_cache = self._effect_cache, self._level_cache, self._final_cache
         app = self.app
         audio = app.engine.audio
-        slow = bool(s.effect) and not (final_cache is not None and final_cache[0] == s) and not (
-            effect_cache is not None and effect_cache[0] == s.effect_key())
+        final_hit = final_cache is not None and final_cache[0] == s
+        level_hit = level_cache is not None and level_cache[0] == s.level_key()
+        effect_hit = effect_cache is not None and effect_cache[0] == s.effect_key()
+        slow_effect = bool(s.effect) and not final_hit and not level_hit and not effect_hit
+        # un long son (import de plusieurs minutes) : la mise au bon niveau se voit aussi
+        slow_level = not final_hit and not level_hit and s.end - s.start > SLOW_SECONDS
+        slow = slow_effect or slow_level
         if action == "save":  # lu ici, dans le fil principal
             lib = app.engine.library
             name = self.name_var.get().strip()
@@ -678,18 +926,29 @@ class EditorDialog(Dialog):
             old = self.source
 
         def work() -> _Done:  # fil de travail : ni tkinter ni variable Tk ici
-            effect = None
-            if final_cache is not None and final_cache[0] == s:
+            effect = levelled = None
+            if final_hit:
                 y, rate = final_cache[1], final_cache[2]
             else:
-                if effect_cache is not None and effect_cache[0] == s.effect_key():
-                    part, part_rate = effect_cache[1], effect_cache[2]
+                if level_hit:
+                    ly, lrate = level_cache[1], level_cache[2]
                 else:
-                    part, part_rate = apply_effect(x, sr, s)
-                if s.effect:
-                    effect = (s.effect_key(), part, part_rate)
-                y, rate = finish(part, part_rate, s)
-            done = _Done(job, y, rate, effect)
+                    if effect_hit:
+                        part, part_rate = effect_cache[1], effect_cache[2]
+                    else:
+                        part, part_rate = apply_effect(x, sr, s)
+                    if s.effect:
+                        effect = (s.effect_key(), part, part_rate)
+                    ly, lrate = level(part, part_rate, s)
+                    levelled = (s.level_key(), ly, lrate)
+                y, rate = apply_volume(ly, lrate, s)
+            done = _Done(job, y, rate, effect, levelled=levelled)
+            try:
+                check_audible(y)  # un son muet n'est ni écouté ni enregistré
+            except clips.ClipError as exc:
+                done.play_error = str(exc)
+                done.muted = True
+                return done
             if action == "save":
                 # écrit ici, hors du fil principal : un long son ne fige pas la fenêtre, et le
                 # son est écrit même si l'appli se ferme pendant ce temps (elle attend ce fil)
@@ -704,10 +963,12 @@ class EditorDialog(Dialog):
         self._waiting = slow or action == "save"  # sinon c'est trop court pour un indicateur
         if action == "save":
             self.set_status("busy", "J'enregistre ton son…")
-        elif slow:
+        elif slow_effect:
             self.set_status("busy", "Je calcule l'effet… Ça peut prendre quelques secondes.")
+        elif slow:
+            self.set_status("busy", PREPARING)
         busy_text = "J'enregistre ton son…" if action == "save" else (
-            "Je calcule l'effet…" if slow else None)
+            "Je calcule l'effet…" if slow_effect else "Je prépare le son…" if slow else None)
         # le fil de travail ne tient la fenêtre que par un lien faible : elle n'est jamais
         # libérée (avec ses variables Tk) depuis un autre fil que le fil principal
         me = weakref.ref(self)
@@ -746,7 +1007,13 @@ class EditorDialog(Dialog):
         s = job.settings
         if done.effect is not None:
             self._effect_cache = done.effect
+        if done.levelled is not None:
+            self._level_cache = done.levelled
         self._final_cache = (s, done.y, done.sr)
+        if done.muted:
+            self.set_status("error", done.play_error or MUTED)
+            self._refresh()
+            return
         if job.action == "save":
             if done.stored is not None:
                 self._store(done.stored)
@@ -825,6 +1092,8 @@ class EditorDialog(Dialog):
             return
         self._ticks += 1
         self._watch_job()
+        if not self.broken and not self.busy and (self._too_long(), self._loud()) != self._notice_key:
+            self._refresh()  # poignées ou volume bougés : prévenir tout de suite
         play = self._play
         if play is not None:
             started, duration, start, end, scene = play
@@ -852,11 +1121,17 @@ class EditorDialog(Dialog):
         name = self.name_var.get().strip()
         if not library_mod.safe_stem(library_mod.strip_audio_ext(name), fallback=""):
             self.set_status("error", "Donne un nom à ton son avant de l'enregistrer.")
+            self.show_widget(self.name_entry)
             self.name_entry.focus_set()
             return
         if not self.destination()[0]:
             self.set_status("warn", NATION_MISSING)
+            self.show_widget(self.nation_box)
             self.nation_box.focus_set()
+            return
+        if self._too_long():
+            self._notice_key = (False, False)  # (redit, même s'il l'était déjà)
+            self._refresh()
             return
         mode = "new"
         if self.source is not None:
@@ -989,5 +1264,5 @@ def open_editor(app: Any, x: Any, sr: Any, *, name: str = "", nation: str | None
     return dlg
 
 
-__all__ = ["EditorDialog", "Settings", "Stored", "apply_effect", "ask_replace", "effect_choices",
-           "finish", "open_editor", "render", "write_sound"]
+__all__ = ["EditorDialog", "FitBody", "Settings", "Stored", "apply_effect", "apply_volume", "ask_replace",
+           "check_audible", "effect_choices", "finish", "level", "open_editor", "render", "write_sound"]

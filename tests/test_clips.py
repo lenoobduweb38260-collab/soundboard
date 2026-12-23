@@ -691,3 +691,59 @@ def test_clean_pipeline(tmp_path):
     z, _ = clips.load_clip(out)
     assert len(z) == len(y)
     assert len(clips.clean(np.zeros(0, np.float32), SR)) == 0
+
+
+# ------------------------------------------------------------------ audit 2 : niveau de secours, sons trop longs
+def test_even_level_gives_the_same_strength_to_quiet_and_loud_sounds():
+    """Règle de secours de l'éditeur (sans scipy) : un son faible monte, un son fort baisse, au même
+    niveau ; la crête ne dépasse jamais le plafond. ``normalize`` laissait les sons pointus 3 à 11 dB
+    trop bas (bloquée par la crête)."""
+    rng = np.random.default_rng(3)
+    t = np.arange(SR) / SR
+    speech = (np.sin(2 * np.pi * 180 * t) * (0.3 + 0.7 * np.abs(np.sin(2 * np.pi * 3 * t)))).astype(np.float32)
+    clicky = speech * 0.2
+    clicky[::4410] = 1.0  # des crêtes très pointues : normalize ne pouvait presque pas monter
+    ceil = 10 ** (-1.5 / 20)
+    levels = []
+    for x in (speech * 0.01, speech * 0.9, clicky, clicky * 0.05):
+        y = clips.even_level(x)
+        assert y.dtype == np.float32 and y.shape == x.shape
+        assert float(np.max(np.abs(y))) <= ceil + 1e-6
+        levels.append(20 * np.log10(clips._active_rms(y)))
+    assert max(levels) - min(levels) <= 3.0, levels
+    assert abs(levels[0] - clips.EVEN_RMS_DB) <= 0.2  # son ordinaire : pile au niveau visé
+    old = 20 * np.log10(clips._active_rms(clips.normalize(clicky)))
+    assert levels[2] - old >= 3.0  # (là où l'ancienne règle restait bien trop bas)
+    # silence et vide : tels quels ; bruit très faible : +40 dB au plus
+    assert np.array_equal(clips.even_level(silence(0.1)), silence(0.1))
+    assert len(clips.even_level(np.zeros(0, np.float32))) == 0
+    tiny = (1e-5 * rng.standard_normal(SR)).astype(np.float32)
+    assert float(np.max(np.abs(clips.even_level(tiny)))) <= float(np.max(np.abs(tiny))) * 100 * 1.001
+
+
+def test_load_clip_refuses_a_file_that_is_far_too_long(tmp_path, monkeypatch):
+    """EDITEUR-1 : un fichier de 17 min faisait monter l'appli à 3 Go. Au-delà de 20 minutes, il
+    n'est même pas lu : une phrase simple le dit."""
+    p = tmp_path / "partie.wav"
+    sf.write(p, tone(3.0, amp=0.3), SR)
+    monkeypatch.setattr(clips, "MAX_OPEN_SECONDS", 2.0)
+    with pytest.raises(clips.ClipError) as e:
+        clips.load_clip(p)
+    assert "partie.wav" in str(e.value) and "trop long" in str(e.value)
+    monkeypatch.setattr(clips, "MAX_OPEN_SECONDS", 20 * 60.0)
+    x, sr = clips.load_clip(p)
+    assert sr == SR and len(x) == 3 * SR
+
+
+def test_load_clip_long_stereo_is_read_piece_by_piece(tmp_path):
+    """Un long son stéréo est lu par morceaux, directement en mono : même résultat que d'un coup."""
+    rate = 8000
+    n = 61 * rate
+    left = (0.5 * np.sin(np.arange(n) * 0.01)).astype(np.float32)
+    right = (0.25 * np.sin(np.arange(n) * 0.03)).astype(np.float32)
+    p = tmp_path / "long.flac"
+    sf.write(p, np.stack([left, right], axis=1), rate)
+    x, sr = clips.load_clip(p)
+    ref, _ = sf.read(str(p), dtype="float32", always_2d=True)
+    assert sr == rate and x.dtype == np.float32 and len(x) == n
+    assert np.allclose(x, ref.mean(axis=1), atol=1e-6)
