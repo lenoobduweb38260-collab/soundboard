@@ -16,7 +16,7 @@ import pytest
 from wt_soundboard import artillery as A
 
 ROOT = Path(__file__).resolve().parent.parent
-FIXED_KEYS = ["fixe_us", "fixe_ger", "fixe_urss", "fixe_gb"]
+FIXED_KEYS = ["fixe_us", "fixe_ger", "fixe_dak", "fixe_urss", "fixe_gb", "fixe_can"]
 SPA_KEYS = ["spa_sherman105", "spa_kv2", "spa_sturmpanzer", "spa_panzer3n", "spa_bishop", "spa_avre"]
 # Formules d'IanRos/HLLSWA recopiées ici à la main, pour ne pas tester le module avec lui-même.
 IANROS_FIXED = {
@@ -24,6 +24,8 @@ IANROS_FIXED = {
     "fixe_ger": (1001.525, 0.237088),
     "fixe_urss": (1141.375, 0.213382),
     "fixe_gb": (551.125, 0.177794),
+    "fixe_dak": (1001.525, 0.237088),   # Afrikakorps : même canon que l'Allemagne
+    "fixe_can": (551.125, 0.177794),    # Canada : même canon que le Royaume-Uni
 }
 IANROS_SPA = {   # MIL = a × m + b, entre lo et hi mètres
     "spa_sherman105": (0.66647, -33.588, 200, 600),
@@ -42,10 +44,10 @@ WARN_CODES = {"H", "P", "L", "D"}   # hors portée dans la référence (butée h
 
 def test_guns_list_is_complete_and_coherent():
     assert list(A.GUNS) == [
-        "fixe_us", "spa_sherman105", "fixe_ger", "spa_sturmpanzer", "spa_panzer3n",
-        "fixe_urss", "spa_kv2", "fixe_gb", "spa_bishop", "spa_avre",
+        "fixe_us", "spa_sherman105", "fixe_ger", "spa_sturmpanzer", "fixe_dak", "spa_panzer3n",
+        "fixe_urss", "spa_kv2", "fixe_gb", "spa_bishop", "spa_avre", "fixe_can", "spa_avre_can",
     ]
-    assert set(A.FACTIONS) == {"us", "ger", "urss", "gb"}
+    assert set(A.FACTIONS) == {"us", "ger", "dak", "urss", "gb", "can"}
     for key, gun in A.GUNS.items():
         assert gun.key == key
         assert gun.faction in A.FACTIONS
@@ -54,12 +56,65 @@ def test_guns_list_is_complete_and_coherent():
         assert 0 < gun.min_m < gun.max_m
         assert gun.label and gun.note
         assert A.FACTIONS[gun.faction] in gun.label or gun.kind == "spa"
-    assert sum(g.kind == "spa" for g in A.GUNS.values()) == 6
+    assert sum(g.kind == "spa" for g in A.GUNS.values()) == 7
     assert A.GUNS["fixe_us"].label == "Artillerie fixe — États-Unis"
     # chaque faction a son artillerie fixe et au moins un canon automoteur
     for faction in A.FACTIONS:
         kinds = {g.kind for g in A.GUNS.values() if g.faction == faction}
         assert kinds == {"fixe", "spa"}
+
+
+# Tables de l'artillerie fixe de l1tku/hll-arty-map-calculator v1.4.7 (js/ballistics.js, « Update 22 ») :
+# CAN est la même table que GB ; l'Afrikakorps (« AFRIKA KORPS ») est rangé avec GER (script.js).
+L1TKU_FIXED = {
+    "fixe_can": {100: 533, 200: 516, 800: 409, 1500: 284, 1600: 267},
+    "fixe_dak": {100: 978, 200: 954, 800: 812, 1500: 646, 1600: 622},
+}
+
+
+def test_canada_and_afrikakorps_are_in_the_list_with_the_right_guns():
+    assert A.FACTIONS["can"] == "Canada" and "Afrikakorps" in A.FACTIONS["dak"]
+    by_faction = {f: [g.key for g in A.GUNS.values() if g.faction == f] for f in A.FACTIONS}
+    assert by_faction["can"] == ["fixe_can", "spa_avre_can"]
+    assert by_faction["dak"] == ["fixe_dak", "spa_panzer3n"]   # (clé d'avant gardée)
+    assert by_faction["ger"] == ["fixe_ger", "spa_sturmpanzer"]
+    assert by_faction["gb"] == ["fixe_gb", "spa_bishop", "spa_avre"]
+    assert "Même canon que le Royaume-Uni." in A.GUNS["fixe_can"].note
+    assert "Même canon que l'Allemagne." in A.GUNS["fixe_dak"].note
+    assert A.GUNS["fixe_can"].label == "Artillerie fixe — Canada"
+    for key, points in L1TKU_FIXED.items():
+        for meters, mil in points.items():
+            assert A.solve(key, meters).mil_rounded == mil, (key, meters)
+    for meters in range(100, 1601, 25):   # mêmes nombres que la faction d'origine
+        assert A.solve("fixe_can", meters) == A.solve("fixe_gb", meters)
+        assert A.solve("fixe_dak", meters) == A.solve("fixe_ger", meters)
+    # même char pour le Canada : mêmes réglages que l'AVRE britannique, pente et hauteur comprises
+    avre, can = A.GUNS["spa_avre"], A.GUNS["spa_avre_can"]
+    assert (can.min_m, can.max_m) == (avre.min_m, avre.max_m)
+    for meters in (17, 60, 150, 250, 330, 400):
+        for tilt, height in ((0, 0), (30, 0), (-20, 10), (0, -15)):
+            assert A.solve("spa_avre_can", meters, tilt_mil=tilt, height_diff_m=height) == \
+                A.solve("spa_avre", meters, tilt_mil=tilt, height_diff_m=height)
+        assert A.second_opinion("spa_avre_can", meters) == A.second_opinion("spa_avre", meters)
+    assert A.table("spa_avre_can") == A.table("spa_avre")
+
+
+def test_measured_distance_just_past_the_end_of_range_is_fired_at_the_end():
+    """Cartes de 1 984 m : une vraie distance de 1 600 m est mesurée jusqu'à 1 613 m."""
+    for key in FIXED_KEYS:
+        typed, measured = A.solve(key, 1613), A.solve(key, 1613, measured=True)
+        assert not typed.in_range and typed.message.startswith("Trop loin")   # à la main : strict
+        end = A.solve(key, 1600)
+        assert measured.in_range and measured.mil_rounded == end.mil_rounded
+        assert measured.approx and measured.message == A.END_OF_RANGE_MESSAGE
+        assert A.solve(key, 1616, measured=True).in_range
+        assert not A.solve(key, 1616.5, measured=True).in_range     # au-delà de 1 % : trop loin
+        assert A.solve(key, 1200, measured=True) == A.solve(key, 1200)  # ailleurs : rien ne change
+    assert A.solve("fixe_us", 1613, measured=True).mil_rounded == 622
+    assert "tir d'essai" in A.END_OF_RANGE_MESSAGE
+    # canon automoteur : rien ne change
+    hi = A.GUNS["spa_kv2"].max_m
+    assert A.solve("spa_kv2", hi + 3, measured=True) == A.solve("spa_kv2", hi + 3)
 
 
 def test_gun_is_frozen_and_sources_are_listed():
@@ -78,7 +133,8 @@ def test_gun_note_drops_the_tilt_request_once_given():
     assert A.gun_note(spa, 40) == ("Calcul fait avec ton nombre rouge (40) : char qui pointe vers "
                                    "le haut = tu tires plus loin.")
     assert A.gun_note(spa, -12.5).startswith("Calcul fait avec ton nombre rouge (-12,5)")
-    assert A.gun_note(avre, 10).endswith("Le Canada a le même char.")
+    assert A.gun_note(avre, 10).endswith("Mortier à très courte portée.")
+    assert A.gun_note(A.GUNS["spa_avre_can"], 10).endswith("Même char que le Royaume-Uni.")
     assert A.gun_note(fixe, 40) == fixe.note
 
 

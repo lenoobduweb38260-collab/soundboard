@@ -70,6 +70,28 @@ def _close(a) -> None:
     assert a.live_threads() == [] and errors == [] and violations == []
 
 
+@pytest.fixture(autouse=True)
+def overlay_answer():
+    """Avertissement de la mini-fenêtre : « Allumer quand même » sauf si l'essai dit autre chose.
+
+    ``asked`` : les avertissements montrés (texte complet). ``answer[0]`` : True = allumer.
+    """
+    asked: list[str] = []
+    answer = [True]
+
+    def reply(dlg) -> None:
+        if dlg.title() != page_mod.OVERLAY_RISK_TITLE:
+            return
+        texts = [str(w.cget("text")) for w in dlg.body.winfo_children() if w.winfo_class() == "TLabel"]
+        buttons = [str(b.cget("text")) for b in dlg.buttons.winfo_children()]
+        asked.append(" ".join(texts) + " | " + " / ".join(buttons))
+        dlg.close(True) if answer[0] else dlg.cancel()
+
+    widgets.Dialog.auto = reply
+    yield type("Answer", (), {"asked": asked, "answer": answer})
+    widgets.Dialog.auto = None
+
+
 @pytest.fixture
 def app(tmp_path):
     a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
@@ -156,6 +178,10 @@ def test_main_texts_say_the_honest_things(app, page):
     assert "L'appli ne lit pas le ping toute seule : tu cliques dessus." in text
     assert "fenêtré sans bordure" in text
     assert "Hell Let Loose" in text and "rien n'a été vérifié dans le jeu" in text
+    # la mini-fenêtre : le risque de bannissement est écrit sur sa carte, sans rien inventer
+    assert "des joueurs ont été bannis pour toujours" in text
+    assert "laisse cette mini-fenêtre éteinte" in text and "Alt+Tab" in text
+    assert "interdit par Team17" not in text
     assert "elle n'appuie sur aucune touche" in text
     # « changer de place si je suis seul » : pas fait, et on dit pourquoi (pas un oubli)
     assert "Seul à la pièce ? L'appli ne change pas de place pour toi" in text
@@ -170,6 +196,7 @@ def test_main_texts_say_the_honest_things(app, page):
 def test_every_gun_can_be_chosen_with_the_two_lists(app, page):
     labels = list(page.faction_box.cget("values"))
     assert labels == list(artillery.FACTIONS.values())
+    assert "Canada" in labels and "Afrikakorps (Afrique)" in labels
     seen = set()
     for faction, label in artillery.FACTIONS.items():
         page.faction_box.set(label)
@@ -309,8 +336,35 @@ def test_cells_give_a_distance(app, page):
     page.grid_button.invoke()
     metres = artillery.grid_distance("E5-7", "f7 3")
     assert app.cfg["arty_distance"] == round(metres)
-    assert shown(page.grid_result) and not shown(page.grid_error) and not shown(page.grid_warning)
+    assert shown(page.grid_result) and not shown(page.grid_error)
     assert text_of(page.mil_label) == str(artillery.solve("fixe_us", round(metres)).mil_rounded)
+    # une seule sous-case : la marge est dite, avec le moyen de faire mieux
+    assert "environ" in text_of(page.grid_result) and "à 50 m près" in text_of(page.grid_result)
+    assert shown(page.grid_warning) and "2e chiffre" in text_of(page.grid_warning)
+
+
+def test_cells_with_two_subcells_are_precise(app, page):
+    page.my_cell.set("E5-7-3")
+    page.target_cell.set("E9-3-1")
+    page.grid_button.invoke()
+    assert app.cfg["arty_distance"] == round(artillery.grid_distance("E5-7-3", "E9-3-1"))
+    assert "à 20 m près" in text_of(page.grid_result) and not shown(page.grid_warning)
+
+
+def test_cells_at_the_end_of_range_are_fired_at_the_end(app, page):
+    """Cartes de 1 984 m : une cible au bout de la portée est mesurée un peu trop loin."""
+    page.my_cell.set("A1-5")
+    page.target_cell.set("B9-4")  # 1 606 m d'après les cases
+    page.grid_button.invoke()
+    metres = artillery.grid_distance("A1-5", "B9-4")
+    assert 1600 < metres < 1616 and app.cfg["arty_distance"] == round(metres)
+    end = str(artillery.solve("fixe_us", 1600).mil_rounded)
+    assert text_of(page.mil_label) == end  # pas « Tir impossible »
+    assert shown(page.message_label) and "Tout au bout de la portée" in text_of(page.message_label)
+    assert page.result_card.title_label.cget("text") == page_mod.RESULT_TITLE
+    page.distance_var.set("1599")  # tapé à la main : le calcul normal
+    page.distance_var.set(str(round(metres)))  # puis la même distance à la main : refusée
+    assert text_of(page.mil_label) == "—" and "Trop loin" in text_of(page.message_label)
 
 
 def test_cells_without_subcell_warn_about_precision(app, page):
@@ -318,7 +372,8 @@ def test_cells_without_subcell_warn_about_precision(app, page):
     page.target_cell.set("G8-5")
     page.grid_button.invoke()
     assert shown(page.grid_result) and shown(page.grid_warning)
-    assert "100 m près" in text_of(page.grid_warning)
+    assert "150 m ou plus" in text_of(page.grid_warning)
+    assert "(peut être faux de 150 m ou plus)" in text_of(page.grid_result)
     assert app.cfg["arty_distance"] == round(artillery.grid_distance("E5", "G8-5"))
 
 
@@ -373,7 +428,7 @@ def test_damaged_settings_do_not_break_the_page(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({
         "config_version": 2, "arty_gun": "bidon", "arty_distance": "zz", "arty_tilt": None,
         "arty_height": [1], "arty_scale": "x", "arty_map_gun": {"screen": 3},
-        "arty_overlay": True, "arty_overlay_pos": "ici"}), encoding="utf-8")
+        "arty_overlay": True, "arty_overlay_ok": True, "arty_overlay_pos": "ici"}), encoding="utf-8")
     a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
     try:
         a.geometry("+0+0")
@@ -418,7 +473,9 @@ def test_measure_whole_path_scale_gun_target(app, page, fake_grab):
 
     measure.press(200, 500)
     measure.release(200, 500)
-    assert app.cfg["arty_map_gun"] == {"screen": list(SCREEN), "pos": [200.0, 500.0]}
+    saved = dict(app.cfg["arty_map_gun"])
+    assert abs(saved.pop("t") - time.time()) < 60  # l'heure de la pose : reprise peu de temps
+    assert saved == {"screen": list(SCREEN), "pos": [200.0, 500.0], "gun": "fixe_us"}
     assert measure.mode == "target"
 
     measure.hover(400, 300)  # survol : rien n'est reporté tant qu'on n'a pas cliqué
@@ -467,11 +524,14 @@ def test_measure_whole_path_scale_gun_target(app, page, fake_grab):
 
 def test_measure_remembers_scale_and_gun(app, page, fake_grab):
     app.cfg["arty_scale"] = {"screen": list(SCREEN), "m_per_px": 2.0}
-    app.cfg["arty_map_gun"] = {"screen": list(SCREEN), "pos": [100, 100]}
+    app.cfg["arty_map_gun"] = {"screen": list(SCREEN), "pos": [100, 100], "t": time.time() - 60,
+                               "gun": "spa_sherman105"}  # posée il y a une minute
     page.gun_var.set("spa_sherman105")
     page.height_var.set("20")
     measure = open_measure(app, page)
     assert measure.mode == "target" and measure.gun_pos == (100.0, 100.0)
+    # reprise d'une mesure d'avant : on demande de vérifier que la pièce est toujours là
+    assert text_of(measure.help_label) == mapmeasure.STEP_TARGET_KEPT[1].replace("\u00a0", " ")
     assert measure.gun_key == "spa_sherman105" and measure.height_diff_m == 20.0
     measure.press(150, 100)  # 50 pixels = 100 m : valeur approximative, nombre ET message
     measure.release(150, 100)
@@ -485,11 +545,15 @@ def test_measure_remembers_scale_and_gun(app, page, fake_grab):
     measure.press(300, 300)
     measure.release(300, 300)
     assert measure.mode == "target" and app.cfg["arty_map_gun"]["pos"] == [300.0, 300.0]
+    assert app.cfg["arty_map_gun"]["gun"] == "spa_sherman105"
+    assert abs(app.cfg["arty_map_gun"]["t"] - time.time()) < 60
+    assert text_of(measure.help_label) == mapmeasure.STEP_TARGET[1].replace("\u00a0", " ")
     measure.scale_button.invoke()  # « Refaire l'échelle » dans la fenêtre
     assert measure.mode == "scale"
     draw_scale(measure, 50)
     assert app.cfg["arty_scale"]["m_per_px"] == pytest.approx(4.0)
-    assert measure.mode == "target"  # la pièce est déjà posée
+    # nouvelle échelle = carte zoomée ou déplacée : la pièce est à replacer
+    assert measure.mode == "gun" and measure.gun_pos is None
     measure.close_button.invoke()
     pump(app, 0.1)
     assert page.measure is None
@@ -509,9 +573,134 @@ def test_redo_scale_button_of_the_page(app, page, fake_grab):
     page.on_show()
     assert page.rescale_button.instate(["!disabled"])
     measure = open_measure(app, page, button=page.rescale_button)
-    assert measure.mode == "scale" and measure.gun_pos == (100.0, 100.0)
+    assert measure.mode == "scale"
     draw_scale(measure, 100)
-    assert measure.mode == "target" and app.cfg["arty_scale"]["m_per_px"] == pytest.approx(2.0)
+    assert app.cfg["arty_scale"]["m_per_px"] == pytest.approx(2.0)
+    assert measure.mode == "gun" and measure.gun_pos is None  # la pièce est à replacer
+    measure.press(300, 300)
+    measure.release(300, 300)
+    assert measure.mode == "target" and app.cfg["arty_map_gun"]["pos"] == [300.0, 300.0]
+    measure.close()
+
+
+def test_new_scale_forgets_the_gun_also_for_next_time(app, page, fake_grab):
+    """Nouveau trait puis fermeture sans reposer la pièce : à la prochaine ouverture, l'ancienne
+    place (d'avant le zoom) n'est pas reprise non plus."""
+    app.cfg["arty_scale"] = {"screen": list(SCREEN), "m_per_px": 2.0}
+    app.cfg["arty_map_gun"] = {"screen": list(SCREEN), "pos": [300, 500], "t": time.time() - 5,
+                               "gun": "fixe_us"}
+    page.on_show()
+    measure = open_measure(app, page, button=page.rescale_button)
+    draw_scale(measure, 100)
+    assert measure.mode == "gun" and app.cfg.get("arty_map_gun") is None
+    measure.close()
+    pump(app, 0.1)
+    measure = open_measure(app, page)
+    assert measure.mode == "gun" and measure.gun_pos is None
+    measure.close()
+
+
+@pytest.mark.parametrize("saved", [
+    {"pos": [300, 500]},                                            # version d'avant : sans heure
+    {"pos": [300, 500], "t": 1.0, "gun": "fixe_us"},                # il y a longtemps
+    {"pos": [300, 500], "t": "x", "gun": "fixe_us"},                # heure illisible
+    {"pos": [300, 500], "t": 9e99, "gun": "fixe_us"},               # dans le futur
+    {"pos": [300, 500], "t": "now", "gun": "fixe_ger"},             # une autre pièce
+    {"pos": [300, 500], "t": "old", "gun": "fixe_us"},              # posée il y a 11 minutes
+])
+def test_measure_asks_the_gun_again_when_it_may_have_moved(app, page, fake_grab, saved):
+    """Partie d'avant, autre carte, autre pièce : l'ancienne place n'est pas reprise en silence."""
+    stamp = {"now": time.time() - 5, "old": time.time() - 11 * 60}
+    saved = {**saved, "t": stamp.get(saved.get("t"), saved.get("t"))} if "t" in saved else saved
+    app.cfg["arty_scale"] = {"screen": list(SCREEN), "m_per_px": 2.0}
+    app.cfg["arty_map_gun"] = {"screen": list(SCREEN), **saved}
+    measure = open_measure(app, page)
+    assert measure.mode == "gun" and measure.gun_pos is None
+    assert "Étape 2" in text_of(measure.step_label)
+    measure.press(600, 300)  # la vraie place de la pièce, puis la cible
+    measure.release(600, 300)
+    measure.press(600, 100)
+    measure.release(600, 100)
+    assert app.cfg["arty_distance"] == 400  # 200 pixels × 2 m
+    measure.close()
+
+
+def test_measure_keeps_a_gun_placed_a_moment_ago(app, page, fake_grab):
+    app.cfg["arty_scale"] = {"screen": list(SCREEN), "m_per_px": 2.0}
+    app.cfg["arty_map_gun"] = {"screen": list(SCREEN), "pos": [300, 500], "t": time.time() - 5,
+                               "gun": "fixe_us"}
+    measure = open_measure(app, page)
+    assert measure.mode == "target" and measure.gun_pos == (300.0, 500.0)
+    assert "toujours sous le rond bleu" in text_of(measure.help_label)
+    measure.close()
+
+
+def test_scale_line_over_several_squares(app, page, fake_grab):
+    """Un trait sur plusieurs cases : l'erreur de quelques pixels compte d'autant moins."""
+    measure = open_measure(app, page)
+    assert measure.mode == "scale" and shown(measure.squares_row)
+    assert text_of(measure.squares_row.winfo_children()[0]) == mapmeasure.SQUARES_LABEL
+    assert measure.squares_var.get() == "1"
+    for _ in range(3):
+        measure.squares_box.event_generate("<<Increment>>")
+    assert measure.squares == 4
+    measure.press(100, 300)
+    measure.drag(300, 302)
+    labels = [measure.canvas.itemcget(i, "text") for i in measure.canvas.find_withtag("draw")
+              if measure.canvas.type(i) == "text"]
+    assert any("800" in t and "4 cases" in t for t in labels)
+    measure.release(100 + 4 * SIDE, 303)
+    scale = app.cfg["arty_scale"]
+    assert scale["m_per_px"] == pytest.approx(200 / SIDE) and scale["squares"] == 4
+    assert measure.mode == "gun" and shown(measure.squares_row)  # se corrige encore
+    measure.press(100, 300)
+    measure.release(100, 300)
+    measure.press(100 + 4 * SIDE, 300)
+    measure.release(100 + 4 * SIDE, 300)
+    assert app.cfg["arty_distance"] == 800
+    # « en fait c'était 3 cases » : l'échelle et la mesure suivent
+    measure.squares_box.event_generate("<<Decrement>>")
+    assert app.cfg["arty_scale"]["squares"] == 3
+    assert app.cfg["arty_scale"]["m_per_px"] == pytest.approx(600 / (4 * SIDE))
+    assert app.cfg["arty_distance"] == 600
+    measure.close()
+    pump(app, 0.1)
+    measure = open_measure(app, page)  # le nombre de cases est gardé pour la prochaine fois
+    assert measure.squares == 3 and measure.mode == "target" and not shown(measure.squares_row)
+    measure.close()
+
+
+def test_scale_line_too_short_for_the_squares(app, page, fake_grab):
+    measure = open_measure(app, page)
+    measure.squares_var.set("5")
+    measure._squares_changed()
+    measure.press(100, 300)
+    measure.release(180, 300)  # 80 pixels pour 5 cases : 16 pixels par case
+    assert measure.mode == "scale" and shown(measure.error_label)
+    assert "5 cases" in text_of(measure.error_label) and app.cfg.get("arty_scale") is None
+    measure.squares_var.set("1")
+    measure._squares_changed()
+    measure.press(100, 300)
+    measure.release(180, 300)
+    assert measure.mode == "gun"
+    measure.squares_var.set("5")  # après coup : refusé aussi, l'échelle ne change pas
+    measure._squares_changed()
+    assert measure.squares == 1 and measure.squares_var.get() == "1" and shown(measure.error_label)
+    assert app.cfg["arty_scale"]["m_per_px"] == pytest.approx(200 / 80)
+    measure.close()
+
+
+def test_measure_at_the_end_of_range_is_fired_at_the_end(app, page, fake_grab):
+    app.cfg["arty_scale"] = {"screen": list(SCREEN), "m_per_px": 4.0}
+    measure = open_measure(app, page)
+    measure.press(100, 100)
+    measure.release(100, 100)
+    measure.press(100 + 402, 100)  # 1 608 m
+    measure.release(100 + 402, 100)
+    end = str(artillery.solve("fixe_us", 1600).mil_rounded)
+    assert f"{end} millièmes" in text_of(measure.result_label)
+    assert "Tout au bout de la portée" in text_of(measure.result_detail)
+    assert app.cfg["arty_distance"] == 1608 and text_of(page.mil_label) == end
     measure.close()
 
 
@@ -745,6 +934,109 @@ def test_overlay_follows_the_result(app, page):
     assert app.cfg["arty_overlay"] is False and not over.shown and not over.winfo_viewable()
 
 
+def test_overlay_warns_about_bans_before_turning_on(app, page, overlay_answer):
+    assert not app.cfg["arty_overlay"] and not page.overlay_switch.get()  # éteinte au départ
+    overlay_answer.answer[0] = False
+    page.overlay_check.invoke()  # « Annuler » : rien ne s'allume
+    pump(app, 0.2)
+    assert len(overlay_answer.asked) == 1
+    asked = overlay_answer.asked[0].replace("\u00a0", " ")
+    assert "bannis pour toujours" in asked and "par-dessus le jeu" in asked
+    assert "Allumer quand même" in asked and "Annuler" in asked
+    assert page.overlay is None and app.cfg["arty_overlay"] is False
+    assert not page.overlay_switch.get() and app.cfg.get("arty_overlay_ok") is not True
+    page.quick_button.invoke()  # la saisie rapide a besoin de la mini-fenêtre : même question
+    pump(app, 0.5)
+    assert len(overlay_answer.asked) == 2 and page.overlay is None and not app.cfg["arty_overlay"]
+    app.engine.post("hotkey", "arty_quick")  # par le raccourci aussi
+    pump(app, 0.3)
+    assert len(overlay_answer.asked) == 3 and page.overlay is None and not app.cfg["arty_overlay"]
+
+    overlay_answer.answer[0] = True
+    page.overlay_check.invoke()  # « Allumer quand même »
+    pump(app, 0.2)
+    assert len(overlay_answer.asked) == 4
+    assert page.overlay is not None and page.overlay.shown and page.overlay_switch.get()
+    assert app.cfg["arty_overlay"] is True and app.cfg["arty_overlay_ok"] is True
+    page.overlay_check.invoke()  # éteindre : pas de question
+    pump(app, 0.1)
+    assert len(overlay_answer.asked) == 4 and not page.overlay.shown and not app.cfg["arty_overlay"]
+
+
+def test_overlay_question_from_the_game(app, page, monkeypatch):
+    """Touche de saisie rapide en jeu, 1re fois (mesuré sous Windows) : un Entrée réflexe ne
+    répond pas « oui » à l'avertissement, et le clavier revient au jeu après la réponse."""
+    GAME, APP = 111, 999
+    front = [GAME]
+    given: list = []
+
+    def give(hwnd):
+        given.append(hwnd)
+        if hwnd:
+            front[0] = hwnd
+        return bool(hwnd)
+
+    monkeypatch.setattr(overlay_mod, "foreground_window", lambda: front[0])
+    monkeypatch.setattr(overlay_mod, "give_keyboard", give)
+    answer = [False]
+    seen: list[bool] = []
+
+    def reply(dlg) -> None:
+        dlg.event_generate("<Return>")  # le joueur tape sa distance puis Entrée sans lire
+        dlg.update()
+        seen.append(dlg.closed)
+        front[0] = APP  # Windows donne le clavier à l'appli quand la question s'affiche
+        dlg.close(True) if answer[0] else dlg.cancel()
+
+    widgets.Dialog.auto = reply
+    app.engine.post("hotkey", "arty_quick")
+    assert pump_until(app, lambda: len(seen) == 1)
+    pump(app, 0.2)
+    assert seen == [False]  # Entrée n'a pas allumé la mini-fenêtre
+    assert app.cfg["arty_overlay"] is False and app.cfg.get("arty_overlay_ok") is not True
+    assert given[-1] == GAME and front[0] == GAME  # « Annuler » : le clavier revient au jeu
+
+    answer[0] = True
+    app.engine.post("hotkey", "arty_quick")
+    assert pump_until(app, lambda: page.overlay is not None and page.overlay.quick)
+    assert seen == [False, False] and app.cfg["arty_overlay_ok"] is True
+    assert front[0] != APP and page.overlay._previous == GAME  # après Entrée : retour au jeu
+    page.overlay.entry_var.set("850")
+    page.overlay.end_quick()
+    assert given[-1] == GAME and front[0] == GAME
+
+
+def test_overlay_question_keeps_a_reduced_app_reduced(app, page):
+    """Appli réduite pendant la partie : elle s'affiche pour la question, puis se réduit de nouveau."""
+    states: list[str] = []
+    widgets.Dialog.auto = lambda dlg: (states.append(str(app.state())), dlg.cancel())
+    app.iconify()
+    pump(app, 0.2)
+    if app.state() != "iconic":
+        pytest.skip("pas de gestionnaire de fenêtres pour réduire l'appli")
+    app.engine.post("hotkey", "arty_quick")
+    assert pump_until(app, lambda: states)
+    pump(app, 0.2)
+    assert states == ["normal"] and app.state() == "iconic"
+    app.deiconify()
+
+
+def test_overlay_on_from_before_the_warning_is_turned_off(tmp_path, overlay_answer):
+    """Allumée avec une version d'avant (sans l'avertissement) : éteinte, et on dit pourquoi."""
+    a, page = _app_with_config(tmp_path, {"arty_overlay": True})
+    try:
+        pump(a, 0.2)
+        assert page.overlay is None and not page.overlay_switch.get()
+        assert a.cfg["arty_overlay"] is False and overlay_answer.asked == []
+        assert shown(page.overlay_off_label) and "avertissement" in text_of(page.overlay_off_label)
+        page.overlay_check.invoke()
+        pump(a, 0.2)
+        assert len(overlay_answer.asked) == 1 and page.overlay is not None and page.overlay.shown
+        assert not shown(page.overlay_off_label) and a.cfg["arty_overlay_ok"] is True
+    finally:
+        _close(a)
+
+
 def test_overlay_position_is_remembered_and_kept_on_screen(app, page):
     page.overlay_var.set(True)
     pump(app, 0.2)
@@ -785,8 +1077,9 @@ def test_overlay_never_takes_the_keyboard_outside_quick_entry(app, page):
 
 
 def test_quick_entry(app, page):
-    page.quick_button.invoke()  # coche la mini-fenêtre toute seule
-    pump(app, 0.2)
+    page.quick_button.invoke()  # allume la mini-fenêtre (après l'avertissement)
+    # (Windows rend le clavier à l'appli quand la question se ferme : la saisie commence après)
+    assert pump_until(app, lambda: page.overlay is not None and page.overlay.quick)
     over = page.overlay
     assert app.cfg["arty_overlay"] is True and over.quick and shown(over.entry_row)
     assert text_of(over.hint_label) == overlay_mod.HINT_QUICK
@@ -958,6 +1251,7 @@ def test_close_with_windows_open(tmp_path, fake_grab):
     pump(a, 0.2)
     page = a.pages["artillery"]
     page.quick_button.invoke()
+    assert pump_until(a, lambda: page.overlay is not None and page.overlay.quick)
     measure = open_measure(a, page)
     page.map_button.invoke()  # déjà ouverte : pas de deuxième photo
     pump(a, 0.4)
@@ -1194,8 +1488,7 @@ def test_quick_entry_is_refused_during_the_photo_and_the_measure(app, page, monk
     page.measure.close()
     pump(app, 0.1)
     page.quick_button.invoke()  # après : de nouveau possible
-    pump(app, 0.1)
-    assert page.overlay is not None and page.overlay.quick
+    assert pump_until(app, lambda: page.overlay is not None and page.overlay.quick)
     page.overlay.end_quick()
 
 
@@ -1212,7 +1505,7 @@ def test_quick_entry_mutes_buttons_and_hotkeys_while_typing(tmp_path, monkeypatc
         played.clear()
 
         page.quick_button.invoke()
-        pump(a, 0.1)
+        assert pump_until(a, lambda: page.overlay is not None and page.overlay.quick)
         over = page.overlay
         assert over.quick and a.inputs.fire_key == "mouse_left"  # le tir à la souris reste branché
         for key in "612":  # le joueur tape 612
@@ -1246,9 +1539,11 @@ def test_quick_entry_mutes_buttons_and_hotkeys_while_typing(tmp_path, monkeypatc
 
 
 DAMAGED = {
-    "pos_dict": {"arty_overlay": True, "arty_overlay_pos": {"x": 10, "y": 20}},
-    "pos_inf": '{"config_version": 2, "arty_overlay": true, "arty_overlay_pos": [1e999, 5]}',
-    "pos_nan": '{"config_version": 2, "arty_overlay": true, "arty_overlay_pos": [NaN, 5]}',
+    "pos_dict": {"arty_overlay": True, "arty_overlay_ok": True, "arty_overlay_pos": {"x": 10, "y": 20}},
+    "pos_inf": '{"config_version": 2, "arty_overlay": true, "arty_overlay_ok": true, '
+               '"arty_overlay_pos": [1e999, 5]}',
+    "pos_nan": '{"config_version": 2, "arty_overlay": true, "arty_overlay_ok": true, '
+               '"arty_overlay_pos": [NaN, 5]}',
     "scale_inf": '{"config_version": 2, "arty_scale": {"screen": [1e999, 600], "m_per_px": 2.0}}',
     "mapgun_inf": '{"config_version": 2, "arty_scale": {"screen": [800, 600], "m_per_px": 2.0}, '
                   '"arty_map_gun": {"screen": [800, 600], "pos": [1e999, 3]}}',
