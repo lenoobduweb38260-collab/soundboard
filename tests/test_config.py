@@ -660,10 +660,17 @@ def test_old_install_status_says_when_to_ask_again(tmp_path):
     assert status(data) == ("retry", old)  # tout est comme au départ : la copie avait raté
     (old / "config.json").write_text(json.dumps({"theme": "dark"}), "utf-8")
     assert status(data) == ("done", old)  # rien de choisi là-bas : rien à reprendre
+    # l'ancien exe mis à la corbeille (ou dossier choisi à la main, sans exe) : ses sons sont
+    # encore là, la reprise ratée est toujours reproposée
+    (old / "WTSoundboard.exe").unlink()
+    (data / "config.json").write_text(json.dumps({
+        "old_install_dir": str(old), "old_install_done": False}), "utf-8")
+    assert status(data) == ("retry", old)
     import shutil
 
-    shutil.rmtree(old)
-    assert status(data) == ("", None)
+    shutil.rmtree(old / "sounds")
+    shutil.rmtree(old / "calibration")
+    assert status(data) == ("", None)  # plus rien à reprendre là-bas
 
 
 def test_exe_put_back_in_the_old_folder_uses_the_data_already_taken(tmp_path):

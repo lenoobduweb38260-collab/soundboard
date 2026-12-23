@@ -373,7 +373,7 @@ def old_install_status(data: Path, *, check_folder: bool = True) -> tuple[str, P
     Réglages écrits par la 2.1.0 (sans ``old_install_done``) : la reprise est jugée réussie si
     on retrouve dans ``data`` au moins un réglage choisi dans l'ancienne version (ou s'il n'y
     avait rien à reprendre) ; sinon elle a raté (ou le joueur a dit « Non ») : à reproposer.
-    ``check_folder`` : l'ancien dossier doit encore ressembler à une installation de l'appli.
+    ``check_folder`` : l'ancien dossier doit encore avoir ses sons (ou sa calibration).
     """
     raw = _read_raw(Path(data) / "config.json")
     folder = raw.get("old_install_dir") if raw else None
@@ -381,7 +381,10 @@ def old_install_status(data: Path, *, check_folder: bool = True) -> tuple[str, P
         return "", None
     old = Path(folder)
     try:
-        if not (old / "config.json").is_file() or (check_folder and not _looks_like_old_install(old)):
+        # (son exe peut avoir été mis à la corbeille, ou le dossier choisi à la main : ses
+        # réglages et ses sons suffisent)
+        if not (old / "config.json").is_file() or (
+                check_folder and not any((old / name).is_dir() for name in OLD_INSTALL_FOLDERS)):
             return "", None
     except OSError:
         return "", None
