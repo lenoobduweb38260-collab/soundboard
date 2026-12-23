@@ -83,6 +83,8 @@ class FakeLive:
         # ``previewing`` est une propriété de la classe : remplacée là (rendue à la fin de l'essai)
         monkeypatch.setattr(type(audio), "previewing",
                             property(lambda _audio: time.monotonic() < self.preview_until))
+        self.talking = False  # « tu parles » d'après le détecteur du son (engine.voice_talking)
+        monkeypatch.setattr(type(audio), "voice_talking", property(lambda _audio: self.talking))
         monkeypatch.setattr(audio, "apply_live_settings", self.apply_live_settings, raising=True)
         monkeypatch.setattr(audio, "levels", lambda: dict(self.levels), raising=True)
         monkeypatch.setattr(audio, "radio_status", self.radio_status, raising=True)
@@ -362,19 +364,34 @@ def test_music_ducks_when_you_talk_setting_is_saved_and_applied(app, live):
 def test_talk_light_and_meters_follow_the_engine(app, live):
     page = open_page(app)
     assert page.talk_dot.text == "Tu ne parles pas" and page.talk_dot.kind == "off"
-    # effet coupé : le voyant suit le niveau du micro
     live.levels.update(mic=0.4, music=0.2)
+    live.talking = True
     assert wait_for(app, lambda: page.talk_dot.kind == "ok")
     assert page.talk_dot.text == "Tu parles"
     assert page.mic_meter.level > 0.5 and page.music_meter.level > 0.3
-    # effet en marche : le voyant suit ce que dit l'effet (ici : il ne parle pas)
-    page.radio_switch.invoke()
-    assert wait_for(app, lambda: page.talk_dot.kind == "off")
-    live.radio["talking"] = True
-    assert wait_for(app, lambda: page.talk_dot.kind == "ok")
-    live.levels.update(mic=0.0, music=0.0)
-    live.radio["talking"] = False
+    live.talking = False
     assert wait_for(app, lambda: page.talk_dot.text == "Tu ne parles pas")
+
+
+def test_talk_light_keeps_the_same_rule_when_the_effect_is_switched_on(app, live):
+    """RADIO-4 : le voyant suit le détecteur du son (le même que la musique qui baisse), effet
+    radio allumé ou non. Avant : effet coupé, il suivait la crête du micro ; effet allumé, la
+    porte de l'effet. Il passait du vert au clignotement en allumant l'effet."""
+    page = open_page(app)
+    live.levels.update(mic=0.4)  # crête bien au-dessus de -40 dB…
+    live.talking = False         # …mais le détecteur dit que tu ne parles pas
+    pump(app, 0.3)
+    assert page.talk_dot.kind == "off"
+    page.radio_switch.invoke()
+    assert wait_for(app, lambda: page.radio_dot.kind == "ok")
+    live.talking = True
+    live.radio["talking"] = False  # la porte de l'effet ne change pas le voyant
+    assert wait_for(app, lambda: page.talk_dot.kind == "ok")
+    pump(app, 0.3)
+    assert page.talk_dot.kind == "ok"
+    page.radio_switch.invoke()  # effet coupé : même voyant
+    pump(app, 0.3)
+    assert page.talk_dot.kind == "ok" and page.talk_dot.text == "Tu parles"
 
 
 def test_radio_reason_from_the_engine_is_shown(app, live):

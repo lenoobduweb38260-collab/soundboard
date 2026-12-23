@@ -803,3 +803,145 @@ def test_set_volumes_reads_the_preview_mixer_once(tmp_path):
     cfg["preview_volume"] = 0.3
     engine.set_volumes()
     assert mixer.volume == 0.3
+
+
+# ------------------------------------------------------------------ « tu parles » : un seul détecteur
+RATE = 48000
+BLOCK = 480
+
+
+def _speech(seconds, level_db, seed=0):
+    """Pseudo-voix : harmoniques à ~120 Hz, syllabes de ~180 ms séparées de petits silences."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(seconds * RATE)) / RATE
+    f0 = 120.0 * (1 + 0.05 * np.sin(2 * np.pi * 0.7 * t))
+    ph = 2 * np.pi * np.cumsum(f0) / RATE
+    vowel = sum(np.sin(k * ph + rng.uniform(0, 6)) / k ** 0.7 for k in range(1, 25))
+    syll = np.clip(np.sin(2 * np.pi * 2.5 * t), 0, None) ** 0.5
+    x = vowel * syll
+    active = syll > 0.3
+    x *= 10 ** (level_db / 20) / np.sqrt(np.mean(x[active] ** 2))
+    return x.astype(np.float32), active
+
+
+def _noise(seconds, level_db, seed=1, lowpass=0):
+    x = np.random.default_rng(seed).standard_normal(int(seconds * RATE))
+    if lowpass:  # ventilateur : plus de graves qu'un souffle
+        x = np.convolve(x, np.ones(lowpass) / lowpass, "same")
+    x *= 10 ** (level_db / 20) / np.sqrt(np.mean(x ** 2))
+    return x.astype(np.float32)
+
+
+def _live_cable(radio=False):
+    cable = OutputMixer(None, 1.0, mic=_bare_mic(max_latency=60.0), samplerate=RATE,
+                        channels=2, open_stream=False)
+    if radio:
+        from wt_soundboard import livefx
+        cable.radio = livefx.RadioVoice(RATE, seed=1)
+    return cable
+
+
+def _feed(cable, x):
+    """Pousse ``x`` bloc par bloc ; rend (« tu parles » du mixeur, porte de l'effet) par bloc."""
+    talk, gate = [], []
+    for i in range(0, len(x) - BLOCK + 1, BLOCK):
+        cable.mic.push(x[i:i + BLOCK])
+        cable.mix(BLOCK)
+        talk.append(cable.talking)
+        gate.append(bool(cable.radio is not None and cable.radio.talking))
+    return np.array(talk), np.array(gate)
+
+
+def _during(active, flags, skip=0.06):
+    """Part des blocs « en pleine syllabe » (après ``skip`` s) où le drapeau est levé."""
+    blocks = active[:len(flags) * BLOCK].reshape(-1, BLOCK).all(axis=1)
+    lead = int(skip * RATE / BLOCK)
+    starts = np.flatnonzero(np.diff(blocks.astype(int)) == 1) + 1
+    for s in starts:
+        blocks[s:s + lead] = False
+    return float(flags[blocks].mean())
+
+
+def test_weak_voice_counts_as_talking_once_the_quiet_room_is_known():
+    """RADIO-1 : micro réglé un peu bas (voix à -42 dBFS, barre du micro vers 40 %), pièce calme
+    (-65 dBFS). Le seuil se place tout seul au-dessus du bruit de fond : la voix compte comme
+    « tu parles » pendant toute la phrase, et la porte de l'effet radio ne bat plus."""
+    cable = _live_cable(radio=True)
+    room = _noise(3.5, -65)
+    _feed(cable, room)
+    assert cable.voice_level_db == pytest.approx(-55.0, abs=0.6)  # bruit + 10 dB, borné à -55
+    voice, active = _speech(6.0, -42.0)
+    talk, gate = _feed(cable, voice + _noise(6.0, -65, seed=2))
+    assert cable.radio.threshold_db == pytest.approx(cable.voice_level_db, abs=0.5)
+    assert _during(active, talk) > 0.97
+    assert _during(active, gate) > 0.97      # avant : la porte n'était ouverte que ~40 % du temps
+    assert _during(active, gate & talk) > 0.97   # voyant et effet d'accord
+
+
+def test_fan_noise_never_counts_as_talking():
+    """Piège : un ventilateur à -46 dBFS. Un seuil fixe baissé à -46 dB ouvrirait la porte 40 %
+    du temps ; le seuil automatique reste à -40 dB (bruit + 10 dB, jamais plus haut que le
+    réglage) : ni « tu parles », ni porte ouverte, ni musique baissée."""
+    cable = _live_cable(radio=True)
+    talk, gate = _feed(cable, _noise(12.0, -46, lowpass=12))
+    assert not talk.any() and not gate.any()
+    assert cable.voice_level_db == pytest.approx(-40.0)
+
+
+def test_threshold_follows_a_room_that_gets_noisy():
+    """Pièce calme, puis le ventilateur du PC démarre (-46 dBFS) : le seuil remonte en ~3 s ;
+    ensuite, le bruit seul ne compte plus comme « tu parles »."""
+    cable = _live_cable(radio=True)
+    _feed(cable, _noise(4.0, -65))
+    assert cable.voice_level_db < -50
+    talk, gate = _feed(cable, _noise(12.0, -46, seed=4, lowpass=12))
+    rise = 5.0  # NOISE_WINDOWS fenêtres + maintien + marge
+    after = int(rise * RATE / BLOCK)
+    assert cable.voice_level_db == pytest.approx(-40.0)
+    assert not talk[after:].any() and not gate[after:].any()
+
+
+def test_a_mic_that_gives_only_zeros_keeps_the_usual_threshold():
+    """Micro qui ne rend que des zéros entre les mots (suppression de bruit du pilote) : on ne
+    connaît pas le bruit de fond, le seuil reste celui du réglage (-40 dB)."""
+    cable = _live_cable()
+    _feed(cable, np.zeros(int(4 * RATE), np.float32))
+    assert cable.voice_level_db == pytest.approx(-40.0)
+    voice, _active = _speech(1.0, -26.0)
+    _feed(cable, np.concatenate([voice, np.zeros(int(3.5 * RATE), np.float32)]))
+    assert cable.voice_level_db == pytest.approx(-40.0)
+    cable.voice_threshold = 10 ** (-30 / 20)  # radio_threshold_db : toujours le plafond
+    _feed(cable, _noise(3.5, -65))
+    assert cable.voice_level_db == pytest.approx(-55.0, abs=0.6)
+    cable.voice_threshold = 10 ** (-60 / 20)
+    assert cable.voice_level_db == pytest.approx(-60.0)
+
+
+def test_talking_is_the_same_with_or_without_the_radio_effect(tmp_path):
+    """RADIO-4 : le voyant « Tu parles » (engine.voice_talking) suit le même détecteur que la
+    musique, que l'effet radio soit allumé ou non : le même micro donne le même voyant."""
+    voice, _active = _speech(4.0, -42.0, seed=3)
+    x = np.concatenate([_noise(3.5, -65), voice + _noise(4.0, -65, seed=5)])
+    flags = []
+    for radio in (False, True):
+        _cfg, engine = _bare_audio(tmp_path, monitor=False)
+        engine.cable = _live_cable(radio=radio)
+        seen = []
+        for i in range(0, len(x) - BLOCK + 1, BLOCK):
+            engine.cable.mic.push(x[i:i + BLOCK])
+            engine.cable.mix(BLOCK)
+            seen.append(engine.voice_talking)
+        flags.append(np.array(seen))
+    assert np.array_equal(flags[0], flags[1]) and flags[0].mean() > 0.3
+    engine.cable.mic = None
+    assert not engine.voice_talking  # plus de micro : personne ne parle
+
+
+def test_listen_without_the_fake_mic_uses_the_same_automatic_threshold():
+    floor = audio_mod.noise_floor(_noise(2.0, -65), RATE)
+    assert 10 * np.log10(floor) == pytest.approx(-65.0, abs=1.0)
+    assert audio_mod.noise_floor(np.zeros(RATE, np.float32), RATE) is None
+    top = 10 ** (-40 / 20)
+    assert audio_mod.voice_auto_level(None, top) == top
+    assert 20 * np.log10(audio_mod.voice_auto_level(floor, top)) == pytest.approx(-55.0, abs=1.0)
+    assert audio_mod.voice_auto_level(10 ** (-46 / 10), top) == top

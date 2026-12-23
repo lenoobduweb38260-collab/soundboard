@@ -533,11 +533,12 @@ class VoicePage(Page):
         mic_level = self._number(levels.get("mic"))
         self.mic_meter.set(mic_level)
         self.music_meter.set(self._number(levels.get("music")))
-        if radio.get("active"):
-            talking = bool(radio.get("talking"))
-        else:  # effet coupé : le voyant suit simplement le niveau du micro
-            threshold = self._number(self.app.cfg.get("radio_threshold_db", -40.0), -40.0)
-            talking = mic_level >= 10.0 ** (max(-80.0, min(0.0, threshold)) / 20.0)
+        # Le voyant suit LE détecteur du son (celui qui baisse la musique et dont le seuil sert
+        # à l'effet radio) : la même règle, que l'effet soit allumé ou non.
+        try:
+            talking = bool(getattr(audio, "voice_talking", False))
+        except Exception:  # noqa: BLE001 - son en cours de redémarrage
+            talking = False
         if not hardware[2] and not talking:
             self.talk_dot.set("off", "Pas de micro")
         else:
