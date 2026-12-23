@@ -1776,3 +1776,29 @@ def test_default_output_id_outside_windows_is_none(monkeypatch):
 def test_lost_output_does_not_ask_to_restart_by_hand():
     """La page relance l'écoute toute seule : le message ne dit pas « Relance-la »."""
     assert "Relance" not in recorder._LB_LOST and "débranchée" in recorder._LB_LOST
+
+
+def test_snapshot_copies_only_the_useful_part_of_the_app_sounds(monkeypatch):
+    """Le verrou des sons de l'appli est aussi pris dans le rappel audio des sorties : F6 ne doit
+    copier que le morceau utile (quelques secondes), pas les 31 s gardées (sinon le son peut
+    craquer au moment où on garde)."""
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=30)
+    cap.start()
+    game = noise_voice(20.0, 48000, seed=7)
+    beep = noise_voice(1.0, 48000, seed=8, amp=0.3)
+    play_with_app(world, clock, cap, game, 16.5, beep)
+    copied: list[int] = []
+    real = recorder._OwnSound.chrono
+
+    def chrono(self, last=None):
+        out = real(self, last)
+        copied.append(len(out))
+        return out
+
+    monkeypatch.setattr(recorder._OwnSound, "chrono", chrono)
+    x, _ = cap.snapshot(6.0)
+    assert copied and max(copied) < 8 * 48000  # 6 s + la marge, pas 21 s
+    assert db(x - game[-len(x):]) < db(game) - 35  # et le son de l'appli est toujours retiré
+    cap.stop()

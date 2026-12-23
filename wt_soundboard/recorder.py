@@ -479,9 +479,12 @@ class _OwnSound:
         self._put(mono)
         self.t_last = now
 
-    def chrono(self) -> np.ndarray:
-        """Copie de tout ce qui est gardé, du plus ancien au plus récent."""
+    def chrono(self, last: int | None = None) -> np.ndarray:
+        """Copie de ce qui est gardé (les ``last`` dernières trames au plus), du plus ancien au
+        plus récent."""
         cap, keep = len(self.buf), self.filled
+        if last is not None:
+            keep = max(0, min(keep, int(last)))
         first = (self.pos - keep) % cap
         k = min(keep, cap - first)
         return np.concatenate([self.buf[first:first + k], self.buf[:keep - k]])
@@ -781,17 +784,20 @@ class LoopbackCapture:
         if not len(y) or rate <= 0:
             return 0.0
         t_start = t_end - len(y) / rate
-        with self._ref_lock:
-            rings = [(r.rate, r.chrono(), r.t_last) for r in self._refs.values()
-                     if r.filled and r.t_loud >= t_start - _OWN_LAG_MAX - 1.0]
-        removed = 0.0
         pad = int(_OWN_LAG_MAX * rate) + _OWN_TAPS + 1
         right = int(-_OWN_LAG_MIN * rate) + _OWN_TAPS + 1
+        t0 = t_start - (pad + 8) / rate  # morceau utile, avec de la marge
+        t1 = t_end + (right + 8) / rate
+        # Ce verrou est aussi pris dans le rappel audio des sorties (feed_reference) : on ne
+        # copie que le morceau utile, pas tout l'anneau (31 s = plusieurs ms de copie).
+        with self._ref_lock:
+            rings = [(r.rate, r.chrono(int((r.t_last - t0) * r.rate) + r.rate // 10), r.t_last)
+                     for r in self._refs.values()
+                     if r.filled and r.t_loud >= t_start - _OWN_LAG_MAX - 1.0]
+        removed = 0.0
         for ref_rate, data, t_last in rings:
             try:
-                # morceau utile (avec de la marge), puis à la fréquence de la capture
-                t0 = t_start - (pad + 8) / rate
-                t1 = t_end + (right + 8) / rate
+                # morceau utile, puis à la fréquence de la capture
                 j0 = max(0, len(data) - int((t_last - t0) * ref_rate))
                 j1 = min(len(data), len(data) - int((t_last - t1) * ref_rate))
                 if j1 - j0 < _OWN_TAPS:

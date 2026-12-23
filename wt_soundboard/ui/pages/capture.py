@@ -447,6 +447,7 @@ class CapturePage(Page):
         self._cap_retry_at = 0.0
         if not on:
             self._cap_said = ""
+            self._moved_from = None  # plus de suivi en cours : rien à annoncer au prochain départ
         self._reconcile()
         self._refresh_state()
         self._arm_watch()
@@ -528,7 +529,8 @@ class CapturePage(Page):
             before, self._moved_from = self._moved_from, None
             now = str(getattr(cap, "device", "") or "")
             if now and now != before:
-                text = f"L'écoute passe sur « {device_label(now)} » : Windows a changé de sortie."
+                text = (f"L'écoute passe sur « {device_label(now)} » : c'est là que Windows "
+                        "envoie le son maintenant.")
                 self.app.log(text)
                 self.app.toast(text, "info", 5000)
         self._check_health()

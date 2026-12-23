@@ -676,6 +676,38 @@ def test_listening_follows_windows_when_it_switches_output(app, cap, toasts):
     idle(app)
 
 
+def test_listening_stopped_during_a_switch_does_not_announce_it_later(app, cap, toasts):
+    """Tu arrêtes l'écoute pendant qu'elle suit Windows : plus tard, quand tu la rallumes sur un
+    appareil choisi, on ne te dit pas « Windows a changé de sortie »."""
+    page = capture_page(app)
+    real_stop = cap.stop
+
+    def slow_stop():
+        time.sleep(0.3)  # tu cliques pendant que l'écoute s'arrête pour suivre Windows
+        real_stop()
+
+    cap.stop = slow_stop
+    cap.default_moved = False
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    cap.default_moved = True
+    assert wait_for(app, lambda: page._cap_op == "stop")
+    assert page._moved_from is not None
+    page.set_listening(False)
+    cap.default_moved = False
+    assert wait_for(app, lambda: not cap.running and page._cap_op is None)
+    idle(app)
+    app.cfg["capture_device"] = "Haut-parleurs (USB Audio)"
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running and cap.device == "Haut-parleurs (USB Audio)")
+    idle(app)
+    pump(app, 0.2)
+    assert not toasts.has("Windows envoie") and not toasts.has("L'écoute passe sur")
+    page.set_listening(False)
+    idle(app)
+
+
 def test_fake_mic_is_named_and_put_last_in_the_device_list(app, cap, toasts, monkeypatch):
     """Le faux micro (VB-Cable) s'appelle « Speakers (VB-Audio…) » : on ne le montre pas comme
     des haut-parleurs (CAPTURE-5). La config garde le vrai nom."""
