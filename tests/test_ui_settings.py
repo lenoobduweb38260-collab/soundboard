@@ -1230,6 +1230,9 @@ def test_region_window_fits_a_small_screen(tmp_path, monkeypatch, ui_scale):
         encoding="utf-8")
     monkeypatch.setattr(tk.Misc, "winfo_screenwidth", lambda self: 1366)
     monkeypatch.setattr(tk.Misc, "winfo_screenheight", lambda self: 768)
+    # la zone de travail du même écran (sinon, sous Windows, celle du vrai écran de la machine :
+    # plus petit, la fenêtre se mettrait à défiler et l'essai ne mesurerait plus la même chose)
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 1366, 768 - theme.px(48)))
     a = app_mod.App(tmp_path, network=False, listen=False, strict_threads=True)
     try:
         pump(a, 0.1)
@@ -1344,6 +1347,84 @@ def test_template_rows_threshold_score_preview_delete(app, page, monkeypatch):
     assert set(page._template_rows) == {second["id"]}
     page.delete_template(second)  # image déjà absente : pas d'erreur
     assert app.cfg["templates"] == [] and page.templates_empty.winfo_manager()
+
+
+def test_enter_in_delete_template_keeps_the_template(app, page):
+    """EDITEUR-3 (oublié) : dans « Supprimer le modèle », Entrée répondait oui et l'image du
+    modèle était effacée pour de bon. Entrée choisit maintenant « Annuler » ; seul un clic sur
+    « Supprimer » efface."""
+    open_tab(app, page, "screen")
+    spec = add_template(app)
+    path = app.cfg.resolve(spec["file"])
+    asked = []
+
+    def enter(dlg):
+        focus = dlg.focus_get()
+        asked.append(str(focus.cget("text")) if isinstance(focus, tk.ttk.Button) else "")
+        dlg.focus_force()
+        dlg.update()
+        (dlg.focus_get() or dlg).event_generate("<Return>")
+
+    auto_answer(enter)
+    page.delete_template(spec)
+    assert asked == ["Annuler"]  # le clavier est sur le bouton sûr : on voit ce que fait Entrée
+    assert spec in app.cfg["templates"] and path.exists()
+    auto_answer(lambda dlg: dlg.ok_button.invoke())
+    page.delete_template(spec)
+    assert spec not in app.cfg["templates"] and not path.exists()
+
+
+def test_same_key_twice_says_which_one_works(app, page):
+    """BOUTONS-2 : une touche en double disait « Une seule des deux marchera » sans dire laquelle
+    (et c'était faux pour la touche de tir : les deux partent). Les Réglages disent ce qui se
+    passe vraiment, avec les mêmes règles que l'écoute du clavier."""
+    open_tab(app, page, "keys")
+    app.cfg["pads"] = [{"id": "p1", "label": "La 440", "key": "f8", "file": ""}]
+    app.var("hotkeys.play").set("f8")
+    page._show_conflicts()
+    pump(app, 0.1)
+    banner = page.keys_warning.text.replace("\u00a0", " ")
+    assert "Une seule des deux marchera" not in banner
+    assert "Avec F8, c'est « Jouer un son » qui marchera, pas le bouton « La 440 »." in banner
+    note = str(page._key_notes["play"].cget("text")).replace("\u00a0", " ")
+    assert "c'est ce raccourci qui marchera, pas le bouton « La 440 »." in note
+    # la touche de tir : les deux choses arrivent
+    app.cfg["pads"] = []
+    app.var("fire_key").set("f9")
+    app.var("hotkeys.toggle").set("f9")
+    page._show_conflicts()
+    pump(app, 0.1)
+    note = str(page._key_notes["toggle"].cget("text")).replace("\u00a0", " ")
+    assert "Chaque tir lancera aussi ce raccourci." in note
+    app.var("fire_key").set("mouse_left")
+    app.var("hotkeys.toggle").set("f9")
+    # la touche pour parler (une vieille config, ou réglée à la main) : la note ne se répète pas
+    app.var("ptt_key").set("f9")
+    page._show_conflicts()
+    pump(app, 0.1)
+    note = str(page._key_notes["toggle"].cget("text")).replace("\u00a0", " ")
+    assert note == "⚠ F9 sert aussi pour ta touche pour parler. Change l'une des deux."
+    banner = page.keys_warning.text.replace("\u00a0", " ")
+    assert "F9 sert pour « Pause / reprise » et ta touche pour parler." in banner
+    app.var("ptt_key").set("")
+
+
+def test_keys_tab_says_the_game_gets_the_key_too(app, page):
+    """RACCOURCIS-2 : l'appli ne garde jamais une touche pour elle : le jeu la reçoit aussi. C'est
+    dit en haut des raccourcis, et choisir F2 ou F12 prévient de ce qu'elles font en jeu."""
+    frame = open_tab(app, page, "keys")
+    shown = all_text(frame).replace("\u00a0", " ")
+    assert "Le jeu reçoit aussi cette touche : prends-en une qui ne sert pas dans ton jeu." in shown
+    assert page.key_pickers["stop"].choose("f2")
+    assert has_toast(app, "Hell Let Loose", "warn")
+    assert page.key_pickers["stop"].choose("f12")
+    assert has_toast(app, "photo", "warn")
+    # la touche de tir est une touche du jeu par nature : pas de mise en garde
+    open_tab(app, page, "trigger")
+    app.toasts.clear()
+    assert page.fire_picker.choose("f3")
+    assert not has_toast(app, "Hell Let Loose")
+    app.var("fire_key").set("mouse_left")
 
 
 def test_reload_mode_and_analysis_settings(app, page, monkeypatch):

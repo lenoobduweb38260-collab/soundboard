@@ -4,6 +4,7 @@ vumètre, choix de la nation. À lancer avec un écran : ``xvfb-run -a pytest te
 
 from __future__ import annotations
 
+import sys
 import time
 import types
 
@@ -138,6 +139,186 @@ def test_screen_helpers_never_break_when_windows_answers_badly(app, monkeypatch)
     assert extra == (0, widgets.px(32))
 
 
+def _tall_dialog(app, lines: int = 40, wide: int = 0):
+    dlg = widgets.Dialog(app, "Très grande fenêtre", modal=False)
+    labels = [tk.ttk.Label(dlg.body, text=f"Ligne {i} " + "x" * wide) for i in range(lines)]
+    for label in labels:
+        label.pack(anchor="w")
+    save = dlg.add_button("Enregistrer", lambda: dlg.close("ok"))
+    return dlg, labels, save
+
+
+def _frame_box(dlg, extra_w: int, extra_h: int) -> tuple[int, int, int, int]:
+    """Cadre de la fenêtre (barre de titre comprise), comme ``frame_extra`` le compte."""
+    x, y = _geometry_xy(dlg)
+    return x, y, x + dlg.winfo_width() + extra_w, y + dlg.winfo_height() + extra_h
+
+
+def test_dialog_taller_than_the_screen_scrolls_and_keeps_its_buttons(app, monkeypatch):
+    """ECRAN-1 : sur un portable avec « Très grande », l'éditeur dépassait sous la barre des
+    tâches : « Enregistrer » était caché, la voix enregistrée perdue. La fenêtre prend la place
+    qu'il y a, ses boutons restent visibles et le contenu défile (barre + molette)."""
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 1366, 708))
+    monkeypatch.setattr(widgets, "frame_extra", lambda _w: (16, 30))
+    dlg, labels, save = _tall_dialog(app, lines=60)
+    dlg.update_idletasks()
+    assert dlg.winfo_reqheight() + 30 > 708  # elle ne tiendrait pas
+    dlg.show()
+    pump(app, 0.2)
+    left, top, right, bottom = _frame_box(dlg, 16, 30)
+    assert top >= 0 and bottom <= 708 and left >= 0 and right <= 1366
+    assert dlg.scrolling and dlg.can_scroll()
+    # « Enregistrer » est entier, au-dessus du bas de la zone de travail
+    assert save.winfo_viewable()
+    assert save.winfo_rooty() + save.winfo_height() <= 708 - 0
+    assert save.winfo_rooty() + save.winfo_height() <= dlg.winfo_rooty() + dlg.winfo_height()
+    # la dernière ligne n'est pas visible d'abord ; la molette (ou see) la montre
+    view_bottom = dlg.holder.winfo_rooty() + dlg.holder.winfo_height()
+    assert labels[-1].winfo_rooty() > view_bottom
+    dlg.scroll(1000)
+    pump(app, 0.1)
+    assert dlg.holder.yview()[1] == 1.0
+    assert labels[-1].winfo_rooty() + labels[-1].winfo_height() <= view_bottom
+    dlg.close()
+
+
+def test_dialog_wider_than_the_screen_keeps_its_close_cross_visible(app, monkeypatch):
+    """ECRAN (oublié) : une fenêtre plus large que l'écran débordait à droite, sa ✕ avec. Elle
+    reste entière dans l'écran, le contenu défile de côté."""
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 800, 600))
+    monkeypatch.setattr(widgets, "frame_extra", lambda _w: (16, 30))
+    dlg, labels, save = _tall_dialog(app, lines=3, wide=400)
+    dlg.update_idletasks()
+    assert dlg.winfo_reqwidth() + 16 > 800
+    dlg.show()
+    pump(app, 0.2)
+    left, top, right, bottom = _frame_box(dlg, 16, 30)
+    assert left >= 0 and right <= 800 and bottom <= 600  # la ✕ (en haut à droite) est à l'écran
+    assert dlg.scrolling and dlg.holder.xview()[1] < 1.0  # on peut aller voir à droite
+    assert save.winfo_rootx() + save.winfo_width() <= 800
+    dlg.close()
+
+
+def test_dialog_that_fits_is_left_as_it_was(app, monkeypatch):
+    """Une fenêtre qui tient garde sa taille naturelle, sans barre de défilement."""
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 1366, 708))
+    monkeypatch.setattr(widgets, "frame_extra", lambda _w: (16, 30))
+    dlg, _labels, _save = _tall_dialog(app, lines=3)
+    dlg.update_idletasks()
+    wanted = (dlg.winfo_reqwidth(), dlg.winfo_reqheight())
+    dlg.show()
+    pump(app, 0.2)
+    assert not dlg.scrolling and not dlg.can_scroll()
+    assert (dlg.winfo_width(), dlg.winfo_height()) == wanted
+    assert _geometry_xy(dlg) == dlg._place()
+    dlg.close()
+
+
+def test_dialog_that_grows_after_opening_still_fits(app, monkeypatch):
+    """Le contenu grandit après l'ouverture (une partie qui s'affiche) : la fenêtre revient
+    dans l'écran toute seule, et défile si elle est devenue trop haute."""
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 1366, 708))
+    monkeypatch.setattr(widgets, "frame_extra", lambda _w: (16, 30))
+    dlg, _labels, save = _tall_dialog(app, lines=3)
+    dlg.show()
+    pump(app, 0.2)
+    assert not dlg.scrolling
+    tk.Frame(dlg.body, width=300, height=1200).pack()
+    assert wait_for(app, lambda: dlg.scrolling, 3.0)
+    pump(app, 0.2)
+    left, top, right, bottom = _frame_box(dlg, 16, 30)
+    assert top >= 0 and bottom <= 708 and right <= 1366
+    assert save.winfo_rooty() + save.winfo_height() <= 708
+    dlg.close()
+
+
+def test_dialog_that_grows_but_fits_is_pushed_back_by_its_frame_corner(app, monkeypatch):
+    """Elle grandit, dépasse en bas mais tient encore : on la remonte juste assez. Sous Windows,
+    le contenu commence sous la barre de titre (8 px à droite, 31 px plus bas que le coin du
+    cadre) : la fenêtre ne doit pas glisser de ces 8 px à droite à chaque fois, et son cadre
+    entier doit finir au-dessus de la barre des tâches."""
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 1366, 708))
+    monkeypatch.setattr(widgets, "frame_extra", lambda _w: (16, 39))
+    dlg, _labels, _save = _tall_dialog(app, lines=3)
+    # comme sous Windows : la place du contenu n'est pas celle du coin du cadre
+    monkeypatch.setattr(widgets.Dialog, "winfo_rootx",
+                        lambda self: _geometry_xy(self)[0] + 8, raising=False)
+    monkeypatch.setattr(widgets.Dialog, "winfo_rooty",
+                        lambda self: _geometry_xy(self)[1] + 31, raising=False)
+    dlg.show()
+    pump(app, 0.2)
+    dlg.geometry("+200+300")
+    pump(app, 0.2)
+    assert _geometry_xy(dlg) == (200, 300)
+    tk.Frame(dlg.body, width=10, height=300).pack()  # elle grandit : son bas passe sous 708
+    pump(app, 0.3)
+    x, y = _geometry_xy(dlg)
+    assert not dlg.scrolling
+    assert x == 200  # pas déplacée de côté
+    assert y + dlg.winfo_height() + 39 <= 708  # le cadre entier est au-dessus de la barre
+    assert y >= 300 - 300  # (remontée juste assez)
+    dlg.close()
+
+
+# ---------------------------------------------------------------- questions « danger » (EDITEUR-3)
+def _answer(app, monkeypatch, action, **kw):
+    """Ouvre ``confirm`` et y fait ``action(fenêtre)`` dès qu'elle s'affiche ; rend la réponse."""
+    seen = {}
+
+    def auto(dlg):
+        try:
+            seen["focus"] = dlg.focus_get()
+            seen["safe"] = getattr(dlg, "cancel_button", None)
+            seen["safe_text"] = str(seen["safe"].cget("text")) if seen["safe"] else ""
+            action(dlg)
+        finally:
+            if not dlg.closed:  # (jamais de fenêtre restée ouverte : l'essai attendrait sans fin)
+                seen["unanswered"] = True
+                dlg.close(None)
+
+    monkeypatch.setattr(widgets.Dialog, "auto", auto)
+    answer = widgets.confirm(app, "Fermer sans enregistrer ?", "Ta voix sera perdue.", **kw)
+    return (None if seen.get("unanswered") else answer), seen
+
+
+def _press(sequence):
+    """Appuie sur une touche dans la fenêtre, là où est le clavier (comme un vrai appui)."""
+    def action(dlg):
+        dlg.focus_force()
+        (dlg.initial_focus if getattr(dlg, "initial_focus", None) else dlg).focus_force()
+        dlg.update()
+        (dlg.focus_get() or dlg).event_generate(sequence)
+    return action
+
+
+def test_enter_in_a_danger_question_picks_the_safe_button(app, monkeypatch):
+    """EDITEUR-3 : Échap dans l'éditeur, puis Entrée par réflexe, jetait la voix tout juste
+    enregistrée (Entrée appuyait sur le bouton rouge). Dans une question « danger », Entrée
+    choisit toujours le bouton sûr, qui a le clavier dès l'ouverture."""
+    kw = {"ok_text": "Fermer sans enregistrer", "cancel_text": "Continuer", "danger": True}
+    answer, seen = _answer(app, monkeypatch, _press("<Return>"), **kw)
+    assert answer is False
+    assert seen["focus"] is seen["safe"]  # on voit quel bouton Entrée choisit
+    assert seen["safe_text"] == "Continuer"
+    # même avec le clavier sur le bouton rouge (Tab), et avec l'Entrée du pavé numérique
+    def on_red(d):
+        d.ok_button.focus_force()
+        d.update()
+        d.ok_button.event_generate("<Return>")
+
+    answer, _ = _answer(app, monkeypatch, on_red, **kw)
+    assert answer is False
+    if sys.platform != "win32":  # (sous Windows, l'Entrée du pavé numérique arrive comme Entrée)
+        answer, _ = _answer(app, monkeypatch, _press("<KP_Enter>"), **kw)
+        assert answer is False
+    # un vrai clic sur le bouton rouge fait toujours la chose
+    answer, _ = _answer(app, monkeypatch, lambda d: d.ok_button.invoke(), **kw)
+    assert answer is True
+    # une question sans danger : Entrée dit toujours oui
+    answer, _ = _answer(app, monkeypatch, _press("<Return>"), ok_text="Oui")
+    assert answer is True
+
+
 # ---------------------------------------------------------------- choix de touche
 def _fake_app(root):
     toasts: list[tuple[str, str]] = []
@@ -211,9 +392,11 @@ def test_play_key_on_a_letter_warns_that_it_also_fires_while_typing(app):
     var = tk.StringVar(master=app, value="")
     picker = widgets.KeyPicker(app, fake, var, warn_typing=True, compact=True)
     assert picker.choose("a") is True and var.get() == "a"
+    # (F1 à F3 changent de place dans Hell Let Loose, F12 prend une photo, F6 à F10 servent déjà
+    # à l'appli : pas conseillées)
     assert fake.toasts == [("warn", "Attention : A sert aussi à écrire. Le son partira aussi quand "
-                                    "tu écris dans Discord ou le tchat du jeu. Mieux vaut F1 à "
-                                    "F12 ou le pavé numérique.")]
+                                    "tu écris dans Discord ou le tchat du jeu. Mieux vaut le pavé "
+                                    "numérique, ou une touche comme F5 ou F11.")]
     fake.toasts.clear()
     assert picker.choose("space") is True
     assert fake.toasts and "Espace sert aussi à écrire" in fake.toasts[0][1]
@@ -308,3 +491,79 @@ def test_compact_flag_row_names_the_all_nations_tile(app, box):
     assert named.tiles["common"].text_label.cget("text") == "Toutes"
     picker.destroy()
     named.destroy()
+
+
+# ---------------------------------------------------------------- touche en double (BOUTONS-2)
+def _pads(app, *pads):
+    app.cfg["pads"] = [{"id": pid, "label": label, "key": key, "file": ""}
+                       for pid, label, key in pads]
+
+
+def test_key_clash_says_which_one_really_works(app):
+    """BOUTONS-2 : l'appli disait seulement « sert aussi pour », alors qu'une seule des deux
+    choses part. Elle dit laquelle, avec les règles de l'écoute du clavier : raccourci de
+    l'appli avant bouton, puis le premier bouton de la liste ; la touche de tir fait les deux."""
+    app.cfg["hotkeys"]["play"] = "f8"
+    app.cfg["hotkeys"]["stop"] = "f18"
+    app.cfg["fire_key"] = "f17"
+    _pads(app, ("p1", "La 440", "f13"), ("p2", "Doublon", "f13"), ("p3", "Sur stop", "f18"),
+          ("p4", "Tir", "f17"))
+    clash = lambda key, me=None: widgets.key_clash(app, key, me).replace("\u00a0", " ")  # noqa: E731
+    assert clash("f13", "pad:p2") == ("F13 sert aussi pour le bouton « La 440 ». Avec F13, c'est "
+                                      "le bouton « La 440 » qui marchera, pas ce bouton.")
+    assert clash("f13", "pad:p1").endswith("c'est ce bouton qui marchera, pas le bouton « Doublon ».")
+    assert "c'est « Couper tous les sons » qui marchera, pas ce bouton." in clash("f18", "pad:p3")
+    assert clash("f17", "pad:p4") == ("F17 sert aussi pour le tir. Chaque tir lancera aussi ce "
+                                      "bouton. Et ton son de tir risque de ne plus partir, car "
+                                      "un son joue déjà.")
+    assert "Chaque tir lancera aussi le bouton « Tir »." in clash("f17", "fire_key")
+    # le bandeau des Réglages (simple constat) : dit une seule fois que c'est la touche de tir
+    assert clash("f17") == ("F17 sert pour le bouton « Tir » et le tir. Chaque tir lancera aussi "
+                            "le bouton « Tir ». Et ton son de tir risque de ne plus partir, car "
+                            "un son joue déjà.")
+    assert clash("f9", "hotkey:toggle") == ""  # rien en double
+    # simple constat (bandeau des Réglages) : qui gagne, sans « ce bouton »
+    assert clash("f13") == ("F13 sert pour le bouton « La 440 » et le bouton « Doublon ». Avec "
+                            "F13, c'est le bouton « La 440 » qui marchera, pas le bouton « Doublon ».")
+
+
+def test_key_picker_on_a_pad_tells_which_one_wins(app, box, monkeypatch):
+    """Au choix de la touche, le message dit ce qui va vraiment se passer."""
+    _pads(app, ("p1", "La 440", "f13"), ("p2", "Doublon", ""))
+    seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(app, "toast",
+                        lambda text, kind="info", ms=3500, **_kw: seen.append((kind, text)))
+    var = tk.StringVar(master=app, value="")
+    picker = widgets.KeyPicker(box, app, var, compact=True, who="pad:p2")
+    assert picker.choose("f13") is True  # accepté (le joueur veut peut-être échanger)
+    assert seen and seen[0][0] == "warn"
+    text = seen[0][1].replace("\u00a0", " ")
+    assert "c'est le bouton « La 440 » qui marchera, pas ce bouton." in text
+    picker.destroy()
+
+
+def test_game_keys_warn_that_the_game_gets_them_too(app):
+    """RACCOURCIS-2 : l'appli ne garde jamais une touche pour elle, le jeu la reçoit aussi. F1 à
+    F3 changent de place dans le char (Hell Let Loose), F12 prend une photo (War Thunder,
+    Steam) : prévenu au choix. La touche de tir et la touche pour parler (des touches du jeu
+    par nature) ne préviennent pas."""
+    fake = _fake_app(app)
+    picker = widgets.KeyPicker(app, fake, tk.StringVar(master=app, value=""), compact=True)
+    for key in ("f1", "f2", "f3"):
+        fake.toasts.clear()
+        assert picker.choose(key) is True
+        assert fake.toasts == [("warn", widgets.GAME_KEY_WARNINGS[key])]
+        assert "Hell Let Loose" in fake.toasts[0][1] and "changent ta place" in fake.toasts[0][1]
+    fake.toasts.clear()
+    assert picker.choose("f12") is True
+    assert "photo" in fake.toasts[0][1] and "Steam" in fake.toasts[0][1]
+    fake.toasts.clear()
+    for key in ("f5", "f8", "f11", "num4"):
+        assert picker.choose(key) is True
+    assert fake.toasts == []
+    # l'infobulle le rappelle au moment du choix
+    assert widgets.GAME_GETS_KEY in picker._compact_tip()
+    fire = widgets.KeyPicker(app, fake, tk.StringVar(master=app, value=""), mouse=True)
+    assert fire.choose("f2") is True and fake.toasts == []
+    picker.destroy()
+    fire.destroy()

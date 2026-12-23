@@ -631,7 +631,7 @@ class SettingsPage(Page):
                         "Discord) : l'appli la tiendra appuyée pendant le son. Sinon, laisse vide.")
         # une touche que l'appli ne sait pas appuyer pour toi est refusée dès le choix
         self.ptt_picker = widgets.KeyPicker(cell, app, app.var("ptt_key"), exclusive=True,
-                                            mouse=True, must_press=True,
+                                            mouse=True, must_press=True, who="ptt_key",
                                             on_change=lambda _n: self._keys_changed())
         self.ptt_picker.pack(fill="x")
 
@@ -894,7 +894,7 @@ class SettingsPage(Page):
                                          "(d'habitude le clic gauche).")
         # pas de ✕ : sans touche de tir, plus aucun son ne partirait quand tu tires
         self.fire_picker = widgets.KeyPicker(cell, app, app.var("fire_key"), mouse=True,
-                                             allow_clear=False,
+                                             allow_clear=False, who="fire_key",
                                              on_change=lambda _n: self._keys_changed())
         self.fire_picker.pack(fill="x")
         cell = form.row("Délai après le tir", "Le temps d'attente entre ton tir et le son.")
@@ -1062,7 +1062,8 @@ class SettingsPage(Page):
         app = self.app
         card = self.card("Raccourcis clavier", parent=tab,
                          subtitle="Ils marchent même quand le jeu est au premier plan. Clique sur "
-                                  "« Changer », puis appuie sur la touche voulue.")
+                                  "« Changer », puis appuie sur la touche voulue. "
+                                  + widgets.GAME_GETS_KEY)
         self._keys_card = card
         self.keys_warning = widgets.StatusDot(card.body, "warn", "", wrap=True)
         self.keys_box = ttk.Frame(card.body)
@@ -1136,7 +1137,7 @@ class SettingsPage(Page):
                 # « Jouer un son » envoie un son dans ton micro : prévenir si la touche sert
                 # aussi à écrire (Discord, tchat du jeu)
                 picker = widgets.KeyPicker(cell, app, app.var(f"hotkeys.{name}", default=""),
-                                           warn_typing=(name == "play"),
+                                           warn_typing=(name == "play"), who=f"hotkey:{name}",
                                            on_change=lambda _n: self._keys_changed())
                 picker.pack(fill="x")
                 if name == "next_nation":  # en jeu, sans voir la fenêtre : le joueur doit le savoir
@@ -1157,19 +1158,20 @@ class SettingsPage(Page):
         hotkeys = app.cfg["hotkeys"] if isinstance(app.cfg["hotkeys"], dict) else {}
         for name, note in self._key_notes.items():
             key = hotkeys.get(name, "")
-            others = [label for who, label in app.key_users(key) if who != f"hotkey:{name}"] if key else []
-            if others:
-                note.configure(text=f"⚠ {key_label(key)} sert aussi pour " + ", ".join(others)
-                                    + ". Change l'une des deux.")
+            # qui gagne vraiment, avec les mêmes règles que l'écoute du clavier
+            clash = widgets.key_clash(app, key, f"hotkey:{name}") if key else ""
+            if clash:
+                note.configure(text=f"⚠ {clash} Change l'une des deux.")
                 if not note.winfo_manager():
                     note.pack(fill="x", pady=(px(3), 0))
             elif note.winfo_manager():
                 note.pack_forget()
         conflicts = app.key_conflicts()
         if conflicts:
-            parts = [f"{key_label(key)} ({', '.join(labels)})" for key, labels in conflicts]
-            self.keys_warning.set("warn", "Une même touche sert à plusieurs choses : "
-                                  + " ; ".join(parts) + ". Une seule des deux marchera.")
+            parts = [widgets.key_clash(app, key) or f"{key_label(key)} sert pour {', '.join(labels)}."
+                     for key, labels in conflicts]
+            self.keys_warning.set("warn", "Une même touche sert à plusieurs choses. "
+                                  + " ".join(parts))
             if not self.keys_warning.winfo_manager():
                 self.keys_warning.pack(fill="x", pady=(0, px(12)), before=self.keys_box)
         elif self.keys_warning.winfo_manager():
