@@ -26,3 +26,6 @@ config.abime.json
 selftest/
 selftest_out/
 wt_soundboard_plantage.log
+
+# Copies de travail des agents (Claude Code), jamais dans le dépôt
+.claude/
