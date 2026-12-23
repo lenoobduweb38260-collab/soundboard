@@ -107,6 +107,10 @@ PAUSE_KEY = "(F9)"  # dans une réponse : remplacé par la vraie touche de pause
 STOP_KEY_NAME = "Couper tous les sons"
 
 
+# beaucoup de portables n'ont pas de touche Pause : la touche donnée d'office ne marche pas chez eux
+NO_PAUSE_KEY = "Pas de touche Pause sur ton clavier (souvent sur un portable) ? Choisis-en une autre."
+
+
 def stop_text(hotkeys: Any) -> str:
     """Comment couper un son de bouton (une musique…) en jeu, avec la touche vraiment réglée
     (Pause au départ : le moteur la donne au premier lancement)."""
@@ -116,7 +120,7 @@ def stop_text(hotkeys: Any) -> str:
     if key == "pause":
         return (f"{again} La touche Pause du clavier (en haut à droite, souvent « Pause Attn ») "
                 "coupe tous les sons d'un coup, comme « ⏹ Tout couper ». Tu peux la changer sur "
-                "la page Boutons, à côté de « Tout couper ».")
+                f"la page Boutons, à côté de « Tout couper ». {NO_PAUSE_KEY}")
     if key:
         return (f"{again} La touche {key_label(key)} coupe tous les sons d'un coup, comme "
                 "« ⏹ Tout couper ». Tu peux la changer sur la page Boutons, à côté de « Tout "

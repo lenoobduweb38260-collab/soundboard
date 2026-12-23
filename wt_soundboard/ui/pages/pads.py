@@ -522,7 +522,8 @@ class PadsPage(Page):
                  "touche d'un bouton pour l'arrêter. ")
         if key == "pause":  # (à ne pas confondre avec le bouton « Pause » de l'appli)
             return start + ("La touche Pause du clavier (en haut à droite, souvent « Pause Attn ») "
-                            "coupe tous les sons d'un coup.")
+                            "coupe tous les sons d'un coup. Pas de touche Pause sur ton clavier "
+                            "(souvent sur un portable) ? Choisis-en une autre, en haut à droite.")
         if key:
             return start + f"La touche {key_label(key)} coupe tous les sons d'un coup."
         return start + ("Pour tout couper en jeu, donne une touche à « Tout couper », en haut "

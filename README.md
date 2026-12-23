@@ -122,7 +122,8 @@ partent dans ton micro, même quand l'appli est en pause.
 changent la place du bouton.
 Pour arrêter un bouton en jeu, rappuie sur sa touche. La touche **Pause** du clavier (en haut à
 droite, souvent **Pause Attn**) coupe tous les sons d'un coup, comme **⏹ Tout couper**. Tu peux
-la changer sur la page **Boutons**, à côté de **⏹ Tout couper**.
+la changer sur la page **Boutons**, à côté de **⏹ Tout couper**. Pas de touche Pause sur ton
+clavier (souvent sur un portable) ? Choisis-en une autre.
 
 ## 🎙 7. Ma voix : radio et musique
 

@@ -1328,6 +1328,10 @@ def test_help_texts_answer_the_known_problems(app):
     paused = help_mod.stop_text({"stop": "pause"})
     assert "La touche Pause du clavier (en haut à droite, souvent « Pause Attn »)" in paused
     assert "sur la page Boutons, à côté de « Tout couper »" in paused
+    # un portable n'a souvent pas de touche Pause : on lui dit d'en choisir une autre
+    assert help_mod.NO_PAUSE_KEY in paused and help_mod.NO_PAUSE_KEY not in help_mod.stop_text(
+        {"stop": "f11"})
+    assert help_mod.NO_PAUSE_KEY in readme
     assert app.cfg["hotkeys"]["stop"] == "pause"  # donnée par le moteur au premier lancement
     # textes ajoutés en 2.2.0 (éditeur, musique, artillerie, F6, touches tenues, reprise)
     for needle in ("« Autre version » : la même scène avec d'autres bruits autour de ta voix.",

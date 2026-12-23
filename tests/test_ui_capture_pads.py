@@ -1319,6 +1319,7 @@ def test_stop_key_is_on_the_pads_page(app, toasts, monkeypatch):
     hint = str(page.hint.cget("text"))
     assert "Rappuie sur la touche d'un bouton pour l'arrêter." in hint
     assert "La touche Pause du clavier (en haut à droite" in hint.replace("\u00a0", " ")
+    assert "Pas de touche Pause sur ton clavier" in hint.replace("\u00a0", " ")
     assert page.stop_key_picker.choose("f12")
     assert app.cfg["hotkeys"]["stop"] == "f12" and "f12" in app.inputs.hotkeys
     assert "pause" not in app.inputs.hotkeys
