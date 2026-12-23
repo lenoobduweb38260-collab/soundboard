@@ -516,6 +516,29 @@ def test_hotkey_while_listening_is_off_turns_it_on(app, cap, toasts):
     assert app.cfg["capture_listen"] is False and capture_page(app)._listen_var.get() is False
 
 
+def test_f6_with_listening_off_while_the_window_is_down_waits_for_you(app, cap, toasts,
+                                                                     monkeypatch):
+    """La page « Son du jeu » est ouverte, mais la fenêtre est réduite (tu joues) : le message
+    « Je viens de l'allumer » reste jusqu'à ce que tu reviennes (CAPTURE-3)."""
+    page = capture_page(app)
+    durations: list[tuple[str, int]] = []
+    shown = app.toast
+
+    def toast(text, kind="info", ms=3500, *, action=None):
+        durations.append((str(text), ms))
+        return shown(text, kind, ms, action=action)
+
+    monkeypatch.setattr(app, "toast", toast)
+    monkeypatch.setattr(app, "focus_displayof", lambda: None)  # fenêtre pas devant
+    assert page.visible
+    app.engine.post("hotkey", "save_capture")
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    assert [ms for text, ms in durations if "Je viens de l'allumer" in text] == [0]
+    page.set_listening(False)
+    idle(app)
+
+
 def test_keep_during_a_lasting_failure_tells_the_reason(app, cap, toasts):
     page = capture_page(app)
     cap.fail = 10 ** 6  # chaque essai échoue

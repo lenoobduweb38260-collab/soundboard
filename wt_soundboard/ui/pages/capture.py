@@ -619,6 +619,16 @@ class CapturePage(Page):
         app.toast("C'est noté. L'écoute utilisera cet appareil.", "ok")
 
     # ------------------------------------------------------------------ garder
+    def _in_front(self) -> bool:
+        """Tu vois cette page en ce moment : elle est affichée ET la fenêtre est devant (pas
+        réduite pendant que tu joues)."""
+        if not self.visible:
+            return False
+        try:
+            return self.app.focus_displayof() is not None
+        except (tk.TclError, KeyError):
+            return True
+
     def _beep(self, what: str) -> None:
         """Petit son dans le casque pour F6 en jeu : « keep » (gardé) ou « keep_fail » (rien
         gardé). Le socle ne le joue que si la fenêtre n'est pas devant (sinon le message suffit)."""
@@ -654,7 +664,7 @@ class CapturePage(Page):
                 app.toast("Rien n'est gardé cette fois : l'écoute du son du PC était arrêtée. "
                           "Je viens de l'allumer : la prochaine fois, ce sera gardé. Elle se "
                           "rallumera à chaque lancement de l'appli.", "warn",
-                          8000 if self.visible else 0,
+                          8000 if self._in_front() else 0,
                           action=("Arrêter l'écoute", lambda: self.set_listening(False)))
                 self.set_listening(True)
             self._beep("keep_fail")

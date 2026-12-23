@@ -455,7 +455,8 @@ class _OwnSound:
 
     def __init__(self, rate: int, frames: int):
         self.rate = rate
-        self.buf = np.zeros(max(1, frames), dtype=np.float32)
+        # (créé dans le rappel audio : np.empty ne remplit rien, seul ``filled`` est relu)
+        self.buf = np.empty(max(1, frames), dtype=np.float32)
         self.pos = 0
         self.filled = 0
         self.t_last = 0.0  # heure de la fin du dernier bloc
