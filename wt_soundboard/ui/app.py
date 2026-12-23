@@ -80,6 +80,9 @@ RESTART_LABEL = "⟳ Relancer le son"
 AUDIO_STOPPED_TEXT = ("Le son s'est arrêté. Clique sur « Relancer le son ». Si ça ne repart pas, "
                       "rebranche ton casque ou ton micro.")
 AUDIO_BACK_TEXT = "Le son s'était coupé, il est reparti tout seul."
+# Windows a coupé un appareil : le moteur relance le son tout seul (``audio_recovery``)
+AUTO_RESTART_TITLE = "Le son s'est coupé"
+AUTO_RESTART_TEXT = "Le son s'est coupé. Je le relance tout seul, attends quelques secondes…"
 # « ❚❚ » : deux barres nettes sous Windows (« ⏸ » y ressemble au carré « ⏹ Tout couper »)
 PAUSE_LABEL = "❚❚ Pause"
 # bandeau : aucun micro trouvé (le faux micro marche : les sons partent)
@@ -403,6 +406,8 @@ class App(tk.Tk):
         self.fx_ok: bool | None = None  # None : pas encore vérifié
         self.syncing = False
         self.audio_restarting = False  # une relance du son est en cours
+        self.audio_recovering = False  # le moteur relance le son tout seul (appareil coupé)
+        self.audio_gave_up = False  # … et il a abandonné : il faut cliquer « Relancer le son »
         self._updating = False
         self._has_sound = True
         self._sound_total = 0
@@ -1187,6 +1192,8 @@ class App(tk.Tk):
     def status(self) -> tuple[str, str, str]:
         """État en clair : (genre, texte court, explication). Genre : ok | pause | warn | error."""
         audio = self.engine.audio
+        if self.audio_recovering:  # (pendant les essais, le faux micro peut manquer un moment)
+            return ("warn", AUTO_RESTART_TITLE, AUTO_RESTART_TEXT)
         if audio.error:
             reason = str(audio.error).strip().rstrip(".").rstrip()
             return ("error", "Le son ne marche pas",
@@ -1279,7 +1286,8 @@ class App(tk.Tk):
         nation = self.engine.nation
         enabled = bool(self.cfg["enabled"])
         source = getattr(self.engine, "nation_source", "")
-        state = (kind, text, mode, nation, source, enabled, bool(self.audio_problem), theme.name)
+        offer_restart = bool(self.audio_problem or self.audio_gave_up)
+        state = (kind, text, mode, nation, source, enabled, offer_restart, theme.name)
         if state == self._band_state and not force:
             return
         self._band_state = state
@@ -1300,9 +1308,9 @@ class App(tk.Tk):
             self._nation_hint.configure(text="pas encore trouvée")
         self._pause_button.configure(text=PAUSE_LABEL if enabled else "▶ Reprendre",
                                      style="Big.TButton" if enabled else "Big.Accent.TButton")
-        if self.audio_problem and not self._restart_button.winfo_manager():
+        if offer_restart and not self._restart_button.winfo_manager():
             self._restart_button.pack(side="left", padx=(px(14), 0), after=self._status_dot)
-        elif not self.audio_problem and self._restart_button.winfo_manager():
+        elif not offer_restart and self._restart_button.winfo_manager():
             self._restart_button.pack_forget()
         self.after_idle(self._fit_band)
 
@@ -1329,6 +1337,7 @@ class App(tk.Tk):
         def done(_result: Any) -> None:
             self.audio_restarting = False
             self.audio_problem = []
+            self.audio_recovering = self.audio_gave_up = False  # le joueur a repris la main
             self._refresh_band(force=True)
             audio = self.engine.audio
             if audio.error:
@@ -1537,16 +1546,41 @@ class App(tk.Tk):
             name = getattr(path, "name", str(path))
             self.toast(f"Son illisible, je l'ignore : {name}. {message}".strip(), "warn", 6000)
             self._recount()
+        elif kind == "audio_recovery":
+            self._on_audio_recovery(payload)
         elif kind == "audio_problem":
             was = bool(self.audio_problem)
             self.audio_problem = list(payload or [])
             self._refresh_band(force=True)
-            if self.audio_problem:
+            if self.audio_problem and self.audio_recovering:
+                # le moteur relance tout seul : un message court, pas de bouton à cliquer en jeu
+                self.toast(AUTO_RESTART_TEXT, "warn", 5000)
+            elif self.audio_problem:
                 self.toast(AUDIO_STOPPED_TEXT, "warn", 0,
                            action=("Relancer le son", self.restart_audio))
-            elif was and not self.audio_restarting:  # (relance demandée : done() le dit)
+            elif was and not self.audio_restarting and not self.audio_recovering:
+                # (relance demandée : done() le dit ; relance automatique : « back » le dit)
                 self.toast(AUDIO_BACK_TEXT, "ok")
         self._emit(kind, payload)
+
+    def _on_audio_recovery(self, payload: Any) -> None:
+        """Relance automatique du son par le moteur : « trying » (juste avant le
+        ``audio_problem``), « back » (reparti), « failed » (abandon : il faut cliquer),
+        « stopped » (le joueur a relancé lui-même)."""
+        info = payload if isinstance(payload, dict) else {}
+        state, text = info.get("state"), str(info.get("text") or "").strip()
+        if state == "trying":
+            self.audio_recovering, self.audio_gave_up = True, False
+        elif state == "back":
+            self.audio_recovering = self.audio_gave_up = False
+            self.toast(text or AUDIO_BACK_TEXT, "ok")
+        elif state == "failed":
+            self.audio_recovering, self.audio_gave_up = False, True
+            self.toast(text or AUDIO_STOPPED_TEXT, "warn", 0,
+                       action=("Relancer le son", self.restart_audio))
+        elif state == "stopped":
+            self.audio_recovering = self.audio_gave_up = False
+        self._refresh_band(force=True)
 
     def _release_leftover_ptt(self) -> None:
         """Touche pour parler restée appuyée par une appli tuée ou plantée pendant un son
@@ -2137,7 +2171,8 @@ class App(tk.Tk):
         """Fils de l'appli encore vivants (doit être vide après ``close()``)."""
         names = [t.name for t in self._bg_threads if t.is_alive()]
         names += [t.name for t in threading.enumerate()
-                  if t.name in ("wt-engine", "wt-api", "wt-raccourcis") and t.is_alive()]
+                  if t.name in ("wt-engine", "wt-api", "wt-raccourcis", "wt-relance-son")
+                  and t.is_alive()]
         return names
 
 

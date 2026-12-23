@@ -94,6 +94,27 @@ OUTPUT_LABELS = {"cable": "le faux micro", "monitor": "ton casque", "preview": "
                  "mic": "ton micro"}
 MIC_STOPPED = ("Ton micro s'est arrêté (débranché ?) : ta voix ne passe plus. "
                "Rebranche-le puis relance le son.")
+MIC_STOPPED_AUTO = ("Ton micro s'est arrêté (débranché ?) : ta voix ne passe plus. "
+                    "Je relance le son tout seul…")
+# Relance automatique du son (Windows a coupé un appareil : casque débranché, service du son
+# relancé au réveil du PC…). Attente avant chaque essai : l'appareil revient souvent en 1 à 3 s.
+AUTO_RESTART_DELAYS = (2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 60.0, 60.0)  # 8 essais, ~3 min en tout
+AUTO_RESTART_CALM = 60.0  # reparti depuis moins que ça et recoupé : les essais continuent (pas de boucle)
+AUTO_RESTART_PAUSE = 600.0  # après l'abandon : plus d'essai tout seul pendant ce temps (sauf appareil branché)
+AUTO_MONITOR_TRIES = 2  # seul le casque manque (sons et voix passent) : pas plus d'essais que ça
+AUTO_BUSY_RETRY = 2.0  # une relance tourne déjà (le joueur a cliqué) : on regarde de nouveau après
+DEVICE_SETTLE = 1.5  # un appareil vient d'apparaître : on lui laisse ce temps avant de relancer
+RESTART_SETTLE = 1.0  # après une relance : le temps laissé aux flux pour donner signe de vie
+AUTO_TRYING = "Je relance le son tout seul…"
+AUTO_BACK = "Le son s'était coupé, il est reparti tout seul."
+AUTO_FAILED = ("Le son ne repart pas tout seul. Rebranche {names}, puis clique sur "
+               "« ⟳ Relancer le son ».")
+AUTO_FAILED_CABLE = ("Le son ne repart pas tout seul. Clique sur « ⟳ Relancer le son » ; si ça ne "
+                     "marche toujours pas, redémarre le PC.")
+PLUG_LABELS = {"mic": "ton micro", "monitor": "ton casque"}
+DEVICE_TRIES = 5  # relances pour un appareil branché : pas plus que ça…
+DEVICE_TRIES_WINDOW = 600.0  # … sur ce temps (un appareil qui clignote ne relance pas sans fin)
+AUTO_DEVICE = "Tu as branché un appareil : j'ai relancé le son pour le prendre."
 HOTKEY_NAMES = ("capture", "play", "toggle", "next_nation", "save_capture", "stop")
 NOT_IN_FRONT = "le jeu n'est pas au premier plan"  # mêmes mots que gamestate.mouse_battle_state
 IN_PLANE = "en avion ou en hélicoptère"
@@ -123,6 +144,15 @@ PRELOAD_MAX_BYTES = 5_000_000  # un fichier plus gros (longue musique) n'est pas
 GFN_SILENT = 30.0  # GeForce Now vu devant et jeu muet depuis ce temps : la nation ne viendra pas
 
 
+def _called_back(part: Any) -> bool:
+    """Le flux de ce morceau (faux micro, micro, casque) a déjà tourné au moins une fois.
+    Vrai pour un objet qui ne le dit pas (faux moteur audio des essais)."""
+    if part is None:
+        return True
+    last = getattr(part, "last_callback", None)
+    return not isinstance(last, (int, float)) or last > 0.0
+
+
 class Engine:
     """Thread principal de détection. Communique avec l'interface via ``self.events``.
 
@@ -133,6 +163,10 @@ class Engine:
     casque), ``("no_sound", {"event", "nation"})`` (un tir sans aucun son à jouer),
     ``("sound_error", {"path", "message"})``,
     ``("audio_problem", ["cable" | "monitor" | "preview" | "mic", …])`` (liste vide = c'est reparti),
+    ``("audio_recovery", {"state": "trying" | "back" | "failed" | "stopped", "text": str})``
+    (relance automatique du son : « trying » est envoyé JUSTE AVANT le ``audio_problem`` qu'elle
+    va réparer ; « back » = reparti tout seul, « failed » = abandon, il faut cliquer ; « stopped »
+    = le joueur a relancé lui-même),
     ``("live_problem", {"what": "radio" | "music", "message": str})`` (effet radio ou musique
     de fond coupés après un problème ; le son et la voix continuent).
     """
@@ -181,6 +215,22 @@ class Engine:
         self._timer_lock = threading.Lock()  # minuteries ; jamais gardé longtemps
         self._no_output_said = False  # pour ne pas répéter « le son n'est pas parti »
         self._dead_outputs: list[str] = []  # sorties audio arrêtées, déjà signalées
+        # Relance du son : une seule à la fois, celle du joueur (bouton) comme l'automatique.
+        self._restart_lock = threading.Lock()
+        self._recover_lock = threading.RLock()  # état ci-dessous (jamais gardé pendant une relance)
+        # relance automatique en cours : {"want", "tries", "next" (heure clock ou None)}
+        self._recover: dict | None = None
+        self._recent_tries: tuple[int, float] = (0, float("-inf"))  # (essais, valables jusqu'à)
+        self._recover_thread: threading.Thread | None = None
+        self._device_sig: Any = None  # appareils vus par Windows (audio.device_signature)
+        self._device_changed_at: float | None = None
+        self._device_tried_sig: Any = None  # dernière liste d'appareils pour laquelle on a relancé
+        self.restart_settle = RESTART_SETTLE  # remplaçable dans les tests (faux flux muets)
+        self._gave_up = False  # la relance automatique a abandonné (le joueur doit cliquer)
+        self._device_tries: list[float] = []  # heures des relances pour un appareil branché
+        self._closed = False  # moteur arrêté (fermeture de l'appli) : plus aucune relance
+        # lance la relance automatique (un fil à part : la détection du tir ne s'arrête pas)
+        self._spawn: Callable[[Callable[[], None]], Any] = self._spawn_thread
         self.stats: dict[str, int] = {"total": 0, "reload": 0, "ready": 0, "pad": 0}
         self.last_played: LastPlayed | None = None
         self.started_at = time.time()
@@ -199,6 +249,7 @@ class Engine:
 
     # ------------------------------------------------------------ cycle de vie
     def start(self) -> None:
+        self._closed = False
         try:
             self.cfg.ensure_sound_folders()
         except OSError as exc:
@@ -216,18 +267,51 @@ class Engine:
         self._thread.start()
 
     def stop(self) -> None:
+        self._closed = True  # plus aucune relance du son, ni automatique ni demandée
         self._stop.set()
         self._api_wake.set()
         if self._thread:
             self._thread.join(timeout=2)
         if self._api_thread:
             self._api_thread.join(timeout=2)
+        with self._recover_lock:
+            self._recover = None
+            thread = self._recover_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5)
         with self._timer_lock:
             self._pending_fire = self._ready_at = None
-        self.ptt.release()
-        self.audio.stop()
+        # une relance en cours (bouton) finit d'abord : sinon elle rouvrirait le son après l'arrêt
+        locked = self._restart_lock.acquire(timeout=5)
+        try:
+            self.ptt.release()
+            self.audio.stop()
+        finally:
+            if locked:
+                self._restart_lock.release()
 
     def restart_audio(self) -> None:
+        """Relance le son : bouton « ⟳ Relancer le son », appareil changé dans Réglages.
+
+        Une seule relance à la fois : si la relance automatique tourne, on attend qu'elle
+        finisse, puis on relance quand même (le joueur a pu changer d'appareil entre-temps).
+        Le joueur reprend la main : la relance automatique en attente est oubliée.
+        """
+        with self._restart_lock:
+            if self._closed:
+                return
+            with self._recover_lock:
+                stopped = self._recover is not None or self._gave_up
+                self._recover = None
+                self._recent_tries = (0, float("-inf"))
+                self._gave_up = False
+            if stopped:
+                self.post("audio_recovery", {"state": "stopped", "text": ""})
+            self._restart_core()
+        self._say_restarted()
+
+    def _restart_core(self) -> None:
+        """La relance elle-même (verrou ``_restart_lock`` tenu)."""
         self.library.clear_cache()
         self.library.root = self.cfg.sounds_path
         self.audio.start()
@@ -236,6 +320,8 @@ class Engine:
         if self._dead_outputs:
             self._dead_outputs = []
             self.post("audio_problem", [])
+
+    def _say_restarted(self) -> None:
         if self.audio.error:
             self.post("log", f"Audio : {self.audio.error}")
         elif getattr(self.audio, "cable", None) is None:
@@ -261,15 +347,218 @@ class Engine:
             return self._dead_outputs
         if dead != self._dead_outputs:
             self._dead_outputs = dead
+            auto = bool(dead) and self._plan_recovery()
+            if auto:  # avant « audio_problem » : l'interface sait déjà que ça va repartir
+                self.post("audio_recovery", {"state": "trying", "text": AUTO_TRYING})
             self.post("audio_problem", list(dead))
             outputs = [d for d in dead if d != "mic"]  # le micro n'est pas une sortie : à part
             if outputs:
                 names = " et ".join(dict.fromkeys(OUTPUT_LABELS.get(d, d) for d in outputs))
                 self.post("log", f"Le son ne sort plus vers {names} (appareil débranché ?). "
-                                 "Rebranche-le puis relance le son.")
+                                 + (AUTO_TRYING if auto else "Rebranche-le puis relance le son."))
             if "mic" in dead:
-                self.post("log", MIC_STOPPED)
+                self.post("log", MIC_STOPPED_AUTO if auto else MIC_STOPPED)
         return dead
+
+    # ------------------------------------------------------------ relance automatique du son
+    def _plan_recovery(self) -> bool:
+        """Une sortie (ou le micro) vient de s'arrêter toute seule : prévoit une relance.
+
+        Faux (rien de prévu : le joueur clique) si l'appli se ferme, si la relance automatique
+        est coupée dans les réglages (``auto_restart_audio``), ou si elle vient d'abandonner
+        (``AUTO_RESTART_PAUSE``). Des pannes rapprochées partagent le même nombre d'essais
+        (``AUTO_RESTART_CALM``) : jamais de relances sans fin.
+        """
+        if self._closed or not self.cfg.get("auto_restart_audio", True):
+            return False
+        now = self.clock()
+        with self._recover_lock:
+            r = self._recover
+            if r is not None and not r.get("device"):
+                if r["next"] is None and not self._recover_running():
+                    r["next"] = now + self._delay(r["tries"])
+                return True
+            tries, until = self._recent_tries
+            if now >= until:
+                tries = 0
+            if tries >= len(AUTO_RESTART_DELAYS):
+                return False
+            want = {name for name in ("cable", "mic", "monitor")
+                    if getattr(self.audio, name, None) is not None}
+            self._recover = {"want": want or {"cable"}, "tries": tries,
+                             "next": now + self._delay(tries)}
+            return True
+
+    @staticmethod
+    def _delay(tries: int) -> float:
+        return AUTO_RESTART_DELAYS[min(max(0, tries), len(AUTO_RESTART_DELAYS) - 1)]
+
+    def _recover_running(self) -> bool:
+        thread = self._recover_thread
+        return thread is not None and thread.is_alive()
+
+    def _spawn_thread(self, work: Callable[[], None]) -> threading.Thread:
+        thread = threading.Thread(target=work, name="wt-relance-son", daemon=True)
+        self._recover_thread = thread
+        thread.start()
+        return thread
+
+    @property
+    def recovering(self) -> bool:
+        """Une relance automatique du son est prévue ou en cours."""
+        r = self._recover
+        return r is not None and not r.get("device")
+
+    def check_devices(self) -> None:
+        """Regarde si Windows voit d'autres appareils de son qu'avant (casque, micro ou VB-Cable
+        branché ou retiré). Appelée par la boucle du moteur, toutes les ``OUTPUT_CHECK`` s."""
+        reader = getattr(self.audio, "device_signature", None)
+        if not callable(reader):
+            return
+        try:
+            sig = reader()
+        except Exception:  # noqa: BLE001 - pilote capricieux : on regardera la prochaine fois
+            return
+        if sig is None:
+            return
+        with self._recover_lock:
+            if self._device_sig is None:
+                self._device_sig = sig
+            elif sig != self._device_sig:
+                self._device_sig = sig
+                self._device_changed_at = self.clock()
+
+    def _missing_parts(self) -> set[str]:
+        """Ce que les réglages demandent et qui n'est pas ouvert en ce moment."""
+        audio, cfg = self.audio, self.cfg
+        missing = set()
+        if getattr(audio, "error", None) or getattr(audio, "cable", None) is None:
+            missing.add("cable")
+        if cfg.get("mic_passthrough", True) and getattr(audio, "mic", None) is None:
+            missing.add("mic")
+        if cfg.get("monitor_enabled", True) and getattr(audio, "monitor", None) is None:
+            missing.add("monitor")
+        return missing
+
+    def recover_tick(self) -> bool:
+        """Appelée par la boucle du moteur : lance la relance prévue quand son heure est venue,
+        ou tout de suite (après ``DEVICE_SETTLE``) quand un appareil vient d'apparaître. Vrai
+        si une relance est lancée (dans un fil à part)."""
+        if self._closed:
+            return False
+        now = self.clock()
+        launch = None
+        with self._recover_lock:
+            if self._recover_running():
+                return False
+            r = self._recover
+            changed = self._device_changed_at
+            device_ready = changed is not None and now >= changed + DEVICE_SETTLE
+            if device_ready:
+                self._device_changed_at = None
+            if r is not None and r["next"] is not None and (now >= r["next"] or device_ready):
+                r["next"] = None  # l'appareil est peut-être revenu : on essaie sans attendre
+                r["tries"] += 1
+                launch = r
+            elif device_ready and r is None and self.cfg.get("auto_restart_audio", True):
+                recent = [t for t in self._device_tries if now - t < DEVICE_TRIES_WINDOW]
+                self._device_tries = recent
+                if len(recent) < DEVICE_TRIES and self._missing_parts():
+                    self._device_tries.append(now)
+                    launch = self._recover = {"want": None, "tries": 0, "next": None,
+                                              "device": True}
+        if launch is None:
+            return False
+        self._spawn(lambda: self._recover_once(launch))
+        return True
+
+    def _recover_once(self, r: dict) -> None:
+        """Un essai de relance automatique (fil « wt-relance-son »)."""
+        if not self._restart_lock.acquire(blocking=False):
+            # le joueur relance lui-même en ce moment : on regarde de nouveau un peu après
+            with self._recover_lock:
+                if self._recover is r and not r.get("device"):
+                    r["tries"] -= 1
+                    r["next"] = self.clock() + AUTO_BUSY_RETRY
+                elif self._recover is r:
+                    self._recover = None
+            return
+        try:
+            with self._recover_lock:
+                if self._recover is not r or self._closed:
+                    return
+            before = self._missing_parts()
+            log.info("Relance automatique du son (essai %s)", r["tries"])
+            try:
+                self._restart_core()
+            except Exception:  # noqa: BLE001 - compté comme un essai raté
+                log.exception("Relance automatique du son impossible")
+            missing = self._still_missing(r)
+        finally:
+            self._restart_lock.release()
+        self._recover_result(r, missing, before)
+
+    def _still_missing(self, r: dict) -> set[str]:
+        """Après une relance : ce qui ne marche toujours pas parmi ce qui marchait avant la panne
+        (ou, pour un appareil branché, parmi ce que les réglages demandent)."""
+        audio = self.audio
+        want = r["want"] if r.get("want") is not None else {"cable", "mic", "monitor"}
+        missing = {p for p in want if getattr(audio, p, None) is None}
+        if r.get("want") is None:
+            missing &= self._missing_parts()
+        if getattr(audio, "error", None) or getattr(audio, "cable", None) is None:
+            missing.add("cable")
+        if not missing and self.restart_settle > 0:
+            # un flux ouvert pendant que Windows relance son service peut ne jamais tourner
+            deadline = time.monotonic() + self.restart_settle
+            while True:
+                silent = {p for p in want if not _called_back(getattr(audio, p, None))}
+                if not silent or time.monotonic() >= deadline or self._closed:
+                    break
+                time.sleep(0.05)
+            missing |= silent
+        try:
+            missing |= set(audio.dead_outputs()) - {"preview"}
+        except Exception:  # noqa: BLE001 - faux moteur audio (essais)
+            pass
+        return missing
+
+    def _recover_result(self, r: dict, missing: set[str], before: set[str]) -> None:
+        now = self.clock()
+        post: list[tuple[str, Any]] = []
+        with self._recover_lock:
+            if self._recover is not r:  # le joueur a relancé lui-même entre-temps
+                return
+            device = bool(r.get("device"))
+            if not missing:
+                self._recover = None
+                was_given_up, self._gave_up = self._gave_up, False
+                if not device:
+                    self._recent_tries = (r["tries"], now + AUTO_RESTART_CALM)
+                text = AUTO_BACK if (not device or was_given_up) else AUTO_DEVICE
+                if not device or was_given_up or before:
+                    post += [("log", text), ("audio_recovery", {"state": "back", "text": text})]
+            elif device:
+                self._recover = None  # rien de mieux : pas d'autre essai pour cet appareil
+                log.info("Appareil branché : le son est relancé, il manque encore %s",
+                         sorted(missing))
+            elif (r["tries"] >= len(AUTO_RESTART_DELAYS)
+                  or (missing <= {"monitor"} and r["tries"] >= AUTO_MONITOR_TRIES)):
+                self._recover = None
+                self._gave_up = True
+                self._recent_tries = (len(AUTO_RESTART_DELAYS), now + AUTO_RESTART_PAUSE)
+                if "cable" in missing:
+                    text = AUTO_FAILED_CABLE
+                else:
+                    names = " et ".join(PLUG_LABELS[p] for p in ("mic", "monitor") if p in missing)
+                    text = AUTO_FAILED.format(names=names)
+                post += [("log", text), ("audio_recovery", {"state": "failed", "text": text})]
+            else:
+                r["next"] = now + self._delay(r["tries"])
+                log.info("Le son ne repart pas encore (%s) : nouvel essai dans %.0f s",
+                         sorted(missing), r["next"] - now)
+        for kind, payload in post:
+            self.post(kind, payload)
 
     def _audio_event(self, kind: str, payload: Any) -> None:
         """Ce que le son a à dire à l'interface (effet radio ou musique coupés…)."""
@@ -866,6 +1155,8 @@ class Engine:
                 if t0 >= next_outputs:
                     next_outputs = t0 + OUTPUT_CHECK
                     self.check_outputs()
+                    self.check_devices()
+                self.recover_tick()  # relance automatique du son (dans un fil à part)
                 poll_live = getattr(self.audio, "poll_live", None)
                 if poll_live is not None:  # effet radio / musique coupés par le rappel audio
                     poll_live()

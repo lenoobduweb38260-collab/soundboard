@@ -14,7 +14,7 @@ from wt_soundboard.engine import Engine, LastPlayed, TriggerState
 from wt_soundboard.inputs import InputManager
 from wt_soundboard.nations import EVENTS, event_label, folder_label, nation_from_vehicle_type
 
-from _aides_core import CABLE_IN, HEADSET, FakeSD, _audio, _scene, _write_wav
+from _aides_core import CABLE_IN, HEADSET, MIC, FakeSD, _audio, _scene, _write_wav
 
 
 @pytest.fixture(autouse=True)
@@ -862,7 +862,7 @@ def test_duplicate_keys_are_reported_and_resolved_the_same_way_every_time(tmp_pa
 def test_engine_says_once_when_an_output_stops(tmp_path, monkeypatch):
     sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
     cfg, audio = _audio(tmp_path, monkeypatch, sd)
-    cfg2, eng, now = _engine2(tmp_path)
+    cfg2, eng, now = _engine2(tmp_path, auto_restart_audio=False)  # relance tout seul : plus bas
     assert eng.check_outputs() == [] and _drain(eng) == []  # faux audio des tests : rien à dire
     eng.audio = audio
     assert eng.check_outputs() == [] and _drain(eng) == []
@@ -896,7 +896,7 @@ def test_a_stopped_mic_is_named_in_plain_words(tmp_path):
     """« mic » n'est pas une sortie : jamais « le son ne sort plus vers mic »."""
     import types
 
-    cfg, eng, now = _engine2(tmp_path)
+    cfg, eng, now = _engine2(tmp_path, auto_restart_audio=False)
     dead: list[str] = []
     eng.audio = types.SimpleNamespace(dead_outputs=lambda: list(dead))
     dead[:] = ["mic"]
@@ -933,6 +933,260 @@ def test_restart_audio_says_what_is_still_broken(tmp_path):
     eng.audio.part_problems = []
     eng.restart_audio()
     assert [text for kind, text in _drain(eng) if kind == "log"] == ["Son relancé."]
+
+
+# ------------------------------------------------------------------ relance automatique du son
+def _auto_engine(tmp_path, monkeypatch, devices, **settings):
+    """Moteur avec le vrai son (faux matériel) ; les relances tout seul se font sur place."""
+    sd = FakeSD(devices, default_out=next((i for i, d in enumerate(devices) if d == HEADSET), -1))
+    cfg, audio = _audio(tmp_path, monkeypatch, sd, **settings)
+    _cfg2, eng, now = _engine2(tmp_path)
+    eng.audio, eng.cfg = audio, cfg
+    eng.restart_settle = 0.0  # les faux flux ne tournent jamais
+    eng._spawn = lambda work: work()
+    starts: list[int] = []
+    real_start = audio.start
+
+    def counted_start():
+        starts.append(1)
+        real_start()
+
+    audio.start = counted_start
+    return sd, audio, eng, now, starts
+
+
+def _dev(spec):
+    """Un appareil comme FakeSD le range."""
+    name, ins, outs = spec
+    return {"name": name, "hostapi": 0, "max_input_channels": ins, "max_output_channels": outs,
+            "default_samplerate": 48000.0}
+
+
+def _recoveries(events):
+    return [payload for kind, payload in events if kind == "audio_recovery"]
+
+
+def test_sound_cut_by_windows_restarts_by_itself(tmp_path, monkeypatch):
+    """Windows relance son service du son (réveil du PC) : les flux tombent ; l'appli attend un
+    peu, relance toute seule et le dit en mots simples. Le joueur n'a rien à cliquer."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET, MIC])
+    old_cable = audio.cable
+    assert audio.mic is not None and audio.monitor is not None
+    for part in (audio.cable, audio.mic, audio.monitor):
+        part.stream.active = False  # le service du son de Windows vient de redémarrer
+    assert eng.check_outputs() == ["cable", "monitor"]
+    events = _drain(eng)
+    assert events[0] == ("audio_recovery", {"state": "trying", "text": engine_mod.AUTO_TRYING})
+    assert events[1] == ("audio_problem", ["cable", "monitor"])  # même événement qu'avant
+    logs = [text for kind, text in events if kind == "log"]
+    assert logs and logs[0].endswith("Je relance le son tout seul…")
+    assert not any("Rebranche" in text for text in logs)  # rien n'a été débranché
+    assert eng.recovering
+    assert not eng.recover_tick() and starts == []  # on laisse à l'appareil le temps de revenir
+    now[0] += engine_mod.AUTO_RESTART_DELAYS[0]
+    assert eng.recover_tick() and starts == [1]
+    assert audio.cable is not old_cable and audio.cable.alive
+    assert audio.mic is not None and audio.monitor is not None
+    events = _drain(eng)
+    assert ("audio_problem", []) in events
+    assert ("log", engine_mod.AUTO_BACK) in events
+    assert _recoveries(events) == [{"state": "back", "text": engine_mod.AUTO_BACK}]
+    assert not eng.recovering
+    assert eng.check_outputs() == [] and _drain(eng) == []
+    now[0] += 100
+    assert not eng.recover_tick() and starts == [1]  # une seule relance
+    audio.stop()
+
+
+def test_auto_restart_gives_up_after_a_few_tries(tmp_path, monkeypatch):
+    """Le faux micro ne revient pas : des essais de plus en plus espacés, un nombre limité, puis
+    le message avec le bouton. Pas de boucle sans fin."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    audio.cable.stream.active = False
+    sd.devices.pop(0)  # VB-Cable a disparu pour de bon
+    eng.check_outputs()
+    _drain(eng)
+    times = []
+    for _ in range(2000):  # dix minutes de boucle du moteur, par pas de 0,5 s
+        now[0] += 0.5
+        if eng.recover_tick():
+            times.append(now[0])
+    assert len(starts) == len(engine_mod.AUTO_RESTART_DELAYS) == len(times)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert gaps == sorted(gaps) and gaps[-1] >= 30  # de plus en plus espacés
+    events = _drain(eng)
+    failed = [p for p in _recoveries(events) if p["state"] == "failed"]
+    assert failed == [{"state": "failed", "text": engine_mod.AUTO_FAILED_CABLE}]
+    assert ("log", engine_mod.AUTO_FAILED_CABLE) in events
+    assert "⟳ Relancer le son" in engine_mod.AUTO_FAILED_CABLE
+    assert not eng.recovering
+    # une nouvelle coupure juste après : plus d'essai tout seul (le joueur clique)
+    sd.devices.insert(0, _dev(CABLE_IN))
+    eng.restart_audio()  # le joueur clique : il reprend la main, l'abandon est oublié
+    assert ("audio_recovery", {"state": "stopped", "text": ""}) in _drain(eng)
+    assert audio.cable is not None
+    audio.cable.stream.active = False
+    eng.check_outputs()
+    assert _recoveries(_drain(eng))[0]["state"] == "trying"  # de nouveau tout seul
+    audio.stop()
+
+
+def test_quick_failures_share_the_same_tries(tmp_path, monkeypatch):
+    """Un appareil qui se recoupe sans cesse juste après être reparti : les essais sont comptés
+    ensemble, l'appli finit par abandonner."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    for _ in range(30):  # recoupé à chaque fois une demi-seconde après être reparti
+        audio.cable.stream.active = False
+        eng.check_outputs()
+        before = len(starts)
+        for _ in range(200):
+            now[0] += 0.5
+            eng.recover_tick()
+            if len(starts) > before:
+                break
+    assert len(starts) == len(engine_mod.AUTO_RESTART_DELAYS)
+    events = _drain(eng)
+    states = [p["state"] for p in _recoveries(events)]
+    assert states == ["trying", "back"] * len(engine_mod.AUTO_RESTART_DELAYS)
+    # la coupure d'après : plus de relance tout seul, le message d'avant avec le bouton
+    assert events[-2][0] == "audio_problem" and events[-2][1] == ["cable"]
+    assert events[-1][0] == "log" and "Rebranche-le puis relance le son." in events[-1][1]
+    audio.stop()
+
+
+def test_lost_headset_alone_is_not_retried_forever(tmp_path, monkeypatch):
+    """Seul le casque manque (les coéquipiers entendent tout) : deux essais, puis le message.
+    Chaque essai coupe le son un instant : pas question d'en faire huit pour rien."""
+    sd, audio, eng, now, starts = _auto_engine(
+        tmp_path, monkeypatch, [CABLE_IN, HEADSET, MIC], monitor_device="Casque (Realtek(R) Audio) [MME]")
+    assert audio.monitor is not None
+    audio.monitor.stream.active = False
+    sd.devices[1] = _dev(("Autre chose", 0, 0))  # casque débranché
+    eng.check_outputs()
+    for _ in range(400):
+        now[0] += 0.5
+        eng.recover_tick()
+    assert len(starts) == engine_mod.AUTO_MONITOR_TRIES
+    assert audio.cable is not None and audio.mic is not None  # sons et voix passent
+    failed = [p for p in _recoveries(_drain(eng)) if p["state"] == "failed"]
+    assert failed and "Rebranche ton casque" in failed[0]["text"]
+    audio.stop()
+
+
+def test_auto_restart_never_runs_with_the_players_restart(tmp_path, monkeypatch):
+    """Le joueur clique « Relancer le son » : la relance automatique attend son tour (jamais
+    deux en même temps), et celle du joueur attend la fin de l'automatique."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    audio.cable.stream.active = False
+    eng.check_outputs()
+    _drain(eng)
+    now[0] += 5
+    assert eng._restart_lock.acquire(blocking=False)  # une relance du joueur tourne
+    try:
+        assert eng.recover_tick()
+        assert starts == []  # pas de deuxième relance pendant la sienne
+        assert eng.recovering  # elle reste prévue…
+        assert not eng.recover_tick()  # … un peu plus tard, sans compter d'essai
+    finally:
+        eng._restart_lock.release()
+    now[0] += engine_mod.AUTO_BUSY_RETRY
+    assert eng.recover_tick() and starts == [1]
+    # pendant une relance automatique (lente), le clic du joueur attend, puis relance
+    audio.cable.stream.active = False
+    eng.check_outputs()
+    gate, inside = threading.Event(), threading.Event()
+    slow_start = audio.start
+
+    def slow():
+        inside.set()
+        gate.wait(5)
+        slow_start()
+
+    audio.start = slow
+    eng._spawn = eng._spawn_thread  # le vrai fil « wt-relance-son »
+    now[0] += 60
+    assert eng.recover_tick()
+    assert inside.wait(5)
+    clicked = threading.Thread(target=eng.restart_audio)
+    clicked.start()
+    time.sleep(0.1)
+    assert len(starts) == 1 and clicked.is_alive()  # il attend son tour
+    gate.set()
+    clicked.join(5)
+    eng._recover_thread.join(5)
+    assert len(starts) == 3  # l'automatique, puis celle du joueur
+    audio.stop()
+
+
+def test_no_auto_restart_when_the_app_closes_or_when_turned_off(tmp_path, monkeypatch):
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    audio.cable.stream.active = False
+    eng.check_outputs()
+    _drain(eng)
+    eng.stop()  # l'appli se ferme : la relance prévue n'a pas lieu
+    now[0] += 60
+    assert not eng.recover_tick() and starts == []
+    eng.restart_audio()  # même un clic arrivé trop tard ne rouvre pas le son
+    assert starts == [] and audio.cable is None
+    # coupée dans les réglages : on prévient comme avant, sans rien relancer
+    sd2, audio2, eng2, now2, starts2 = _auto_engine(tmp_path / "b", monkeypatch, [CABLE_IN, HEADSET],
+                                                    auto_restart_audio=False)
+    audio2.cable.stream.active = False
+    eng2.check_outputs()
+    events = _drain(eng2)
+    assert _recoveries(events) == [] and ("audio_problem", ["cable"]) in events
+    assert any("relance le son" in text and "Rebranche" in text
+               for kind, text in events if kind == "log")
+    now2[0] += 60
+    assert not eng2.recover_tick() and starts2 == []
+    audio2.stop()
+
+
+def test_plugged_device_is_taken_without_a_click(tmp_path, monkeypatch):
+    """Un micro branché après le lancement : Windows le voit (liste d'appareils changée), l'appli
+    relance le son pour le prendre. Rien ne manque : un appareil branché ne relance rien."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    assert audio.mic is None  # pas de micro
+    sig = [("CABLE Input", "Casque"), ()]
+    audio.device_signature = lambda: (tuple(sig[0]), tuple(sig[1]))
+    eng.check_devices()
+    now[0] += 10
+    assert not eng.recover_tick()
+    sd.devices.append(_dev(MIC))
+    sig[1] = ("Microphone",)
+    eng.check_devices()
+    assert not eng.recover_tick()  # on laisse l'appareil finir d'arriver
+    now[0] += engine_mod.DEVICE_SETTLE
+    assert eng.recover_tick() and starts == [1]
+    assert audio.mic is not None
+    assert _recoveries(_drain(eng)) == [{"state": "back", "text": engine_mod.AUTO_DEVICE}]
+    sig[0] = ("CABLE Input", "Casque", "Écran HDMI")  # tout marche déjà : rien à relancer
+    eng.check_devices()
+    now[0] += 10
+    assert not eng.recover_tick() and starts == [1]
+    # un appareil qui clignote sans cesse, alors qu'il manque quelque chose : relances limitées
+    sd.devices.pop()
+    eng.restart_audio()
+    assert audio.mic is None
+    for i in range(40):
+        sig[1] = ("Microphone",) if i % 2 else ()
+        eng.check_devices()
+        now[0] += 3
+        eng.recover_tick()
+    assert len(starts) == 1 + engine_mod.DEVICE_TRIES  # (le clic, puis les relances limitées)
+    audio.stop()
+
+
+def test_a_restarted_stream_that_never_runs_is_not_called_fixed(tmp_path, monkeypatch):
+    """Relancé pendant que Windows redémarre son service : le flux s'ouvre mais ne tourne
+    jamais. Ce n'est pas « reparti » : on réessaie."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    eng.restart_settle = 0.1
+    r = {"want": {"cable", "monitor"}, "tries": 1, "next": None}
+    assert eng._still_missing(r) == {"cable", "monitor"}  # aucun rappel audio encore
+    audio.cable.last_callback = audio.monitor.last_callback = time.monotonic()
+    assert eng._still_missing(r) == set()
+    audio.stop()
 
 
 # ------------------------------------------------------------------ API du jeu, bataille

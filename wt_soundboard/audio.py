@@ -13,6 +13,7 @@ import collections
 import logging
 import math
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -130,6 +131,40 @@ def refresh_devices() -> bool:
                 log.exception("PortAudio ne redémarre pas (essai %d)", attempt + 1)
                 time.sleep(0.2)
     return False
+
+
+def device_signature() -> tuple | None:
+    """Les appareils de son que Windows voit EN CE MOMENT (noms des sorties, puis des entrées),
+    lus sans PortAudio : sa liste à lui ne bouge qu'à la relecture (``refresh_devices``), qui
+    couperait le son. Sert à voir qu'un casque, un micro ou VB-Cable vient d'être branché ou
+    retiré. Peu coûteux (quelques appels à Windows). None hors de Windows ou si ça ne se lit pas.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Caps(ctypes.Structure):  # début commun de WAVEOUTCAPSW et WAVEINCAPSW
+            _fields_ = [("wMid", wintypes.WORD), ("wPid", wintypes.WORD),
+                        ("vDriverVersion", wintypes.UINT), ("szPname", ctypes.c_wchar * 32),
+                        ("rest", ctypes.c_byte * 16)]
+
+        winmm = ctypes.windll.winmm
+        names: list[tuple[str, ...]] = []
+        for count, caps in ((winmm.waveOutGetNumDevs, winmm.waveOutGetDevCapsW),
+                            (winmm.waveInGetNumDevs, winmm.waveInGetDevCapsW)):
+            found = []
+            for i in range(min(int(count()), 64)):
+                info = _Caps()
+                if caps(i, ctypes.byref(info), ctypes.sizeof(info)) == 0:
+                    found.append(info.szPname)
+                else:
+                    found.append("?")
+            names.append(tuple(found))
+        return tuple(names)
+    except Exception:  # noqa: BLE001 - jamais une raison de gêner le son
+        return None
 
 
 def full_name(name: str, devices: list[dict] | None = None) -> str:
@@ -1079,6 +1114,10 @@ class AudioEngine:
         if mic is not None and cable is not None and "cable" not in dead and mic.stopped(now):
             dead.append("mic")
         return dead
+
+    def device_signature(self) -> tuple | None:
+        """Appareils vus par Windows en ce moment (voir ``device_signature``)."""
+        return device_signature()
 
     @property
     def previewing(self) -> bool:

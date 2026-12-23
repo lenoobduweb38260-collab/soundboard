@@ -672,6 +672,36 @@ def test_stopped_device_offers_to_restart(app, page, monkeypatch):
     assert app.audio_problem == []
 
 
+def test_sound_cut_by_windows_comes_back_without_a_click(app, page, monkeypatch):
+    """Windows coupe le son (service du son relancé au réveil, appareil retiré) : l'appli le voit,
+    le relance toute seule et le dit en deux messages courts. Aucun message qui reste à l'écran
+    avec un bouton à cliquer (le joueur est en jeu)."""
+    soundcard(app, monkeypatch)
+    add_sound(app)
+    settle(app)
+    monkeypatch.setattr(engine_mod, "AUTO_RESTART_DELAYS", (0.3, 0.3))
+    app.engine.restart_settle = 0.0  # les faux flux ne tournent jamais
+    old = app.engine.audio.cable
+    assert old is not None and app.audio_problem == []
+    app.toasts.clear()
+    for part in (old, app.engine.audio.mic):
+        part.stream.active = False  # le flux PortAudio tombe
+    assert wait_for(app, lambda: app_mod.AUTO_RESTART_TEXT in toasts(app), 10)
+    assert app.status()[1] == app_mod.AUTO_RESTART_TITLE
+    assert wait_for(app, lambda: app_mod.AUDIO_BACK_TEXT in toasts(app), 10)
+    audio = app.engine.audio
+    assert audio.cable is not None and audio.cable is not old and audio.cable.alive
+    assert audio.mic is not None and app.audio_problem == []
+    pump(app, 0.3)
+    assert toasts(app).count(app_mod.AUDIO_BACK_TEXT) == 1  # dit une fois
+    assert app_mod.AUDIO_STOPPED_TEXT not in toasts(app)
+    assert toast_button(app, "Relancer le son") is None
+    assert not app._restart_button.winfo_manager()
+    assert app.status()[0] == "ok"
+    assert page.steps["mic"].kind == "ok"
+    assert any(engine_mod.AUTO_BACK in line for _, line in app.activity)  # et dans le journal
+
+
 def test_links_go_to_the_right_pages(app, page):
     page.sounds_link.invoke()
     assert app.current_page == "sounds"

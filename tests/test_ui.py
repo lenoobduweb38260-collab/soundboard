@@ -2737,6 +2737,56 @@ def test_restart_audio_runs_once_and_tells_the_truth(app, monkeypatch):
     app.toasts.clear()
 
 
+def test_automatic_sound_restart_is_said_simply(app, monkeypatch):
+    """Relance du son par le moteur : un message court sans bouton, puis « reparti tout seul »
+    une seule fois ; s'il abandonne, le message avec le bouton, et le bouton du bandeau reste."""
+    post = app.engine.post
+    fake_audio_ok(app, monkeypatch)
+    app.toasts.clear()
+    post("audio_recovery", {"state": "trying", "text": engine_mod.AUTO_TRYING})
+    post("audio_problem", ["cable"])
+    assert wait_for(app, lambda: app.audio_problem == ["cable"])
+    assert app.audio_recovering
+    assert [t.text for t in app.toasts.toasts] == [app_mod.AUTO_RESTART_TEXT]
+    assert not any("Relancer" in str(w.cget("text")) for t in app.toasts.toasts
+                   for w in t.winfo_children()
+                   if isinstance(w, tk.ttk.Button))  # rien à cliquer : ça repart tout seul
+    assert app.status()[:2] == ("warn", app_mod.AUTO_RESTART_TITLE)
+    # entre deux essais, le faux micro peut manquer un instant : pas de « Faux micro introuvable »
+    monkeypatch.setattr(app.engine.audio, "cable", None, raising=False)
+    assert app.status()[1] == app_mod.AUTO_RESTART_TITLE
+    fake_audio_ok(app, monkeypatch)
+    post("audio_problem", [])  # (envoyé par la relance elle-même)
+    post("log", engine_mod.AUTO_BACK)
+    post("audio_recovery", {"state": "back", "text": engine_mod.AUTO_BACK})
+    assert wait_for(app, lambda: not app.audio_recovering and app.audio_problem == [])
+    pump(app, 0.2)
+    assert [t.text for t in app.toasts.toasts].count(app_mod.AUDIO_BACK_TEXT) == 1
+    assert engine_mod.AUTO_BACK == app_mod.AUDIO_BACK_TEXT
+    assert not app._restart_button.winfo_manager()
+    app.toasts.clear()
+    # l'appareil ne revient pas : le moteur abandonne, il faut cliquer
+    post("audio_recovery", {"state": "trying", "text": engine_mod.AUTO_TRYING})
+    post("audio_problem", ["cable"])
+    post("audio_problem", [])
+    post("audio_recovery", {"state": "failed", "text": engine_mod.AUTO_FAILED_CABLE})
+    assert wait_for(app, lambda: app.audio_gave_up)
+    pump(app, 0.2)
+    assert app._restart_button.winfo_manager()  # le bouton reste, même sans flux arrêté
+    failed = [t for t in app.toasts.toasts if t.text == engine_mod.AUTO_FAILED_CABLE]
+    assert len(failed) == 1 and any("Relancer le son" in str(w.cget("text"))
+                                    for w in failed[0].winfo_children()
+                                    if isinstance(w, tk.ttk.Button))
+    assert app_mod.AUDIO_BACK_TEXT not in [t.text for t in app.toasts.toasts]
+    # le joueur clique : c'est lui qui a la main
+    monkeypatch.setattr(app.engine, "restart_audio", lambda: None)
+    app.restart_audio()
+    assert wait_for(app, lambda: not app.audio_restarting)
+    pump(app, 0.2)
+    assert not app.audio_gave_up and not app._restart_button.winfo_manager()
+    app.toasts.clear()
+
+
 def test_live_error_message_is_shown_as_is():
     from wt_soundboard.audio import LiveError
 
