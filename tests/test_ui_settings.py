@@ -1397,6 +1397,16 @@ def test_same_key_twice_says_which_one_works(app, page):
     note = str(page._key_notes["toggle"].cget("text")).replace("\u00a0", " ")
     assert "Chaque tir lancera aussi ce raccourci." in note
     app.var("fire_key").set("mouse_left")
+    app.var("hotkeys.toggle").set("f9")
+    # la touche pour parler (une vieille config, ou réglée à la main) : la note ne se répète pas
+    app.var("ptt_key").set("f9")
+    page._show_conflicts()
+    pump(app, 0.1)
+    note = str(page._key_notes["toggle"].cget("text")).replace("\u00a0", " ")
+    assert note == "⚠ F9 sert aussi pour ta touche pour parler. Change l'une des deux."
+    banner = page.keys_warning.text.replace("\u00a0", " ")
+    assert "F9 sert pour « Pause / reprise » et ta touche pour parler." in banner
+    app.var("ptt_key").set("")
 
 
 def test_keys_tab_says_the_game_gets_the_key_too(app, page):

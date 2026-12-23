@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import math
+import re
 import sys
 import time
 import tkinter as tk
@@ -113,8 +114,11 @@ def can_press(name: str | None) -> bool:
         return True
 
 
+# (ni F1 à F3 : changer de place dans Hell Let Loose, ni F12 : photo ; F6 à F10 servent déjà à
+# l'appli au départ)
 TYPING_WARNING = ("Attention : {key} sert aussi à écrire. Le son partira aussi quand tu écris "
-                  "dans Discord ou le tchat du jeu. Mieux vaut F5 à F11 ou le pavé numérique.")
+                  "dans Discord ou le tchat du jeu. Mieux vaut le pavé numérique, ou une touche "
+                  "comme F5 ou F11.")
 CANNOT_PRESS = "L'appli ne sait pas appuyer sur la touche {key} pour toi. Choisis-en une autre."
 # L'appli ne garde jamais une touche pour elle : le jeu la reçoit aussi (et fait son action)
 GAME_GETS_KEY = "Le jeu reçoit aussi cette touche : prends-en une qui ne sert pas dans ton jeu."
@@ -150,8 +154,10 @@ def key_clash(app: Any, key: str | None, me: str | None = None) -> str:
     if not others:
         return ""
     if me == "ptt_key" or any(who == "ptt_key" for who, _ in others):
+        # (l'appli appuie elle-même sur la touche pour parler : jamais à partager, c'est refusé
+        # au choix ; les Réglages ajoutent « Change l'une des deux. »)
         labels = _and_list([label for _, label in others])
-        return f"{name} sert aussi pour {labels}. Change l'une des deux."
+        return f"{name} sert aussi pour {labels}." if me else f"{name} sert pour {labels}."
     cfg = getattr(app, "cfg", None) or {}
     try:
         from wt_soundboard.engine import HOTKEY_NAMES
@@ -189,12 +195,8 @@ def key_clash(app: Any, key: str | None, me: str | None = None) -> str:
     if winner is not None and losers:
         lost = " ni ".join(label for _, _, label in losers)
         parts.append(f"Avec {name}, c'est {winner[2]} qui marchera, pas {lost}.")
-    if fire and winner is not None:
-        what = winner[2]
-        if me == "fire_key" or winner[1] == me:
-            parts.append(f"Chaque tir lancera aussi {what}.")
-        else:
-            parts.append(f"{name} est aussi ta touche de tir : chaque tir lancera {what}.")
+    if fire and winner is not None:  # (« le tir » est déjà dans la première phrase)
+        parts.append(f"Chaque tir lancera aussi {winner[2]}.")
         if winner[1].startswith("pad:"):
             parts.append("Et ton son de tir risque de ne plus partir, car un son joue déjà.")
     return " ".join(parts)
@@ -2117,17 +2119,30 @@ class Dialog(tk.Toplevel):
                 if self.scrolling or w > room_w or h > room_h:
                     self.fit_screen()
                     return
-                # elle tient encore : on la pousse juste assez pour qu'elle rentre dans l'écran
+                # elle tient encore : on la pousse juste assez pour qu'elle rentre dans l'écran.
+                # On compte avec le coin du CADRE (celui de ``geometry``) : le contenu, lui,
+                # commence sous la barre de titre (sous Windows, 8 px à droite et 31 px plus bas)
                 extra_w, extra_h = frame_extra(self)
-                x, y = self.winfo_rootx(), self.winfo_rooty()
+                corner = self._frame_xy()
+                if corner is None:
+                    return
+                x, y = corner
                 new_x = max(left, min(x, right - w - extra_w))
                 new_y = max(upper, min(y, bottom - h - extra_h))
-                if x + w > right or y + h > bottom:
+                if (new_x, new_y) != (x, y) and (x + w + extra_w > right
+                                                 or y + h + extra_h > bottom):
                     self.geometry(f"+{new_x}+{new_y}")
             except tk.TclError:
                 pass
 
         self._fit_job = self.after_idle(check)
+
+    def _frame_xy(self) -> tuple[int, int] | None:
+        """Coin haut-gauche du cadre de la fenêtre (comme ``geometry`` le donne et le prend)."""
+        match = re.search(r"([+-]-?\d+)([+-]-?\d+)$", self.wm_geometry())
+        if match is None:
+            return None
+        return int(match.group(1).lstrip("+")), int(match.group(2).lstrip("+"))
 
     def _place(self, w: int | None = None, h: int | None = None) -> tuple[int, int]:
         """Coin haut-gauche du cadre : centrée sur l'appli, mais toujours entière à l'écran.

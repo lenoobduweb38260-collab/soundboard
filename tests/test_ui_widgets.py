@@ -232,6 +232,34 @@ def test_dialog_that_grows_after_opening_still_fits(app, monkeypatch):
     dlg.close()
 
 
+def test_dialog_that_grows_but_fits_is_pushed_back_by_its_frame_corner(app, monkeypatch):
+    """Elle grandit, dépasse en bas mais tient encore : on la remonte juste assez. Sous Windows,
+    le contenu commence sous la barre de titre (8 px à droite, 31 px plus bas que le coin du
+    cadre) : la fenêtre ne doit pas glisser de ces 8 px à droite à chaque fois, et son cadre
+    entier doit finir au-dessus de la barre des tâches."""
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 1366, 708))
+    monkeypatch.setattr(widgets, "frame_extra", lambda _w: (16, 39))
+    dlg, _labels, _save = _tall_dialog(app, lines=3)
+    # comme sous Windows : la place du contenu n'est pas celle du coin du cadre
+    monkeypatch.setattr(widgets.Dialog, "winfo_rootx",
+                        lambda self: _geometry_xy(self)[0] + 8, raising=False)
+    monkeypatch.setattr(widgets.Dialog, "winfo_rooty",
+                        lambda self: _geometry_xy(self)[1] + 31, raising=False)
+    dlg.show()
+    pump(app, 0.2)
+    dlg.geometry("+200+300")
+    pump(app, 0.2)
+    assert _geometry_xy(dlg) == (200, 300)
+    tk.Frame(dlg.body, width=10, height=300).pack()  # elle grandit : son bas passe sous 708
+    pump(app, 0.3)
+    x, y = _geometry_xy(dlg)
+    assert not dlg.scrolling
+    assert x == 200  # pas déplacée de côté
+    assert y + dlg.winfo_height() + 39 <= 708  # le cadre entier est au-dessus de la barre
+    assert y >= 300 - 300  # (remontée juste assez)
+    dlg.close()
+
+
 # ---------------------------------------------------------------- questions « danger » (EDITEUR-3)
 def _answer(app, monkeypatch, action, **kw):
     """Ouvre ``confirm`` et y fait ``action(fenêtre)`` dès qu'elle s'affiche ; rend la réponse."""
@@ -364,10 +392,11 @@ def test_play_key_on_a_letter_warns_that_it_also_fires_while_typing(app):
     var = tk.StringVar(master=app, value="")
     picker = widgets.KeyPicker(app, fake, var, warn_typing=True, compact=True)
     assert picker.choose("a") is True and var.get() == "a"
-    # (F1 à F3 changent de place dans Hell Let Loose, F12 prend une photo : pas conseillées)
+    # (F1 à F3 changent de place dans Hell Let Loose, F12 prend une photo, F6 à F10 servent déjà
+    # à l'appli : pas conseillées)
     assert fake.toasts == [("warn", "Attention : A sert aussi à écrire. Le son partira aussi quand "
-                                    "tu écris dans Discord ou le tchat du jeu. Mieux vaut F5 à "
-                                    "F11 ou le pavé numérique.")]
+                                    "tu écris dans Discord ou le tchat du jeu. Mieux vaut le pavé "
+                                    "numérique, ou une touche comme F5 ou F11.")]
     fake.toasts.clear()
     assert picker.choose("space") is True
     assert fake.toasts and "Espace sert aussi à écrire" in fake.toasts[0][1]
@@ -488,6 +517,10 @@ def test_key_clash_says_which_one_really_works(app):
                                       "bouton. Et ton son de tir risque de ne plus partir, car "
                                       "un son joue déjà.")
     assert "Chaque tir lancera aussi le bouton « Tir »." in clash("f17", "fire_key")
+    # le bandeau des Réglages (simple constat) : dit une seule fois que c'est la touche de tir
+    assert clash("f17") == ("F17 sert pour le bouton « Tir » et le tir. Chaque tir lancera aussi "
+                            "le bouton « Tir ». Et ton son de tir risque de ne plus partir, car "
+                            "un son joue déjà.")
     assert clash("f9", "hotkey:toggle") == ""  # rien en double
     # simple constat (bandeau des Réglages) : qui gagne, sans « ce bouton »
     assert clash("f13") == ("F13 sert pour le bouton « La 440 » et le bouton « Doublon ». Avec "
