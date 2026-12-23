@@ -49,9 +49,17 @@ LEVEL_RELEASE = 0.25  # secondes pour qu'un vumètre retombe de moitié
 LEVEL_STALE = 0.6  # sans nouvelles du flux audio pendant ce temps : niveau 0
 VOICE_GRACE = 1.0  # un son encore « en cours » ce temps après sa fin : le flux ne joue plus
 SOFT_KNEE = 0.9  # quand le mélange dépasse 1 : les crêtes sont arrondies à partir d'ici
-MUSIC_DUCK_GAIN = 0.25  # musique pendant un son de soundboard : environ -12 dB
+MUSIC_DUCK_GAIN = 0.25  # musique pendant un son ou pendant que tu parles : environ -12 dB
+MUSIC_DUCK_DB = (-30.0, -3.0)  # bornes du réglage « de combien » (config music_duck_db)
 MUSIC_DUCK_ATTACK = 0.08  # secondes pour baisser la musique
 MUSIC_DUCK_RELEASE = 0.4  # secondes pour la remonter
+# « tu parles » (pour baisser la musique) : le niveau moyen (RMS) du vrai micro passe le seuil
+# de radio_threshold_db pendant VOICE_ATTACK de suite (un clic de clavier ou le souffle du micro
+# ne suffisent pas), puis on reste « en train de parler » VOICE_HOLD après le dernier bout de
+# voix (pas de pompage entre les mots). Pendant le maintien, 6 dB de moins suffisent à tenir.
+VOICE_ATTACK = 0.03
+VOICE_HOLD = 0.5
+VOICE_KEEP = 0.5  # seuil × 0,5 (-6 dB) pour prolonger le maintien
 MUSIC_FADE = 0.05  # secondes pour que le volume de la musique passe de 0 à 1 (pas de clic)
 LIVE_SETTLE = 0.15  # attente maximale d'un fondu fait par le rappel audio
 CALLBACK_STALL = 2.0  # flux « actif » mais sans rappel depuis ce temps : il ne tourne plus
@@ -564,7 +572,12 @@ class OutputMixer:
         self._radio_live: Any = None  # celui que le rappel audio a utilisé au bloc d'avant
         self.music: Any = None  # appaudio.AppAudioSource ou None ; seulement sur le faux micro
         self.music_volume = 0.25
-        self.music_duck = True
+        self.music_duck = True  # baisser pendant un son de soundboard
+        self.music_duck_voice = True  # baisser pendant que tu parles (voix du vrai micro)
+        self.music_duck_gain = MUSIC_DUCK_GAIN  # volume gardé pendant la baisse (0,25 = -12 dB)
+        self.voice_threshold = 0.01  # niveau (RMS) du micro à partir duquel « tu parles » (-40 dB)
+        self._voice_run = 0.0  # secondes de suite au-dessus du seuil
+        self._voice_hold = 0.0  # secondes de maintien restantes (> 0 : tu parles)
         self.music_on = True  # False : la musique descend à zéro (avant de la débrancher)
         self._music_gain = 0.0  # volume réellement appliqué (rejoint music_volume en douceur)
         self._duck = 1.0  # baisse pendant un son (1 = aucune)
@@ -688,7 +701,11 @@ class OutputMixer:
             mic = self.mic
             if mic is not None:
                 voice = mic.read(frames)
-                self.mic_meter.feed(voice)
+                if voice.size:
+                    self.mic_meter.feed_peak(max(float(voice.max()), -float(voice.min())))
+                    self._detect_voice(math.sqrt(float(np.dot(voice, voice)) / voice.size), frames)
+                else:
+                    self.mic_meter.feed_peak(0.0)
                 if self.radio is not None or self._radio_live is not None:
                     voice = self._radio_voice(voice, frames)
                 voice = voice * self.mic_volume
@@ -764,15 +781,38 @@ class OutputMixer:
                     pass
             return voice
 
+    def _detect_voice(self, rms: float, frames: int) -> None:
+        """Suit « tu parles » d'après le niveau du vrai micro dans ce bloc (sans allocation)."""
+        seconds = frames / float(self.samplerate)
+        threshold = self.voice_threshold
+        if not rms >= threshold:  # (un NaN compte comme du silence)
+            self._voice_run = 0.0
+            if self._voice_hold > 0.0 and rms >= threshold * VOICE_KEEP:
+                self._voice_hold = VOICE_HOLD  # voix qui faiblit en fin de mot : on tient
+            else:
+                self._voice_hold = max(0.0, self._voice_hold - seconds)
+            return
+        self._voice_run += seconds
+        if self._voice_run >= VOICE_ATTACK - 1e-9 or self._voice_hold > 0.0:
+            self._voice_hold = VOICE_HOLD
+
+    @property
+    def talking(self) -> bool:
+        """Le vrai micro entend que tu parles (avec le maintien ``VOICE_HOLD``)."""
+        return self._voice_hold > 0.0
+
     def _add_music(self, out: np.ndarray, block: np.ndarray, frames: int, playing: bool) -> None:
-        """Ajoute la musique : volume lissé, baissée en douceur pendant un son de soundboard."""
+        """Ajoute la musique : volume lissé, baissée en douceur pendant un son de soundboard
+        (``music_duck``) et pendant que tu parles (``music_duck_voice``)."""
         if block.shape != (frames,):
             raise ValueError("bloc de musique de mauvaise taille")
         per_second = frames / float(self.samplerate)
         g0, d0 = self._music_gain, self._duck
         g1 = _slew(g0, float(self.music_volume) if self.music_on else 0.0, per_second / MUSIC_FADE)
-        low = self.music_duck and playing
-        d1 = _slew(d0, MUSIC_DUCK_GAIN if low else 1.0, per_second * (1.0 - MUSIC_DUCK_GAIN)
+        talking = self.music_duck_voice and self.mic is not None and self._voice_hold > 0.0
+        low = (self.music_duck and playing) or talking
+        floor = min(1.0, max(0.0, float(self.music_duck_gain)))
+        d1 = _slew(d0, floor if low else 1.0, per_second * max(0.05, 1.0 - floor)
                    / (MUSIC_DUCK_ATTACK if low else MUSIC_DUCK_RELEASE))
         if g0 == g1 and d0 == d1:
             block = block * np.float32(g1 * d1)
@@ -1315,10 +1355,17 @@ class AudioEngine:
             if radio is not None:
                 radio.set(**self._radio_settings())
             if cable is not None:
-                cable.music_volume = self._num("music_volume", 0.25, 0.0, 1.0)
-                cable.music_duck = bool(self.cfg.get("music_duck", True))
+                self._apply_music_settings(cable)
         except Exception:  # un réglage ne doit jamais faire planter l'interface
             log.exception("Réglage du direct impossible")
+
+    def _apply_music_settings(self, cable: OutputMixer) -> None:
+        """Volume de la musique et quand/de combien elle baisse (``music_*``)."""
+        cable.music_volume = self._num("music_volume", 0.25, 0.0, 1.0)
+        cable.music_duck = bool(self.cfg.get("music_duck", True))
+        cable.music_duck_voice = bool(self.cfg.get("music_duck_voice", True))
+        cable.music_duck_gain = 10.0 ** (self._num("music_duck_db", -12.0, *MUSIC_DUCK_DB) / 20.0)
+        cable.voice_threshold = 10.0 ** (self._num("radio_threshold_db", -40.0, -80.0, 0.0) / 20.0)
 
     def _live_stale(self) -> bool:
         """Le dernier montage fait ne correspond plus aux réglages."""
@@ -1462,8 +1509,7 @@ class AudioEngine:
             self._emit("music", self._music_error)
             return
         self._music, self._music_key, self._music_error = source, key, None
-        cable.music_volume = self._num("music_volume", 0.25, 0.0, 1.0)
-        cable.music_duck = bool(self.cfg.get("music_duck", True))
+        self._apply_music_settings(cable)
         cable.attach_music(source)  # lue seulement par le faux micro : jamais par le casque
 
     def _close_music(self, cable: OutputMixer | None) -> None:

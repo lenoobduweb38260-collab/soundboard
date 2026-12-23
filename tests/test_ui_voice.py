@@ -327,6 +327,38 @@ def test_every_music_setting_is_saved_and_applied(app, live):
     assert app.cfg["music_enabled"] is False and live.applied == seen + 2
 
 
+def test_music_ducks_when_you_talk_setting_is_saved_and_applied(app, live):
+    page = open_page(app)
+    assert page.duck_voice_check.cget("text") == "Baisser la musique quand je parle"
+    assert page.music_duck_voice.get() is True and app.cfg["music_duck_voice"] is True  # par défaut
+    assert app.cfg["music_duck_db"] == -12.0 and page.duck_slider.value_label.cget("text") == "−75 %"
+    assert page.duck_hint.cget("text") == "Elle remonte toute seule quand tu te tais."
+    seen = live.applied
+    page.duck_voice_check.invoke()
+    assert app.cfg["music_duck_voice"] is False and live.applied == seen + 1
+    # « De combien » : vers la droite, elle baisse plus ; rangé en dB entiers, bornés
+    seen = live.applied
+    page.duck_slider.scale.set(-20.4)
+    assert app.cfg["music_duck_db"] == -20.0 and live.applied > seen
+    assert page.duck_slider.value_label.cget("text") == "−90 %"
+    page.music_duck_db.set(-80.0)
+    assert app.cfg["music_duck_db"] == -30.0
+    page.music_duck_db.set(0.0)
+    assert app.cfg["music_duck_db"] == -3.0
+    assert voice_mod.duck_text(-6) == "−50 %" and voice_mod.duck_text("x") == ""
+    # les deux baisses décochées : le curseur ne sert plus, il est grisé
+    assert page.duck_slider.scale.instate(["!disabled"])
+    page.duck_check.invoke()
+    assert page.duck_slider.scale.instate(["disabled"])
+    page.duck_voice_check.invoke()
+    assert app.cfg["music_duck_voice"] is True and page.duck_slider.scale.instate(["!disabled"])
+    assert app.save_now()
+    from wt_soundboard.config import Config
+    again = Config(app.cfg.path)
+    assert again["music_duck_voice"] is True and again["music_duck_db"] == -3.0
+    assert again["music_duck"] is False
+
+
 def test_talk_light_and_meters_follow_the_engine(app, live):
     page = open_page(app)
     assert page.talk_dot.text == "Tu ne parles pas" and page.talk_dot.kind == "off"
