@@ -69,14 +69,23 @@ PREPARING = "Je prépare le son… Ça peut prendre quelques secondes."
 MAX_MINUTES = int(library_mod.MAX_SECONDS // 60)
 
 
+def duration_text(seconds: float) -> str:
+    """« 12,5 s », « 5 min », « 10 min 30 s » : une durée lisible."""
+    if seconds < 60:
+        return widgets.seconds(seconds)
+    total = int(round(seconds))
+    minutes, rest = divmod(total, 60)
+    return f"{minutes} min {rest} s" if rest else f"{minutes} min"
+
+
 def too_long_text(seconds: float) -> str:
     """La partie gardée dépasse la limite d'un son : quoi faire."""
-    return (f"Tu gardes {widgets.seconds(seconds)} : {MAX_MINUTES} minutes au plus. "
+    return (f"Tu gardes {duration_text(seconds)} : {MAX_MINUTES} minutes au plus. "
             "Tire les poignées pour en garder moins.")
 
 
 def long_open_text(seconds: float) -> str:
-    return (f"Ton son dure {widgets.seconds(seconds)} : je garde les {int(LONG_OPEN_KEEP)} premières "
+    return (f"Ton son dure {duration_text(seconds)} : je garde les {int(LONG_OPEN_KEEP)} premières "
             f"secondes. Tire les poignées pour choisir le bon morceau ({MAX_MINUTES} minutes au plus).")
 
 
@@ -333,7 +342,8 @@ class FitBody:
     rien n'est caché pour de bon (sert à l'éditeur et à « Enregistrer ma voix »).
 
     ``margin`` : place gardée pour la barre de titre et la barre des tâches (pixels avant échelle),
-    en plus de la zone de travail de Windows."""
+    en plus de la zone de travail de Windows. Ensuite ``dlg.body`` est ``inner`` (le contenu va
+    toujours dans ``.body``) et le cadre d'origine, avec ses marges, est ``dlg.outer_body``."""
 
     def __init__(self, dlg: Dialog, margin: int):
         self.dlg = dlg
@@ -341,6 +351,7 @@ class FitBody:
         self.scroller = widgets.ScrollFrame(dlg.body)
         self.scroller.pack(fill="both", expand=True)
         self.inner = self.scroller.inner
+        dlg.outer_body, dlg.body = dlg.body, self.inner
         self.limit: int | None = None  # hauteur maximum de la zone (None : celle du contenu)
         self.inner.bind("<Configure>", self.sync, add="+")
 
@@ -624,7 +635,7 @@ class EditorDialog(Dialog):
             self.compact = True
             self.heading_label.pack_forget()  # le titre reste écrit dans la barre de la fenêtre
             pad = px(14)
-            self.body.configure(padding=(pad, pad, pad, px(8)))
+            self.outer_body.configure(padding=(pad, pad, pad, px(8)))
             self.buttons.configure(padding=(pad, 0, pad, pad))
             extra = fit.too_high()
             if extra > 0:  # il manque encore de la place : forme d'onde plus basse

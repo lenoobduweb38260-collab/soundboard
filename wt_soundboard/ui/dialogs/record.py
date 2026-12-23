@@ -413,7 +413,7 @@ class RecorderDialog(Dialog):
             self.compact = True
             self.heading_label.pack_forget()  # le titre reste écrit dans la barre de la fenêtre
             pad = px(14)
-            self.body.configure(padding=(pad, pad, pad, px(8)))
+            self.outer_body.configure(padding=(pad, pad, pad, px(8)))
             self.buttons.configure(padding=(pad, 0, pad, pad))
             self.grid_frame.pack_configure(pady=(px(8), 0))
             self.button.resize(COMPACT_BUTTON_SIZE)

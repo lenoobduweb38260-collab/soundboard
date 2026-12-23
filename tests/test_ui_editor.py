@@ -1416,7 +1416,9 @@ def test_narrow_screen_shrinks_the_waveform(app, audio, monkeypatch):
     full = normal.winfo_reqwidth()
     normal.close()
     narrow = full - theme.px(120)
-    monkeypatch.setattr(editor.EditorDialog, "winfo_screenwidth", lambda self: narrow)
+    # (la zone de travail de Windows elle-même : sous Windows, elle ne vient pas de winfo_screenwidth)
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, narrow, 5000))
+    monkeypatch.setattr(widgets, "frame_extra", lambda _w: (0, theme.px(32)))
     dlg = open_editor(app)
     assert dlg.winfo_reqwidth() <= narrow
     assert dlg.right_card.grid_info()["row"] == 1  # « Ranger » sous « Volume et effet »
@@ -1555,12 +1557,13 @@ def test_very_long_recording_opens_on_a_piece(app, audio):
     x = (0.2 * np.sin(np.arange(int(301 * rate)) * 0.05)).astype(np.float32)
     dlg = open_editor(app, x, rate)
     assert dlg.wave.get_selection() == pytest.approx((0.0, 30.0), abs=0.01)
-    assert dlg.status.kind == "warn" and "30 premières secondes" in dlg.status.text
+    assert dlg.status.kind == "warn" and dlg.status.text.startswith("Ton son dure 5 min 1 s : je garde")
+    assert "30 premières secondes" in dlg.status.text
     assert not dlg.changed() and not disabled(dlg.save_button)
     dlg.keep_all()  # « Tout garder » : 5 min 1 s
     pump(app, 0.3)
     assert disabled(dlg.play_button) and disabled(dlg.save_button)
-    assert dlg.status.kind == "warn" and "5 minutes au plus" in dlg.status.text
+    assert dlg.status.kind == "warn" and dlg.status.text.startswith("Tu gardes 5 min 1 s : 5 minutes au plus")
     dlg.save()  # (ni écrit ni calculé)
     dlg.listen()
     assert not dlg.busy and audio.previews == []
