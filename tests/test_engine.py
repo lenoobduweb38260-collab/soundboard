@@ -1070,7 +1070,7 @@ def test_lost_headset_alone_is_not_retried_forever(tmp_path, monkeypatch):
     assert len(starts) == engine_mod.AUTO_MONITOR_TRIES
     assert audio.cable is not None and audio.mic is not None  # sons et voix passent
     failed = [p for p in _recoveries(_drain(eng)) if p["state"] == "failed"]
-    assert failed and "Rebranche ton casque" in failed[0]["text"]
+    assert failed and failed[0]["text"] == engine_mod.AUTO_FAILED_MONITOR
     audio.stop()
 
 
@@ -1176,6 +1176,64 @@ def test_plugged_device_is_taken_without_a_click(tmp_path, monkeypatch):
         eng.recover_tick()
     assert len(starts) == 1 + engine_mod.DEVICE_TRIES  # (le clic, puis les relances limitées)
     audio.stop()
+
+
+def test_unplugging_a_device_does_not_cut_the_sound(tmp_path, monkeypatch):
+    """Un appareil retiré (webcam, écran HDMI qui s'éteint, autre casque) ne peut pas faire
+    revenir ce qui manque : pas de relance (elle couperait le son pour rien). Un appareil
+    branché, lui, est pris."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    assert audio.mic is None  # pas de micro : il « manque » tout le temps
+    sig = [("CABLE Input", "Casque", "Écran HDMI"), ("Webcam",)]
+    audio.device_signature = lambda: (tuple(sig[0]), tuple(sig[1]))
+    eng.check_devices()
+    for outs, ins in ((("CABLE Input", "Casque"), ("Webcam",)),  # écran éteint
+                      (("CABLE Input", "Casque"), ())):  # webcam débranchée
+        sig[:] = [outs, ins]
+        eng.check_devices()
+        now[0] += 3
+        assert not eng.recover_tick()
+    assert starts == []
+    sig[1] = ("Webcam",)  # rebranchée : peut-être un micro, on la prend
+    eng.check_devices()
+    now[0] += engine_mod.DEVICE_SETTLE
+    assert eng.recover_tick() and starts == [1]
+    audio.stop()
+
+
+def test_lost_headset_or_mic_message_says_the_sounds_still_go(tmp_path, monkeypatch):
+    """Abandon alors que seul le casque (ou le micro) manque : le faux micro marche, les
+    coéquipiers entendent les sons. Le dire, au lieu de « le son ne repart pas »."""
+    sd, audio, eng, now, starts = _auto_engine(
+        tmp_path, monkeypatch, [CABLE_IN, HEADSET, MIC],
+        monitor_device="Casque (Realtek(R) Audio) [MME]")
+    audio.monitor.stream.active = False
+    sd.devices[1] = _dev(("Autre chose", 0, 0))  # casque débranché
+    eng.check_outputs()
+    for _ in range(400):
+        now[0] += 0.5
+        eng.recover_tick()
+    failed = [p["text"] for p in _recoveries(_drain(eng)) if p["state"] == "failed"]
+    assert failed == [engine_mod.AUTO_FAILED_MONITOR]
+    assert "coéquipiers entendent toujours les sons" in failed[0]
+    assert "ne repart pas" not in failed[0] and "⟳ Relancer le son" in failed[0]
+    audio.stop()
+    # le micro seul
+    sd, audio, eng, now, starts = _auto_engine(tmp_path / "b", monkeypatch,
+                                               [CABLE_IN, HEADSET, MIC])
+    assert audio.mic is not None
+    audio.mic.stream.active = False
+    sd.devices.pop()  # micro débranché
+    assert eng.check_outputs() == ["mic"]
+    for _ in range(2000):
+        now[0] += 0.5
+        eng.recover_tick()
+    failed = [p["text"] for p in _recoveries(_drain(eng)) if p["state"] == "failed"]
+    assert failed == [engine_mod.AUTO_FAILED_MIC]
+    assert "les sons partent, mais pas ta voix" in failed[0]
+    assert "ne repart pas" not in failed[0] and "⟳ Relancer le son" in failed[0]
+    audio.stop()
+    assert "ne repart pas tout seul" in engine_mod.AUTO_FAILED_CABLE  # là, plus rien ne part
 
 
 def test_a_restarted_stream_that_never_runs_is_not_called_fixed(tmp_path, monkeypatch):

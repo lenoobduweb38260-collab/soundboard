@@ -8,6 +8,7 @@ import random
 import re
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
@@ -107,11 +108,16 @@ DEVICE_SETTLE = 1.5  # un appareil vient d'apparaître : on lui laisse ce temps 
 RESTART_SETTLE = 1.0  # après une relance : le temps laissé aux flux pour donner signe de vie
 AUTO_TRYING = "Je relance le son tout seul…"
 AUTO_BACK = "Le son s'était coupé, il est reparti tout seul."
-AUTO_FAILED = ("Le son ne repart pas tout seul. Rebranche {names}, puis clique sur "
-               "« ⟳ Relancer le son ».")
+# le faux micro marche (les sons partent) : seul le micro et/ou le casque manque
+AUTO_FAILED_MIC = ("Ton micro ne revient pas : les sons partent, mais pas ta voix. Rebranche-le, "
+                   "puis clique sur « ⟳ Relancer le son ».")
+AUTO_FAILED_MONITOR = ("Ton casque ne revient pas : tes coéquipiers entendent toujours les sons, "
+                       "mais pas toi. Rebranche-le, puis clique sur « ⟳ Relancer le son ».")
+AUTO_FAILED_BOTH = ("Ton micro et ton casque ne reviennent pas : les sons partent, mais pas ta "
+                    "voix, et tu ne les entends plus. Rebranche-les, puis clique sur "
+                    "« ⟳ Relancer le son ».")
 AUTO_FAILED_CABLE = ("Le son ne repart pas tout seul. Clique sur « ⟳ Relancer le son » ; si ça ne "
                      "marche toujours pas, redémarre le PC.")
-PLUG_LABELS = {"mic": "ton micro", "monitor": "ton casque"}
 DEVICE_TRIES = 5  # relances pour un appareil branché : pas plus que ça…
 DEVICE_TRIES_WINDOW = 600.0  # … sur ce temps (un appareil qui clignote ne relance pas sans fin)
 AUTO_DEVICE = "Tu as branché un appareil : j'ai relancé le son pour le prendre."
@@ -151,6 +157,16 @@ def _called_back(part: Any) -> bool:
         return True
     last = getattr(part, "last_callback", None)
     return not isinstance(last, (int, float)) or last > 0.0
+
+
+def _plugged(old: Any, new: Any) -> bool:
+    """Un appareil de son est apparu entre les deux listes de ``audio.device_signature``
+    (sorties, entrées). Un appareil retiré ne compte pas : il ne peut rien faire revenir, et
+    relancer le son pour lui le couperait pour rien (un flux qui tombe est vu à part)."""
+    try:
+        return any(Counter(n) - Counter(o) for o, n in zip(old, new, strict=True))
+    except (TypeError, ValueError):  # forme inattendue : on fait comme si ça avait changé
+        return old != new
 
 
 class Engine:
@@ -224,7 +240,6 @@ class Engine:
         self._recover_thread: threading.Thread | None = None
         self._device_sig: Any = None  # appareils vus par Windows (audio.device_signature)
         self._device_changed_at: float | None = None
-        self._device_tried_sig: Any = None  # dernière liste d'appareils pour laquelle on a relancé
         self.restart_settle = RESTART_SETTLE  # remplaçable dans les tests (faux flux muets)
         self._gave_up = False  # la relance automatique a abandonné (le joueur doit cliquer)
         self._device_tries: list[float] = []  # heures des relances pour un appareil branché
@@ -422,10 +437,8 @@ class Engine:
         if sig is None:
             return
         with self._recover_lock:
-            if self._device_sig is None:
-                self._device_sig = sig
-            elif sig != self._device_sig:
-                self._device_sig = sig
+            old, self._device_sig = self._device_sig, sig
+            if old is not None and _plugged(old, sig):
                 self._device_changed_at = self.clock()
 
     def _missing_parts(self) -> set[str]:
@@ -549,9 +562,10 @@ class Engine:
                 self._recent_tries = (len(AUTO_RESTART_DELAYS), now + AUTO_RESTART_PAUSE)
                 if "cable" in missing:
                     text = AUTO_FAILED_CABLE
+                elif "mic" in missing:
+                    text = AUTO_FAILED_BOTH if "monitor" in missing else AUTO_FAILED_MIC
                 else:
-                    names = " et ".join(PLUG_LABELS[p] for p in ("mic", "monitor") if p in missing)
-                    text = AUTO_FAILED.format(names=names)
+                    text = AUTO_FAILED_MONITOR
                 post += [("log", text), ("audio_recovery", {"state": "failed", "text": text})]
             else:
                 r["next"] = now + self._delay(r["tries"])
