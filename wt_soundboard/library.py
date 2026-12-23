@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import filecmp
+import hashlib
 import json
 import logging
 import math
@@ -34,7 +35,7 @@ from typing import Any
 import numpy as np
 
 from wt_soundboard import clips
-from wt_soundboard.config import replace_retrying
+from wt_soundboard.config import previous_path, read_previous_json, write_safely
 from wt_soundboard.nations import COMMON, NATIONS, PADS
 
 try:
@@ -269,20 +270,91 @@ def _stamp(path: Path) -> tuple[int, int]:
 _REFUSED_LOCK = threading.Lock()  # la bibliothèque (fil de l'interface) et la synchro (fil de fond)
 
 
-def _read_refused_file(root: Path) -> tuple[dict[str, str], set[str]]:
-    """({chemin : empreinte} des refusés, chemins refusés parce que la voix a été renommée ou
-    rangée ailleurs par le joueur). Fichier absent, abîmé ou illisible : rien (jamais de plantage)."""
-    try:
-        raw = read_json(Path(root) / REFUSED_FILE)
-        sounds = raw.get("sounds") if isinstance(raw, dict) else None
-        moved = raw.get("moved") if isinstance(raw, dict) else None
-    except (OSError, ValueError, AttributeError):
-        return {}, set()
+def _refused_from(raw: Any) -> tuple[dict[str, str], set[str]] | None:
+    """Le contenu d'un .github_refus.json, ou None s'il n'a pas la bonne forme."""
+    sounds = raw.get("sounds") if isinstance(raw, dict) else None
     if not isinstance(sounds, dict):
-        return {}, set()
+        return None
+    moved = raw.get("moved")
     refused = {k: v for k, v in sounds.items() if isinstance(k, str) and isinstance(v, str)}
     kept = {k for k in moved if isinstance(k, str) and k in refused} if isinstance(moved, list) else set()
     return refused, kept
+
+
+def _blob_sha(path: Path) -> str | None:
+    """Empreinte Git d'un fichier (comme ``sync.git_blob_sha``), None s'il est illisible."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _refused_from_trash(root: Path) -> dict[str, str]:
+    """Liste des refusés perdue : on la retrouve grâce à la corbeille. Une voix de GitHub
+    (dans le manifeste de la synchro) absente de sa place, dont une copie identique est dans
+    ``.corbeille``, a été supprimée par le joueur."""
+    root = Path(root)
+    manifest = _read_manifest_file(root / GITHUB_MANIFEST)
+    found: dict[str, str] = {}
+    for rel, sha in manifest.items():
+        parts = rel.split("/")
+        if not parts or any(p in ("", ".", "..") for p in parts) or "\\" in rel:
+            continue
+        try:
+            if os.path.lexists(root / rel):
+                continue
+            folder = (root / TRASH / rel).parent
+            if not folder.is_dir():
+                continue
+            stem, suffix = Path(rel).stem, Path(rel).suffix
+            for item in folder.iterdir():
+                if (item.is_file() and item.name.lower().startswith(stem.lower())
+                        and item.suffix.lower() == suffix.lower() and _blob_sha(item) == sha):
+                    found[rel] = sha
+                    break
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def _read_manifest_file(path: Path) -> dict[str, str]:
+    """``.github_sync.json`` ({chemin : empreinte}) ; abîmé ou illisible : sa copie de secours ;
+    sinon rien."""
+    try:
+        raw = read_json(path)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log.warning("%s illisible ou abîmé (%s) : copie de secours", Path(path).name, exc)
+        raw = read_previous_json(path)
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _read_refused_file(root: Path) -> tuple[dict[str, str], set[str]]:
+    """({chemin : empreinte} des refusés, chemins refusés parce que la voix a été renommée ou
+    rangée ailleurs par le joueur). Jamais de plantage. Fichier absent : rien. Abîmé (coupure
+    de courant) ou illisible : sa copie de secours ; à défaut, les voix de GitHub retrouvées
+    dans la corbeille (sinon elles reviendraient toutes au prochain lancement)."""
+    path = Path(root) / REFUSED_FILE
+    try:
+        got = _refused_from(read_json(path))
+    except FileNotFoundError:
+        return {}, set()
+    except (OSError, ValueError) as exc:
+        log.warning("%s illisible ou abîmé : %s", REFUSED_FILE, exc)
+        got = None
+    if got is not None:
+        return got
+    backup = _refused_from(read_previous_json(path))
+    if backup is not None:
+        log.warning("Sons refusés repris de %s", previous_path(path).name)
+        return backup
+    found = _refused_from_trash(root)
+    log.warning("Sons refusés retrouvés dans la corbeille : %d", len(found))
+    return found, set()
 
 
 def read_refused(root: Path) -> dict[str, str]:
@@ -322,7 +394,6 @@ def update_refused(root: Path, add: dict[str, str] | None = None,
         if refused == before and kept == before_moved:
             return refused
         path = root / REFUSED_FILE
-        tmp = path.with_name(f"{REFUSED_FILE}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             root.mkdir(parents=True, exist_ok=True)
             if refused:
@@ -330,17 +401,13 @@ def update_refused(root: Path, add: dict[str, str] | None = None,
                                         "sounds": {k: refused[k] for k in sorted(refused)}}
                 if kept:
                     data["moved"] = sorted(kept)
-                tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
-                replace_retrying(tmp, path)
+                # à côté, forcé sur le disque, version d'avant gardée, puis remplacement
+                write_safely(path, json.dumps(data, indent=1, ensure_ascii=False).encode("utf-8"))
             else:
                 path.unlink(missing_ok=True)
+                previous_path(path).unlink(missing_ok=True)
         except OSError as exc:
             raise LibraryError(f"Impossible d'enregistrer le réglage ({exc.strerror or exc}).") from exc
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
         return refused
 
 
@@ -437,20 +504,23 @@ class SoundLibrary:
                 raise ValueError("format inattendu")
         except FileNotFoundError:
             return
+        except (ValueError, KeyError) as exc:
+            previous = read_previous_json(path)
+            sounds = previous.get("sounds") if isinstance(previous, dict) else None
+            if not isinstance(sounds, dict):
+                self._meta_damaged(path, exc)
+                return
+            # coupure de courant pendant une sauvegarde : la version d'avant, sans rien dire
+            log.warning("library.json abîmé (%s) : repris de %s", exc, previous_path(path).name)
+            try:
+                shutil.copyfile(path, path.with_name("library.abime.json"))
+            except OSError:
+                pass
         except OSError as exc:  # illisible pour l'instant : le fichier est peut-être bon
             log.warning("library.json illisible : %s", exc)
             self._meta_unread = True
             self.meta_error = ("Je n'arrive pas à lire les réglages de tes sons (volume, "
                                "désactivés) : relance l'appli. D'ici là, ils sont comme neufs.")
-            return
-        except (ValueError, KeyError) as exc:
-            log.warning("library.json abîmé : %s", exc)
-            self.meta_error = ("Les réglages de tes sons (volume, désactivés) étaient abîmés : "
-                               "ils repartent de zéro.")
-            try:  # on garde l'ancien fichier de côté
-                shutil.copyfile(path, path.with_name("library.abime.json"))
-            except OSError:
-                self._meta_unread = True  # il sera mis de côté avant la première écriture
             return
         github = self._github_files()
         for rel, item in sounds.items():
@@ -477,25 +547,28 @@ class SoundLibrary:
             if clean:
                 self._meta[rel] = clean
 
+    def _meta_damaged(self, path: Path, exc: Exception) -> None:
+        log.warning("library.json abîmé : %s", exc)
+        self.meta_error = ("Les réglages de tes sons (volume, désactivés) étaient abîmés : "
+                           "ils repartent de zéro.")
+        try:  # on garde l'ancien fichier de côté
+            shutil.copyfile(path, path.with_name("library.abime.json"))
+        except OSError:
+            self._meta_unread = True  # il sera mis de côté avant la première écriture
+
     def _save_meta(self) -> None:
         path = self._root / META_FILE
         data = {"version": 1, "sounds": {k: self._meta[k] for k in sorted(self._meta)}}
-        tmp = path.with_name(f"{META_FILE}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
             if self._meta_unread and path.exists():
                 # l'ancien fichier n'a pas pu être lu : on le met de côté au lieu de l'écraser
                 os.replace(path, path.with_name("library.abime.json"))
-            replace_retrying(tmp, path)
+            # à côté, forcé sur le disque, version d'avant gardée, puis remplacement
+            write_safely(path, json.dumps(data, indent=1, ensure_ascii=False).encode("utf-8"))
             self._meta_unread = False
         except OSError as exc:
             raise LibraryError(f"Impossible d'enregistrer le réglage ({exc.strerror or exc}).") from exc
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def _set_meta(self, rel: str, **values: Any) -> None:
         before = self._meta.get(rel)
@@ -556,12 +629,7 @@ class SoundLibrary:
         except OSError:
             stamp = (stamp, None)
         if stamp != self._github_stamp:
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                github = ({k: v for k, v in raw.items() if isinstance(k, str)}
-                          if isinstance(raw, dict) else {})
-            except (OSError, ValueError, RecursionError):
-                github = {}
+            github: dict[str, Any] = dict(_read_manifest_file(path))
             refused = read_refused(self._root) if stamp[1] is not None else {}
             self._github = {k: v for k, v in github.items() if k not in refused}
             self._github_stamp = stamp

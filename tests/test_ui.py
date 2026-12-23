@@ -2916,6 +2916,9 @@ class _FakeApp:
     def ask_first_run(self) -> None:
         pass
 
+    def offer_old_exe_removal(self) -> None:
+        pass
+
     def mainloop(self, n: int = 0) -> None:
         pass
 
@@ -3290,3 +3293,245 @@ def test_crash_log_keeps_a_trace_of_a_hard_crash(tmp_path):
     # « Fatal Python error » sous Linux, « Windows fatal exception » sous Windows
     assert ("Fatal Python error" in text or "fatal exception" in text) and "<string>" in text
     assert logsetup.crash_tail(tmp_path / "nulle-part") == ""
+
+
+# ====================================================================== ancienne version (2e audit)
+def _v2_install(folder: Path) -> Path:
+    (folder / "sounds" / "germany" / "reload").mkdir(parents=True)
+    (folder / "sounds" / "germany" / "reload" / "ma_voix.wav").write_bytes(b"RIFF" * 50)
+    (folder / "config.json").write_text(json.dumps({
+        "cooldown": 7.0, "ptt_key": "v", "theme": "light",
+        "pads": [{"id": "k1", "label": "Klaxon", "file": "pads/k.wav"}]}), "utf-8")
+    (folder / "WTSoundboard.exe").write_bytes(b"MZ")
+    return folder
+
+
+def _main_env(monkeypatch, data: Path, old: Path, asked: list, told: list, answer=True):
+    from wt_soundboard import config as config_mod
+
+    monkeypatch.delenv("WT_SOUNDBOARD_DIR", raising=False)
+    monkeypatch.setattr(config_mod, "app_dir", lambda: data)
+    monkeypatch.setattr(app_mod, "launched_from_temp", lambda folder: False)
+    monkeypatch.setattr(config_mod, "find_old_install",
+                        lambda data=None, **k: old if not (data / "config.json").exists() else None)
+    monkeypatch.setattr(app_mod, "_ask_before_start", lambda text: asked.append(text) or answer)
+    monkeypatch.setattr(app_mod, "_tell_before_start", lambda text, kind="info": told.append(text))
+    _FakeApp.made = []
+    monkeypatch.setattr(app_mod, "App", _FakeApp)
+
+
+def test_main_asks_again_after_a_copy_that_failed(tmp_path, monkeypatch):
+    """MIGRATION-1 : la copie rate (disque plein) : au lancement suivant, la reprise est
+    reproposée, et elle garde ce que le joueur a changé entre-temps."""
+    import shutil as shutil_mod
+
+    from wt_soundboard import config as config_mod
+
+    data = tmp_path / "LocalAppData" / "WT Soundboard"
+    old = _v2_install(tmp_path / "Documents" / "WTSoundboard")
+    asked: list = []
+    told: list = []
+    _main_env(monkeypatch, data, old, asked, told)
+    real = shutil_mod.copyfile
+    monkeypatch.setattr(shutil_mod, "copyfile",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError(28, "disque plein")))
+    app_mod.main()
+    assert len(asked) == 1 and told and "réessaierai" in told[0]
+    raw = json.loads((data / "config.json").read_text("utf-8"))
+    assert raw["old_install_dir"] == str(old) and raw["old_install_done"] is False
+    # le joueur a utilisé l'appli entre-temps : il a choisi son faux micro
+    cfg = config_mod.Config(data / "config.json")
+    cfg["output_device"] = "CABLE Input"
+    cfg.save()
+    monkeypatch.setattr(shutil_mod, "copyfile", real)
+    app_mod.main()
+    assert len(asked) == 2 and "La dernière fois" in asked[1]
+    got = config_mod.Config(data / "config.json")
+    assert got["ptt_key"] == "v" and got["output_device"] == "CABLE Input"
+    assert [p["label"] for p in got["pads"]] == ["Klaxon"] and got["old_install_done"] is True
+    assert (data / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()
+    assert (old / config_mod.MOVED_NOTE).exists()  # l'ancien dossier dit où sont les sons
+    assert _FakeApp.made[-1].cfg["old_install_done"] is True
+    app_mod.main()
+    assert len(asked) == 2  # réussie : plus de question
+
+
+def test_main_no_then_no_more_question(tmp_path, monkeypatch):
+    data = tmp_path / "LocalAppData" / "WT Soundboard"
+    old = _v2_install(tmp_path / "Documents" / "WTSoundboard")
+    asked: list = []
+    _main_env(monkeypatch, data, old, asked, [], answer=False)
+    app_mod.main()
+    app_mod.main()
+    assert len(asked) == 1
+    raw = json.loads((data / "config.json").read_text("utf-8"))
+    assert raw["old_install_refused"] is True and raw["old_install_done"] is False
+
+
+def test_main_asks_again_when_version_2_1_0_lost_the_settings(tmp_path, monkeypatch):
+    """Joueurs déjà passés par la 2.1.0 avec une copie ratée (ou « Non ») : config.json sans la
+    nouvelle clé, réglages de départ. La reprise leur est reproposée une fois."""
+    data = tmp_path / "LocalAppData" / "WT Soundboard"
+    old = _v2_install(tmp_path / "Documents" / "WTSoundboard")
+    data.mkdir(parents=True)
+    (data / "config.json").write_text(json.dumps({"old_install_dir": str(old), "theme": "dark",
+                                                  "pads": []}), "utf-8")
+    asked: list = []
+    _main_env(monkeypatch, data, old, asked, [])
+    app_mod.main()
+    assert len(asked) == 1
+    assert json.loads((data / "config.json").read_text("utf-8"))["ptt_key"] == "v"
+    # copie réussie en 2.1.0 (réglages là) : pas de question, et c'est noté
+    (data / "config.json").write_text(json.dumps({"old_install_dir": str(old), "ptt_key": "v"}),
+                                      "utf-8")
+    app_mod.main()
+    assert len(asked) == 1 and _FakeApp.made[-1].cfg["old_install_done"] is True
+
+
+def test_take_old_install_button_merges_and_says_to_restart(tmp_path, monkeypatch):
+    """Bouton des Réglages : l'ancienne version (dossier choisi à la main) est reprise ;
+    les réglages changés ici sont gardés ; il faut rouvrir l'appli."""
+    from wt_soundboard import config as config_mod
+
+    old = _v2_install(tmp_path / "ailleurs" / "WTSoundboard")
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr(config_mod, "find_old_install", lambda **k: None)
+    application = make_app(data)
+    try:
+        application.cfg["sound_volume"] = 1.4  # changé ici
+        texts: list[str] = []
+
+        def answer(dialog):
+            texts.append(" ".join(str(w.cget("text")) for w in dialog.body.winfo_children()
+                                  if isinstance(w, (widgets.ttk.Label,))))
+            dialog.close(True)
+
+        auto_answer(answer)
+        application.take_old_install(pick=lambda: str(old))
+        assert wait_for(application, lambda: application.cfg.get("old_install_done") is True, 10)
+        settle(application)
+        assert application.cfg["ptt_key"] == "v" and application.cfg["sound_volume"] == 1.4
+        assert [p["label"] for p in application.cfg["pads"]] == ["Klaxon"]
+        assert (application.base / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()
+        application.save_now()
+        assert config_mod.Config(data / "config.json")["ptt_key"] == "v"
+        assert (old / "config.json").exists() and (old / config_mod.MOVED_NOTE).exists()
+        # un dossier sans réglages : on le dit, rien n'est copié
+        empty = tmp_path / "vide"
+        empty.mkdir()
+        application.take_old_install(empty)
+    finally:
+        widgets.Dialog.auto = None
+        application.close()
+
+
+def test_old_exe_is_offered_to_the_recycle_bin_once(tmp_path):
+    """MIGRATION-3 : l'ancien WTSoundboard.exe à côté (mise à jour de la 2.0.x) : proposé à la
+    corbeille ; « Non » : plus demandé pour ce fichier."""
+    folder = tmp_path / "WTSoundboard"
+    folder.mkdir()
+    old_exe, current = folder / "WTSoundboard.exe", folder / "WTSoundboard-nouveau.exe"
+    old_exe.write_bytes(b"MZ ancien")
+    (folder / "WTSoundboard-ancien.exe").write_bytes(b"MZ relais")  # gardé par la mise à jour
+    current.write_bytes(b"MZ nouveau")
+    os.utime(old_exe, (time.time() - 86400, time.time() - 86400))
+    os.utime(folder / "WTSoundboard-ancien.exe", (time.time() - 86400, time.time() - 86400))
+    assert app_mod.find_old_exes([folder, None], current) == [old_exe]
+    application = make_app(tmp_path / "data")
+    try:
+        asked: list = []
+        removed: list = []
+        auto_answer(lambda d: asked.append(1) or d.cancel())
+        application.offer_old_exe_removal(current=current, remove=removed.append)
+        assert len(asked) == 1 and removed == []
+        assert application.cfg["old_exe_kept"] == [str(old_exe)]
+        application.offer_old_exe_removal(current=current, remove=removed.append)
+        assert len(asked) == 1  # plus demandé
+        application.cfg["old_exe_kept"] = []
+        auto_answer(lambda d: d.close(True))
+        application.offer_old_exe_removal(current=current, remove=lambda p: removed.append(p) or True)
+        assert removed == [old_exe]
+    finally:
+        widgets.Dialog.auto = None
+        application.close()
+
+
+def test_read_only_settings_file_is_said_plainly(tmp_path, monkeypatch):
+    from wt_soundboard import config as config_mod
+
+    application = make_app(tmp_path)
+    try:
+        def refuse():
+            raise config_mod.ReadOnlySettings(13, "Access is denied", "config.json")
+
+        monkeypatch.setattr(application.cfg, "save", refuse)
+        assert application.save_now() is False
+        texts = [t.text for t in application.toasts.toasts]
+        assert any("lecture seule" in t and "Propriétés" in t for t in texts)
+    finally:
+        monkeypatch.undo()
+        application.close()
+
+
+def test_secure_connection_is_ready_before_the_sound_opens(tmp_path, monkeypatch):
+    """LONGUE-PARTIE-1 : la connexion sécurisée est préparée AVANT l'ouverture du faux micro
+    (préparée après, elle bloquait Python 0,1 s et coupait le son des coéquipiers)."""
+    order: list[str] = []
+    monkeypatch.setattr(updater, "prepare_network", lambda: order.append("tls") or True,
+                        raising=False)
+    real_start = engine_mod.Engine.start
+    monkeypatch.setattr(engine_mod.Engine, "start",
+                        lambda self: order.append("son") or real_start(self))
+    (tmp_path / "config.json").write_text(json.dumps({"check_updates": False, "auto_sync": False}),
+                                          "utf-8")
+    application = app_mod.App(tmp_path, network=True, listen=False)
+    try:
+        assert order == ["tls", "son"]
+    finally:
+        application.close()
+    order.clear()
+    application = app_mod.App(tmp_path, network=False, listen=False)
+    try:
+        assert order == ["son"]  # hors ligne : rien à préparer
+    finally:
+        application.close()
+
+
+@pytest.mark.parametrize("height", [600, 520])
+def test_left_menu_keeps_settings_and_help_on_a_small_screen(tmp_path, height):
+    """ECRAN-2 : petit portable + « Très grande » : le menu de gauche se resserre, « Réglages »
+    et « Aide » restent visibles (avant : coupés sous le bas de la fenêtre)."""
+    (tmp_path / "config.json").write_text(json.dumps({"ui_scale": 1.875}), "utf-8")
+    application = make_app(tmp_path)
+    try:
+        application.minsize(1, 1)
+        application.geometry(f"1300x{height}+0+0")
+        pump(application, 0.4)
+        bottom = application.sidebar.winfo_height()
+        foot_top = application._side_foot.winfo_y()
+        for key in ("settings", "help"):
+            item = application.nav[key]
+            assert item.winfo_ismapped()
+            assert item.winfo_y() + item.winfo_height() <= min(bottom, foot_top), key
+        application.geometry("1300x1100+0+0")
+        pump(application, 0.4)
+        if application.winfo_height() >= 1050:  # (l'écran de la machine d'essai peut être plus petit)
+            assert application._side_level == 0  # assez de place : le menu normal revient
+    finally:
+        application.close()
+
+
+def test_main_window_fits_the_work_area(tmp_path, monkeypatch):
+    """La fenêtre tient dans la zone de travail (sans la barre des tâches), cadre compris."""
+    monkeypatch.setattr(app_mod, "work_area", lambda w: (0, 0, 1366, 708), raising=False)
+    monkeypatch.setattr(app_mod, "frame_extra", lambda w: (16, 46), raising=False)
+    (tmp_path / "config.json").write_text(json.dumps({"ui_scale": 1.875}), "utf-8")
+    application = app_mod.App(tmp_path, network=False, listen=False)
+    try:
+        pump(application, 0.2)
+        width, height = application.minsize()
+        assert width <= 1366 - 16 and height <= 708 - 46
+        assert application.winfo_height() <= 708 - 46
+    finally:
+        application.close()

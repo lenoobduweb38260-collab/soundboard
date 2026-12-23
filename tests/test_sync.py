@@ -723,3 +723,111 @@ def test_github_sync(tmp_path):
     assert (dest / "usa/reload/a.wav").read_bytes() == b"NEW"
     assert not (dest / "germany/reload/b.ogg").exists()
     assert (dest / "usa/reload/perso.wav").exists()
+
+
+# ====================================================================== ancienne version, coupures
+def test_voice_brought_back_by_an_old_version_goes_back_to_the_trash(tmp_path):
+    """MIGRATION-3 : l'ancien exe (2.0.0, qui ne connaît pas les refusés) retélécharge une voix
+    supprimée. La synchro suivante la remet à la corbeille sans bruit ; un son à toi posé au
+    même endroit n'est jamais touché."""
+    dest = tmp_path / "sounds"
+    voice = _wav(value=0.2)
+    remote = Remote({"usa/reload/voix_1.wav": voice, "usa/reload/voix_2.wav": _wav(value=0.3)})
+    remote.sync(dest)
+    lib = SoundLibrary(dest)
+    a = dest / "usa" / "reload" / "voix_1.wav"
+    lib.remove(a)
+    a.write_bytes(voice)  # remise par la 2.0.0, à l'identique
+    stats = remote.sync(dest)
+    assert not a.exists() and stats["refused"] == 1 and stats["downloaded"] == 0
+    assert _trash(dest) == ["usa/reload/voix_1.wav"]  # une seule copie à la corbeille
+    assert "usa/reload/voix_1.wav" in library_mod.read_refused(dest)
+    # GitHub a une nouvelle version, et la 2.0.0 la remet : à la corbeille aussi (une 2e copie)
+    remote.files["usa/reload/voix_1.wav"] = newer = _wav(value=0.4)
+    a.write_bytes(newer)
+    remote.sync(dest)
+    assert not a.exists() and len(_trash(dest)) == 2
+    # un son à toi, différent, posé à cet endroit : il reste
+    a.write_bytes(_wav(value=0.7))
+    remote.sync(dest)
+    assert a.exists() and len(_trash(dest)) == 2
+    # une voix renommée par le joueur puis remise à son nom : c'est son choix, elle reste
+    b = dest / "usa" / "reload" / "voix_2.wav"
+    renamed = lib.rename(b, "ma_voix")
+    lib.rename(renamed, "voix_2")
+    remote.sync(dest)
+    assert b.exists()
+
+
+def test_damaged_refused_list_does_not_bring_deleted_voices_back(tmp_path):
+    """MIGRATION-5 : .github_refus.json rempli de zéros (coupure de courant) : la voix supprimée
+    ne revient pas (copie de secours, sinon la corbeille)."""
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/voix_1.wav": _wav(value=0.2), "usa/reload/voix_2.wav": _wav(value=0.3)})
+    remote.sync(dest)
+    a = dest / "usa" / "reload" / "voix_1.wav"
+    SoundLibrary(dest).remove(a)
+    for backup in (True, False):
+        (dest / library_mod.REFUSED_FILE).write_bytes(b"\0" * 120)
+        if not backup:
+            (dest / ".github_refus.precedent.json").unlink(missing_ok=True)
+        stats = remote.sync(dest)
+        assert stats["downloaded"] == 0 and stats["refused"] == 1 and not a.exists()
+
+
+def test_damaged_manifest_comes_back_from_the_previous_version(tmp_path):
+    dest = tmp_path / "sounds"
+    remote = Remote({"usa/reload/voix_1.wav": _wav(value=0.2)})
+    remote.sync(dest)
+    remote.files["usa/reload/voix_2.wav"] = _wav(value=0.3)
+    remote.sync(dest)  # la version d'avant du manifeste est gardée à côté
+    mine = dest / "usa" / "reload" / "voix_1.wav"
+    mine.write_bytes(_wav(value=0.9))  # le joueur l'a modifiée : c'est la sienne
+    (dest / sync.MANIFEST).write_bytes(b"\0" * 200)
+    stats = remote.sync(dest)
+    assert stats["kept"] == 1 and stats["trashed"] == 0  # reconnue comme sa version, gardée
+
+
+def test_network_reuses_one_secure_connection_prepared_in_advance(monkeypatch):
+    """LONGUE-PARTIE-1 : préparer la connexion sécurisée (certificats de Windows) bloque Python
+    0,1 s ; pendant que le son tourne, ça coupait le faux micro. Elle est préparée une seule
+    fois (avant le son), puis la synchro et la mise à jour la réutilisent."""
+    import ssl
+    import urllib.request
+
+    from wt_soundboard import updater
+
+    made: list = []
+    real = ssl.create_default_context
+    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: made.append(1) or real(*a, **k))
+    monkeypatch.setattr(updater, "_tls", None)
+    assert updater.prepare_network() is True and len(made) == 1
+    seen: list = []
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, *a):
+            return b"ok"
+
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda req, timeout=None, context=None: seen.append(context) or Resp())
+    assert sync._get("https://api.github.com/x") == b"ok"
+    assert sync._get("https://raw.githubusercontent.com/y") == b"ok"
+    handlers: list = []
+
+    def fake_open(self, req, data=None, timeout=None):
+        handlers.extend(h for h in self.handlers if isinstance(h, urllib.request.HTTPSHandler))
+        return Resp()
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
+    updater._open_url("https://api.github.com/z", 4)
+    updater._open_url("https://api.github.com/z", 4)
+    assert seen == [updater.tls_context()] * 2
+    assert handlers and all(h._context is updater.tls_context() for h in handlers)
+    assert len(made) == 1  # aucune connexion sécurisée refaite en route
+    assert updater.tls_context().verify_mode == ssl.CERT_REQUIRED  # certificats vérifiés

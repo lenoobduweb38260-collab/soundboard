@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import stat
 import sys
 import threading
 import time
@@ -37,6 +38,133 @@ def replace_retrying(src: Path, dest: Path, tries: int = WRITE_TRIES, wait: floa
             time.sleep(wait)
 
 
+# ---------------------------------------------------------------- écritures sûres
+PREVIOUS_TAG = ".precedent"  # config.json -> config.precedent.json : la version d'avant, lisible
+
+
+def previous_path(path: Path) -> Path:
+    """Copie de secours d'un fichier de réglages : ``config.json`` -> ``config.precedent.json``."""
+    path = Path(path)
+    return path.with_name(path.stem + PREVIOUS_TAG + path.suffix)
+
+
+def _readable_json(raw: bytes) -> bool:
+    """Vrai si ``raw`` est un fichier de réglages lisible (un objet JSON, pas des zéros)."""
+    try:
+        return isinstance(json.loads(raw.decode("utf-8-sig")), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
+def _write_synced(path: Path, data: bytes) -> None:
+    """Écrit ``data`` dans ``path`` et force l'écriture sur le disque (coupure de courant)."""
+    with open(path, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def clear_read_only(path: Path) -> bool:
+    """Retire la marque « lecture seule » de ``path`` (Windows). Vrai si elle y était."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", None)
+    if attrs is not None:
+        marked = bool(attrs & getattr(stat, "FILE_ATTRIBUTE_READONLY", 1))
+    else:
+        marked = not st.st_mode & stat.S_IWUSR
+    if not marked:
+        return False
+    try:
+        os.chmod(path, stat.S_IMODE(st.st_mode) | stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        return False
+    return True
+
+
+def _replace_or_unlock(tmp: Path, dest: Path) -> None:
+    """``replace_retrying`` ; refusé parce que ``dest`` est en lecture seule : on retire cette
+    marque et on réessaie une fois. Encore refusé : ``ReadOnlySettings``."""
+    try:
+        replace_retrying(tmp, dest)
+    except PermissionError as exc:
+        if not clear_read_only(dest):
+            raise
+        log.warning("%s était en lecture seule : marque retirée", dest.name)
+        try:
+            replace_retrying(tmp, dest)
+        except PermissionError as again:
+            raise ReadOnlySettings(again.errno, again.strerror, str(dest)) from exc
+
+
+class ReadOnlySettings(PermissionError):
+    """Le fichier de réglages est en lecture seule et la marque n'a pas pu être retirée."""
+
+
+def keep_previous(path: Path) -> None:
+    """Range la version actuelle de ``path`` dans sa copie de secours (``previous_path``),
+    seulement si elle se relit bien : une version abîmée ne remplace jamais une bonne copie.
+    Ne lève jamais (la copie de secours ne doit pas bloquer la vraie sauvegarde)."""
+    path = Path(path)
+    backup = previous_path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return
+    if not _readable_json(raw):
+        return
+    try:
+        if backup.read_bytes() == raw:
+            return
+    except OSError:
+        pass
+    tmp = backup.with_name(f"{backup.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        _write_synced(tmp, raw)
+        _replace_or_unlock(tmp, backup)
+    except OSError as exc:
+        log.warning("Copie de secours de %s non faite : %s", path.name, exc)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def write_safely(path: Path, data: bytes, *, previous: bool = True) -> None:
+    """Écriture sûre d'un fichier de réglages : à côté (``.tmp`` forcé sur le disque), copie de
+    secours lisible de la version d'avant (``previous``), puis remplacement (``os.replace``).
+
+    Une coupure à n'importe quel moment laisse soit l'ancien fichier, soit le nouveau, jamais un
+    fichier à moitié écrit ou rempli de zéros. Lève ``OSError`` si l'écriture est impossible :
+    alors le fichier n'a pas changé.
+    """
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        _write_synced(tmp, data)
+        if previous:
+            keep_previous(path)
+        _replace_or_unlock(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def read_previous_json(path: Path) -> Any:
+    """La copie de secours de ``path`` (objet JSON), ou None si elle manque ou est abîmée."""
+    try:
+        raw = previous_path(path).read_bytes()
+        loaded = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
 DATA_FOLDER = "WT Soundboard"  # dossier des réglages et des sons, dans le profil Windows
 
 
@@ -60,16 +188,38 @@ def app_dir(*, frozen: bool | None = None, program: Path | None = None,
     if not (getattr(sys, "frozen", False) if frozen is None else frozen):
         return Path(__file__).resolve().parent.parent
     here = program if program is not None else exe_dir()
-    if (here / "config.json").is_file():
-        return here
     root = local if local is not None else (os.environ.get("LOCALAPPDATA", "")
                                             or str(Path.home() / "AppData" / "Local"))
-    return Path(root) / DATA_FOLDER
+    profile = Path(root) / DATA_FOLDER
+    if (here / "config.json").is_file():
+        # sauf si ce dossier a déjà été repris dans le profil : le joueur a posé l'exe « à la
+        # place de l'ancien » (LISEZ-MOI), ses sons et réglages à jour sont dans le profil
+        if _moved_to(profile, here):
+            return profile
+        return here
+    return profile
+
+
+def _moved_to(profile: Path, here: Path) -> bool:
+    """Vrai si ``profile`` a déjà repris pour de bon l'ancienne installation ``here``."""
+    try:
+        if Path(profile).resolve() == Path(here).resolve():
+            return False
+        status, folder = old_install_status(profile, check_folder=False)
+        return status == "done" and folder is not None and folder.resolve() == Path(here).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 # ce qu'une ancienne installation (2.0.0 : tout à côté de l'exe) range dans son dossier
 OLD_INSTALL_FOLDERS = ("sounds", "captures", "calibration")
 OLD_INSTALL_MAX_FILES = 20000  # garde-fou : un dossier énorme n'est pas une installation de l'appli
+OLD_INSTALL_PREFIX = "wtsoundboard"  # dossiers où l'on regarde un niveau plus bas (zip de la 1.0.0)
+MOVED_NOTE = "Tes sons ont déménagé.txt"  # laissé dans l'ancien dossier après une reprise réussie
+MOVED_NOTE_TEXT = ("Tes sons et tes réglages de WT Soundboard ont été copiés ici :\r\n{data}\r\n\r\n"
+                   "La nouvelle version travaille là-bas, même si tu la lances depuis ce dossier.\r\n"
+                   "Ce dossier-ci n'est plus utilisé : garde-le comme copie de secours, ou "
+                   "supprime-le si tu veux.\r\n")
 
 
 def _known_folders(home: Path | None = None) -> list[Path]:
@@ -121,20 +271,42 @@ def _looks_like_old_install(folder: Path) -> bool:
         return False
 
 
+def _candidate_folders(place: Path) -> list[Path]:
+    """``place``, ses sous-dossiers directs, et un niveau de plus dans ceux qui s'appellent
+    « WTSoundboard… » : le zip de la 1.0.0, extrait par Windows dans Téléchargements\\WTSoundboard,
+    range l'exe dans Téléchargements\\WTSoundboard\\WTSoundboard."""
+    try:
+        subdirs = sorted(p for p in place.iterdir() if p.is_dir())[:500]
+    except OSError:
+        return [place]
+    folders = [place] + subdirs
+    for sub in subdirs:
+        if not sub.name.casefold().startswith(OLD_INSTALL_PREFIX):
+            continue
+        try:
+            folders += sorted(p for p in sub.iterdir() if p.is_dir())[:50]
+        except OSError:
+            continue
+    return folders
+
+
 def find_old_install(*, data: Path | None = None, frozen: bool | None = None,
-                     places: list[Path] | None = None, program: Path | None = None) -> Path | None:
+                     places: list[Path] | None = None, program: Path | None = None,
+                     again: bool = False) -> Path | None:
     """Dossier d'une ancienne installation à reprendre, sinon None.
 
     Seulement pour l'exe, et seulement quand le dossier des données de cette version est encore
     vide (pas de config.json) : premier lancement d'un joueur qui avait la 2.0.0, avec ses sons
     et réglages à côté de l'ancien exe, et qui a posé le nouveau ailleurs. Cherche dans le
-    Bureau, les Téléchargements et les Documents (et leurs sous-dossiers directs). Si plusieurs
-    conviennent : le plus récemment utilisé.
+    Bureau, les Téléchargements et les Documents (et leurs sous-dossiers directs, plus un
+    niveau dans les dossiers « WTSoundboard… »). Si plusieurs conviennent : le plus récemment
+    utilisé. ``again`` : cherche même si cette version a déjà ses réglages (bouton « Reprendre
+    mes sons de l'ancienne version »).
     """
     if not (getattr(sys, "frozen", False) if frozen is None else frozen):
         return None
     data = Path(data) if data is not None else app_dir()
-    if (data / "config.json").exists():
+    if (data / "config.json").exists() and not again:
         return None
     skip = {Path(data).resolve(), Path(program or exe_dir()).resolve()}
     found: list[tuple[float, Path]] = []
@@ -142,10 +314,9 @@ def find_old_install(*, data: Path | None = None, frozen: bool | None = None,
         try:
             if not place.is_dir():
                 continue
-            folders = [place] + sorted(p for p in place.iterdir() if p.is_dir())[:500]
         except OSError:
             continue
-        for folder in folders:
+        for folder in _candidate_folders(place):
             try:
                 if folder.resolve() in skip or not _looks_like_old_install(folder):
                     continue
@@ -171,14 +342,183 @@ def remembered_old_install(data: Path) -> Path | None:
     return None
 
 
-def copy_old_install(old: Path, data: Path) -> int:
-    """Copie (jamais déplace) les réglages et les sons d'une ancienne installation.
+def _read_raw(path: Path) -> dict[str, Any] | None:
+    """Un config.json lu tel quel (objet JSON), ou None s'il manque ou est abîmé."""
+    try:
+        loaded = json.loads(Path(path).read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
 
-    Rien n'est écrasé dans ``data`` ; l'ancien dossier n'est pas touché. Rend le nombre de
-    fichiers copiés. Lève OSError si une copie échoue, ValueError si le dossier est énorme.
+
+# réglages que l'appli pose seule : ils ne disent rien de ce que le joueur a choisi
+_AUTO_KEYS = ("config_version", "first_run_done", "default_pack_done", "last_nation",
+              "old_install_dir", "old_install_done", "old_install_refused")
+
+
+def _player_choices(raw: dict[str, Any]) -> dict[str, Any]:
+    """Les réglages d'un config.json qui diffèrent de ceux de départ (choisis par le joueur)."""
+    return {k: v for k, v in raw.items()
+            if k in DEFAULTS and k not in _AUTO_KEYS and v != DEFAULTS[k]}
+
+
+def old_install_status(data: Path, *, check_folder: bool = True) -> tuple[str, Path | None]:
+    """Où en est la reprise de l'ancienne installation notée dans ``data/config.json`` :
+
+    - ``("", None)`` : aucune ancienne installation notée (ou son dossier a disparu) ;
+    - ``("done", dossier)`` : reprise réussie ;
+    - ``("refused", dossier)`` : le joueur a répondu « Non » ;
+    - ``("retry", dossier)`` : la copie a raté (disque plein…) : à reproposer.
+
+    Réglages écrits par la 2.1.0 (sans ``old_install_done``) : la reprise est jugée réussie si
+    on retrouve dans ``data`` au moins un réglage choisi dans l'ancienne version (ou s'il n'y
+    avait rien à reprendre) ; sinon elle a raté (ou le joueur a dit « Non ») : à reproposer.
+    ``check_folder`` : l'ancien dossier doit encore ressembler à une installation de l'appli.
     """
+    raw = _read_raw(Path(data) / "config.json")
+    folder = raw.get("old_install_dir") if raw else None
+    if not isinstance(folder, str) or not folder.strip():
+        return "", None
+    old = Path(folder)
+    try:
+        if not (old / "config.json").is_file() or (check_folder and not _looks_like_old_install(old)):
+            return "", None
+    except OSError:
+        return "", None
+    assert raw is not None
+    if raw.get("old_install_done") is True:
+        return "done", old
+    if raw.get("old_install_refused") is True:
+        return "refused", old
+    if "old_install_done" in raw:
+        return "retry", old
+    # config.json de la 2.1.0 : on regarde si les choix de l'ancienne version sont là
+    before = _read_raw(old / "config.json")
+    if before is None:
+        return "done", old  # rien de lisible à reprendre là-bas
+    wanted = _player_choices(before)
+    for key in ("pads", "templates"):
+        if before.get(key):
+            wanted[key] = before[key]
+    if not wanted:
+        return "done", old
+    if any(raw.get(key) == value for key, value in wanted.items()):
+        return "done", old
+    ids = {item.get("id") for key in ("pads", "templates") for item in raw.get(key) or []
+           if isinstance(item, dict)}
+    if any(isinstance(item, dict) and item.get("id") in ids
+           for key in ("pads", "templates") for item in before.get(key) or []):
+        return "done", old
+    return "retry", old
+
+
+def note_old_install(data: Path, old: Path, status: str) -> None:
+    """Note dans ``data/config.json`` l'ancienne installation et où en est sa reprise
+    (``status`` : « done », « refused » ou « retry »). Ne lève jamais."""
+    path = Path(data) / "config.json"
+    raw = _read_raw(path) if path.exists() else {}
+    if raw is None:
+        return  # config.json abîmé : l'appli s'en occupe (copie mise de côté)
+    raw["old_install_dir"] = str(old)
+    raw["old_install_done"] = status == "done"
+    raw["old_install_refused"] = status == "refused"
+    try:
+        Path(data).mkdir(parents=True, exist_ok=True)
+        write_safely(path, json.dumps(raw, indent=2, ensure_ascii=False).encode("utf-8"))
+    except OSError as exc:
+        log.warning("Reprise de l'ancienne installation non notée : %s", exc)
+
+
+def leave_moved_note(old: Path, data: Path) -> bool:
+    """Laisse dans l'ancien dossier un petit texte qui dit où sont les sons (ne lève jamais)."""
+    try:
+        (Path(old) / MOVED_NOTE).write_text(MOVED_NOTE_TEXT.format(data=data), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def merge_old_settings(old: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Réglages d'une ancienne installation repris PAR-DESSUS ceux de cette version, sans perdre
+    ce que le joueur a déjà changé ici : un réglage resté comme au départ prend la valeur de
+    l'ancienne version ; un réglage changé ici est gardé. Boutons et modèles : ceux des deux.
+    """
+    merged = dict(old)
+    for key, value in current.items():
+        if key in ("pads", "templates", "hotkeys", "config_version"):
+            continue
+        if key in ("first_run_done", "default_pack_done"):
+            merged[key] = old.get(key) is True or value is True
+        elif key == "last_nation":
+            merged[key] = value or old.get(key, "")
+        elif key not in DEFAULTS or key in _AUTO_KEYS or value != DEFAULTS[key]:
+            merged[key] = value
+    hotkeys = dict(old.get("hotkeys") or {}) if isinstance(old.get("hotkeys"), dict) else {}
+    mine = current.get("hotkeys") if isinstance(current.get("hotkeys"), dict) else {}
+    for name, key in mine.items():
+        if key != DEFAULTS["hotkeys"].get(name) or name not in hotkeys:
+            hotkeys[name] = key
+    if "hotkeys" in old or "hotkeys" in current:
+        merged["hotkeys"] = hotkeys
+    for key in ("pads", "templates"):
+        if key not in old and key not in current:
+            continue
+        before = [i for i in old.get(key) or [] if isinstance(i, dict)] \
+            if isinstance(old.get(key), list) else []
+        seen = {i.get("id") for i in before}
+        merged[key] = before + [i for i in (current.get(key) if isinstance(current.get(key), list)
+                                            else []) if isinstance(i, dict) and i.get("id") not in seen]
+    versions = [v for v in (old.get("config_version"), current.get("config_version"))
+                if isinstance(v, int) and not isinstance(v, bool)]
+    if versions and len(versions) == 2:
+        merged["config_version"] = min(versions)  # les règles de reprise d'une vieille config jouent
+    else:
+        merged.pop("config_version", None)
+    return merged
+
+
+def _truncated_copy(src: Path, dest: Path) -> bool:
+    """Vrai si ``dest`` est le début de ``src`` (copie coupée net : disque plein…)."""
+    try:
+        have, want = dest.stat().st_size, src.stat().st_size
+        if have >= want:
+            return False
+        with open(dest, "rb") as a, open(src, "rb") as b:
+            return a.read() == b.read(have)
+    except OSError:
+        return False
+
+
+def _copy_content(src: Path, dest: Path) -> None:
+    """Copie le contenu (pas la marque « lecture seule ») à côté, puis renomme : jamais un
+    fichier à moitié copié sous le vrai nom, même si le disque se remplit."""
     import shutil
 
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        shutil.copyfile(src, tmp)
+        try:
+            st = src.stat()
+            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        except OSError:
+            pass
+        os.replace(tmp, dest)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
+    """Copie (jamais déplace) les réglages et les sons d'une ancienne installation.
+
+    Rien n'est écrasé dans ``data`` (sauf une copie coupée net d'une reprise ratée, recopiée en
+    entier) ; l'ancien dossier n'est pas touché. Chaque fichier est copié à côté puis renommé.
+    Réglages : ``config.json`` copié s'il n'y en a pas encore ; sinon (reprise refaite après
+    une panne) fusionné avec ceux de cette version (``merge_old_settings``). Rend le nombre
+    de fichiers copiés. Lève OSError si une copie échoue, ValueError si le dossier est énorme.
+    """
     old, data = Path(old), Path(data)
     data.mkdir(parents=True, exist_ok=True)
     folders = list(OLD_INSTALL_FOLDERS)
@@ -195,19 +535,37 @@ def copy_old_install(old: Path, data: Path) -> int:
         if not src.is_dir():
             continue
         for path in src.rglob("*"):
-            if path.is_file():
+            if path.is_file() and not path.name.endswith(".part"):
                 files.append((path, data / path.relative_to(old)))
                 if len(files) > OLD_INSTALL_MAX_FILES:
                     raise ValueError("trop de fichiers dans l'ancien dossier")
-    files.append((old / "config.json", data / "config.json"))  # en dernier : la copie est finie
     copied = 0
     for src, dest in files:
-        if dest.exists():
+        if dest.exists() and not _truncated_copy(src, dest):
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
+        _copy_content(src, dest)
+        copied += 1
+    if not with_settings:
+        return copied
+    # en dernier : la copie des sons est finie
+    target = data / "config.json"
+    if not target.exists():
+        _write_synced_replace(target, (old / "config.json").read_bytes())
+        return copied + 1
+    before, now = _read_raw(old / "config.json"), _read_raw(target)
+    if before is None or now is None:
+        return copied  # l'un des deux est abîmé : on ne mélange rien
+    merged = merge_old_settings(before, now)
+    if merged != now:
+        write_safely(target, json.dumps(merged, indent=2, ensure_ascii=False).encode("utf-8"))
         copied += 1
     return copied
+
+
+def _write_synced_replace(path: Path, data: bytes) -> None:
+    """Écrit ``path`` à côté (forcé sur le disque), puis renomme (pas de copie de secours)."""
+    write_safely(path, data, previous=False)
 
 
 DEFAULTS: dict[str, Any] = {
@@ -278,6 +636,10 @@ DEFAULTS: dict[str, Any] = {
     # dossier d'une ancienne installation (2.0.0) trouvée au premier lancement : tant qu'il existe,
     # l'appli tient aussi son verrou, pour que l'ancien exe ne s'ouvre pas en même temps
     "old_install_dir": "",
+    # --- reprise de l'ancienne version (ajouts groupés) ---
+    "old_install_done": False,  # sons et réglages de old_install_dir bien copiés
+    "old_install_refused": False,  # le joueur a répondu « Non » (le bouton des Réglages reste)
+    "old_exe_kept": [],  # anciens WTSoundboard*.exe que le joueur a voulu garder (plus demandé)
     "check_updates": True,
     "default_pack_done": False,
     # petits sons dans le casque (jamais dans le micro) pour F9 pause / F10 nation en jeu
@@ -439,6 +801,10 @@ def _coerce(key: str, value: Any, default: Any) -> Any:
     return value
 
 
+RESTORED_TEXT = ("Tes réglages étaient abîmés (coupure de courant ?). Je les ai remis comme "
+                 "à la sauvegarde d'avant.")
+
+
 class Config:
     def __init__(self, path: Path | None = None):
         # un config.json donné explicitement (tests, mode portable) : tout reste dans son dossier
@@ -489,6 +855,12 @@ class Config:
             log.warning("config.json abîmé : %s", exc)
             backup = self._keep_damaged_copy(raw)
             self._set_aside = backup is None
+            previous = read_previous_json(self.path)
+            if previous is not None:  # coupure de courant pendant une sauvegarde : la version d'avant
+                log.warning("config.json repris de %s", previous_path(self.path).name)
+                self._apply(previous)
+                self.load_error = RESTORED_TEXT
+                return
             self.load_error = ("Tes réglages étaient abîmés : l'appli repart avec les réglages "
                                "de départ." + (f" L'ancien fichier est gardé ici : {backup.name}"
                                                if backup else ""))
@@ -558,22 +930,19 @@ class Config:
 
     # ------------------------------------------------------------ écriture
     def save(self) -> None:
-        """Écrit config.json (fichier temporaire puis renommage ; un seul thread à la fois)."""
+        """Écrit config.json (``write_safely`` : fichier temporaire forcé sur le disque, copie
+        de secours, puis renommage ; un seul thread à la fois). ``ReadOnlySettings`` si le
+        fichier est en lecture seule pour de bon."""
         with self._save_lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex[:8]}.tmp")
-            try:
-                tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
-                if self._set_aside and self.path.exists():
-                    # l'ancien fichier n'a pas pu être relu : on le garde au lieu de l'écraser
-                    os.replace(self.path, self._backup_path())
-                replace_retrying(tmp, self.path)
-                self._set_aside = False
-            finally:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            data = json.dumps(self.data, indent=2, ensure_ascii=False).encode("utf-8")
+            if self._set_aside and self.path.exists():
+                # l'ancien fichier n'a pas pu être relu : on le garde au lieu de l'écraser
+                os.replace(self.path, self._backup_path())
+            # à côté, forcé sur le disque, version d'avant gardée (config.precedent.json),
+            # puis remplacement ; lecture seule retirée si besoin
+            write_safely(self.path, data)
+            self._set_aside = False
 
     # ------------------------------------------------------------ chemins
     def resolve(self, relative: str) -> Path:

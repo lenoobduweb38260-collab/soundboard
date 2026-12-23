@@ -1090,3 +1090,55 @@ def test_add_array_accepts_numpy_sample_rates(tmp_path):
     for bad in (0, 500, 10 ** 7, "44100", None, True, float("nan"), 10 ** 400):
         with pytest.raises(LibraryError):
             lib.add_array(x, bad, "usa", "reload", "bad")
+
+
+# ------------------------------------------------------------------ écritures sûres (MIGRATION-4, -5)
+def test_damaged_sound_settings_come_back_from_the_previous_version(tmp_path):
+    """library.json rempli de zéros (coupure de courant) : les réglages des sons reviennent de
+    la version d'avant, gardée à côté."""
+    root, lib = _tree(tmp_path)
+    a, b = root / "germany" / "reload" / "a.wav", root / "germany" / "reload" / "b.wav"
+    lib.set_enabled(a, False)
+    lib.set_volume(b, 0.4)  # la version d'avant (a décoché) est gardée
+    assert (root / "library.precedent.json").exists()
+    good = (root / library.META_FILE).read_bytes()
+    (root / library.META_FILE).write_bytes(b"\0" * len(good))
+    again = SoundLibrary(root)
+    assert again.meta_error is None and not again.is_enabled(a)
+    assert (root / "library.abime.json").exists()
+
+
+def _refused_voice(tmp_path):
+    root, lib = _tree(tmp_path)
+    a = root / "germany" / "reload" / "a.wav"
+    import hashlib
+
+    data = a.read_bytes()
+    sha = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # comme Git
+    (root / ".github_sync.json").write_text(json.dumps({"germany/reload/a.wav": sha}), "utf-8")
+    lib.remove(a)  # à la corbeille + refusée
+    return root, lib, sha
+
+
+def test_damaged_refused_list_comes_back_from_the_previous_version(tmp_path):
+    root, lib, sha = _refused_voice(tmp_path)
+    library.update_refused(root, add={"usa/reload/x.wav": "s1"})  # garde la version d'avant
+    good = (root / library.REFUSED_FILE).read_bytes()
+    (root / library.REFUSED_FILE).write_bytes(b"\0" * len(good))
+    assert library.read_refused(root) == {"germany/reload/a.wav": sha}
+
+
+def test_damaged_refused_list_without_copy_is_found_again_in_the_trash(tmp_path):
+    """Liste des refusés illisible et sans copie : les voix de GitHub qui sont dans la corbeille
+    (et plus à leur place) restent refusées, au lieu de toutes revenir."""
+    root, lib, sha = _refused_voice(tmp_path)
+    (root / library.REFUSED_FILE).write_bytes(b"\0" * 80)
+    (root / ".github_refus.precedent.json").unlink(missing_ok=True)
+    assert library.read_refused(root) == {"germany/reload/a.wav": sha}
+    library.update_refused(root, add={"usa/reload/x.wav": "s1"})  # réparée à l'écriture suivante
+    assert json.loads((root / library.REFUSED_FILE).read_text("utf-8"))["sounds"] == {
+        "germany/reload/a.wav": sha, "usa/reload/x.wav": "s1"}
+    # « Tout remettre » : la liste et sa copie s'en vont ensemble
+    library.update_refused(root, drop=["germany/reload/a.wav", "usa/reload/x.wav"])
+    assert not (root / library.REFUSED_FILE).exists()
+    assert not (root / ".github_refus.precedent.json").exists()

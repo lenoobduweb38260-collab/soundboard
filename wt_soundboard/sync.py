@@ -22,12 +22,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from wt_soundboard.config import write_safely
 from wt_soundboard.library import (
     _FORBIDDEN,
     _WINDOWS_RESERVED,
     AUDIO_EXTS,
     TRASH,
     LibraryError,
+    _read_manifest_file,
     read_deleted,
     read_refused,
     unique_path,
@@ -51,8 +53,10 @@ def git_blob_sha(data: bytes) -> str:
 
 
 def _get(url: str, timeout: float = 20) -> bytes:
+    from wt_soundboard.updater import tls_context  # la connexion sécurisée préparée une fois
+
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=tls_context()) as resp:
         return resp.read()
 
 
@@ -130,13 +134,9 @@ def _local_paths(remote: dict[str, str]) -> tuple[dict[str, str], list[str]]:
 
 
 def _write_manifest(manifest_path: Path, manifest: dict[str, str]) -> None:
-    """Écriture atomique du manifeste (.part puis remplacement)."""
-    tmp = manifest_path.with_name(f"{MANIFEST}.{uuid.uuid4().hex[:8]}.part")
-    try:
-        tmp.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
-        tmp.replace(manifest_path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    """Écriture sûre du manifeste : à côté, forcée sur le disque, version d'avant gardée
+    (``.github_sync.precedent.json``), puis remplacement."""
+    write_safely(manifest_path, json.dumps(manifest, indent=1).encode("utf-8"))
 
 
 def _local_sha(path: Path) -> str | None:
@@ -245,12 +245,7 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     manifest_path = dest / MANIFEST
-    try:
-        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-        previous: dict[str, str] = {k: v for k, v in loaded.items()
-                                    if isinstance(k, str) and isinstance(v, str)}
-    except (OSError, ValueError, AttributeError, RecursionError):
-        previous = {}
+    previous: dict[str, str] = _read_manifest_file(manifest_path)  # abîmé : sa copie de secours
 
     progress("Recherche des sons sur GitHub…")
     branch, listed = remote_sounds(repo, branch, fetch=fetch)
@@ -281,11 +276,14 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
         progress(f"Laissé de côté pour cette fois : {_where(rel)}")
 
     refused = _refused_now(dest, files, previous)
+    deleted = read_deleted(dest)  # (pas celles que le joueur a renommées ou rangées ailleurs)
     todo: list[str] = []
     for rel, sha in files.items():
         if rel in refused:  # supprimé par le joueur : jamais remis
             stats["refused"] += 1
             not_done(rel)
+            if rel in deleted:  # remise par une ancienne version de l'appli ?
+                _trash_returned(dest, rel, {refused[rel], sha}, library)
             continue
         try:
             state = _state(dest / rel, sha, previous.get(rel))
@@ -375,6 +373,31 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
     _refuse_trashed_meanwhile(dest, arrived, files)
     _write_manifest(manifest_path, manifest)
     return stats
+
+
+def _trash_returned(dest: Path, rel: str, github: set[str], library: Any = None) -> bool:
+    """Une voix refusée (supprimée par le joueur) est de retour à sa place, à l'identique d'une
+    version de GitHub : c'est une ancienne version de l'appli (qui ne connaît pas les refusés)
+    qui l'a retéléchargée. Elle repart à la corbeille sans bruit ; si la corbeille en a déjà une
+    copie identique, elle est simplement effacée. Un fichier différent (un son à toi posé à cet
+    endroit) n'est jamais touché. Vrai si la voix a été retirée. Ne lève jamais."""
+    local = dest / rel
+    try:
+        have = _local_sha(local)
+        if have is None or have not in github:
+            return False
+        folder = (dest / TRASH / rel).parent
+        pattern = glob.escape(local.stem) + "*" + glob.escape(local.suffix)
+        if folder.is_dir() and any(_local_sha(p) == have for p in folder.glob(pattern)):
+            local.unlink()
+        else:
+            target = _to_trash(dest, rel)
+            _settings_follow(library, local, target)
+        log.info("Synchro : %s remise à la corbeille (revenue par une ancienne version)", rel)
+        return True
+    except OSError as exc:
+        log.warning("Synchro : voix revenue %s laissée en place (%s)", rel, exc)
+        return False
 
 
 def _refuse_trashed_meanwhile(dest: Path, arrived: list[str], files: dict[str, str]) -> None:
