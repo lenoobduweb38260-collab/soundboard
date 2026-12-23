@@ -929,7 +929,7 @@ def test_overlay_warns_about_bans_before_turning_on(app, page, overlay_answer):
     assert page.overlay is None and app.cfg["arty_overlay"] is False
     assert not page.overlay_switch.get() and app.cfg.get("arty_overlay_ok") is not True
     page.quick_button.invoke()  # la saisie rapide a besoin de la mini-fenêtre : même question
-    pump(app, 0.2)
+    pump(app, 0.5)
     assert len(overlay_answer.asked) == 2 and page.overlay is None and not app.cfg["arty_overlay"]
     app.engine.post("hotkey", "arty_quick")  # par le raccourci aussi
     pump(app, 0.3)
@@ -1002,8 +1002,9 @@ def test_overlay_never_takes_the_keyboard_outside_quick_entry(app, page):
 
 
 def test_quick_entry(app, page):
-    page.quick_button.invoke()  # coche la mini-fenêtre toute seule
-    pump(app, 0.2)
+    page.quick_button.invoke()  # allume la mini-fenêtre (après l'avertissement)
+    # (Windows rend le clavier à l'appli quand la question se ferme : la saisie commence après)
+    assert pump_until(app, lambda: page.overlay is not None and page.overlay.quick)
     over = page.overlay
     assert app.cfg["arty_overlay"] is True and over.quick and shown(over.entry_row)
     assert text_of(over.hint_label) == overlay_mod.HINT_QUICK
@@ -1175,6 +1176,7 @@ def test_close_with_windows_open(tmp_path, fake_grab):
     pump(a, 0.2)
     page = a.pages["artillery"]
     page.quick_button.invoke()
+    assert pump_until(a, lambda: page.overlay is not None and page.overlay.quick)
     measure = open_measure(a, page)
     page.map_button.invoke()  # déjà ouverte : pas de deuxième photo
     pump(a, 0.4)
@@ -1411,8 +1413,7 @@ def test_quick_entry_is_refused_during_the_photo_and_the_measure(app, page, monk
     page.measure.close()
     pump(app, 0.1)
     page.quick_button.invoke()  # après : de nouveau possible
-    pump(app, 0.1)
-    assert page.overlay is not None and page.overlay.quick
+    assert pump_until(app, lambda: page.overlay is not None and page.overlay.quick)
     page.overlay.end_quick()
 
 
@@ -1429,7 +1430,7 @@ def test_quick_entry_mutes_buttons_and_hotkeys_while_typing(tmp_path, monkeypatc
         played.clear()
 
         page.quick_button.invoke()
-        pump(a, 0.1)
+        assert pump_until(a, lambda: page.overlay is not None and page.overlay.quick)
         over = page.overlay
         assert over.quick and a.inputs.fire_key == "mouse_left"  # le tir à la souris reste branché
         for key in "612":  # le joueur tape 612

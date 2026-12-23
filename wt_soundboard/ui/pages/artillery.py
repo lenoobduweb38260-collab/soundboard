@@ -24,6 +24,7 @@ from wt_soundboard.ui.theme import px
 
 MAX_DISTANCE = 3000
 HIDE_DELAY_MS = 280  # le temps que nos fenêtres disparaissent de l'écran avant la photo
+QUICK_AFTER_ASK_MS = 300  # après la question : Windows rend d'abord le clavier à l'appli
 TEST_SHOT_BELOW_M = 300.0
 TABLE_COLUMNS = 4
 
@@ -123,6 +124,7 @@ class ArtilleryPage(Page):
         self._keys_muted = False  # raccourcis suspendus pendant la saisie rapide
         self._app_hidden = False
         self._hide_job: str | None = None
+        self._quick_wait_job: str | None = None
         self._table_gun = ""
         self._table_cells: list[tuple[int, ttk.Label, ttk.Label]] = []
         self._table_mark: int | None = None
@@ -802,15 +804,31 @@ class ArtilleryPage(Page):
         """Saisie rapide : la mini-fenêtre prend le clavier le temps de taper la distance."""
         if self._capturing or (self.measure is not None and not self.measure.closed):
             return  # photo ou mesure en cours : la mini-fenêtre reste cachée
-        if not self.overlay_var.get() and not self.turn_on_overlay():
-            return  # la saisie rapide a besoin de la mini-fenêtre : le joueur a dit non
-        if self._capturing or (self.measure is not None and not self.measure.closed):
-            return  # (une photo a pu commencer pendant la question)
+        if not self.overlay_var.get():
+            if not self.turn_on_overlay():
+                return  # la saisie rapide a besoin de la mini-fenêtre : le joueur a dit non
+            # la question vient de se fermer et Windows rend le clavier à l'appli juste après :
+            # commencée tout de suite, la saisie se fermerait aussitôt (« clic ailleurs »)
+            self._cancel_quick_wait()
+            self._quick_wait_job = self.after(QUICK_AFTER_ASK_MS, self._quick_after_ask)
+            return
         self._apply_overlay()
         if self.overlay is not None:
             self.overlay.begin_quick()
             if self.overlay.quick:
                 self._mute_keys()
+
+    def _quick_after_ask(self) -> None:
+        self._quick_wait_job = None
+        self.quick_entry()
+
+    def _cancel_quick_wait(self) -> None:
+        if self._quick_wait_job is not None:
+            try:
+                self.after_cancel(self._quick_wait_job)
+            except tk.TclError:
+                pass
+            self._quick_wait_job = None
 
     def _mute_keys(self) -> None:
         """Pendant la saisie rapide, les chiffres tapés ne doivent pas déclencher de bouton ni de
@@ -857,6 +875,7 @@ class ArtilleryPage(Page):
             return False
 
     def on_close(self) -> None:
+        self._cancel_quick_wait()
         if self._hide_job is not None:
             try:
                 self.after_cancel(self._hide_job)
