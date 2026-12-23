@@ -2515,6 +2515,9 @@ def main() -> None:
     """
     from wt_soundboard import config as config_mod
 
+    # l'exe tient son dossier dans %TEMP% dès le début, même s'il s'arrête sur un message (« déjà
+    # ouverte »…) : une autre copie qui fait le ménage n'y touche pas (tempclean.py)
+    tempclean.protect()
     # avant tout message : sinon Windows agrandit les boîtes en flou à 125 / 150 %
     theme.enable_dpi_awareness()
     _set_app_id()

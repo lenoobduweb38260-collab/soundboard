@@ -242,6 +242,53 @@ def test_app_starts_the_cleaning_before_the_window():
     assert source.index("tempclean.start_in_background()") < source.index("app = App(")
 
 
+def test_protect_holds_the_marker_once_and_only_in_the_exe(monkeypatch, tmp_path, held):
+    mine = _unpacked(tmp_path, "_MEI999")
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert not tempclean.protect() and held == []  # depuis le code source : rien
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(mine), raising=False)
+    monkeypatch.setattr(tempclean.sys, "platform", "linux")
+    assert not tempclean.protect() and held == []  # hors de Windows : rien
+    monkeypatch.setattr(tempclean.sys, "platform", "win32")
+    assert tempclean.protect() and tempclean.protect()
+    monkeypatch.setattr(tempclean, "clean", lambda temp, own: None)
+    thread = tempclean.start_in_background(delay=0)
+    assert thread is not None
+    thread.join(5)
+    assert [Path(f.name) for f in held] == [mine / tempclean.MARKER_NAME]  # ouvert une seule fois
+
+
+@pytest.mark.parametrize("newer", [False, True])
+def test_a_copy_stopped_on_a_message_already_holds_its_folder(monkeypatch, tmp_path, newer):
+    """Une copie de trop s'arrête sur « déjà ouverte » (ou « ferme l'ancienne version ») sans
+    lancer le ménage. Le joueur peut laisser ce message des heures : son dossier doit déjà être
+    tenu, sinon une copie lancée plus tard (l'autre fermée entre-temps) l'efface sous ses pieds."""
+    pytest.importorskip("tkinter")
+    from wt_soundboard.ui import app as app_mod
+
+    monkeypatch.setenv("WT_SOUNDBOARD_DIR", str(tmp_path))
+    events: list = []
+    monkeypatch.setattr(app_mod.tempclean, "protect", lambda: events.append("tient") or True)
+    monkeypatch.setattr(app_mod.tempclean, "start_in_background",
+                        lambda: events.append("ménage"))
+
+    def lock(base, **kwargs):
+        events.append("verrou")
+        return False, None
+
+    monkeypatch.setattr(app_mod, "single_instance", lock)
+    monkeypatch.setattr(app_mod, "show_existing_window", lambda: False)
+    monkeypatch.setattr(app_mod, "is_new_download", lambda: newer)
+    monkeypatch.setattr(app_mod, "_tell_before_start",
+                        lambda text, kind="info": events.append("message"))
+    monkeypatch.setattr(app_mod, "App", lambda *a, **k: pytest.fail("pas de fenêtre"))
+    with pytest.raises(SystemExit) as stop:
+        app_mod.main()
+    assert stop.value.code == 0
+    assert events == ["tient", "verrou", "message"]
+
+
 # ---------------------------------------------------------------- vrais verrous de Windows
 @pytest.mark.skipif(sys.platform != "win32", reason="verrous de fichiers de Windows")
 def test_windows_refuses_to_rename_a_folder_with_an_open_file(tmp_path):

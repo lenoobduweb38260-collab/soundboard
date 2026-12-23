@@ -15,11 +15,12 @@ Règles (chacune a son essai dans ``tests/test_tempclean.py``) :
 - jamais un dossier récent (:data:`MIN_AGE_S`) : une autre copie est peut-être en train de se
   déballer ;
 - jamais le dossier d'une autre copie de l'appli qui tourne encore : chaque copie garde son
-  fichier témoin OUVERT tant qu'elle tourne (:func:`hold`), et le dossier est d'abord RENOMMÉ,
-  puis effacé. Sous Windows, un dossier dont un fichier est ouvert ne peut pas être renommé : le
-  renommage échoue sans bruit et on n'efface rien du tout (effacer directement aurait retiré une
-  partie de ses fichiers avant de buter sur ceux qui sont tenus). Les DLL chargées ne suffisent
-  pas : mesuré sous Windows, un dossier dont une DLL est chargée se renomme quand même ;
+  fichier témoin OUVERT tant qu'elle tourne (:func:`protect`, tout au début de ``main()`` : aussi
+  une copie de trop qui attend devant le message « déjà ouverte »), et le dossier est d'abord
+  RENOMMÉ, puis effacé. Sous Windows, un dossier dont un fichier est ouvert ne peut pas être
+  renommé : le renommage échoue sans bruit et on n'efface rien du tout (effacer directement aurait
+  retiré une partie de ses fichiers avant de buter sur ceux qui sont tenus). Les DLL chargées ne
+  suffisent pas : mesuré sous Windows, un dossier dont une DLL est chargée se renomme quand même ;
 - un dossier renommé (:data:`TRASH_SUFFIX`) mais pas fini d'effacer (appli fermée en plein
   milieu) est fini au lancement suivant.
 
@@ -140,6 +141,20 @@ def hold(folder: Path) -> bool:
     return True
 
 
+def protect() -> bool:
+    """Garde ouvert le fichier témoin de l'exe en cours (sous Windows), une seule fois : à appeler
+    tout au début, avant toute question ou tout message. Une copie de trop (« déjà ouverte »,
+    « ferme l'ancienne version ») peut rester des heures devant son message sans jamais lancer
+    le ménage : sans ça, une autre copie lancée plus tard effacerait son dossier sous ses pieds.
+    Vrai si le dossier est protégé."""
+    own = own_folder()
+    if own is None or not sys.platform.startswith("win"):
+        return False
+    if any(not marker.closed for marker in _held):
+        return True
+    return hold(own)
+
+
 def own_folder() -> Path | None:
     """Le dossier où l'exe en cours s'est déballé (``None`` depuis le code source)."""
     here = getattr(sys, "_MEIPASS", None)
@@ -151,7 +166,7 @@ def start_in_background(*, delay: float = START_DELAY_S) -> threading.Thread | N
     own = own_folder()
     if own is None or not sys.platform.startswith("win"):
         return None
-    hold(own)  # tout de suite (rapide), pas dans le fil : pour les copies lancées après
+    protect()  # (déjà fait au début de main()) : pas dans le fil, pour les copies lancées après
 
     def work() -> None:
         time.sleep(delay)
