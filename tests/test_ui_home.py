@@ -1314,9 +1314,10 @@ def test_help_texts_answer_the_known_problems(app):
     assert home.SQUAD_ONLY in blob and help_mod.RISK_TITLE in blob
     assert help_mod.OVERLAY_WARNING in blob  # Hell Let Loose : la mini-fenêtre
     assert "sauf si le jeu est lancé en administrateur" in blob and "appuie aussi sur Fn" in blob
-    # « Tout couper » en jeu : la touche réglée (aucune au départ : où la donner)
-    assert app.cfg["hotkeys"]["stop"] == ""
-    assert "donne une touche à « Couper tous les sons » dans Réglages, onglet « Raccourcis »" in blob
+    # « Tout couper » en jeu : la touche réglée, ou où en donner une
+    assert help_mod.stop_text(app.cfg["hotkeys"]) in blob
+    assert ("donne une touche à « Couper tous les sons » dans Réglages, onglet « Raccourcis »"
+            in help_mod.stop_text({"stop": ""}))
     assert help_mod.STOP_KEY_NAME == app_mod.HOTKEY_LABELS["stop"]  # (le nom dans Réglages)
     assert "Ce que l'appli fait sur ton PC" in blob
     assert "en avion, mets-la en pause (F9)" in blob
