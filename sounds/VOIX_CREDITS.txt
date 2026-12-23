@@ -3,6 +3,8 @@ VOIX DE DÉMONSTRATION
 Les fichiers voix_1.mp3, voix_2.mp3… des dossiers <nation>/reload sont des voix de synthèse
 (fabriquées par ordinateur, aucune vraie personne, aucun extrait de jeu ou de film).
 Tu peux les supprimer ou les remplacer par tes propres sons quand tu veux.
+Elles ont toutes la même force, la même que les sons que tu fais dans l'éditeur
+(case « Mettre au bon niveau ») : aucun tir n'est plus fort qu'un autre.
 
 Moteurs de voix utilisés :
 - Kokoro (modèle Kokoro-82M, licence Apache 2.0) : la plupart des voix.

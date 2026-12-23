@@ -23,6 +23,7 @@ from wt_soundboard.fx import battle, cine, foley, scenes, voicefx
 ROOT = Path(__file__).resolve().parent.parent
 SR = 44100
 CEIL = 10 ** (scenes.CEILING_DB / 20)
+LEVEL = -18.0  # le niveau commun de tous les sons (fx.TARGET_LUFS)
 
 
 def synth_voice(sr: int = 44100, dur: float = 1.5, f0: float = 118.0) -> np.ndarray:
@@ -126,7 +127,8 @@ def test_recipe_kept():
     assert (r["voice_crest_db"], r["duck0_engine_db"]) == (11.5, -12.0)
     assert (r["bat_static_db"], r["bat_static_cap_db"], r["bat_squelch_in_db"]) == (-26.0, -9.0, -6.0)
     assert r["tir_engine"] == (1.45, 0.6) and r["squelch_gap"] == 0.005 and r["alerte_v1_explosion"] is True
-    assert (scenes.TARGET_LUFS, scenes.CEILING_DB, scenes.VREF_DB) == (-16.0, -1.6, -24.0)
+    assert (scenes.TARGET_LUFS, scenes.CEILING_DB, scenes.VREF_DB) == (-18.0, -1.6, -24.0)
+    assert scenes.TARGET_LUFS == fx.TARGET_LUFS == LEVEL  # un seul niveau pour tous les sons
     assert (scenes.RATIO_MIN, scenes.RATIO_SPEECH_MIN, scenes.RATIO_100_MIN, scenes.MAX_TOTAL) == (15.0, 12.5, 6.0, 3.94)
 
 
@@ -149,7 +151,7 @@ def test_scene_rules(scene, voice, warm, tmp_path, monkeypatch):
     assert np.array_equal(voice, before)                      # l'entrée n'est pas modifiée
     assert 2.0 <= len(y) / SR <= 4.5
     assert float(np.max(np.abs(y))) <= CEIL + 1e-4
-    assert abs(scenes.lufs(y) + 16.0) <= 0.3
+    assert abs(scenes.lufs(y) - LEVEL) <= 0.3
     # même graine -> même son, et c'est bien le mixeur d'origine qui est appelé
     y2, info = scenes.render_scene(voice, SR, scene, 3)
     assert np.array_equal(y, y2)
@@ -239,13 +241,13 @@ def test_scene_stereo_int16_nan(voice):
 
 def test_scene_on_non_voice_sound():
     """« Habiller n'importe quel son » : un train de clics très pointu passe sans plantage. Le niveau peut
-    rester un peu sous -16 LUFS (le limiteur n'écrase pas tout), jamais au-dessus du plafond."""
+    rester un peu sous le niveau visé (le limiteur n'écrase pas tout), jamais au-dessus du plafond."""
     x = np.zeros(int(1.2 * SR), np.float32)
     x[::2205] = 0.9
     y, sr = fx.apply_scene(x, SR, "bataille", seed=1)
     check_audio(y, sr)
     assert float(np.max(np.abs(y))) <= CEIL + 1e-4
-    assert -19.0 <= scenes.lufs(y) <= -15.7
+    assert LEVEL - 3.0 <= scenes.lufs(y) <= LEVEL + 0.3
 
 
 @pytest.mark.parametrize("rate,scene", [(8000, "tir"), (16000, "cinema"), (48000, "bataille"),
@@ -255,7 +257,7 @@ def test_scene_other_sample_rates(rate, scene):
     y, sr = fx.apply_scene(x, rate, scene, seed=5)
     check_audio(y, sr)
     assert 2.0 <= len(y) / SR <= 4.5
-    assert abs(scenes.lufs(y) + 16.0) <= 0.3
+    assert abs(scenes.lufs(y) - LEVEL) <= 0.3
     assert float(np.max(np.abs(y))) <= CEIL + 1e-4
 
 
@@ -267,7 +269,7 @@ def test_scene_long_voice_is_not_cut():
     assert info["voice_len_s"] > 7.0                                         # (silences de bord rognés)
     assert info["dur_s"] > 8.05                                              # plus long qu'un bloc de fond (8 s)
     assert len(y) / SR >= info["intro_s"] + info["voice_len_s"] + 0.5
-    assert np.all(np.isfinite(y)) and abs(info["lufs"] + 16.0) <= 0.3
+    assert np.all(np.isfinite(y)) and abs(info["lufs"] - LEVEL) <= 0.3
     i0, i1 = info["voice_i0"], info["voice_i1"]
     last = info["_voice"][i1 - SR // 2: i1]
     assert float(np.sqrt(np.mean(last.astype(np.float64) ** 2))) > 1e-3     # la fin de la voix est là
@@ -427,7 +429,7 @@ def test_normalize(voice):
     for gain in (0.05, 1.0, 4.0):
         y = fx.normalize(voice * gain, SR)
         assert y.dtype == np.float32 and y.shape == voice.shape and np.all(np.isfinite(y))
-        assert abs(scenes.lufs(y, SR) + 16.0) <= 0.2
+        assert abs(scenes.lufs(y, SR) - LEVEL) <= 0.2
         assert float(np.max(np.abs(y))) <= ceil + 1e-6
     y = fx.normalize(voice, SR, target_lufs=-23.0, ceiling_db=-6.0)
     assert abs(scenes.lufs(y, SR) + 23.0) <= 0.2 and float(np.max(np.abs(y))) <= 10 ** (-6 / 20) + 1e-6
@@ -435,12 +437,12 @@ def test_normalize(voice):
     x8 = synth_voice(8000, 1.2)
     y8 = fx.normalize(np.stack([x8, x8], axis=1), 8000)
     assert y8.dtype == np.float32 and y8.shape == (int(1.2 * SR),)
-    assert abs(scenes.lufs(y8, SR) + 16.0) <= 0.2 and float(np.max(np.abs(y8))) <= ceil + 1e-6
+    assert abs(scenes.lufs(y8, SR) - LEVEL) <= 0.2 and float(np.max(np.abs(y8))) <= ceil + 1e-6
     x48 = synth_voice(48000, 1.2)
     y48 = fx.normalize(x48, 48000)
-    assert y48.shape == (int(1.2 * SR),) and abs(scenes.lufs(y48, SR) + 16.0) <= 0.2
+    assert y48.shape == (int(1.2 * SR),) and abs(scenes.lufs(y48, SR) - LEVEL) <= 0.2
     y22 = fx.normalize(synth_voice(22051, 1.0), 22051)        # fréquence exotique
-    assert abs(len(y22) - SR) <= 2 and abs(scenes.lufs(y22, SR) + 16.0) <= 0.3
+    assert abs(len(y22) - SR) <= 2 and abs(scenes.lufs(y22, SR) - LEVEL) <= 0.3
     s8 = fx.normalize(np.zeros(800), 8000)                    # silence : même durée, toujours du silence
     assert s8.dtype == np.float32 and len(s8) == 4410 and not np.any(s8)
     # vide, silence, clic
@@ -461,7 +463,7 @@ def test_normalize_does_not_crush_sharp_sounds():
     """Un son très pointu n'est pas écrasé de plus de ~8 dB : il peut rester sous le niveau visé."""
     y, _ = fx.generate("culasse", seed=0)
     z = fx.normalize(y, SR)
-    assert -19.0 <= scenes.lufs(z, SR) <= -15.8
+    assert LEVEL - 3.0 <= scenes.lufs(z, SR) <= LEVEL + 0.2
     assert float(np.max(np.abs(z))) <= 10 ** (-1.5 / 20) + 1e-6
 
 
@@ -481,8 +483,72 @@ def test_normalize_very_quiet_sound(voice):
     """Un son très faible (sous la porte de mesure à -70 LUFS) est remonté comme les autres."""
     for pk in (0.001, 0.00002):
         y = fx.normalize(voice * (pk / 0.8), SR)
-        assert abs(scenes.lufs(y, SR) + 16.0) <= 0.2, pk
+        assert abs(scenes.lufs(y, SR) - LEVEL) <= 0.2, pk
         assert float(np.max(np.abs(y))) <= 10 ** (-1.5 / 20) + 1e-6
+
+
+def test_lufs_long_gives_the_same_measure():
+    """La mesure par morceaux (sons longs) donne la même sonie que la mesure d'un bloc."""
+    rng = np.random.default_rng(7)
+    for rate in (44100, 48000, 22050):
+        n = rate * 12
+        x = rng.standard_normal(n) * (0.05 + 0.2 * np.sin(np.arange(n) / rate * 1.3) ** 2)
+        assert scenes.lufs_long(x, rate, chunk=rate // 3) == pytest.approx(scenes.lufs(x, rate), abs=1e-6)
+    short = 0.1 * rng.standard_normal(int(0.2 * SR))                   # plus court qu'un bloc
+    assert scenes.lufs_long(short, SR) == scenes.lufs(short, SR)
+
+
+def _long_speech(seconds: float, rate: int = SR) -> np.ndarray:
+    """De vraies voix livrées mises bout à bout (comme un long enregistrement de partie)."""
+    import soundfile as sf
+
+    parts = []
+    for p in sorted((ROOT / "sounds").glob("*/reload/*.mp3"))[:12]:
+        x, r = sf.read(str(p), dtype="float32")
+        parts += [scenes.resample(x, r, rate).astype(np.float32), np.zeros(rate // 3, np.float32)]
+    return np.resize(np.concatenate(parts), int(seconds * rate)).astype(np.float32)
+
+
+def test_normalize_long_sound_is_quick_and_light():
+    """Un son importé de 3 min 20 : avant, 9 passes de limiteur en float64 (13 s et 1,1 Go pour 5 min
+    sous Linux, 6 à 9 s sous Windows). Maintenant un seul gain, les crêtes arrondies : rapide, peu de
+    mémoire, au bon niveau, jamais au-dessus du plafond."""
+    import tracemalloc
+
+    x = _long_speech(200.0, 48000)
+    fx.normalize(np.zeros(10), SR)                           # (scipy déjà chargé)
+    tracemalloc.start()
+    t0, c0 = time.perf_counter(), time.process_time()
+    try:
+        y = fx.normalize(x, 48000)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    elapsed = min(time.perf_counter() - t0, time.process_time() - c0)
+    assert elapsed < (8.0 if os.environ.get("CI") else 4.0), f"{elapsed:.1f} s"
+    assert peak < 6 * x.nbytes, f"{peak / 1e6:.0f} Mo pour un son de {x.nbytes / 1e6:.0f} Mo"
+    assert y.dtype == np.float32 and abs(len(y) - 200 * SR) <= 2 and np.all(np.isfinite(y))
+    assert float(np.max(np.abs(y))) <= 10 ** (-1.5 / 20) + 1e-6
+    assert abs(scenes.lufs(y, SR) - LEVEL) <= 0.5
+    quiet = fx.normalize(x * 0.01, 48000)                    # un enregistrement trop faible remonte pareil
+    assert abs(scenes.lufs(quiet, SR) - scenes.lufs(y, SR)) <= 0.1
+
+
+def test_shipped_voices_share_the_common_level():
+    """Les 51 voix livrées étaient entre -21,8 et -16,4 LUFS (4,3 dB d'écart dans une même nation) :
+    le volume sautait d'un tir à l'autre. Elles sont toutes au niveau commun, avec de la marge en crête."""
+    import soundfile as sf
+
+    paths = sorted((ROOT / "sounds").glob("*/reload/*.mp3"))
+    assert len(paths) == 51
+    levels = {}
+    for p in paths:
+        x, r = sf.read(str(p), dtype="float32")
+        assert r == SR and x.ndim == 1, p
+        levels[p.parent.parent.name + "/" + p.stem] = scenes.lufs(x, r)
+        assert float(np.max(np.abs(x))) <= 10 ** (-1.0 / 20), p              # le mp3 n'écrête pas
+    off = {k: round(v, 2) for k, v in levels.items() if abs(v - LEVEL) > 0.5}
+    assert off == {}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -520,7 +586,7 @@ def test_high_sample_rates_are_brought_down_first():
     x = synth_voice(96000, 1.2)
     y, sr = fx.apply_scene(x, 96000, "tir", seed=5)
     check_audio(y, sr)
-    assert 2.0 <= len(y) / SR <= 4.5 and abs(scenes.lufs(y) + 16.0) <= 0.3
+    assert 2.0 <= len(y) / SR <= 4.5 and abs(scenes.lufs(y) - LEVEL) <= 0.3
     # exactement ce que donne la même voix déjà ramenée à 44 100 Hz
     ref, _ = fx.apply_scene(scenes.resample(x.astype(np.float64), 96000, SR), SR, "tir", seed=5)
     assert np.array_equal(y, ref)
@@ -564,7 +630,7 @@ def test_write_default_pack(tmp_path):
         x, rate, ch, width = _read_wav(p)
         assert (rate, ch, width) == (SR, 1, 2)
         assert 1.2 <= len(x) / SR <= 2.5, p.name
-        assert abs(scenes.lufs(x) + 16.0) <= 0.3, p.name
+        assert abs(scenes.lufs(x) - LEVEL) <= 0.3, p.name
         assert float(np.max(np.abs(x))) <= 10 ** (-1.5 / 20) + 1e-3, p.name
         assert abs(float(x[0])) < 0.02 and abs(float(x[-1])) < 0.02
     # deuxième appel : rien de recréé, rien de modifié
@@ -582,7 +648,7 @@ def test_write_default_pack_kinds_and_determinism(tmp_path):
     assert [p.name for p in a] == ["Canon prêt 1.wav", "Rechargement mécanique 1.wav"]
     assert [p.read_bytes() for p in a] == [p.read_bytes() for p in b]
     x, rate, _, _ = _read_wav(a[0])
-    assert 1.2 <= len(x) / rate <= 2.5 and abs(scenes.lufs(x) + 16.0) <= 0.3
+    assert 1.2 <= len(x) / rate <= 2.5 and abs(scenes.lufs(x) - LEVEL) <= 0.3
     with pytest.raises(fx.FxError):
         fx.write_default_pack(tmp_path / "c", kinds=("inconnu",))
     assert not (tmp_path / "c").exists()
@@ -696,7 +762,7 @@ def test_pack_sounds_duration_over_seeds(kind):
         y = fx._pack_sound(kind, seed)
         assert y.dtype == np.float32 and np.all(np.isfinite(y))
         assert 1.2 <= len(y) / SR <= 2.5, (kind, seed)
-        assert abs(scenes.lufs(y) + 16.0) <= 0.3, (kind, seed)
+        assert abs(scenes.lufs(y) - LEVEL) <= 0.3, (kind, seed)
 
 
 # ---------------------------------------------------------------------------------------------

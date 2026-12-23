@@ -2,7 +2,7 @@
 
     y, info = render_scene(voice, sr, scene, seed, intensity=1.0)
 
-voice : mono (n'importe quelle fréquence) ; y : float32 mono 44 100 Hz, calé à -16 LUFS, crête <= -1,6 dBFS.
+voice : mono (n'importe quelle fréquence) ; y : float32 mono 44 100 Hz, calé à -18 LUFS, crête <= -1,6 dBFS.
 scene : "tir" | "cinema" | "bataille" | "alerte".  seed : entier ; il choisit la variante de la recette ET
 la graine de chaque son.  intensity : 1.0 = recette nominale ; < 1 baisse les effets sur la voix, les fonds
 et les événements. Les doses sont dans RECIPE.
@@ -14,7 +14,7 @@ Règles tenues par construction (mesurées dans info) :
   fond ramène à RATIO_100_MIN + 1 dB toute fenêtre de 100 ms où une explosion du fond tombe sur une syllabe ;
 - intro <= 1,2 s, queue <= 1,2 s en fondu, durée = intro + voix + queue (visée 2,0-4,0 s pour une réplique
   courte ; la voix n'est jamais coupée) ;
-- sonie intégrée BS.1770 -16 LUFS, limiteur à anticipation, aucun NaN.
+- sonie intégrée BS.1770 -18 LUFS (fx.TARGET_LUFS, le niveau commun de l'appli), limiteur à anticipation, aucun NaN.
 
 Écarts voulus avec l'original (sinon échantillons identiques) : voix longue gardée entière, fonds rallongés
 par blocs (_long_bed), erreur si la voix n'a plus de signal après le coupe-bas, master(sr=...), scipy paresseux.
@@ -33,7 +33,7 @@ from . import battle, cine, foley, voicefx
 
 SR = 44100
 SCENES = ("tir", "cinema", "bataille", "alerte")
-TARGET_LUFS = -16.0
+TARGET_LUFS = -18.0         # = fx.TARGET_LUFS (le niveau commun de tous les sons de l'appli)
 CEILING_DB = -1.6          # crête échantillon avant encodage (le mp3 fait remonter des crêtes)
 VREF_DB = -24.0            # niveau de travail de la voix (sonie K des tranches actives)
 RATIO_MIN = 15.0           # rapport voix / fond minimal visé pendant la parole (exigé : 12 dB)
@@ -74,23 +74,41 @@ def _biquad(b, a):
     return np.array(b) / a[0], np.array(a) / a[0]
 
 
-def k_weight(x: np.ndarray, sr: int = SR) -> np.ndarray:
-    """Pondération K (UIT-R BS.1770) : plateau haut +4 dB vers 1,5 kHz puis passe-haut 38 Hz."""
-    x = np.asarray(x, dtype=np.float64)
+def _k_filters(sr: int) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    """Les deux filtres de la pondération K à la fréquence `sr` (plateau haut, puis passe-haut)."""
     G, Q, fc = 4.0, 1 / math.sqrt(2), 1500.0
     A = 10 ** (G / 40); w0 = 2 * math.pi * fc / sr; al = math.sin(w0) / (2 * Q); c = math.cos(w0)
     b = [A * ((A + 1) + (A - 1) * c + 2 * math.sqrt(A) * al), -2 * A * ((A - 1) + (A + 1) * c),
          A * ((A + 1) + (A - 1) * c - 2 * math.sqrt(A) * al)]
     a = [(A + 1) - (A - 1) * c + 2 * math.sqrt(A) * al, 2 * ((A - 1) - (A + 1) * c),
          (A + 1) - (A - 1) * c - 2 * math.sqrt(A) * al]
-    x = signal.lfilter(*_biquad(b, a), x)
+    shelf = _biquad(b, a)
     Q, fc = 0.5, 38.0
     w0 = 2 * math.pi * fc / sr; al = math.sin(w0) / (2 * Q); c = math.cos(w0)
-    return signal.lfilter(*_biquad([(1 + c) / 2, -(1 + c), (1 + c) / 2], [1 + al, -2 * c, 1 - al]), x)
+    return shelf, _biquad([(1 + c) / 2, -(1 + c), (1 + c) / 2], [1 + al, -2 * c, 1 - al])
+
+
+def k_weight(x: np.ndarray, sr: int = SR) -> np.ndarray:
+    """Pondération K (UIT-R BS.1770) : plateau haut +4 dB vers 1,5 kHz puis passe-haut 38 Hz."""
+    x = np.asarray(x, dtype=np.float64)
+    shelf, high = _k_filters(sr)
+    x = signal.lfilter(*shelf, x)
+    return signal.lfilter(*high, x)
 
 
 def _db(p: float) -> float:
     return 10.0 * math.log10(max(float(p), 1e-14))
+
+
+def _gated(ms: np.ndarray) -> float:
+    """Portes de BS.1770 (-70 LUFS, puis -10 LU) sur les puissances moyennes des blocs."""
+    l = -0.691 + 10 * np.log10(np.maximum(ms, 1e-14))
+    keep = ms[l > -70.0]
+    if len(keep) == 0:
+        return -70.0
+    rel = -0.691 + _db(np.mean(keep)) - 10.0
+    keep2 = ms[(l > -70.0) & (l > rel)]
+    return -0.691 + _db(np.mean(keep2 if len(keep2) else keep))
 
 
 def lufs(x: np.ndarray, sr: int = SR) -> float:
@@ -102,13 +120,35 @@ def lufs(x: np.ndarray, sr: int = SR) -> float:
     cs = np.concatenate([[0.0], np.cumsum(k ** 2)])
     st = np.arange(0, len(k) - n + 1, hop)
     ms = (cs[st + n] - cs[st]) / n
-    l = -0.691 + 10 * np.log10(np.maximum(ms, 1e-14))
-    keep = ms[l > -70.0]
-    if len(keep) == 0:
-        return -70.0
-    rel = -0.691 + _db(np.mean(keep)) - 10.0
-    keep2 = ms[(l > -70.0) & (l > rel)]
-    return -0.691 + _db(np.mean(keep2 if len(keep2) else keep))
+    return _gated(ms)
+
+
+def lufs_long(x: np.ndarray, sr: int = SR, chunk: int = 1 << 20) -> float:
+    """Comme `lufs`, pour un son long : calculé par morceaux, avec très peu de mémoire en plus.
+
+    Même résultat que `lufs` à l'arrondi près quand 400 ms font exactement 4 pas de 100 ms (44 100 et
+    48 000 Hz) ; sinon, les blocs sont de 4 pas (écart négligeable)."""
+    x = np.asarray(x)
+    hop = int(0.1 * sr)
+    if len(x) < 4 * hop or hop <= 0:
+        return lufs(x, sr)
+    shelf, high = _k_filters(sr)
+    z1 = np.zeros(2)
+    z2 = np.zeros(2)
+    sums: list[np.ndarray] = []
+    rest = np.zeros(0)
+    chunk = max(hop, (int(chunk) // hop) * hop)
+    for i in range(0, len(x), chunk):
+        part = np.asarray(x[i:i + chunk], dtype=np.float64)
+        part, z1 = signal.lfilter(*shelf, part, zi=z1)
+        part, z2 = signal.lfilter(*high, part, zi=z2)
+        e = np.concatenate([rest, part * part])
+        m = len(e) // hop
+        sums.append(e[:m * hop].reshape(m, hop).sum(axis=1))
+        rest = e[m * hop:]
+    hops = np.concatenate(sums)
+    ms = (hops[:-3] + hops[1:-2] + hops[2:-1] + hops[3:]) / (4 * hop)
+    return _gated(ms)
 
 
 def active_db(x: np.ndarray, sr: int = SR, floor_db: float = 25.0) -> float:
@@ -633,7 +673,7 @@ def render_scene(voice: np.ndarray, sr: int, scene: str, seed: int, intensity: f
             local *= dip
             bed = (busd * duck_env(d_db) + fixed) * local
         mix = vstem + bed
-        # Où la voix atterrira-t-elle une fois le fichier calé à -16 LUFS ? Si l'habillage est trop
+        # Où la voix atterrira-t-elle une fois le fichier calé à target_lufs ? Si l'habillage est trop
         # clairsemé, la sonie intégrée tire la voix au-dessus de -14,6 LUFS et le limiteur l'écrase :
         # on remonte alors le bus des effets hors voix (4,5 dB au plus) plutôt que la voix.
         voice_at = target_lufs - (lufs(mix) - VREF_DB)

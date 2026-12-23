@@ -7,7 +7,7 @@ mono, float32, 44 100 Hz (`fx.SR`), `normalize` comprise.
     y, sr = fx.apply_scene(x, sr, "tir", seed=0)          # la voix habillée (coup de canon, radio…)
     y, sr = fx.apply_voice_style(x, sr, "radio", 0.5)     # la voix seule, transformée
     y, sr = fx.generate("canon", seed=3)                  # un bruitage seul
-    y = fx.normalize(x, sr)                               # niveau homogène (-16 LUFS), rendu à fx.SR
+    y = fx.normalize(x, sr)                               # niveau commun (fx.TARGET_LUFS), rendu à fx.SR
     fx.write_default_pack(dossier)                        # bruitages de rechargement sans voix
 
 Importer ce module ne charge PAS scipy : les dictionnaires de libellés (SCENES, VOICE_STYLES, EFFECTS,
@@ -30,12 +30,17 @@ import numpy as np
 
 from . import _sp
 
-__all__ = ["SR", "MAX_SECONDS", "FxError", "SCENES", "VOICE_STYLES", "EFFECTS", "DEFAULT_PACK",
+__all__ = ["SR", "MAX_SECONDS", "TARGET_LUFS", "FxError", "SCENES", "VOICE_STYLES", "EFFECTS", "DEFAULT_PACK",
            "available", "apply_scene", "apply_voice_style", "generate", "normalize",
            "write_default_pack"]
 
 SR = 44100
 MAX_SECONDS = 30.0          # durée maximale d'un son à habiller
+# Le niveau commun de TOUS les sons de l'appli : éditeur, scènes, pack de bruitages et voix livrées
+# (sounds/<nation>/reload). -18 plutôt que -16 : une voix naturelle y arrive sans que le limiteur
+# écrase ses crêtes (mesuré sur les 51 voix livrées : 4,8 dB au plus à -18, 8 dB à -16).
+# scenes.TARGET_LUFS doit rester égal (vérifié par tests/test_fx.py).
+TARGET_LUFS = -18.0
 
 
 class FxError(ValueError):
@@ -326,7 +331,7 @@ def apply_scene(x: Any, sr: Any, scene: str, seed: int = 0,
                 intensity: float = 1.0) -> tuple[np.ndarray, int]:
     """Habille une voix avec une scène (clé de SCENES). Rend (son mono float32, 44 100).
 
-    Le résultat est calé à -16 LUFS (crête <= -1,6 dB) : court habillage avant, la voix entière, courte
+    Le résultat est calé à TARGET_LUFS (-18 LUFS, crête <= -1,6 dB) : court habillage avant, la voix entière, courte
     fin après (environ 1 s de plus au début et 0,5 à 1 s à la fin). `seed` change la version (les
     graines 0 à 5 donnent les 6 variantes de chaque scène) ; `intensity` de 0 (presque rien) à 1.
     FxError si le son est vide, silencieux, trop long (> MAX_SECONDS) ou la scène inconnue."""
@@ -386,19 +391,63 @@ def generate(effect: str, seed: int = 0) -> tuple[np.ndarray, int]:
 
 
 _MAX_LIMIT_DB = 8.0     # au-delà, on préfère rester un peu sous le niveau visé que d'écraser le son
+_LONG_SECONDS = MAX_SECONDS  # au-delà : mise au niveau rapide (un seul gain, crêtes arrondies)
+_LONG_PUSH_DB = 4.0     # son long : les crêtes passent au plus 4 dB au-dessus du plafond, puis arrondies
+_KNEE_DB = 4.0          # son long : arrondi des crêtes à partir de 4 dB sous le plafond
 
 
-def normalize(x: Any, sr: Any, target_lufs: float = -16.0, ceiling_db: float = -1.5) -> np.ndarray:
+def _round_peaks(y: np.ndarray, ceiling: float) -> np.ndarray:
+    """Arrondit (tanh) ce qui dépasse le coude, sans jamais dépasser `ceiling`. En place, float32."""
+    knee = ceiling * 10 ** (-_KNEE_DB / 20)
+    width = ceiling - knee
+    step = 1 << 20                                       # par morceaux : peu de mémoire en plus
+    for i in range(0, len(y), step):
+        part = y[i:i + step]
+        mag = np.abs(part)
+        over = mag > knee
+        if over.any():
+            m = mag[over]
+            part[over] = np.sign(part[over]) * (knee + width * np.tanh((m - knee) / width))
+    return y
+
+
+def _normalize_long(v: np.ndarray, target: float, ceiling_db: float) -> np.ndarray:
+    """Son long (> 30 s) : un seul gain vers le niveau visé, puis les crêtes arrondies.
+
+    Le limiteur des scènes (jusqu'à 9 passes sur tout le son, en float64) prenait 6 à 9 s et
+    plus d'1 Go pour 5 min sous Windows ; ici, une seule mesure et du float32. Le gain est
+    borné : les crêtes ne passent jamais plus de 4 dB au-dessus du plafond avant d'être arrondies
+    (un son très pointu reste un peu sous le niveau visé plutôt que d'être sali)."""
+    from . import scenes
+
+    ceiling = 10 ** (ceiling_db / 20)
+    y = np.asarray(v, dtype=np.float32)
+    y = np.nan_to_num(y, copy=False)
+    pk = float(np.max(np.abs(y)))
+    l0 = scenes.lufs_long(y, SR)
+    if l0 <= -69.0:                                      # trop faible pour être mesuré : on remonte d'abord
+        y = y * np.float32(0.25 / pk)
+        pk = 0.25
+        l0 = scenes.lufs_long(y, SR)
+        if l0 <= -69.0:
+            return _out(y)
+    gain_db = min(target - l0, ceiling_db - 20.0 * math.log10(pk) + _LONG_PUSH_DB)
+    y = y * np.float32(10 ** (gain_db / 20))
+    return _round_peaks(y, ceiling)
+
+
+def normalize(x: Any, sr: Any, target_lufs: float = TARGET_LUFS, ceiling_db: float = -1.5) -> np.ndarray:
     """Cale le niveau perçu sur `target_lufs` (norme BS.1770) sans dépasser `ceiling_db` en crête.
 
     Rend un tableau mono float32 à 44 100 Hz (`fx.SR`), comme toutes les fonctions du module : le son
     est rééchantillonné si `sr` est différent, donc À ENREGISTRER ET JOUER À `fx.SR`, pas à `sr`.
-    Pas de limite de durée. Un son vide ou silencieux (crête < 0,000001) est rendu tel quel ; un son
-    très faible est remonté comme les autres. Un son très bref et pointu (un clic) peut rester sous
-    le niveau visé : le limiteur ne l'écrase pas de plus de 8 dB environ.
+    Pas de limite de durée : au-delà de 30 s, la mise au niveau est rapide (un gain, puis les crêtes
+    arrondies) au lieu du limiteur précis. Un son vide ou silencieux (crête < 0,000001) est rendu tel
+    quel ; un son très faible est remonté comme les autres. Un son très bref et pointu (un clic) peut
+    rester sous le niveau visé : le limiteur ne l'écrase pas de plus de 8 dB environ.
     Réglage qui n'est pas un nombre : valeur par défaut. `ceiling_db` est plafonné à 0."""
     r = _rate(sr)
-    target = _number(target_lufs, -16.0)
+    target = _number(target_lufs, TARGET_LUFS)
     ceiling = min(0.0, _number(ceiling_db, -1.5))
     try:
         v = _mono(x)
@@ -407,6 +456,9 @@ def normalize(x: Any, sr: Any, target_lufs: float = -16.0, ceiling_db: float = -
         _need_scipy()
         from . import scenes
 
+        if len(v) > _LONG_SECONDS * r:                  # son long : float32 tout de suite (moitié moins de mémoire)
+            v = np.asarray(_to_sr(v, r, SR), dtype=np.float32)
+            return _normalize_long(v, target, ceiling) if float(np.max(np.abs(v))) >= 1e-9 else _out(v)
         v = _to_sr(v, r, SR)
         pk = float(np.max(np.abs(v)))
         if pk < 1e-9:
@@ -442,7 +494,7 @@ def _timeline(parts: list[tuple[float, float, np.ndarray]]) -> np.ndarray:
 
 
 def _pack_sound(kind: str, seed: int) -> np.ndarray:
-    """Un bruitage du pack : 1,2 à 2,5 s, calé à -16 LUFS, mono float32 44 100 Hz."""
+    """Un bruitage du pack : 1,2 à 2,5 s, calé à TARGET_LUFS, mono float32 44 100 Hz."""
     from . import battle, foley
 
     def dur(s: np.ndarray) -> float:
@@ -478,7 +530,7 @@ def _pack_sound(kind: str, seed: int) -> np.ndarray:
     return _dense_level(y, _PACK_LUFS, _PACK_CEILING_DB)
 
 
-_PACK_LUFS = -16.0
+_PACK_LUFS = TARGET_LUFS
 _PACK_CEILING_DB = -1.5
 
 
@@ -548,7 +600,7 @@ def _write_wav(path: Path, x: np.ndarray, sr: int) -> bool:
 
 def write_default_pack(dest: Path, per_kind: int = 3,
                        kinds: Iterable[str] | None = None) -> list[Path]:
-    """Écrit dans `dest` des bruitages SANS voix (wav mono 16 bits, 1,2 à 2,5 s, -16 LUFS), utilisables
+    """Écrit dans `dest` des bruitages SANS voix (wav mono 16 bits, 1,2 à 2,5 s, TARGET_LUFS), utilisables
     comme sons par défaut : `per_kind` versions (1 à 20) de chaque sorte (« Rechargement mécanique 1.wav »…).
 
     `kinds` : clés de DEFAULT_PACK (une clé seule est acceptée) ; par défaut celles de l'événement
