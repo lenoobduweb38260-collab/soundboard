@@ -240,6 +240,15 @@ def process_level(pid: int | None = None) -> tuple[int | None, str]:
         return None, ""
 
 
+_GAME_PREFIXES = ("aces", "warthunder", "war thunder", "hll", "launcher.exe")
+
+
+def _looks_like_game(exe: str) -> bool:
+    """War Thunder (aces.exe, son lanceur launcher.exe) ou Hell Let Loose (HLL-Win64-…) ? Sinon
+    c'est peut-être un installateur (celui du faux micro demande l'administrateur) ou un outil."""
+    return exe.lower().startswith(_GAME_PREFIXES)
+
+
 def _in_windows_folder(path: str) -> bool:
     """Outil de Windows (Gestionnaire des tâches, Éditeur du Registre…) : pas un jeu."""
     root = ntpath.normcase(os.environ.get("SystemRoot") or os.environ.get("windir")
@@ -431,6 +440,8 @@ class InputManager:
         if not self.available or self._kb is not None:
             return
         self._start_worker()
+        # (ce que Windows a reçu avant que l'écoute tourne ne compte pas comme « pas entendu »)
+        self._heard = time.monotonic()
         try:
             self._kb = keyboard.Listener(on_press=self._on_key, on_release=self._on_release)
             self._kb.daemon = True
@@ -495,8 +506,9 @@ class InputManager:
         """Jeu lancé en administrateur ? Windows a reçu des touches ou des mouvements de souris
         que l'écoute n'a pas vus depuis plus de BLOCKED_GAP s, et le programme devant a un
         niveau plus haut que l'appli (ou illisible). Alors, une fois par programme : au journal,
-        et ``notify(BLOCKED_EVENT, {"exe": nom, "sure": niveau lu ?})``. Le programme devant
-        n'est ouvert (infos limitées) que dans ce cas, une fois. Rend ce qui a été signalé."""
+        et ``notify(BLOCKED_EVENT, {"exe": nom, "sure": niveau lu ?, "game": jeu connu ?})``.
+        Le programme devant n'est ouvert (infos limitées) que dans ce cas, une fois. Rend ce
+        qui a été signalé."""
         if not WINDOWS or self._kb is None or not self.alive():
             return None
         now = time.monotonic() if now is None else now
@@ -516,10 +528,13 @@ class InputManager:
         if (level is not None and level <= self._own_level) or _in_windows_folder(path):
             return None  # même niveau (autre raison), ou un outil de Windows
         self._blocked_said.add(pid)
-        info = {"exe": ntpath.basename(path), "sure": level is not None}
-        log.warning("Le programme devant (%s) est lancé en administrateur : l'appli n'entend "
-                    "pas tes touches ni tes clics, et sa touche pour parler n'arrive pas. "
-                    "Relance l'appli en administrateur (clic droit).", info["exe"] or "?")
+        exe = ntpath.basename(path)
+        info = {"exe": exe, "sure": level is not None, "game": _looks_like_game(exe)}
+        log.warning("Le programme devant (%s) est %slancé en administrateur : tant qu'il est "
+                    "devant, l'appli n'entend ni tes touches ni tes clics, et ta touche pour "
+                    "parler n'arrive pas. Si c'est ton jeu, relance l'appli avec un clic droit "
+                    "→ « Exécuter en tant qu'administrateur ».", exe or "?",
+                    "" if info["sure"] else "sans doute ")
         notify = self.notify
         if callable(notify):
             notify(BLOCKED_EVENT, info)

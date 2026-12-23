@@ -760,16 +760,16 @@ def test_a_game_run_as_administrator_is_reported_once(monkeypatch, caplog):
     im._heard = clock[0]
     clock[0] += 10  # 10 s sans rien vu par l'écoute, mais Windows a reçu une touche il y a 0,5 s
     with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
-        assert im.check_blocked() == {"exe": "aces.exe", "sure": True}
+        assert im.check_blocked() == {"exe": "aces.exe", "sure": True, "game": True}
         clock[0] += 5
         assert im.check_blocked() is None  # une fois par lancement du jeu
-    assert events == [("input_blocked", {"exe": "aces.exe", "sure": True})]
+    assert events == [("input_blocked", {"exe": "aces.exe", "sure": True, "game": True})]
     assert "administrateur" in caplog.records[0].getMessage()
     assert state["opened"].count(4242) == 1  # le jeu n'est regardé qu'une fois
     # le jeu relancé (autre numéro), toujours en administrateur : redit
     state["fg"] = 5151
     state["levels"][5151] = (0x3000, r"D:\Jeux\aces.exe")
-    assert im.check_blocked() == {"exe": "aces.exe", "sure": True}
+    assert im.check_blocked() == {"exe": "aces.exe", "sure": True, "game": True}
     assert len(events) == 2
 
 
@@ -838,7 +838,7 @@ def test_an_unreadable_game_is_reported_as_likely(monkeypatch):
     im, clock, state, events = _blocked_setup(monkeypatch, level=(None, ""))
     im._heard = clock[0]
     clock[0] += 10
-    assert im.check_blocked() == {"exe": "", "sure": False}
+    assert im.check_blocked() == {"exe": "", "sure": False, "game": False}
 
 
 def test_no_report_off_windows_or_without_listener(monkeypatch):
@@ -866,5 +866,40 @@ def test_the_mouse_listener_also_hears_moves(monkeypatch):
     try:
         mouse_cb = _FakeListener.made[1].callbacks
         assert {"on_click", "on_move", "on_scroll"} <= set(mouse_cb)
+    finally:
+        im.stop()
+
+
+def test_an_installer_run_as_administrator_is_not_called_the_game(monkeypatch, caplog):
+    """L'installateur du faux micro (et d'autres) demande l'administrateur : pendant qu'il est
+    devant, l'appli n'entend rien non plus. On le signale, mais sans dire que c'est le jeu."""
+    im, clock, state, events = _blocked_setup(
+        monkeypatch, level=(0x3000, r"C:\Users\Joueur\Downloads\VBCABLE_Setup_x64.exe"))
+    im._heard = clock[0]
+    clock[0] += 10
+    with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
+        assert im.check_blocked() == {"exe": "VBCABLE_Setup_x64.exe", "sure": True,
+                                      "game": False}
+    assert "Si c'est ton jeu" in caplog.records[0].getMessage()
+    for exe in ("aces.exe", "launcher.exe", "HLL-Win64-Shipping.exe"):
+        assert inputs_mod._looks_like_game(exe), exe
+
+
+def test_what_windows_got_before_listening_started_is_not_counted(monkeypatch):
+    """L'appli démarre (l'exe met ~15 s) : le joueur bouge la souris pendant ce temps, l'écoute
+    ne tourne pas encore. Ce n'est pas « Windows lui cache les touches »."""
+    im, clock, state, events = _blocked_setup(monkeypatch)
+    im._kb = None
+    monkeypatch.setattr(inputs_mod, "keyboard", types.SimpleNamespace(Listener=_FakeListener,
+                                                                     Key=type("Key", (), {})))
+    monkeypatch.setattr(inputs_mod, "mouse", types.SimpleNamespace(Listener=_FakeListener))
+    clock[0] += 15  # InputManager() fait tôt, écoute lancée 15 s plus tard
+    state["idle"] = 3.0  # dernier mouvement 3 s avant le lancement de l'écoute
+    im.available = True
+    im.start()
+    try:
+        clock[0] += 5  # le joueur ne touche plus à rien
+        state["idle"] = 8.0
+        assert im.check_blocked() is None and events == []
     finally:
         im.stop()
