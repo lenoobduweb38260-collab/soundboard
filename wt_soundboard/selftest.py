@@ -1,12 +1,20 @@
 """Auto-test de l'appli entière : ``python run.py --selftest DOSSIER`` (ou ``WTSoundboard.exe
 --selftest DOSSIER``).
 
-Démarre l'appli dans un dossier temporaire (sans Internet, sans écoute du clavier), visite chaque
+Démarre l'appli dans un dossier temporaire (sans écoute du clavier), visite chaque
 page, ouvre et ferme chaque fenêtre, applique un effet à un son de synthèse, écrit et relit un son,
 calcule un tir d'artillerie, interroge les états audio (sans exiger de carte son), essaie
 d'importer chaque bibliothèque optionnelle et prend une capture d'écran de chaque page.
 Avant l'appli, chaque fonction est essayée avec ses vraies pièces : lecture d'un mp3, effet radio
-en direct, écoute du clavier et de la souris (quelques instants, rien n'est gardé).
+en direct, écoute du clavier et de la souris (quelques instants, rien n'est gardé), connexion
+sûre (https, toujours obligatoire : sans elle, ni voix ni mise à jour), puis Internet pour de vrai :
+liste des voix de GitHub, une voix téléchargée et relue, recherche de mise à jour. L'étape Internet
+est obligatoire avec ``WT_SELFTEST_RESEAU=1`` (la CI), facultative sinon ; la limite de GitHub ou
+une coupure du réseau n'y sont qu'un avertissement (pas une panne de l'exe). Avec un faux micro
+(VB-Cable), un son est joué dedans et le son du PC est écouté un instant (facultatif).
+
+Le vrai démarrage de l'exe (double-clic : dossier du profil, une seule appli à la fois, fenêtre
+« Bienvenue », fermeture par la croix) est vérifié à part : ``tools/check_start.py``.
 
 Tout est écrit dans ``DOSSIER`` : ``selftest.json`` (réécrit après chaque étape : un arrêt brutal
 laisse quand même ce qui a été fait), ``wt_soundboard.log`` et les images ``page_<clé>.png``.
@@ -40,6 +48,11 @@ REPORT_NAME = "selftest.json"
 DEFAULT_TIMEOUT = 300.0
 SR = 44100
 LISTEN_READY_TIMEOUT = 5.0  # secondes pour que l'écoute du clavier ou de la souris démarre
+NETWORK_ENV = "WT_SELFTEST_RESEAU"  # "1" : l'étape Internet est obligatoire (build.yml)
+OFFLINE_ENV = "WT_SOUNDBOARD_OFFLINE"  # "1" : pas d'Internet (essais), sauf si obligatoire
+NETWORK_TIMEOUT = 20.0  # secondes par demande à GitHub
+CABLE_PLAY_TIMEOUT = 3.0  # secondes pour qu'un son joué dans le faux micro en ressorte
+LOOPBACK_SECONDS = 1.5  # écoute du son du PC (faux micro présent)
 
 # Bibliothèques : (nom à importer, obligatoire ?). Les obligatoires sont dans requirements.txt
 # pour cette plateforme : leur absence dans l'exe est un défaut de fabrication. Pour pynput, ses
@@ -65,6 +78,60 @@ def _ready_in_time(listener: Any, timeout: float) -> bool:
 
 def _is_windows() -> bool:
     return sys.platform.startswith("win")
+
+
+def network_required() -> bool:
+    """L'étape Internet compte-t-elle pour le résultat ? (oui dans la CI, qui a Internet)"""
+    return os.environ.get(NETWORK_ENV, "").strip() == "1"
+
+
+class NetworkWarning(Exception):
+    """Demande à GitHub sans réponse utile, mais pas à cause de l'exe (limite, coupure…)."""
+
+
+def network_verdict(exc: BaseException) -> str:
+    """« avertissement » : GitHub a répondu (la connexion sûre marche donc) ou le réseau est
+    coupé ; « panne » : c'est l'exe (https absent, certificats illisibles, réponse mal lue…)."""
+    import urllib.error
+
+    try:
+        import ssl
+
+        ssl_errors: tuple[type[BaseException], ...] = (ssl.SSLError, ssl.CertificateError)
+    except ImportError:  # (l'exe sans ssl : l'étape « connexion sûre » le dit déjà)
+        ssl_errors = ()
+    if isinstance(exc, urllib.error.HTTPError):
+        return "avertissement"  # limite de 60 demandes par heure, GitHub en panne, page absente
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ssl_errors) or not isinstance(reason, OSError):
+            return "panne"  # « unknown url type: https », certificat refusé…
+        return "avertissement"  # nom introuvable, délai dépassé, connexion refusée
+    if ssl_errors and isinstance(exc, ssl_errors):
+        return "panne"
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return "avertissement"
+    return "panne"  # réponse mal lue (json, décodage du son…)
+
+
+def https_ready() -> dict[str, Any]:
+    """La connexion sûre est-elle dans l'exe ? Sans réseau : ssl, le https de urllib et, sous
+    Windows, les certificats du système. Lève RuntimeError sinon."""
+    try:
+        import ssl
+    except ImportError as exc:
+        raise RuntimeError(f"ssl manque dans l'exe ({exc})") from exc
+    import urllib.request
+
+    if not hasattr(urllib.request, "HTTPSHandler"):
+        raise RuntimeError("urllib ne sait pas ouvrir les adresses https")
+    if "https" not in urllib.request.build_opener().handle_open:
+        raise RuntimeError("urllib ne sait pas ouvrir les adresses https")
+    context = ssl.create_default_context()
+    stats = context.cert_store_stats()
+    if _is_windows() and int(stats.get("x509_ca", 0)) <= 0:
+        raise RuntimeError("aucun certificat de Windows n'est lu : https refusé partout")
+    return {"openssl": ssl.OPENSSL_VERSION, "certificates": int(stats.get("x509_ca", 0))}
 
 
 def library_plan() -> list[tuple[str, bool]]:
@@ -120,6 +187,7 @@ class Report:
             "screenshots": [],
             "app_errors": [],
             "thread_violations": [],
+            "warnings": [],
         }
 
     def add_step(self, step: dict[str, Any]) -> None:
@@ -366,6 +434,91 @@ class SelfTest:
                     listener.join(5)
             info["backends"] = [type(listener).__module__ for listener in listeners]
 
+    def internet(self) -> None:
+        """Connexion sûre (toujours obligatoire), puis GitHub pour de vrai : sans elles, le joueur
+        n'a aucune voix au premier lancement, et plus jamais de mise à jour (qui réparerait)."""
+        with self.step("connexion sûre (https)") as info:
+            info.update(https_ready())
+        required = network_required()
+        with self.step("Internet : voix et mise à jour", required=required) as info:
+            if not required and os.environ.get(OFFLINE_ENV, "").strip() == "1":
+                info["skipped"] = f"{OFFLINE_ENV}=1 : pas d'Internet demandé"
+                return
+            warnings = self._internet(info)
+            if warnings:
+                info["warnings"] = warnings
+                with self.report.lock:
+                    self.report.data["warnings"].extend(warnings)
+
+    def _internet(self, info: dict[str, Any]) -> list[str]:
+        """Liste des voix, une voix téléchargée et relue, recherche de mise à jour. Lève si l'exe
+        est en cause ; rend les avertissements (limite de GitHub, réseau coupé)."""
+        import urllib.parse
+
+        import numpy as np
+
+        from wt_soundboard import clips, sync, updater
+        from wt_soundboard.config import DEFAULTS
+
+        warnings: list[str] = []
+
+        def attempt(what: str, action: Callable[[], Any]) -> Any:
+            try:
+                return action()
+            except Exception as exc:  # noqa: BLE001 - trié juste en dessous
+                text = f"{what} : {type(exc).__name__}: {exc}"
+                if network_verdict(exc) == "panne":
+                    raise RuntimeError(text) from exc
+                warnings.append(text)
+                log.warning("Auto-test : %s (avertissement, pas une panne de l'exe)", text)
+                return None
+
+        def fetch(url: str) -> bytes:
+            return sync._get(url, NETWORK_TIMEOUT)  # noqa: SLF001 - la vraie demande de la synchro
+
+        repo = str(DEFAULTS["github_repo"])
+        listing = attempt("liste des voix", lambda: sync.remote_sounds(repo, fetch=fetch))
+        if listing is not None:
+            branch, files = listing
+            if not files:
+                raise RuntimeError(f"aucune voix trouvée sur GitHub ({repo})")
+            rel = (sorted(r for r in files if r.lower().endswith(".mp3")) or sorted(files))[0]
+            url = (f"{sync.RAW}/{repo}/{urllib.parse.quote(branch)}/sounds/"
+                   f"{urllib.parse.quote(rel)}")
+            data = attempt("téléchargement d'une voix", lambda: fetch(url))
+            if data is not None:
+                if sync.git_blob_sha(bytes(data)) != files[rel]:
+                    raise RuntimeError(f"voix « {rel} » : le fichier reçu n'est pas celui annoncé")
+                folder = Path(tempfile.mkdtemp(prefix="wt_soundboard_voix_"))
+                try:
+                    path = folder / ("voix" + Path(rel).suffix.lower())
+                    path.write_bytes(bytes(data))
+                    y, sr = clips.load_clip(path)
+                finally:
+                    shutil.rmtree(folder, ignore_errors=True)
+                if sr <= 0 or len(y) < sr // 20 or not np.all(np.isfinite(y)):
+                    raise RuntimeError(f"voix « {rel} » mal relue ({len(y)} points à {sr} Hz)")
+                info["voices"] = len(files)
+                info["voice"] = {"file": rel, "bytes": len(data), "seconds": round(len(y) / sr, 2)}
+
+        caught: list[BaseException] = []
+
+        def update_fetch(url: str) -> bytes:
+            try:
+                return updater._get(url, NETWORK_TIMEOUT)  # noqa: SLF001
+            except Exception as exc:
+                caught.append(exc)
+                raise
+
+        found = updater.check(fetch=update_fetch, timeout=NETWORK_TIMEOUT)
+        if found is None:  # (check ne lève jamais : on trie l'erreur qu'il a reçue)
+            problem = caught[0] if caught else RuntimeError(
+                f"réponse illisible ({updater.last_error or 'sans détail'})")
+            attempt("recherche de mise à jour", lambda: (_ for _ in ()).throw(problem))
+        else:
+            info["update"] = {"available": bool(found.available), "date": found.date}
+        return warnings
+
     def artillery(self) -> None:
         from wt_soundboard import artillery
 
@@ -438,6 +591,7 @@ class SelfTest:
             info["radio"] = audio.radio_status().get("status")
             info["music"] = audio.music_status().get("status")
             info["capture"] = (app.capture is not None, app.capture_reason)
+        self.real_audio()
         with self.step("liste des appareils audio", required=False) as info:
             from wt_soundboard import audio as audio_mod
 
@@ -447,6 +601,52 @@ class SelfTest:
             from wt_soundboard import appaudio
 
             info["available"] = list(appaudio.available())
+
+    def real_audio(self) -> None:
+        """Avec un vrai faux micro (VB-Cable) : un son joué dedans en ressort-il, et le son du PC
+        s'écoute-t-il ? Facultatif : beaucoup de machines (dont celle qui fabrique l'exe) n'ont
+        aucun appareil son."""
+        app = self.app
+        audio = app.engine.audio
+        cable = getattr(audio, "cable", None)
+        with self.step("son joué dans le faux micro", required=False) as info:
+            if cable is None:
+                info["skipped"] = "pas de faux micro (VB-Cable) ici"
+            else:
+                info["device"] = getattr(audio, "cable_name", "")
+                duration = audio.play_array(synth_voice(0.6, seed=7), SR, to_mic=True,
+                                            to_monitor=False)
+                if duration <= 0:
+                    raise RuntimeError("le faux micro refuse le son")
+                peak = 0.0
+                end = time.monotonic() + CABLE_PLAY_TIMEOUT
+                while time.monotonic() < end and peak < 0.02:
+                    app.update()
+                    peak = max(peak, float(audio.levels().get("out", 0.0)))
+                    time.sleep(0.02)
+                info["peak"] = round(peak, 3)
+                if peak < 0.02:
+                    raise RuntimeError("le son n'est pas sorti dans le faux micro")
+        capture = app.capture
+        with self.step("écoute du son du PC", required=False) as info:
+            if cable is None or capture is None:
+                info["skipped"] = ("pas d'appareil son ici" if cable is None
+                                   else app.capture_reason or "pas de capture ici")
+            else:
+                was_running = bool(capture.running)
+                if not was_running:
+                    capture.start()
+                try:
+                    self.pump(LOOPBACK_SECONDS)
+                    if not capture.running and capture.error:
+                        raise RuntimeError(capture.error)
+                    data, rate = capture.snapshot(1.0)
+                    info.update(device=capture.device, samples=int(len(data)), rate=int(rate))
+                    if not len(data):
+                        raise RuntimeError("rien n'a été reçu de la sortie écoutée")
+                finally:
+                    if not was_running:
+                        capture.stop()
 
     def pages(self) -> None:
         from wt_soundboard.ui.pages import NAV
@@ -573,6 +773,7 @@ class SelfTest:
             self.exe_marker()
             self.effects()
             self.functions()
+            self.internet()
             self.artillery()
             if self.start_app():
                 self.sound_library()
@@ -672,6 +873,8 @@ def main(argv: list[str] | None = None) -> int:
     for step in report["steps"]:
         mark = "ok " if step["ok"] else ("ÉCHEC" if step["required"] else "(facultatif) échec")
         _say(f"[{mark}] {step['name']}" + (f" : {step.get('error')}" if not step["ok"] else ""))
+    for warning in report.get("warnings", []):
+        _say(f"[avertissement] {warning}")
     missing = [n for n, e in report["libraries"].items() if not e.get("present")]
     _say("Bibliothèques absentes : " + (", ".join(missing) if missing else "aucune"))
     _say(f"Rapport : {out / REPORT_NAME} — " + ("TOUT EST BON" if code == 0 else "ÉCHEC"))

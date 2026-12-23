@@ -100,26 +100,47 @@ jobs:
         # wt_soundboard/_build.py (mises à jour) et _version_info.txt (Propriétés → Détails)
         run: python tools/write_build_info.py ${{ github.sha }}
       - name: Compilation
+        # (les mêmes options que build_exe.bat : tests/test_build.py le vérifie)
         # --add-data …wt_soundboard_exe.txt : le fichier témoin qui fait reconnaître à l'appli ses
-        # restes dans %TEMP% après un arrêt brutal (wt_soundboard/tempclean.py ; pareil dans build_exe.bat)
+        # restes dans %TEMP% après un arrêt brutal (wt_soundboard/tempclean.py)
+        # --manifest : l'exe dit à Windows qu'il gère lui-même l'échelle (125 %, 150 %) : l'image
+        # « Démarrage en cours… » reste nette (sinon Windows l'agrandit en flou)
+        # --exclude-module : outils des essais installés ici par requirements-lock.txt, dont
+        # l'appli ne se sert jamais (5 Mo de moins à chaque mise à jour)
         run: >-
           pyinstaller --noconfirm --clean --onefile --windowed --name WTSoundboard --splash assets/splash.png
           --icon assets/icon.ico --version-file wt_soundboard/_version_info.txt
+          --manifest assets/wt_soundboard.manifest
           --add-data assets/wt_soundboard_exe.txt:.
           --collect-data sv_ttk --collect-submodules pynput --hidden-import scipy.signal
           --hidden-import pyaudiowpatch --collect-all proctap --collect-submodules pycaw
           --collect-submodules comtypes --hidden-import psutil
+          --exclude-module setuptools --exclude-module pytest --exclude-module _pytest
+          --exclude-module pygments --exclude-module pluggy --exclude-module iniconfig
+          --exclude-module _distutils_hack --exclude-module comtypes.test
           run.py
       - name: Auto-test de l'exe
+        # WT_SELFTEST_RESEAU=1 : l'étape Internet (voix de GitHub, mise à jour) devient obligatoire
+        # (la limite de GitHub ou une coupure n'y sont qu'un avertissement)
         shell: pwsh
+        env:
+          WT_SELFTEST_RESEAU: "1"
         run: |
           $p = Start-Process dist/WTSoundboard.exe -ArgumentList '--selftest','selftest_out' -Wait -PassThru
           if ($p.ExitCode -ne 0) { if (Test-Path selftest_out/selftest.json) { Get-Content selftest_out/selftest.json }; exit 1 }
+      - name: Vrai démarrage de l'exe
+        # double-clic sur un profil vide : dossier %LOCALAPPDATA%, une seule appli à la fois,
+        # fenêtre « Bienvenue », fermeture par la croix (l'auto-test ne passe pas par là)
+        run: python tools/check_start.py demarrage_out -- dist/WTSoundboard.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: selftest
-          path: selftest_out/
+          path: |
+            selftest_out/
+            demarrage_out/demarrage.json
+            demarrage_out/demarrage.png
+            demarrage_out/wt_soundboard.log
       - name: Paquet
         shell: pwsh
         run: |
