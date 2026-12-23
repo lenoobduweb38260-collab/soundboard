@@ -5,6 +5,8 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import ntpath  # chemins de Windows (lus aussi dans les essais sous Linux)
+import os
 import queue
 import sys
 import threading
@@ -24,6 +26,27 @@ REPEAT_WINDOW = 1.5  # une touche gardée enfoncée se répète : on ignore ces 
 MAX_REVIVALS = 5  # relances de l'écoute au plus (si elle meurt sans cesse, le journal déborderait)
 WINDOWS = sys.platform == "win32"
 MARKER_NAME = "touche_tenue.json"  # touche pour parler appuyée en ce moment (voir PushToTalk)
+
+# Ctrl, Alt et Windows : tenues, un raccourci simple ne part pas (Alt+F10 garde un replay chez
+# NVIDIA, Alt+F9 filme, Ctrl+G ouvre le menu de GeForce NOW : ce n'est pas pour l'appli). Maj
+# n'en fait pas partie : c'est le sprint (Hell Let Loose), un raccourci doit marcher en courant.
+MODIFIER_KEYS = frozenset({"alt", "alt_l", "alt_r", "alt_gr", "ctrl", "ctrl_l", "ctrl_r",
+                           "cmd", "cmd_l", "cmd_r"})
+# Une touche tenue se répète (le premier rappel arrive au plus 1 s après l'appui, selon le
+# réglage du clavier de Windows) : sans nouvelle d'elle depuis plus longtemps, on demande à
+# Windows si elle est encore enfoncée (son relâchement a pu être manqué : Win+L, écran de l'UAC).
+MODIFIER_HOLD = 1.5
+_MODIFIER_VK = {"alt": 0x12, "alt_l": 0x12, "alt_r": 0x12, "alt_gr": 0x12, "ctrl": 0x11,
+                "ctrl_l": 0x11, "ctrl_r": 0x11, "cmd": 0x5B, "cmd_l": 0x5B, "cmd_r": 0x5C}
+MODIFIER_KEY_TEXT = ("Ctrl, Alt et Windows ne peuvent pas servir de raccourci. "
+                     "Choisis une autre touche.")
+
+# Jeu lancé en administrateur : Windows cache alors à l'appli (lancée normalement) les touches et
+# les clics du joueur, et jette sans rien dire la touche pour parler qu'elle appuie. On le voit
+# quand Windows a reçu des touches que l'écoute n'a pas vues depuis BLOCKED_GAP secondes.
+BLOCKED_GAP = 2.5
+OWN_PRESS_QUIET = 2.0  # secondes ignorées après un appui de l'appli (touche pour parler)
+BLOCKED_EVENT = "input_blocked"
 
 _user32 = None
 
@@ -82,6 +105,149 @@ def player_holds(name: str) -> bool:
     """Le joueur tient-il lui-même cette touche ? (faux si l'écoute ne tourne pas)"""
     with _physical_lock:
         return normalize(name) in _physical
+
+
+def _family(name: str) -> str:
+    """« alt_gr » -> « alt », « ctrl_l » -> « ctrl », « cmd_r » -> « cmd »."""
+    return name.split("_")[0]
+
+
+def is_modifier(name: str) -> bool:
+    """Ctrl, Alt (AltGr compris) ou Windows ? Ces touches ne doivent pas servir de raccourci ni
+    de bouton (voir MODIFIER_KEY_TEXT) ; la touche pour parler, elle, peut en être une."""
+    return normalize(name) in MODIFIER_KEYS
+
+
+# Touche pour parler (noms) et heure du dernier appui ou relâchement envoyé par l'appli : la
+# touche pour parler n'empêche pas les raccourcis (le joueur qui parle peut lancer un son), et
+# l'appui simulé n'est pas pris pour une touche du joueur que l'écoute n'aurait pas vue.
+_talk_keys: set[str] = set()
+_own_press_at = 0.0
+
+
+def _note_own_press() -> None:
+    global _own_press_at
+    _own_press_at = time.monotonic()
+
+
+# ------------------------------------------------------------------ jeu en administrateur
+def _system_idle() -> float | None:
+    """Secondes depuis la dernière touche ou le dernier mouvement de souris reçus par Windows
+    (pour toute la session, quelle que soit la fenêtre devant). None hors Windows ou en panne."""
+    if not WINDOWS:
+        return None
+    try:
+        from ctypes import wintypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(info)
+        user32 = _win_user32()
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetTickCount.restype = wintypes.DWORD
+        return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _foreground_pid() -> int:
+    """Numéro du programme de la fenêtre devant (0 si aucune : écran verrouillé, UAC…)."""
+    if not WINDOWS:
+        return 0
+    try:
+        from ctypes import wintypes
+        user32 = _win_user32()
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000  # le moins possible : nom et jeton, rien d'autre
+TOKEN_QUERY = 0x0008
+TOKEN_INTEGRITY_LEVEL = 25  # (pas TokenElevation : il vaut 1 aussi pour un jeu lancé normalement)
+
+
+def _token_level(advapi32, token) -> int | None:
+    from ctypes import wintypes
+    buf = ctypes.create_string_buffer(64)
+    size = wintypes.DWORD()
+    if not advapi32.GetTokenInformation(token, TOKEN_INTEGRITY_LEVEL, buf, 64, ctypes.byref(size)):
+        return None
+    sid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+    count = advapi32.GetSidSubAuthorityCount(sid)[0]
+    return int(advapi32.GetSidSubAuthority(sid, count - 1)[0])
+
+
+def process_level(pid: int | None = None) -> tuple[int | None, str]:
+    """Sous Windows : (niveau d'intégrité, chemin du programme) du programme ``pid`` (l'appli
+    elle-même si None). 0x2000 = lancé normalement, 0x3000 = en administrateur. Le programme est
+    ouvert en « lecture des infos limitées » seulement (comme le Gestionnaire des tâches) : rien
+    n'est lu dans sa mémoire. (None, "") si c'est impossible."""
+    if not WINDOWS:
+        return None, ""
+    try:
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32")
+        advapi32 = ctypes.WinDLL("advapi32")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+        advapi32.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD,
+                                              ctypes.POINTER(wintypes.HANDLE))
+        advapi32.GetTokenInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                 wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+        advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+        advapi32.GetSidSubAuthorityCount.argtypes = (ctypes.c_void_p,)
+        advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+        advapi32.GetSidSubAuthority.argtypes = (ctypes.c_void_p, wintypes.DWORD)
+        own = pid is None
+        process = (kernel32.GetCurrentProcess() if own
+                   else kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid))
+        if not process:
+            return None, ""
+        try:
+            path = ""
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if kernel32.QueryFullProcessImageNameW(process, 0, buf, ctypes.byref(size)):
+                path = buf.value
+            token = wintypes.HANDLE()
+            if not advapi32.OpenProcessToken(process, TOKEN_QUERY, ctypes.byref(token)):
+                return None, path
+            try:
+                return _token_level(advapi32, token), path
+            finally:
+                kernel32.CloseHandle(token)
+        finally:
+            if not own:
+                kernel32.CloseHandle(process)
+    except (AttributeError, OSError, ValueError):
+        log.debug("Niveau d'un programme illisible", exc_info=True)
+        return None, ""
+
+
+def _in_windows_folder(path: str) -> bool:
+    """Outil de Windows (Gestionnaire des tâches, Éditeur du Registre…) : pas un jeu."""
+    root = ntpath.normcase(os.environ.get("SystemRoot") or os.environ.get("windir")
+                           or r"C:\Windows")
+    try:
+        return bool(path) and ntpath.commonpath([ntpath.normcase(path), root]) == root
+    except ValueError:  # autre lecteur
+        return False
 
 
 def _vk_of(key) -> int | None:
@@ -155,6 +321,18 @@ class InputManager:
         self._worker: threading.Thread | None = None
         self._warned_shifted: set[str] = set()
         self._revivals = 0  # relances de l'écoute (voir revive)
+        self._mods: dict[str, float] = {}  # Ctrl/Alt/Windows enfoncées -> heure du dernier signal
+        self._warned_modifier: set[str] = set()
+        self.talk_key = ""  # touche pour parler : tenue, elle n'empêche pas les raccourcis
+        # jeu en administrateur (voir check_blocked) : dernier signal vu par l'écoute (touche,
+        # clic, mouvement), niveau de chaque programme déjà regardé, programmes déjà signalés
+        self._heard = time.monotonic()
+        self._levels: dict[int, tuple[int | None, str]] = {}
+        self._blocked_said: set[int] = set()
+        self._own_level: int | None = None
+        # reçoit les événements simples de l'écoute : notify("input_blocked", {...}) ; à brancher
+        # sur Engine.post (appelé depuis le fil qui appelle revive, jamais depuis l'écoute)
+        self.notify: Callable[[str, object], None] | None = None
         self.available = keyboard is not None
 
     def configure(self, hotkeys: dict[str, Callable[[], None]], fire_key: str,
@@ -166,6 +344,7 @@ class InputManager:
             self.fire_key = normalize(fire_key)
             self.on_fire = on_fire
         self._warn_shifted([*fixed, self.fire_key])
+        self._warn_modifier(fixed)
 
     def set_dynamic(self, bindings: dict[str, Callable[[], None]]) -> list[str]:
         """Remplace les raccourcis dynamiques (pads). Renvoie les touches ignorées car
@@ -175,7 +354,18 @@ class InputManager:
             self.dynamic = dynamic
             hidden = sorted(k for k in dynamic if k in self.hotkeys)
         self._warn_shifted(dynamic)
+        self._warn_modifier(dynamic)
         return hidden
+
+    def _warn_modifier(self, names) -> None:
+        """Raccourci ou bouton sur Ctrl, Alt ou Windows (ancien réglage) : il est gardé et marche
+        encore, mais pas partout (jeu dans le navigateur en plein écran) ; on le dit une fois."""
+        for name in names:
+            if is_modifier(name) and name not in self._warned_modifier:
+                self._warned_modifier.add(name)
+                log.warning("La touche « %s » est Ctrl, Alt ou Windows : elle ne marche pas "
+                            "toujours (jeu dans le navigateur en plein écran). Choisis une "
+                            "autre touche dans les réglages.", name)
 
     def _warn_shifted(self, names) -> None:
         """Une touche réglée sur un caractère qui demande Maj (« 1 » sur AZERTY) ne part plus :
@@ -212,23 +402,30 @@ class InputManager:
             if worker is not threading.current_thread():
                 worker.join(timeout=2)
 
-    def _work(self, pending: "queue.SimpleQueue[str | None]") -> None:
+    def _work(self, pending: "queue.SimpleQueue[tuple[str, bool] | None]") -> None:
         while True:
-            name = pending.get()
-            if name is None:
+            item = pending.get()
+            if item is None:
                 return
             try:
-                self._dispatch(name)
+                self._run(*item)
             except Exception:  # pragma: no cover
                 log.exception("Erreur raccourci")
 
-    def _submit(self, name: str) -> None:
-        """Depuis le thread d'écoute : on note la touche et on rend la main tout de suite."""
-        worker = self._worker
-        if worker is not None and worker.is_alive():
-            self._queue.put(name)
+    def _run(self, name: str, chord: bool) -> None:
+        if chord:
+            self._dispatch(name, chord=True)
         else:
             self._dispatch(name)
+
+    def _submit(self, name: str, chord: bool = False) -> None:
+        """Depuis le thread d'écoute : on note la touche et on rend la main tout de suite.
+        ``chord`` : Ctrl, Alt ou Windows était tenue à l'appui (décidé ici, pas plus tard)."""
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            self._queue.put((name, chord))
+        else:
+            self._run(name, chord)
 
     def start(self) -> None:
         if not self.available or self._kb is not None:
@@ -238,7 +435,8 @@ class InputManager:
             self._kb = keyboard.Listener(on_press=self._on_key, on_release=self._on_release)
             self._kb.daemon = True
             self._kb.start()
-            self._ms = mouse.Listener(on_click=self._on_click)
+            self._ms = mouse.Listener(on_click=self._on_click, on_move=self._on_move,
+                                      on_scroll=self._on_scroll)
             self._ms.daemon = True
             self._ms.start()
         except Exception:  # pragma: no cover
@@ -252,7 +450,12 @@ class InputManager:
 
     def revive(self) -> bool:
         """À appeler de temps en temps (toutes les quelques secondes) : si l'écoute s'est arrêtée
-        toute seule, la relance et le note au journal. Vrai si elle a été relancée."""
+        toute seule, la relance et le note au journal. Vrai si elle a été relancée.
+        Regarde aussi si un jeu lancé en administrateur lui cache les touches (check_blocked)."""
+        try:
+            self.check_blocked()
+        except Exception:  # noqa: BLE001 - jamais bloquant
+            log.debug("Contrôle du jeu en administrateur impossible", exc_info=True)
         if self._kb is None or self.alive():
             return False
         self._revivals += 1
@@ -272,6 +475,8 @@ class InputManager:
         self._kb = self._ms = None
         with _physical_lock:
             _physical.clear()
+        with self._lock:
+            self._mods.clear()
         self.start()
         return self._kb is not None
 
@@ -282,13 +487,75 @@ class InputManager:
         self._kb = self._ms = None
         with _physical_lock:
             _physical.clear()  # plus d'écoute : on ne sait plus ce que le joueur tient
+        with self._lock:
+            self._mods.clear()
         self._stop_worker()
 
-    def _dispatch(self, name: str) -> None:
+    def check_blocked(self, now: float | None = None) -> dict | None:
+        """Jeu lancé en administrateur ? Windows a reçu des touches ou des mouvements de souris
+        que l'écoute n'a pas vus depuis plus de BLOCKED_GAP s, et le programme devant a un
+        niveau plus haut que l'appli (ou illisible). Alors, une fois par programme : au journal,
+        et ``notify(BLOCKED_EVENT, {"exe": nom, "sure": niveau lu ?})``. Le programme devant
+        n'est ouvert (infos limitées) que dans ce cas, une fois. Rend ce qui a été signalé."""
+        if not WINDOWS or self._kb is None or not self.alive():
+            return None
+        now = time.monotonic() if now is None else now
+        idle = _system_idle()
+        if idle is None or (now - self._heard) - idle < BLOCKED_GAP:
+            return None  # l'écoute a tout vu
+        if now - _own_press_at < OWN_PRESS_QUIET:
+            return None  # la touche pour parler que l'appli vient d'appuyer
+        pid = _foreground_pid()
+        if not pid or pid == os.getpid() or pid in self._blocked_said:
+            return None
+        if pid not in self._levels:
+            self._levels[pid] = process_level(pid)
+        level, path = self._levels[pid]
+        if self._own_level is None:
+            self._own_level = process_level()[0] or 0x2000
+        if (level is not None and level <= self._own_level) or _in_windows_folder(path):
+            return None  # même niveau (autre raison), ou un outil de Windows
+        self._blocked_said.add(pid)
+        info = {"exe": ntpath.basename(path), "sure": level is not None}
+        log.warning("Le programme devant (%s) est lancé en administrateur : l'appli n'entend "
+                    "pas tes touches ni tes clics, et sa touche pour parler n'arrive pas. "
+                    "Relance l'appli en administrateur (clic droit).", info["exe"] or "?")
+        notify = self.notify
+        if callable(notify):
+            notify(BLOCKED_EVENT, info)
+        return info
+
+    def _chorded(self, name: str, now: float) -> bool:
+        """Ctrl, Alt ou Windows est-elle tenue (autre que ``name`` et que la touche pour parler) ?"""
+        if name in MODIFIER_KEYS:
+            return False
+        with self._lock:
+            held = list(self._mods.items())
+        # (par famille : la touche pour parler « ctrl » arrive dans l'écoute en « ctrl_l »)
+        free = {_family(k) for k in (*_talk_keys, normalize(self.talk_key)) if k in MODIFIER_KEYS}
+        for mod, seen in held:
+            if _family(mod) in free:
+                continue
+            if now - seen < MODIFIER_HOLD:
+                return True
+            if WINDOWS:  # plus de nouvelle : Windows la voit-il encore enfoncée ?
+                try:
+                    if _win_user32().GetAsyncKeyState(_MODIFIER_VK[mod]) & 0x8000:
+                        return True
+                except (KeyError, OSError, AttributeError):
+                    pass
+            with self._lock:  # relâchement manqué
+                if self._mods.get(mod) == seen:
+                    del self._mods[mod]
+        return False
+
+    def _dispatch(self, name: str, chord: bool = False) -> None:
+        """``chord`` : Ctrl, Alt ou Windows tenue. La touche de tir et le choix d'une touche
+        marchent encore ; les raccourcis et les boutons, non (Alt+F10, Ctrl+G…)."""
         with self._lock:  # on décide sous verrou, on appelle hors verrou
             capture, self.capture_next = self.capture_next, None
             fire = self.on_fire if self.fire_key and name == self.fire_key else None
-            action = self.hotkeys.get(name) or self.dynamic.get(name)
+            action = None if chord else (self.hotkeys.get(name) or self.dynamic.get(name))
         if capture is not None:
             capture(name)
             return
@@ -324,26 +591,40 @@ class InputManager:
 
     def _on_key(self, key, injected: bool = False) -> None:
         try:
+            now = time.monotonic()
+            self._heard = now
             name = key_name(self._canonical(key))
             if not injected:
                 _set_physical(name, True)
-            if not self._is_repeat(name):
-                self._submit(name)
+            if name in MODIFIER_KEYS:  # (appuis simulés compris : NVIDIA, macros…)
+                with self._lock:
+                    self._mods[name] = now
+            if not self._is_repeat(name, now):
+                self._submit(name, self._chorded(name, now))
         except Exception:  # pragma: no cover
             log.exception("Erreur raccourci")
 
     def _on_release(self, key, injected: bool = False) -> None:
         try:
+            self._heard = time.monotonic()
             name = key_name(self._canonical(key))
             if not injected:
                 _set_physical(name, False)
             with self._lock:
                 self._down.pop(name, None)
+                self._mods.pop(name, None)
         except Exception:  # pragma: no cover
             log.exception("Erreur raccourci")
 
+    def _on_move(self, x, y, injected: bool = False) -> None:
+        self._heard = time.monotonic()  # (rien d'autre : appelé à chaque mouvement de souris)
+
+    def _on_scroll(self, x, y, dx, dy, injected: bool = False) -> None:
+        self._heard = time.monotonic()
+
     def _on_click(self, x, y, button, pressed, injected: bool = False) -> None:
         try:
+            self._heard = time.monotonic()
             name = button_name(button)
             if not injected:
                 _set_physical(name, pressed)
@@ -458,6 +739,8 @@ class PushToTalk:
             end = now + max(0.0, duration)
             if self._held is None:
                 self._held_name = normalize(name)
+                _talk_keys.clear()
+                _talk_keys.add(self._held_name)
                 # le joueur tient déjà la touche (il parle) : on n'y touche pas, sinon le
                 # « relâché » envoyé à la fin du son lui couperait la voix
                 self._ours = not self._player_has(self._held_name, key)
@@ -591,12 +874,14 @@ class PushToTalk:
             log.debug("Fichier témoin de la touche pour parler impossible à effacer", exc_info=True)
 
     def _press(self, key) -> None:
+        _note_own_press()
         if mouse is not None and isinstance(key, mouse.Button):
             self._ms.press(key)
         else:
             self._kb.press(key)
 
     def _release(self, key) -> None:
+        _note_own_press()
         if mouse is not None and isinstance(key, mouse.Button):
             self._ms.release(key)
         else:

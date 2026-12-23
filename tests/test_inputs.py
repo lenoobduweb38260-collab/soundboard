@@ -13,8 +13,10 @@ from wt_soundboard.inputs import InputManager
 def _no_key_held():
     """Chaque essai part sans touche « tenue par le joueur »."""
     getattr(inputs_mod, "_physical", set()).clear()
+    getattr(inputs_mod, "_talk_keys", set()).clear()
     yield
     getattr(inputs_mod, "_physical", set()).clear()
+    getattr(inputs_mod, "_talk_keys", set()).clear()
 
 
 # ------------------------------------------------------------------ raccourcis
@@ -531,3 +533,338 @@ def test_typed_keys_leave_no_trace(tmp_path, caplog):
     written = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
     squeezed = re.sub(r"[^a-z0-9]", "", written.decode("utf-8", "replace").lower())
     assert secret not in squeezed
+
+
+# ------------------------------------------------------------------ Ctrl, Alt, Windows tenues
+def _chord_setup(monkeypatch):
+    """Écoute sans fil de travail ; F10 = nation suivante, F9 = pause, « g » = un bouton, tir à
+    la souris et sur F22. L'horloge est réglable."""
+    monkeypatch.setattr(inputs_mod, "key_name", lambda key: key)
+    monkeypatch.setattr(inputs_mod, "WINDOWS", False)
+    clock = [100.0]
+    monkeypatch.setattr(inputs_mod.time, "monotonic", lambda: clock[0])
+    calls: list[str] = []
+    im = InputManager()
+    im.configure({"f10": lambda: calls.append("nation"), "f9": lambda: calls.append("pause")},
+                 "mouse_left", lambda: calls.append("tir"))
+    im.set_dynamic({"g": lambda: calls.append("bouton g")})
+    return im, calls, clock
+
+
+def press(im, clock, *names):
+    for name in names:
+        im._on_key(name)
+        clock[0] += 0.05
+
+
+def release(im, clock, *names):
+    for name in names:
+        im._on_release(name)
+        clock[0] += 0.05
+
+
+def test_alt_ctrl_or_windows_held_stops_simple_hotkeys(monkeypatch):
+    """RACCOURCIS-1 : Alt+F10 (garder un replay NVIDIA) passait à la nation suivante et coupait
+    la nation « Auto », Alt+F9 (filmer) mettait en pause, Ctrl+G (menu de GeForce NOW) jouait le
+    bouton « G »."""
+    im, calls, clock = _chord_setup(monkeypatch)
+    for mod in ("alt_l", "alt_r", "alt_gr", "ctrl_l", "ctrl_r", "cmd", "cmd_l", "cmd_r"):
+        press(im, clock, mod, "f10", "f9", "g")
+        release(im, clock, "g", "f9", "f10", mod)
+    assert calls == []
+    press(im, clock, "alt_l", "shift", "f10")  # Alt+Maj+F10 : allumer le replay NVIDIA
+    release(im, clock, "f10", "shift", "alt_l")
+    assert calls == []
+    # Alt lâchée : tout remarche
+    press(im, clock, "f10", "g")
+    release(im, clock, "f10", "g")
+    assert calls == ["nation", "bouton g"]
+
+
+def test_shift_held_still_lets_hotkeys_go(monkeypatch):
+    """Maj, c'est le sprint (Hell Let Loose) : un raccourci doit marcher en courant."""
+    im, calls, clock = _chord_setup(monkeypatch)
+    press(im, clock, "shift", "f10", "g")
+    release(im, clock, "g", "f10")
+    press(im, clock, "shift_r", "f9")
+    assert calls == ["nation", "bouton g", "pause"]
+
+
+def test_fire_still_counts_with_ctrl_or_alt_held(monkeypatch):
+    """Ctrl + clic (ou Alt + clic) reste un tir ; une touche de tir au clavier aussi."""
+    im, calls, clock = _chord_setup(monkeypatch)
+    im.configure({"f10": lambda: calls.append("nation")}, "f22", lambda: calls.append("tir"))
+    press(im, clock, "ctrl_l", "f22")
+    release(im, clock, "f22")
+    im._on_click(0, 0, types.SimpleNamespace(name="left"), True)
+    im.configure({}, "mouse_left", lambda: calls.append("tir"))
+    im._on_click(0, 0, types.SimpleNamespace(name="left"), True)
+    press(im, clock, "alt_l")
+    im._on_click(0, 0, types.SimpleNamespace(name="left"), True)
+    assert calls == ["tir", "tir", "tir"]
+
+
+def test_a_missed_release_of_alt_does_not_silence_hotkeys_forever(monkeypatch):
+    """Relâchement manqué (Win+L, écran de l'UAC, écoute relancée) : sans nouvelle d'Alt (une
+    touche tenue se répète), les raccourcis remarchent après MODIFIER_HOLD secondes."""
+    im, calls, clock = _chord_setup(monkeypatch)
+    press(im, clock, "alt_l")
+    clock[0] += inputs_mod.MODIFIER_HOLD + 0.1
+    press(im, clock, "f10")
+    assert calls == ["nation"] and im._mods == {}
+    # mais Alt tenue longtemps (elle se répète) bloque toujours
+    release(im, clock, "f10")
+    for _ in range(5):
+        press(im, clock, "alt_l")
+        clock[0] += 0.5
+    press(im, clock, "f10")
+    assert calls == ["nation"]
+
+
+def test_alt_held_without_repeat_is_asked_to_windows(monkeypatch):
+    """Alt tenue, puis une autre touche : Alt ne se répète plus. Après MODIFIER_HOLD, on demande
+    à Windows si elle est encore enfoncée."""
+    im, calls, clock = _chord_setup(monkeypatch)
+    monkeypatch.setattr(inputs_mod, "WINDOWS", True)
+    state = {0x12: True}
+    asked = []
+
+    def async_state(vk):
+        asked.append(vk)
+        return -32768 if state.get(vk) else 0
+    monkeypatch.setattr(inputs_mod, "_win_user32",
+                        lambda: types.SimpleNamespace(GetAsyncKeyState=async_state))
+    press(im, clock, "alt_l")
+    clock[0] += 3.0
+    press(im, clock, "f10")
+    assert calls == [] and asked == [0x12]
+    state[0x12] = False  # Windows la voit levée : relâchement manqué
+    release(im, clock, "f10")
+    clock[0] += 2.0
+    press(im, clock, "f10")
+    assert calls == ["nation"] and im._mods == {}
+
+
+def test_the_held_modifier_is_decided_at_the_key_press(monkeypatch):
+    """Les actions partent dans un autre fil : Alt lâchée juste après F10 (avant que le fil
+    s'en occupe) ne doit pas faire partir F10."""
+    monkeypatch.setattr(inputs_mod, "key_name", lambda key: key)
+    gate, done, calls = threading.Event(), threading.Event(), []
+    im = InputManager()
+    im.configure({"f8": lambda: gate.wait(5), "f10": lambda: calls.append("nation"),
+                  "f7": done.set}, "", None)
+    im._start_worker()
+    try:
+        im._on_key("f8")  # occupe le fil de travail
+        im._on_key("alt_l")
+        im._on_key("f10")
+        im._on_release("f10")
+        im._on_release("alt_l")
+        im._on_key("f7")
+        gate.set()
+        assert done.wait(5)
+    finally:
+        im.stop()
+    assert calls == []
+
+
+def test_the_talk_key_does_not_stop_hotkeys(monkeypatch):
+    """Le joueur parle sur Discord en tenant Ctrl (sa touche pour parler), ou l'appli la tient
+    pendant un son : F8, F9 et les boutons doivent marcher quand même."""
+    im, calls, clock = _chord_setup(monkeypatch)
+    im.talk_key = "ctrl"  # réglée sur « Ctrl » : l'écoute la voit en « ctrl_l » ou « ctrl_r »
+    press(im, clock, "ctrl_l", "f10")
+    release(im, clock, "f10", "ctrl_l")
+    assert calls == ["nation"]
+    press(im, clock, "alt_l", "f10")  # mais Alt, elle, bloque toujours
+    release(im, clock, "f10", "alt_l")
+    assert calls == ["nation"]
+    im.talk_key = ""
+    pressed: list[tuple] = []
+    _fake_pynput(monkeypatch, pressed)
+    monkeypatch.setattr(inputs_mod, "key_name", lambda key: key)
+    monkeypatch.setattr(inputs_mod.keyboard, "Key", types.SimpleNamespace(ctrl_r="ctrl_r"))
+    ptt = inputs_mod.PushToTalk()
+    ptt.hold("ctrl_r", 30)  # l'appli appuie la touche pour parler
+    try:
+        assert pressed == [("down", "ctrl_r")]
+        im._on_key("ctrl_r", True)  # l'écoute voit l'appui simulé
+        press(im, clock, "g")
+        assert calls == ["nation", "bouton g"]
+    finally:
+        ptt.release()
+        ptt._timer.cancel()
+
+
+def test_a_modifier_bound_as_a_hotkey_still_works_and_is_reported(monkeypatch, caplog):
+    """RACCOURCIS-4 : un ancien réglage avec Ctrl en raccourci reste lisible et marche (sauf
+    dans le navigateur en plein écran) ; on le dit une fois au journal. Le choix d'une touche
+    doit refuser Ctrl, Alt et Windows (is_modifier, MODIFIER_KEY_TEXT)."""
+    im, calls, clock = _chord_setup(monkeypatch)
+    with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
+        im.set_dynamic({"ctrl_r": lambda: calls.append("bouton ctrl"),
+                        "g": lambda: calls.append("bouton g")})
+        im.set_dynamic({"ctrl_r": lambda: calls.append("bouton ctrl")})
+        im.configure({"alt_l": lambda: calls.append("pause")}, "", None)
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 2 and "Ctrl, Alt ou Windows" in lines[0] and "« ctrl_r »" in lines[0]
+    press(im, clock, "ctrl_r")
+    release(im, clock, "ctrl_r")
+    press(im, clock, "alt_l")
+    assert calls == ["bouton ctrl", "pause"]
+    assert all(inputs_mod.is_modifier(k) for k in ("ctrl_l", "Ctrl_R", "alt_gr", "cmd", "alt"))
+    assert not any(inputs_mod.is_modifier(k) for k in ("shift", "shift_r", "f10", "g", ""))
+    assert inputs_mod.MODIFIER_KEY_TEXT == ("Ctrl, Alt et Windows ne peuvent pas servir de "
+                                            "raccourci. Choisis une autre touche.")
+
+
+def test_held_modifiers_are_forgotten_when_listening_stops(monkeypatch):
+    im, calls, clock = _chord_setup(monkeypatch)
+    press(im, clock, "alt_l")
+    assert im._mods
+    im.stop()
+    assert im._mods == {}
+    press(im, clock, "f10")
+    assert calls == ["nation"]
+
+
+# ------------------------------------------------------------------ jeu en administrateur
+def _blocked_setup(monkeypatch, *, idle=0.5, fg=4242, level=(0x3000, r"D:\Jeux\WarThunder\win64\aces.exe")):
+    """Écoute « vivante », sous « Windows » ; le jeu (pid 4242) est devant."""
+    monkeypatch.setattr(inputs_mod, "WINDOWS", True)
+    clock = [1000.0]
+    monkeypatch.setattr(inputs_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(inputs_mod, "_own_press_at", 0.0)
+    state = {"idle": idle, "fg": fg, "levels": {4242: level, None: (0x2000, r"C:\WT\app.exe")},
+             "opened": []}
+    monkeypatch.setattr(inputs_mod, "_system_idle", lambda: state["idle"])
+    monkeypatch.setattr(inputs_mod, "_foreground_pid", lambda: state["fg"])
+
+    def level_of(pid=None):
+        state["opened"].append(pid)
+        return state["levels"].get(pid, (None, ""))
+    monkeypatch.setattr(inputs_mod, "process_level", level_of)
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    im = InputManager()
+    im._kb = object()
+    monkeypatch.setattr(im, "alive", lambda: True)
+    events: list[tuple] = []
+    im.notify = lambda kind, payload: events.append((kind, payload))
+    return im, clock, state, events
+
+
+def test_a_game_run_as_administrator_is_reported_once(monkeypatch, caplog):
+    """ANTI-TRICHE-1 : jeu lancé en administrateur, Windows cache à l'appli les touches et les
+    clics du joueur (et jette sa touche pour parler) ; l'appli disait « Prêt »."""
+    im, clock, state, events = _blocked_setup(monkeypatch)
+    im._heard = clock[0]
+    clock[0] += 10  # 10 s sans rien vu par l'écoute, mais Windows a reçu une touche il y a 0,5 s
+    with caplog.at_level("WARNING", logger="wt_soundboard.inputs"):
+        assert im.check_blocked() == {"exe": "aces.exe", "sure": True}
+        clock[0] += 5
+        assert im.check_blocked() is None  # une fois par lancement du jeu
+    assert events == [("input_blocked", {"exe": "aces.exe", "sure": True})]
+    assert "administrateur" in caplog.records[0].getMessage()
+    assert state["opened"].count(4242) == 1  # le jeu n'est regardé qu'une fois
+    # le jeu relancé (autre numéro), toujours en administrateur : redit
+    state["fg"] = 5151
+    state["levels"][5151] = (0x3000, r"D:\Jeux\aces.exe")
+    assert im.check_blocked() == {"exe": "aces.exe", "sure": True}
+    assert len(events) == 2
+
+
+def test_revive_also_looks_for_a_game_run_as_administrator(monkeypatch):
+    """L'appli appelle revive toutes les 5 s (même réduite) : le contrôle y est."""
+    im, clock, state, events = _blocked_setup(monkeypatch)
+    im._heard = clock[0]
+    clock[0] += 10
+    assert im.revive() is False
+    assert events and events[0][0] == inputs_mod.BLOCKED_EVENT
+
+
+def test_no_report_when_the_listener_hears_everything(monkeypatch):
+    im, clock, state, events = _blocked_setup(monkeypatch)
+    im._heard = clock[0]
+    clock[0] += 10
+    im._on_move(1, 2)  # un mouvement de souris vu par l'écoute
+    assert im.check_blocked() is None
+    clock[0] += 10
+    im._on_scroll(1, 2, 0, 1)
+    assert im.check_blocked() is None
+    clock[0] += 10
+    im._on_click(0, 0, types.SimpleNamespace(name="right"), True)
+    assert im.check_blocked() is None
+    state["idle"] = 30.0  # le joueur ne touche à rien depuis 30 s
+    clock[0] += 30
+    assert im.check_blocked() is None
+    assert events == [] and state["opened"] == []  # le jeu n'est même pas ouvert
+
+
+def test_no_report_for_a_game_at_the_same_level_or_a_windows_tool(monkeypatch):
+    """Même niveau que l'appli (l'écoute a une autre panne), Gestionnaire des tâches (outil de
+    Windows en administrateur), l'appli elle-même devant, aucune fenêtre devant (écran
+    verrouillé) : rien."""
+    im, clock, state, events = _blocked_setup(monkeypatch, level=(0x2000, r"D:\Jeux\aces.exe"))
+    im._heard = clock[0]
+    clock[0] += 10
+    assert im.check_blocked() is None
+    assert im.check_blocked() is None
+    assert state["opened"].count(4242) == 1  # niveau gardé : le jeu n'est pas rouvert
+    state["fg"] = 77
+    state["levels"][77] = (0x3000, r"C:\Windows\System32\Taskmgr.exe")
+    assert im.check_blocked() is None
+    import os
+    state["fg"] = os.getpid()
+    assert im.check_blocked() is None
+    state["fg"] = 0
+    assert im.check_blocked() is None
+    assert events == []
+
+
+def test_no_report_right_after_the_app_pressed_the_talk_key(monkeypatch):
+    """La touche pour parler appuyée par l'appli fait avancer l'horloge de Windows (mesuré)."""
+    im, clock, state, events = _blocked_setup(monkeypatch)
+    im._heard = clock[0]
+    clock[0] += 10
+    inputs_mod._note_own_press()
+    clock[0] += 1
+    assert im.check_blocked() is None
+    clock[0] += inputs_mod.OWN_PRESS_QUIET
+    assert im.check_blocked() is not None
+
+
+def test_an_unreadable_game_is_reported_as_likely(monkeypatch):
+    """Jeu qu'on ne peut pas ouvrir (protégé) : on le dit quand même, en « sans doute »."""
+    im, clock, state, events = _blocked_setup(monkeypatch, level=(None, ""))
+    im._heard = clock[0]
+    clock[0] += 10
+    assert im.check_blocked() == {"exe": "", "sure": False}
+
+
+def test_no_report_off_windows_or_without_listener(monkeypatch):
+    im, clock, state, events = _blocked_setup(monkeypatch)
+    im._heard = clock[0]
+    clock[0] += 10
+    monkeypatch.setattr(im, "alive", lambda: False)
+    assert im.check_blocked() is None
+    monkeypatch.setattr(im, "alive", lambda: True)
+    monkeypatch.setattr(inputs_mod, "WINDOWS", False)
+    assert im.check_blocked() is None
+    assert events == []
+
+
+def test_the_mouse_listener_also_hears_moves(monkeypatch):
+    """Sans les mouvements de souris, un joueur qui bouge seulement la souris aurait l'air
+    « pas entendu » (Windows compte les mouvements)."""
+    _FakeListener.made.clear()
+    monkeypatch.setattr(inputs_mod, "keyboard", types.SimpleNamespace(Listener=_FakeListener,
+                                                                     Key=type("Key", (), {})))
+    monkeypatch.setattr(inputs_mod, "mouse", types.SimpleNamespace(Listener=_FakeListener))
+    im = InputManager()
+    im.available = True
+    im.start()
+    try:
+        mouse_cb = _FakeListener.made[1].callbacks
+        assert {"on_click", "on_move", "on_scroll"} <= set(mouse_cb)
+    finally:
+        im.stop()
