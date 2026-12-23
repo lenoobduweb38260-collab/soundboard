@@ -1006,14 +1006,18 @@ def test_auto_restart_gives_up_after_a_few_tries(tmp_path, monkeypatch):
     sd.devices.pop(0)  # VB-Cable a disparu pour de bon
     eng.check_outputs()
     _drain(eng)
-    times = []
+    times, quiet = [], []
     for _ in range(2000):  # dix minutes de boucle du moteur, par pas de 0,5 s
         now[0] += 0.5
+        gave_up = eng._gave_up
         if eng.recover_tick():
-            times.append(now[0])
-    assert len(starts) == len(engine_mod.AUTO_RESTART_DELAYS) == len(times)
+            (quiet if gave_up else times).append(now[0])
+    assert len(times) == len(engine_mod.AUTO_RESTART_DELAYS)
     gaps = [b - a for a, b in zip(times, times[1:])]
     assert gaps == sorted(gaps) and gaps[-1] >= 30  # de plus en plus espacés
+    # ensuite (rien ne part : un essai ne coupe rien), des essais muets, de plus en plus rares
+    gaps = [b - a for a, b in zip(times[-1:] + quiet, quiet)]
+    assert len(quiet) <= 6 and gaps == sorted(gaps) and gaps[0] >= engine_mod.AUTO_QUIET_FIRST
     events = _drain(eng)
     failed = [p for p in _recoveries(events) if p["state"] == "failed"]
     assert failed == [{"state": "failed", "text": engine_mod.AUTO_FAILED_CABLE}]
@@ -1028,6 +1032,55 @@ def test_auto_restart_gives_up_after_a_few_tries(tmp_path, monkeypatch):
     audio.cable.stream.active = False
     eng.check_outputs()
     assert _recoveries(_drain(eng))[0]["state"] == "trying"  # de nouveau tout seul
+    audio.stop()
+
+
+def test_sound_comes_back_by_itself_even_after_giving_up(tmp_path, monkeypatch):
+    """Le service du son de Windows reste arrêté plus de 3 minutes : l'appli abandonne et le
+    dit. Quand il revient, la liste des appareils de Windows n'a pas bougé (mesuré) : rien ne
+    disait à l'appli de réessayer. Comme plus rien ne part, un essai ne coupe rien : elle
+    réessaie sans rien dire, et le son repart sans clic."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    audio.cable.stream.active = False
+    cable = sd.devices.pop(0)  # le service du son est arrêté : plus de faux micro
+    eng.check_outputs()
+    for _ in range(1000):
+        now[0] += 0.5
+        eng.recover_tick()
+        if eng._gave_up:
+            break
+    events = _drain(eng)
+    assert [p["state"] for p in _recoveries(events)] == ["trying", "failed"]
+    n = len(starts)
+    for _ in range(600):  # cinq minutes encore sans son : rien à dire
+        now[0] += 0.5
+        eng.recover_tick()
+    assert 1 <= len(starts) - n <= 5 and _drain(eng) == []
+    sd.devices.insert(0, cable)  # le service revient (la liste d'appareils n'a pas bougé)
+    for _ in range(int(engine_mod.AUTO_QUIET_MAX / 0.5) + 2):
+        now[0] += 0.5
+        eng.recover_tick()
+        if audio.cable is not None:
+            break
+    assert audio.cable is not None and audio.cable.alive
+    events = _drain(eng)
+    assert _recoveries(events) == [{"state": "back", "text": engine_mod.AUTO_BACK}]
+    assert not eng._gave_up and eng._recover is None
+    n = len(starts)
+    now[0] += 3600
+    assert not eng.recover_tick() and len(starts) == n  # reparti : plus aucun essai
+    audio.stop()
+    # seul le casque manque (les sons partent) : pas d'essai muet, il couperait les sons
+    sd, audio, eng, now, starts = _auto_engine(
+        tmp_path / "b", monkeypatch, [CABLE_IN, HEADSET, MIC],
+        monitor_device="Casque (Realtek(R) Audio) [MME]")
+    audio.monitor.stream.active = False
+    sd.devices[1] = _dev(("Autre chose", 0, 0))
+    eng.check_outputs()
+    for _ in range(2000):
+        now[0] += 0.5
+        eng.recover_tick()
+    assert len(starts) == engine_mod.AUTO_MONITOR_TRIES
     audio.stop()
 
 

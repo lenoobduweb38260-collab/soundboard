@@ -102,6 +102,11 @@ MIC_STOPPED_AUTO = ("Ton micro s'est arrêté (débranché ?) : ta voix ne passe
 AUTO_RESTART_DELAYS = (2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 60.0, 60.0)  # 8 essais, ~3 min en tout
 AUTO_RESTART_CALM = 60.0  # recoupé moins de 60 s après être reparti : les essais continuent
 AUTO_RESTART_PAUSE = 600.0  # après l'abandon : plus d'essai tout seul (sauf appareil branché)
+# … sauf si plus rien ne part (faux micro fermé) : un essai ne coupe alors rien. On réessaie
+# sans rien dire, de plus en plus rarement : le service du son de Windows resté arrêté plus de
+# 3 min ne change pas la liste des appareils quand il revient.
+AUTO_QUIET_FIRST = 30.0
+AUTO_QUIET_MAX = 300.0
 AUTO_MONITOR_TRIES = 2  # seul le casque manque (sons et voix passent) : pas plus d'essais que ça
 AUTO_BUSY_RETRY = 2.0  # une relance tourne déjà (le joueur a cliqué) : on regarde de nouveau après
 DEVICE_SETTLE = 1.5  # un appareil vient d'apparaître : on lui laisse ce temps avant de relancer
@@ -389,7 +394,7 @@ class Engine:
         now = self.clock()
         with self._recover_lock:
             r = self._recover
-            if r is not None and not r.get("device"):
+            if r is not None and not r.get("device") and not r.get("quiet"):
                 if r["next"] is None and not self._recover_running():
                     r["next"] = now + self._delay(r["tries"])
                 return True
@@ -422,7 +427,7 @@ class Engine:
     def recovering(self) -> bool:
         """Une relance automatique du son est prévue ou en cours."""
         r = self._recover
-        return r is not None and not r.get("device")
+        return r is not None and not r.get("device") and not r.get("quiet")
 
     def check_devices(self) -> None:
         """Regarde si Windows voit d'autres appareils de son qu'avant (casque, micro ou VB-Cable
@@ -555,6 +560,9 @@ class Engine:
                 self._recover = None  # rien de mieux : pas d'autre essai pour cet appareil
                 log.info("Appareil branché : le son est relancé, il manque encore %s",
                          sorted(missing))
+            elif r.get("quiet"):  # après l'abandon : rien ne part encore, on réessaiera
+                r["wait"] = min(AUTO_QUIET_MAX, r["wait"] * 2)
+                r["next"] = now + r["wait"]
             elif (r["tries"] >= len(AUTO_RESTART_DELAYS)
                   or (missing <= {"monitor"} and r["tries"] >= AUTO_MONITOR_TRIES)):
                 self._recover = None
@@ -562,6 +570,9 @@ class Engine:
                 self._recent_tries = (len(AUTO_RESTART_DELAYS), now + AUTO_RESTART_PAUSE)
                 if "cable" in missing:
                     text = AUTO_FAILED_CABLE
+                    # rien ne part : réessayer ne coupe rien (le joueur peut aussi cliquer)
+                    self._recover = {"want": r["want"], "tries": r["tries"], "quiet": True,
+                                     "wait": AUTO_QUIET_FIRST, "next": now + AUTO_QUIET_FIRST}
                 elif "mic" in missing:
                     text = AUTO_FAILED_BOTH if "monitor" in missing else AUTO_FAILED_MIC
                 else:
