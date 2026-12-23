@@ -35,7 +35,14 @@ VBCABLE_SHORT = "vb-audio.com/Cable"
 # français : la machine d'essai est en anglais.)
 SOUND_SETTINGS = "clic droit sur le haut-parleur, en bas à droite → Paramètres du son"
 CABLE_HINT = ("Choisis « CABLE Output » comme micro dans War Thunder ou Discord. Avec GeForce "
-              f"Now : {SOUND_SETTINGS} → Entrée.")
+              f"Now : {SOUND_SETTINGS} → Entrée, puis vérifie que le micro est allumé dans "
+              "GeForce Now.")
+# Le chat vocal de War Thunder ne marche qu'entre joueurs d'une même escouade (journal officiel
+# du jeu, 2022 ; rien d'autre depuis) : ne jamais dire « tes coéquipiers l'entendent » sans le
+# dire. (Repris par l'Aide.)
+SQUAD_ONLY = ("Dans War Thunder, seuls les joueurs de ton escouade t'entendent (et tes amis sur "
+              "Discord). Sans escouade, personne n'entend ton micro dans le jeu.")
+SQUAD_TEST = "Dans War Thunder, seule ton escouade l'entend (et tes amis sur Discord)."
 # Sur l'Accueil, CABLE_HINT (4 lignes dans la carte étroite) laisse la place à ce lien d'une
 # ligne, sinon le lien du journal passe sous le bas de la fenêtre (mesuré sous Windows). Il
 # ouvre l'Aide sur « La première fois », où tout est dit ; sa bulle d'aide donne CABLE_HINT.
@@ -462,7 +469,8 @@ class HomePage(Page):
     key = "home"
     title = "Accueil"
     icon = "⌂"
-    subtitle = "Ce qu'il faut pour que tes coéquipiers entendent tes sons."
+    # (pas « tes coéquipiers les entendent » : dans War Thunder, seule ton escouade t'entend)
+    subtitle = "Ce qu'il faut pour que tes sons partent dans ton micro."
 
     # ================================================================ construction
     def build(self) -> None:
@@ -1239,10 +1247,11 @@ class HomePage(Page):
         cable = getattr(audio, "cable", None) is not None
         monitor = getattr(audio, "monitor", None) is not None
         if cable and monitor:
-            app.toast(f"{what} Il part dans le faux micro, et tu l'entends dans ton casque.", "ok")
+            app.toast(f"{what} Il part dans le faux micro, et tu l'entends dans ton casque. "
+                      f"{SQUAD_TEST}", "ok", 6000)
         elif cable:
-            app.toast(f"{what} Il part dans le faux micro. Tu ne l'entends pas toi-même : "
-                      f"{monitor_reason(audio, app.cfg)}", "ok", 8000)
+            app.toast(f"{what} Il part dans le faux micro. {SQUAD_TEST} Tu ne l'entends pas "
+                      f"toi-même : {monitor_reason(audio, app.cfg)}", "ok", 9000)
         else:
             app.toast(f"{what} Tu l'entends dans ton casque, mais tes coéquipiers ne "
                       "l'entendront pas tant que le faux micro manque (étape 1).", "warn", 7000)
@@ -1354,6 +1363,6 @@ class HomePage(Page):
             self._fail("copie du journal", exc)
 
 
-__all__ = ["HomePage", "Step", "Counts", "Flow", "VBCABLE_URL", "CABLE_HINT", "mic_step",
-           "sounds_step", "nation_step", "battle_line", "trigger_text", "last_text",
+__all__ = ["HomePage", "Step", "Counts", "Flow", "VBCABLE_URL", "CABLE_HINT", "SQUAD_ONLY",
+           "mic_step", "sounds_step", "nation_step", "battle_line", "trigger_text", "last_text",
            "session_text", "refusal_text", "monitor_reason", "headline", "count_sounds", "plural"]

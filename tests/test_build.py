@@ -179,6 +179,34 @@ def test_readme_names_the_buttons_like_the_app():
     assert readme.count("fenêtré sans bordure") >= 1
 
 
+def test_readme_keys_are_the_keys_of_the_app():
+    """Le tableau des touches du LISEZ-MOI dit les touches de départ de l'appli, y compris
+    « Couper tous les sons » (sans elle, une musique de bouton ne s'arrête pas en jeu)."""
+    sys.path.insert(0, str(ROOT))
+    from wt_soundboard import config
+
+    readme = (ROOT / "README.md").read_text("utf-8")
+    # seulement les lignes du tableau des touches : une ligne vide le coupe, et ce qui suit
+    # s'affiche alors en texte brut, avec ses « | » (vu sur GitHub)
+    lines = readme.splitlines()
+    start = lines.index("| Touche | Ce qu'elle fait |")
+    table = []
+    for line in lines[start + 2:]:
+        if not line.startswith("|"):
+            break
+        table.append(line)
+    rows = {line.split("|")[2].strip(): line.split("|")[1].strip()
+            for line in table if line.count("|") == 3}
+    keys = config.DEFAULTS["hotkeys"]
+    for name, what in (("play", "Jouer un son tout de suite"), ("toggle", "Pause / reprise"),
+                       ("next_nation", "Nation suivante")):
+        assert rows.get(what) == f"**{keys[name].upper()}**", (name, rows.get(what))
+    stop = rows.get("Couper tous les sons (une musique de bouton…)")
+    assert stop == (f"**{keys['stop'].upper()}**" if keys["stop"] else "*(aucune au départ)*")
+    # sur un portable, F1 à F12 règlent souvent le son d'abord : il faut Fn
+    assert "**Fn**" in readme
+
+
 # ---------------------------------------------------------------- nom et version de l'exe
 class _Node:
     def __init__(self, *args, **kwargs):

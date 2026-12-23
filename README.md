@@ -1,7 +1,10 @@
 # 🔊 WT Soundboard Auto
 
 **Quand tu tires dans War Thunder, ton char recharge… et ton micro joue tout seul un son
-de ta nation.** Tes coéquipiers l'entendent, en plus de ta voix.
+de ta nation.** Ceux qui t'entendent l'entendent aussi, en plus de ta voix.
+
+> Dans War Thunder, seuls les joueurs de ton escouade t'entendent (et tes amis sur Discord).
+> Sans escouade, personne n'entend ton micro dans le jeu.
 
 Tu peux enregistrer ta propre voix, garder des répliques que joue le jeu, ajouter des effets
 (radio, canon…), faire des boutons de soundboard, parler comme dans une radio de char avec de
@@ -52,7 +55,8 @@ L'appli envoie ta voix et les sons dans un « faux micro » : **VB-Cable** (grat
 2. **Redémarre le PC.**
 3. Dans **War Thunder** (Options → Voix) ou **Discord**, choisis **`CABLE Output`** comme micro.
    Avec **GeForce Now** : clic droit sur le haut-parleur en bas à droite de Windows →
-   **Paramètres du son** → **Entrée** → **`CABLE Output`**.
+   **Paramètres du son** → **Entrée** → **`CABLE Output`**. Puis vérifie que le micro est
+   allumé dans GeForce Now : pendant la partie, appuie sur **Ctrl+G** pour ouvrir son menu.
 
 En haut de la fenêtre, l'appli dit **✅ Prêt** quand tout est en place.
 
@@ -110,6 +114,8 @@ Page **Boutons** : des sons libres, lancés d'un clic ou d'une touche (un rire, 
 partent dans ton micro, même quand l'appli est en pause.
 **➕ Nouveau bouton** : un fichier, ta voix ou un bruitage. Sur chaque bouton : **Touche**,
 **Volume**, **✏ Modifier**, **🗑 Enlever**. **⏹ Tout couper** arrête tous les sons.
+Pour couper un son en jeu (une musique…), donne une touche à **Couper tous les sons**
+(**Réglages**, onglet **Raccourcis**).
 
 ## 🎙 7. Ma voix : radio et musique
 
@@ -119,7 +125,7 @@ Page **Ma voix** :
   Règle **Force de l'effet** et **Grésillement**, puis **🎧 M'écouter 5 secondes** pour
   t'entendre (toi seul).
 - **Mettre le son d'une application derrière ma voix** : choisis l'application (Spotify,
-  navigateur…) et son volume. Tes coéquipiers entendent la musique.
+  navigateur…) et son volume. Ceux qui t'entendent entendent aussi la musique.
   Elle baisse toute seule quand tu parles (**Baisser la musique quand je parle**) et pendant
   un son (**Baisser la musique quand un son joue**) ; **De combien** règle la baisse, et elle
   remonte quand tu te tais. **Il faut Windows 11** pour la musique.
@@ -137,7 +143,10 @@ cible : l'appli te dit quel nombre régler sur ton viseur (en millièmes).
   écran ; tu tires un trait le long d'un côté de case pour l'échelle (une seule fois), tu
   cliques sur ta pièce, puis sur la cible. Le jeu doit être en « fenêtré sans bordure ».
 - **Garder le résultat au-dessus du jeu** : une mini-fenêtre reste par-dessus le jeu (jeu en
-  « fenêtré sans bordure »), avec une saisie rapide au clavier.
+  « fenêtré sans bordure »), avec une saisie rapide au clavier. **Attention** : dans Hell Let
+  Loose, des joueurs ont été bannis pour de bon à cause d'un calculateur affiché par-dessus le
+  jeu. Si tu ne veux prendre aucun risque, n'allume pas cette mini-fenêtre : fais ton calcul
+  dans l'appli, avec Alt+Tab ou sur un autre écran.
 
 **Limites** : l'appli ne lit pas le ping toute seule, c'est toi qui cliques dessus. Les chiffres
 viennent de calculateurs de la communauté et **n'ont pas été vérifiés en jeu** : contrôle tes
@@ -154,9 +163,11 @@ premiers tirs. Le calcul d'artillerie n'envoie aucune touche ni aucun clic au je
 | **F10** | Nation suivante |
 | **F6** | Garder les dernières secondes du son du jeu |
 | **F4** | Mesurer sur la carte (artillerie) |
+| *(aucune au départ)* | Couper tous les sons (une musique de bouton…) |
 | F7 | Photo de l'écran (réglages avancés seulement) |
 
-Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
+Tu peux les changer dans **Réglages**, onglet **Raccourcis**. Sur un ordinateur portable,
+appuie aussi sur **Fn** (par exemple **Fn + F9**).
 
 ---
 
@@ -164,15 +175,16 @@ Tu peux les changer dans **Réglages**, onglet **Raccourcis**.
 
 | Problème | Solution |
 |---|---|
-| Mes coéquipiers n'entendent pas les sons | Dans le jeu ou Discord, le micro doit être **`CABLE Output`**. En haut de l'appli : **✅ Prêt** ? S'il dit « Le faux micro n'est pas le bon », remets **Automatique** dans **Réglages** → **Audio** → **Faux micro**. |
+| Mes coéquipiers n'entendent pas les sons | Dans War Thunder, seuls les joueurs de ton escouade t'entendent (et tes amis sur Discord). Sans escouade, personne n'entend ton micro dans le jeu. Dans le jeu ou Discord, le micro doit être **`CABLE Output`**. En haut de l'appli : **✅ Prêt** ? S'il dit « Le faux micro n'est pas le bon », remets **Automatique** dans **Réglages** → **Audio** → **Faux micro**. |
 | Mes coéquipiers n'entendent plus ma voix | **Réglages** → **Audio** : allume **Envoyer ma voix dans le faux micro** et vérifie **Ton micro**. |
-| Le son ne part jamais quand je tire | Sur l'Accueil, « En bataille : non » alors que tu joues ? Décoche **Jouer seulement en bataille** (**Réglages** → **Déclenchement**). Vérifie aussi **Touche de tir**. |
-| Trop de sons | **Réglages** → **Déclenchement** : augmente **Temps minimum entre deux sons**, ou baisse **Chance de jouer**. |
+| Le son ne part jamais quand je tire | Sur l'Accueil, « En bataille : non » alors que tu joues ? Décoche **Jouer seulement en bataille** (**Réglages** → **Déclenchement**). Vérifie aussi **Touche de tir**. Si rien ne marche pendant que tu joues, ton jeu est peut-être lancé en administrateur : voir plus bas. |
+| Trop de sons | **Réglages** → **Déclenchement** : augmente **Temps minimum entre deux sons**, ou baisse **Chance de jouer**. Au départ, un son part à chaque tir. Trop de sons peut agacer ton escouade : tu peux être signalé, rendu muet, ou exclu d'un serveur Hell Let Loose. |
 | Je parle en push-to-talk | **Réglages** → **Audio** → **Touche pour parler** : l'appli l'appuie pendant le son. |
 | « Le son s'est arrêté » | Un casque ou un micro a été débranché : rebranche-le, puis **⟳ Relancer le son**. |
 | La musique de fond ne marche pas | Il faut Windows 11, et l'application doit être lancée. La page **Ma voix** dit ce qui manque. |
 | La capture du son du jeu ne marche pas | Elle ne marche que sous Windows. Sinon, enregistre avec un autre logiciel et utilise **📁 Ajouter des fichiers…**. |
-| Les touches F8, F9… ne marchent pas pendant que je joue | Ça arrive quand le jeu est lancé en administrateur. Dans ce cas seulement : ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. Si Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli s'ouvrirait sans tes sons ni tes réglages. |
+| Les touches (tir, F8, F9, touche pour parler) ne marchent pas pendant que je joue | Sur un ordinateur portable, appuie sur Fn en même temps que F9. Ou choisis d'autres touches dans **Réglages**, onglet **Raccourcis**. Si l'appli n'entend aucune de tes touches pendant que tu joues (ni tes tirs, ni F8), ton jeu est sans doute lancé en administrateur. Alors ta touche pour parler n'arrive pas non plus, ni au jeu ni à Discord. Dans ce cas seulement : ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. Si Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli s'ouvrirait sans tes sons ni tes réglages. |
+| Je joue avec GeForce Now | Choisis **`CABLE Output`** comme micro dans Windows (**Paramètres du son** → **Entrée**). Dans GeForce Now, vérifie aussi que le micro est allumé : pendant la partie, appuie sur **Ctrl+G** pour ouvrir son menu. Choisis ta nation sur l'Accueil, et mets l'appli en pause (**F9**) quand tu es en avion. |
 | Rien n'y fait | Page **Aide** → **Copier le journal**, et envoie-le à la personne qui t'aide. |
 
 ---
@@ -200,12 +212,24 @@ les informations que War Thunder donne lui-même sur ce PC.
 - **Internet** : elle ne parle qu'à GitHub (les sons partagés et les mises à jour) et au jeu,
   sur ce PC. Tu peux couper les sons partagés et les mises à jour dans **Réglages**, onglet
   **Appli**. Elle n'envoie rien de toi.
-- **Écran** : elle ne le regarde que si tu lui as appris une image (**Détection à l'écran**),
-  ou quand tu le lui demandes (**Mesurer sur la carte**, **F4**, **F7**). Les photos restent
-  sur ton PC.
+- **Écran** : si tu lui as appris une image (**Détection à l'écran**), elle regarde ces coins
+  de ton écran plusieurs fois par seconde. Sinon, elle ne prend une photo que quand tu le lui
+  demandes (**Mesurer sur la carte**, **F4**, **F7**). Les photos restent sur ton PC : elle
+  n'en envoie aucune.
 - **Tes données** : tout est dans le dossier de l'appli (**Réglages**, onglet **Appli**,
   **📁 Ouvrir le dossier de l'appli**). Pour tout effacer : ferme l'appli et supprime ce
   dossier.
+
+## ⚖️ Est-ce que je risque d'être banni ?
+
+L'appli ne touche pas au jeu : elle ne lit pas sa mémoire et ne change aucun de ses fichiers.
+Elle n'appuie que sur ta touche pour parler. Mais ni Gaijin (War Thunder) ni Team17 (Hell Let
+Loose) ne l'ont approuvée : personne ne peut te promettre zéro risque.
+
+- Le plus sûr : laisse l'appli reconnaître tes tirs avec ta **Touche de tir**, sans
+  **Détection à l'écran**.
+- Dans Hell Let Loose, n'allume pas la mini-fenêtre d'artillerie par-dessus le jeu.
+- Pas trop de sons : ton escouade peut te signaler ou te rendre muet.
 
 <details>
 <summary>Développeurs</summary>

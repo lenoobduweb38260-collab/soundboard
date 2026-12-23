@@ -443,7 +443,8 @@ def test_first_launch_says_what_is_missing(app, page, monkeypatch):
     # (dans la fenêtre d'installation et dans l'Aide ; ici le faux micro n'est pas encore là)
     assert home.CABLE_HINT == (
         "Choisis « CABLE Output » comme micro dans War Thunder ou Discord. Avec GeForce Now : "
-        "clic droit sur le haut-parleur, en bas à droite → Paramètres du son → Entrée.")
+        "clic droit sur le haut-parleur, en bas à droite → Paramètres du son → Entrée, puis "
+        "vérifie que le micro est allumé dans GeForce Now.")
     assert not page.cable_link.winfo_manager()
     assert "aucun son" in text_of(page.sounds_text)
     # le bouton à cliquer en premier est le seul en couleur
@@ -929,6 +930,7 @@ def test_test_button_plays_then_cuts_a_sound(app, page, monkeypatch):
     assert callers and callers[0].startswith("wt-ui-travail")  # lecture hors du fil principal
     assert toasts(app, "ok")[0].startswith("Son joué : « Rechargez ».")
     assert "faux micro" in toasts(app, "ok")[0] and "casque" in toasts(app, "ok")[0]
+    assert home.SQUAD_TEST in toasts(app, "ok")[0]  # War Thunder : seule l'escouade l'entend
     assert "« Rechargez »" in text_of(page.last_label)
     assert text_of(page.last_label).endswith("1 son joué depuis le lancement.")
     assert app.engine.stats["total"] == 1
@@ -1242,11 +1244,17 @@ def test_help_texts_answer_the_known_problems(app):
     # administrateur et antivirus : le même texte que le LISEZ-MOI
     readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(
         encoding="utf-8").replace("**", "").split())
-    admin = answers["Les touches F8, F9… ne marchent pas pendant que je joue."]
-    assert admin.startswith("Ça arrive quand le jeu est lancé en administrateur. Dans ce cas "
-                            "seulement : ferme l'appli")
+    # (tir et touche pour parler aussi : un jeu lancé en administrateur les bloque tous,
+    # mesuré sous Windows ; sur un portable, F9 règle d'abord le son : il faut Fn)
+    admin = answers["Les touches (tir, F8, F9, touche pour parler) ne marchent pas pendant "
+                    "que je joue."]
+    assert admin.startswith("Sur un ordinateur portable, appuie sur Fn en même temps que F9.")
+    assert "sans doute lancé en administrateur" in admin and "ni au jeu ni à Discord" in admin
+    assert "Dans ce cas seulement : ferme l'appli" in admin
     assert "autre compte" in admin and "ne le fais pas" in admin
     assert admin.replace("« ", "").replace(" »", "") in readme
+    assert ("Les touches (tir, F8, F9, touche pour parler) ne marchent pas pendant que je joue"
+            in readme)
     virus = answers["Mon antivirus dit que l'appli est un virus."]
     assert virus.startswith("C'est une fausse alerte fréquente pour les programmes non signés "
                             "comme celui-ci.")
@@ -1255,10 +1263,40 @@ def test_help_texts_answer_the_known_problems(app):
     assert "en avion, mets-la en pause (F9)" in gfn
     never = answers["Le son ne part jamais quand je tire."]
     assert "En bataille : non" not in never and "Dernier tir entendu" in never
+    assert "lancé en administrateur" in never  # le jeu en administrateur cache aussi les tirs
+    # War Thunder : le chat vocal ne marche qu'en escouade (sans escouade, personne n'entend)
+    deaf = answers["Mes coéquipiers n'entendent pas les sons."]
+    assert deaf.startswith(home.SQUAD_ONLY) and "escouade" in home.SQUAD_ONLY
+    assert "Discord" in home.SQUAD_ONLY and "Sans escouade, personne" in home.SQUAD_ONLY
+    assert home.SQUAD_ONLY in readme
+    # GeForce Now : le micro doit aussi être allumé dans GeForce Now (seul Ctrl+G est sûr)
+    assert "vérifie aussi que le micro est allumé" in gfn and "Ctrl+G" in gfn
+    assert "Ctrl+M" not in gfn and help_mod.GFN_MIC in readme  # (le même texte)
+    # trop de sons : on peut être signalé (et pas seulement agacé)
+    many = answers["Il y a trop de sons."]
+    assert "un son part à chaque tir" in many and "signalé" in many and "Hell Let Loose" in many
+    # (vrai seulement tant que la chance de départ est 100 % : sinon, changer ce texte)
+    from wt_soundboard.config import DEFAULTS
+    assert DEFAULTS["chance"] == 1.0
+    warning = ("Trop de sons peut agacer ton escouade : tu peux être signalé, rendu muet, ou "
+               "exclu d'un serveur Hell Let Loose.")
+    assert many.endswith(warning) and warning in readme
     assert any("antivirus" in question for question in answers)
     trust = " ".join(help_mod.TRUST)
     for needle in ("n'en garde aucun", "seule touche", "GitHub", "ne touche pas au jeu", "effacer"):
         assert needle in trust, needle
+    # un modèle d'image : l'écran est regardé tout le temps, pas seulement « si tu le demandes »
+    assert "plusieurs fois par seconde" in trust and "que si tu le demandes" not in trust
+    assert "plusieurs fois par seconde" in readme
+    # les règles des jeux : rien n'est promis (ni « sans risque », ni « autorisé »)
+    risk = " ".join([help_mod.RISK_TEXT, *help_mod.RISK_TIPS])
+    assert "ni Gaijin (War Thunder) ni Team17 (Hell Let Loose) ne l'ont approuvée" in risk
+    assert "zéro risque" in risk and "mini-fenêtre" in risk
+    for promise in ("sans risque", "autoris", "interdit"):
+        assert promise not in risk.lower(), promise
+    assert help_mod.RISK_TEXT in readme and all(tip.replace("« ", "").replace(" »", "") in readme
+                                                for tip in help_mod.RISK_TIPS)
+    assert help_mod.OVERLAY_WARNING in readme
     # (ouverte, l'appli réécrit ses réglages en se fermant, et Windows bloque son journal)
     assert "ferme l'appli, puis supprime ce dossier" in trust
     texts: list[str] = []
@@ -1274,6 +1312,16 @@ def test_help_texts_answer_the_known_problems(app):
     walk(app.pages["help"])
     blob = " ".join(texts)
     assert "fenêtré sans bordure »." in blob  # aussi pour « Mesurer sur la carte »
+    # jamais « tes coéquipiers l'entendent » sans dire « en escouade »
+    assert "coéquipiers l'entendent" not in blob and "Tes coéquipiers entendent" not in blob
+    assert home.SQUAD_ONLY in blob and help_mod.RISK_TITLE in blob
+    assert help_mod.OVERLAY_WARNING in blob  # Hell Let Loose : la mini-fenêtre
+    assert "sauf si le jeu est lancé en administrateur" in blob and "appuie aussi sur Fn" in blob
+    # « Tout couper » en jeu : la touche réglée, ou où en donner une
+    assert help_mod.stop_text(app.cfg["hotkeys"]) in blob
+    assert ("donne une touche à « Couper tous les sons » dans Réglages, onglet « Raccourcis »"
+            in help_mod.stop_text({"stop": ""}))
+    assert help_mod.STOP_KEY_NAME == app_mod.HOTKEY_LABELS["stop"]  # (le nom dans Réglages)
     assert "Ce que l'appli fait sur ton PC" in blob
     assert "en avion, mets-la en pause (F9)" in blob
     # la touche de pause dite dans la réponse GeForce Now est celle que le joueur a réglée
@@ -1284,6 +1332,11 @@ def test_help_texts_answer_the_known_problems(app):
     walk(help_page)
     blob = " ".join(texts)
     assert "en avion, mets-la en pause (F6)" in blob and "(F9)" not in blob
+    app.cfg["hotkeys"] = {**app.cfg["hotkeys"], "stop": "f11"}
+    help_page._refresh_keys()
+    assert "Pour couper un son en jeu (une musique…), appuie sur F11." in str(
+        help_page._stop_text.cget("text")).replace("\u00a0", " ")
+    assert "Couper tous les sons" in help_mod.stop_text({"stop": "  "})  # vide = aucune touche
     assert "pause (bouton « Pause » en haut de l'appli)" in help_mod.with_keys(gfn, {"toggle": ""})
 
 
