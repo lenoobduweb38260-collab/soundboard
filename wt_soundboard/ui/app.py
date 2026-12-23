@@ -37,9 +37,10 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from wt_soundboard import __version__, logsetup, tempclean, updater
+from wt_soundboard import config as config_mod
 from wt_soundboard.config import DEFAULTS, Config, exe_dir
 from wt_soundboard import engine as engine_mod
 from wt_soundboard.engine import HOTKEY_NAMES, Engine
@@ -51,7 +52,8 @@ from wt_soundboard.ui import pages as pages_pkg
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import (Dialog, StatusDot, ToastHost, Tooltip, VuMeter, confirm,
-                                      install_wheel, key_label, show_message, theme_window)
+                                      frame_extra, install_wheel, key_label, show_message,
+                                      theme_window, work_area)
 
 log = logging.getLogger(__name__)
 activity_log = logging.getLogger("wt_soundboard.activite")
@@ -449,13 +451,16 @@ class App(tk.Tk):
         mark("thème")
         self.title(APP_NAME)
         set_window_icon(self)
-        # 1060 × 720 à l'échelle de l'écran, sans jamais dépasser un petit écran de portable
-        screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight() - px(80)
+        # 1060 × 720 à l'échelle de l'écran, sans jamais dépasser un petit écran de portable :
+        # la vraie zone de travail (sans la barre des tâches), moins le cadre de la fenêtre
+        area_left, area_top, area_right, area_bottom = work_area(self)
+        frame_w, frame_h = frame_extra(self)
+        screen_w = max(1, area_right - area_left - frame_w)
+        screen_h = max(1, area_bottom - area_top - frame_h)
         width, height = min(px(1060), screen_w), min(px(720), screen_h)
-        # au milieu de l'écran, un peu vers le haut : sur un petit écran, le bas de la fenêtre
-        # ne passe pas sous la barre des tâches
-        left = max(0, (self.winfo_screenwidth() - width) // 2)
-        top = max(0, (screen_h - height) // 2)
+        # au milieu de la zone de travail : le bas ne passe pas sous la barre des tâches
+        left = area_left + max(0, (screen_w - width) // 2)
+        top = area_top + max(0, (screen_h - height) // 2)
         self.geometry(f"{width}x{height}+{left}+{top}")
         self.minsize(min(px(940), screen_w), min(px(640), screen_h))
         self._install_error_hook()
@@ -465,6 +470,12 @@ class App(tk.Tk):
         install_wheel(self)
 
         mark("préparation")
+        # la connexion sécurisée (synchro, mise à jour) est préparée maintenant, en même temps
+        # que le reste : faite plus tard, pendant que le son tourne, elle coupait le faux micro
+        # un instant (lecture des certificats de Windows, 0,1 s de calcul qui bloque Python)
+        tls = threading.Thread(target=updater.prepare_network, name="wt-tls", daemon=True)
+        if network:
+            tls.start()
         self.engine = Engine(self.cfg)
         self._release_leftover_ptt()
         mark("moteur")
@@ -477,6 +488,9 @@ class App(tk.Tk):
 
         self._build_layout()
         mark("cadre")
+        if tls.is_alive():
+            tls.join(timeout=TLS_WAIT_S)  # avant d'ouvrir le son
+            mark("connexion sécurisée")
         self.engine.start()
         mark("moteur lancé")
         self.rebind_inputs()
@@ -634,15 +648,21 @@ class App(tk.Tk):
         self.sidebar.pack_propagate(False)
         head = ttk.Frame(self.sidebar, style="Side.TFrame", padding=(px(18), px(20), px(12), px(16)))
         head.pack(fill="x")
+        self._side_head = head
         ttk.Label(head, text=APP_NAME, style="SideTitle.TLabel").pack(anchor="w")
-        ttk.Label(head, text="Les sons de ton équipage", style="SideMuted.TLabel").pack(anchor="w")
+        self._side_subtitle = ttk.Label(head, text="Les sons de ton équipage", style="SideMuted.TLabel")
+        self._side_subtitle.pack(anchor="w")
         self.nav: dict[str, _NavItem] = {}
+        self._side_gap: tk.Frame | None = None
         for key, text, icon in pages_pkg.NAV:
             if key == "settings":  # petit espace avant Réglages / Aide
-                tk.Frame(self.sidebar, background=c["sidebar"], height=px(14)).pack(fill="x")
+                self._side_gap = tk.Frame(self.sidebar, background=c["sidebar"], height=px(14))
+                self._side_gap.pack(fill="x")
             item = _NavItem(self.sidebar, key, text, icon, self.show_page)
             item.pack(fill="x")
             self.nav[key] = item
+        self._side_level = 0  # 0 : menu normal ; 1 à 3 : de plus en plus serré (petit écran)
+        self._side_full: tuple[int, int, int] | None = None
 
         foot = ttk.Frame(self.sidebar, style="Side.TFrame", padding=(px(16), px(8), px(12), px(12)))
         foot.pack(side="bottom", fill="x")
@@ -656,6 +676,11 @@ class App(tk.Tk):
                                          style="Side.Flat.TButton", command=self.start_update)
         self._version_label = ttk.Label(foot, text=self.version_text(), style="SideMuted.TLabel")
         self._version_label.pack(anchor="w")
+        self._side_foot = foot
+        # petit écran à grande taille d'interface : le menu se resserre pour que « Réglages » et
+        # « Aide » restent visibles (sinon le joueur ne peut plus remettre la taille normale)
+        for widget in (self.sidebar, foot):
+            widget.bind("<Configure>", lambda _e: self._fit_sidebar(), add="+")
 
         # --- zone de droite : bandeau d'état + page
         self.main = ttk.Frame(self)
@@ -671,6 +696,65 @@ class App(tk.Tk):
         self.content.columnconfigure(0, weight=1)
         self.toasts = ToastHost(self.content)
         self._build_band()
+
+    # menu de gauche resserré : (marges du titre, espace autour de chaque entrée, en pixels
+    # avant l'échelle), sous-titre montré, espace avant Réglages montré, titre montré
+    _SIDE_LEVELS = (((20, 16), 9, True, True, True), ((8, 6), 6, False, True, True),
+                    ((6, 4), 3, False, False, True), ((0, 0), 1, False, False, False))
+
+    def _fit_sidebar(self) -> None:
+        """Choisit le menu de gauche le moins serré qui tient dans la hauteur de la fenêtre."""
+        try:
+            available = self.sidebar.winfo_height()
+            if available <= 1:
+                return
+            if self._side_full is None:  # mesures du menu normal (avant tout resserrement)
+                if self._side_level:
+                    return
+                item = next(iter(self.nav.values()))
+                self._side_full = (self._side_head.winfo_reqheight(),
+                                   item.winfo_reqheight(),
+                                   self._side_subtitle.winfo_reqheight())
+            head, item, subtitle = self._side_full
+            title = head - subtitle - px(20) - px(16)
+            foot = self._side_foot.winfo_reqheight()
+            count = len(self.nav)
+            level = len(self._SIDE_LEVELS) - 1
+            for index, (pads, pady, sub, gap, top) in enumerate(self._SIDE_LEVELS):
+                need = (((title + (subtitle if sub else 0) + px(pads[0]) + px(pads[1])) if top else 0)
+                        + count * (item - 2 * px(9) + 2 * px(pady))
+                        + (px(14) if gap else 0) + foot)
+                if need <= available:
+                    level = index
+                    break
+            if level != self._side_level:
+                self._apply_side_level(level)
+        except (tk.TclError, StopIteration, AttributeError):
+            pass
+
+    def _apply_side_level(self, level: int) -> None:
+        pads, pady, sub, gap, top = self._SIDE_LEVELS[level]
+        self._side_level = level
+        first = next(iter(self.nav.values()))
+        if top:
+            self._side_head.configure(padding=(px(18), px(pads[0]), px(12), px(pads[1])))
+            if not self._side_head.winfo_manager():
+                self._side_head.pack(fill="x", before=first)
+        else:
+            self._side_head.pack_forget()
+        if sub:
+            if not self._side_subtitle.winfo_manager():
+                self._side_subtitle.pack(anchor="w")
+        else:
+            self._side_subtitle.pack_forget()
+        if self._side_gap is not None:
+            if gap:
+                if not self._side_gap.winfo_manager():
+                    self._side_gap.pack(fill="x", before=self.nav["settings"])
+            else:
+                self._side_gap.pack_forget()
+        for item in self.nav.values():
+            item.icon.pack_configure(pady=px(pady))
 
     def _build_band(self) -> None:
         band = self.band
@@ -1013,8 +1097,9 @@ class App(tk.Tk):
             log.warning("Sauvegarde des réglages impossible : %s", exc)
             if not self._save_failed and not self._closing:
                 self._save_failed = True
-                self.toast("Impossible d'enregistrer tes réglages. Vérifie que le dossier de "
-                           "l'appli n'est pas protégé.", "error", 8000)
+                read_only = isinstance(exc, config_mod.ReadOnlySettings)
+                self.toast(SETTINGS_READ_ONLY_TEXT.format(file=self.cfg.path) if read_only
+                           else SAVE_FAILED_TEXT, "error", 8000)
             return False
         self._save_failed = False
         return True
@@ -1167,6 +1252,144 @@ class App(tk.Tk):
             self.toast(GFN_HINT_TEXT, "info", 0)
         else:
             self.toast(PC_HINT_TEXT, "info", 6000)
+
+    # ================================================================ ancienne version
+    def take_old_install(self, folder: Path | str | None = None, *,
+                         pick: Callable[[], str] | None = None) -> None:
+        """Bouton « Reprendre mes sons de l'ancienne version… » (Réglages, onglet Appli).
+
+        Cherche l'ancienne version (celle déjà notée, sinon Bureau, Téléchargements,
+        Documents), sinon fait choisir son dossier (``pick`` : pour les essais). Demande, copie
+        les sons en fond (rien n'est effacé là-bas, rien n'est écrasé ici), puis reprend ses
+        réglages sans perdre ceux changés ici. Ensuite, il faut fermer et rouvrir l'appli.
+        """
+        if self._closing:
+            return
+        if folder is None:
+            try:
+                _status, found = config_mod.old_install_status(self.base)
+                if found is None:
+                    found = config_mod.find_old_install(data=self.base, frozen=True, again=True)
+            except Exception:  # noqa: BLE001 - recherche impossible : on fait choisir
+                log.warning("Recherche de l'ancienne version impossible", exc_info=True)
+                found = None
+            if found is None:
+                if pick is None:
+                    from tkinter import filedialog
+
+                    show_message(self, "Ancienne version", TAKE_OLD_PICK_TEXT)
+
+                    def pick() -> str:
+                        return filedialog.askdirectory(parent=self, title="Dossier de l'ancienne version",
+                                                       mustexist=True) or ""
+                chosen = pick()
+                if not chosen:
+                    return
+                found = Path(chosen)
+            folder = found
+        folder = Path(folder)
+        try:
+            same = folder.resolve() == Path(self.base).resolve()
+        except OSError:
+            same = False
+        if same:
+            show_message(self, "Ancienne version", TAKE_OLD_SAME_TEXT)
+            return
+        if not (folder / "config.json").is_file():
+            show_message(self, "Ancienne version", TAKE_OLD_NOT_THERE_TEXT.format(folder=folder),
+                         kind="warn")
+            return
+        if not confirm(self, "Ancienne version", TAKE_OLD_TEXT.format(folder=folder),
+                       ok_text="Oui, reprendre", cancel_text="Annuler"):
+            return
+        self.save_now()
+        base = Path(self.base)
+
+        def done(count: int) -> None:
+            if self._closing:
+                return
+            try:
+                added = self._merge_old_settings(folder)
+            except (OSError, ValueError) as exc:
+                failed(exc)
+                return
+            config_mod.leave_moved_note(folder, base)
+            self.refresh_library()
+            self.log(f"Ancienne version reprise : {folder}")
+            show_message(self, "Ancienne version", TAKE_OLD_DONE_TEXT.format(count=count + added))
+
+        def failed(exc: BaseException) -> None:
+            log.warning("Reprise de l'ancienne version incomplète : %s", exc)
+            if self._closing:
+                return
+            if isinstance(exc, config_mod.PartialCopy):  # quelques sons seulement : les
+                try:  # réglages sont quand même repris
+                    self._merge_old_settings(folder)
+                except (OSError, ValueError) as again:
+                    log.warning("Réglages de l'ancienne version non repris : %s", again)
+            self.cfg["old_install_dir"] = str(folder)
+            self.cfg["old_install_done"] = False
+            self.cfg["old_install_refused"] = False
+            self.schedule_save()
+            show_message(self, "Ancienne version",
+                         OLD_INSTALL_FAILED_TEXT.format(folder=folder), kind="warn")
+
+        self.run_bg(lambda: config_mod.copy_old_install(folder, base, with_settings=False),
+                    done, failed, busy_text="Reprise de l'ancienne version…")
+
+    def _merge_old_settings(self, folder: Path) -> int:
+        """Réglages de l'ancienne version ``folder`` repris dans ceux de l'appli (fil principal :
+        rien ne peut être enregistré entre la lecture et l'écriture). Rend 1 si quelque chose a
+        changé, sinon 0."""
+        import copy
+        import json
+
+        before = config_mod._read_raw(folder / "config.json")  # noqa: SLF001
+        if before is None:
+            raise ValueError("réglages de l'ancienne version illisibles")
+        now = json.loads(json.dumps(self.cfg.data))  # copie simple de ce qui est en mémoire
+        merged = config_mod.merge_old_settings(before, now)
+        merged.update(old_install_dir=str(folder), old_install_done=True, old_install_refused=False)
+        changed = merged != now
+        config_mod.write_safely(self.cfg.path,
+                                json.dumps(merged, indent=2, ensure_ascii=False).encode("utf-8"))
+        self.cfg.data = copy.deepcopy(DEFAULTS)
+        self.cfg.load()
+        self.sync_vars()
+        return 1 if changed else 0
+
+    def offer_old_exe_removal(self, *, remove: Callable[[Path], bool] | None = None,
+                              current: Path | None = None) -> None:
+        """Un ancien ``WTSoundboard*.exe`` est encore là (à côté de celui-ci, ou dans le dossier de
+        l'ancienne version) : relancé par un raccourci, il remettrait les voix supprimées. On
+        propose de le mettre à la corbeille ; « Non » : plus demandé pour ce fichier.
+        Seulement dans l'exe (``current`` / ``remove`` : pour les essais)."""
+        if self._closing or (current is None and not getattr(sys, "frozen", False)):
+            return
+        if self.grab_current() is not None:  # une autre question est ouverte : après elle
+            self.after(OLD_EXE_DELAY_MS, lambda: self.offer_old_exe_removal(remove=remove,
+                                                                             current=current))
+            return
+        current = Path(current or sys.executable)
+        kept = {str(p) for p in self.cfg.get("old_exe_kept", []) if isinstance(p, str)}
+        # le dossier de l'ancienne version : seulement une fois tout repris (sinon son exe est
+        # encore le seul moyen de retrouver ses sons, et la reprise ne serait plus reproposée)
+        taken = self.cfg.get("old_install_done") is True
+        folders = [current.parent, (self.cfg.get("old_install_dir") or None) if taken else None]
+        olds = [p for p in find_old_exes(folders, current) if str(p) not in kept]
+        if not olds:
+            return
+        path = olds[0]
+        if not confirm(self, "Ancienne version", OLD_EXE_TEXT.format(path=path),
+                       ok_text="Oui, à la corbeille", cancel_text="Non, je la garde"):
+            self.cfg["old_exe_kept"] = sorted(kept | {str(path)})
+            self.schedule_save()
+            return
+        if (remove or send_to_recycle_bin)(path):
+            self.log(f"Ancienne version mise à la corbeille : {path}")
+            self.toast("L'ancienne version est dans la corbeille.", "ok", 6000)
+        else:
+            self.toast(OLD_EXE_FAILED_TEXT.format(path=path), "warn", 0)
 
     def nation_mode(self) -> str:
         """"auto" ou "manual"."""
@@ -2214,7 +2437,36 @@ READ_ONLY_PROFILE_TEXT = ("Windows m'empêche d'écrire dans {folder}. Redémarr
                           "l'appli. Si ça continue : Aide, « Copier le journal ».")
 OLD_INSTALL_TEXT = ("J'ai trouvé tes sons et tes réglages de l'ancienne version, ici :\n{folder}\n\n"
                     "Je les reprends ? Je les copie : rien n'est effacé là-bas.")
-OLD_INSTALL_FAILED_TEXT = ("Je n'ai pas pu tout reprendre. Tes sons sont toujours dans {folder}.")
+OLD_INSTALL_FAILED_TEXT = ("Je n'ai pas pu tout reprendre. Tes sons sont toujours dans {folder}.\n\n"
+                           "Je réessaierai au prochain lancement.")
+# la reprise avait raté (disque plein…) : on la repropose au lancement suivant
+OLD_INSTALL_RETRY_TEXT = ("La dernière fois, je n'ai pas pu reprendre tous tes sons et tes réglages "
+                          "de l'ancienne version, ici :\n{folder}\n\nJe réessaie ? Je les copie : "
+                          "rien n'est effacé là-bas, et ce que tu as changé depuis est gardé.")
+# bouton « Reprendre mes sons de l'ancienne version… » des Réglages
+TAKE_OLD_TEXT = ("Je reprends les sons et les réglages de l'ancienne version, ici :\n{folder}\n\n"
+                 "Je les copie : rien n'est effacé là-bas, et ce que tu as changé ici est gardé.")
+TAKE_OLD_PICK_TEXT = ("Je ne trouve pas l'ancienne version toute seule. Choisis son dossier : "
+                      "celui où il y a WTSoundboard.exe et le dossier « sounds ».")
+TAKE_OLD_NOT_THERE_TEXT = ("Je ne trouve pas de réglages dans ce dossier ({folder}). Choisis le "
+                           "dossier où il y a WTSoundboard.exe et le dossier « sounds ».")
+TAKE_OLD_SAME_TEXT = "Ce dossier est déjà celui de l'appli : il n'y a rien à reprendre."
+TAKE_OLD_DONE_TEXT = ("C'est fait : {count} fichier(s) repris. Ferme l'appli et rouvre-la pour "
+                      "tout retrouver.")
+# un ancien WTSoundboard*.exe est encore là (raccourci, épingle de la barre des tâches…)
+OLD_EXE_TEXT = ("J'ai trouvé une ancienne version de l'appli :\n{path}\n\nSi tu la relances, elle "
+                "remet les voix que tu as supprimées, et elle ne voit pas tes nouveaux réglages. "
+                "Je la mets à la corbeille ?\n\nEnsuite, épingle cette version-ci dans ta barre "
+                "des tâches : clic droit sur son icône, puis « Épingler à la barre des tâches ».")
+OLD_EXE_FAILED_TEXT = ("Je n'ai pas pu la mettre à la corbeille. Tu peux la supprimer toi-même : "
+                       "{path}")
+SAVE_FAILED_TEXT = ("Impossible d'enregistrer tes réglages. Vérifie que le dossier de l'appli "
+                    "n'est pas protégé.")
+SETTINGS_READ_ONLY_TEXT = ("Ton fichier de réglages est en lecture seule : je ne peux pas "
+                           "enregistrer tes changements. Clic droit sur {file}, « Propriétés », "
+                           "puis décoche « Lecture seule ».")
+OLD_EXE_DELAY_MS = 4000  # la question sur l'ancien exe vient après celle du premier lancement
+TLS_WAIT_S = 3.0  # attente au plus de la connexion sécurisée avant d'ouvrir le son
 _ERROR_ACCESS_DENIED = 5  # Windows : le verrou existe, mais il appartient à un autre compte
 _ERROR_ALREADY_EXISTS = 183  # Windows : le mutex nommé existe déjà
 LOCK_NAME = "Local\\WTSoundboard"  # « une seule appli » pour l'exe, quel que soit son dossier
@@ -2529,20 +2781,79 @@ def _ask_before_start(text: str) -> bool:
         return False
 
 
-def _offer_old_install(old: Path, base: Path) -> None:
-    """Premier lancement de cette version, ancienne installation trouvée : propose de la reprendre."""
+def _offer_old_install(old: Path, base: Path, again: bool = False) -> str:
+    """Ancienne installation trouvée (premier lancement de cette version, ou reprise ratée la
+    fois d'avant : ``again``) : propose de la reprendre. Rend « done » (copiée), « refused »
+    (le joueur a dit « Non ») ou « retry » (la copie a raté : reproposée la prochaine fois)."""
     from wt_soundboard import config as config_mod
 
-    log.info("Ancienne installation trouvée : %s", old)
-    if not _ask_before_start(OLD_INSTALL_TEXT.format(folder=old)):
+    log.info("Ancienne installation trouvée : %s%s", old, " (nouvel essai)" if again else "")
+    text = OLD_INSTALL_RETRY_TEXT if again else OLD_INSTALL_TEXT
+    if not _ask_before_start(text.format(folder=old)):
         log.info("Ancienne installation : le joueur ne la reprend pas")
-        return
+        return "refused"
     try:
         copied = config_mod.copy_old_install(old, base)
         log.info("Ancienne installation reprise : %d fichiers copiés", copied)
     except (OSError, ValueError) as exc:
         log.warning("Reprise de l'ancienne installation incomplète : %s", exc)
         _tell_before_start(OLD_INSTALL_FAILED_TEXT.format(folder=old), "warn")
+        return "retry"
+    config_mod.leave_moved_note(old, base)
+    return "done"
+
+
+def find_old_exes(folders: Iterable[Path | str | None], current: Path | str) -> list[Path]:
+    """Anciens ``WTSoundboard*.exe`` dans ``folders`` : plus anciens que ``current`` (l'exe qui
+    tourne), sans lui-même ni la copie que garde la mise à jour le temps du relais."""
+    current = Path(current)
+    try:
+        mine = current.stat().st_mtime
+    except OSError:
+        return []
+    found: list[Path] = []
+    for folder in folders:
+        if not folder:
+            continue
+        try:
+            items = sorted(Path(folder).glob("*.exe"))
+        except OSError:
+            continue
+        for item in items:
+            name = item.name.casefold()
+            try:
+                if (not name.startswith("wtsoundboard") or name.startswith("wtsoundboard-ancien")
+                        or not item.is_file() or item.samefile(current)
+                        or item.stat().st_mtime >= mine or item in found):
+                    continue
+            except OSError:
+                continue
+            found.append(item)
+    return found
+
+
+def send_to_recycle_bin(path: Path) -> bool:
+    """Met ``path`` à la corbeille de Windows (récupérable). Faux si ça rate ou hors Windows."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):  # noqa: D106, N801
+            _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
+                        ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
+                        ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+        fo_delete, allow_undo, no_confirm, silent, no_error_ui = 3, 0x40, 0x10, 0x4, 0x400
+        op = SHFILEOPSTRUCTW(None, fo_delete, str(Path(path).resolve()) + "\0", None,
+                             allow_undo | no_confirm | silent | no_error_ui, False, None, None)
+        result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        return result == 0 and not op.fAnyOperationsAborted and not Path(path).exists()
+    except Exception:  # noqa: BLE001
+        log.warning("Corbeille de Windows inutilisable", exc_info=True)
+        return False
 
 
 def after_update(argv: list[str] | tuple[str, ...]) -> bool:
@@ -2585,6 +2896,8 @@ def main() -> None:
     others: tuple[Path, ...] = ()
     fresh = not env_dir and not (base / "config.json").exists()
     old = None
+    again = False  # reprise ratée la dernière fois : reproposée
+    status = ""
     if fresh:
         try:
             old = config_mod.find_old_install(data=base)
@@ -2594,6 +2907,13 @@ def main() -> None:
     elif not env_dir:  # ancienne installation trouvée un jour : son exe ne doit pas s'ouvrir aussi
         kept = config_mod.remembered_old_install(base)
         others = (kept,) if kept is not None else ()
+        try:
+            status, folder = config_mod.old_install_status(base)
+        except Exception:  # noqa: BLE001
+            log.warning("État de la reprise de l'ancienne installation illisible", exc_info=True)
+            status, folder = "", None
+        if status == "retry" and folder is not None:
+            old, again = folder, True
     alone, instance = single_instance(base, per_folder=per_folder, others=others)
     if not alone and after_update(sys.argv[1:]):
         # relancée par le script de mise à jour : l'ancienne version finit de se fermer (sa
@@ -2614,8 +2934,10 @@ def main() -> None:
             _tell_before_start(OLD_STILL_OPEN_TEXT if newer else ALREADY_OPEN_TEXT)
             logsetup.shutdown()
             raise SystemExit(0)
+    taken = ""
     if old is not None:
-        _offer_old_install(old, base)
+        taken = _offer_old_install(old, base, again)
+        config_mod.note_old_install(base, old, taken)  # noté tout de suite, même si l'appli plante
     logsetup.enable_crash_log(base)
     # restes d'anciens lancements de l'exe coupé net dans %TEMP% : effacés en fond, plus tard
     tempclean.start_in_background()
@@ -2638,9 +2960,15 @@ def main() -> None:
         raise SystemExit(1) from None
     if old is not None:  # (reprise ou pas) : retenue, pour tenir aussi son verrou les fois suivantes
         app.cfg["old_install_dir"] = str(old)
+        app.cfg["old_install_done"] = taken == "done"
+        app.cfg["old_install_refused"] = taken == "refused"
+        app.schedule_save()
+    elif status == "done" and not app.cfg.get("old_install_done"):
+        app.cfg["old_install_done"] = True  # reprise faite par la 2.1.0 : notée pour de bon
         app.schedule_save()
     if not env_dir:  # (les essais et l'auto-test donnent leur dossier : pas de question)
         app.after(700, app.ask_first_run)
+        app.after(OLD_EXE_DELAY_MS, app.offer_old_exe_removal)
     try:
         app.mainloop()
     finally:

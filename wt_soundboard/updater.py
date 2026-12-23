@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -140,12 +141,51 @@ class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_tls_lock = threading.Lock()
+_tls: ssl.SSLContext | None = None
+
+
+def tls_context() -> ssl.SSLContext:
+    """La connexion sécurisée (contexte TLS) de toute l'appli, préparée une seule fois.
+
+    La préparer lit tous les certificats de Windows (0,1 à 0,16 s de calcul qui bloque les
+    autres fils Python) : faite pendant que le son tourne, elle coupait un instant le faux micro.
+    L'appli l'appelle donc AVANT d'ouvrir le son (``prepare_network``), puis toutes les
+    connexions (synchro des voix, mise à jour) la réutilisent. Les certificats sont vérifiés
+    comme d'habitude. Ne pas la modifier après coup : elle est partagée entre les fils.
+    """
+    global _tls
+    with _tls_lock:
+        if _tls is None:
+            context = ssl.create_default_context()
+            try:
+                context.set_alpn_protocols(["http/1.1"])  # comme urllib le fait de lui-même
+            except NotImplementedError:
+                pass
+            _tls = context
+        return _tls
+
+
+def prepare_network() -> bool:
+    """Prépare ``tls_context`` (à appeler avant d'ouvrir le son). Faux si ça rate (sans gravité :
+    la première connexion le refera)."""
+    try:
+        tls_context()
+        return True
+    except Exception as exc:  # noqa: BLE001 - certificats de Windows illisibles…
+        log.warning("Connexion sécurisée non préparée : %s", exc)
+        return False
+
+
 def _open_url(url: str, timeout: float, accept: str = "*/*") -> Any:
     """Ouvre ``url`` (https seulement) ; renvoie la réponse (à fermer par l'appelant)."""
     if not url.lower().startswith("https://"):
         raise ValueError("adresse refusée (pas en https)")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
-    return urllib.request.build_opener(_HttpsOnlyRedirect()).open(req, timeout=timeout)
+    # un HTTPSHandler donné : sinon build_opener en refait un, avec un contexte TLS neuf
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls_context()),
+                                         _HttpsOnlyRedirect())
+    return opener.open(req, timeout=timeout)
 
 
 def _get(url: str, timeout: float = 8) -> bytes:

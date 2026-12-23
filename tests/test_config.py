@@ -314,7 +314,9 @@ def test_concurrent_saves_never_break_config_json(tmp_path):
     done.set()
     watcher.join()
     assert errors == [] and broken == []
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json"]  # aucun fichier temporaire
+    # aucun fichier temporaire ; la version d'avant est gardée, lisible
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json", "config.precedent.json"]
+    assert isinstance(json.loads((tmp_path / "config.precedent.json").read_text("utf-8")), dict)
 
 
 def test_config_save_retries_when_the_file_is_held_a_moment(tmp_path, monkeypatch):
@@ -449,3 +451,341 @@ def test_last_nation_is_only_a_real_nation(tmp_path):
     for bad in ("atlantide", 3, None):
         (tmp_path / "config.json").write_text(json.dumps({"last_nation": bad}), "utf-8")
         assert Config(tmp_path / "config.json")["last_nation"] == ""
+
+
+# ---------------------------------------------------------------- écritures sûres (MIGRATION-4, -6)
+def _save_with_pad(path: Path, label: str) -> Config:
+    cfg = Config(path)
+    cfg.add_pad(label, "pads/a.wav", "f5")
+    cfg["ptt_key"] = "v"
+    cfg.save()
+    return cfg
+
+
+def test_save_forces_the_disk_and_keeps_the_previous_version(tmp_path, monkeypatch):
+    """Coupure de courant juste après une sauvegarde : le fichier temporaire est forcé sur le
+    disque AVANT le remplacement, et la version d'avant reste lisible à côté."""
+    import os
+
+    path = tmp_path / "config.json"
+    cfg = _save_with_pad(path, "Klaxon")
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, config_mod.replace_retrying
+    monkeypatch.setattr(config_mod.os, "fsync", lambda fd: events.append("fsync") or real_fsync(fd))
+    monkeypatch.setattr(config_mod, "replace_retrying",
+                        lambda src, dest, *a, **k: events.append(f"replace {dest.name}")
+                        or real_replace(src, dest, *a, **k))
+    cfg["cooldown"] = 9.0
+    cfg.save()
+    assert events[0] == "fsync" and events[-1] == "replace config.json"
+    backup = json.loads((tmp_path / "config.precedent.json").read_text("utf-8"))
+    assert backup["cooldown"] == DEFAULTS["cooldown"] and backup["pads"][0]["label"] == "Klaxon"
+    assert json.loads(path.read_text("utf-8"))["cooldown"] == 9.0
+
+
+@pytest.mark.parametrize("damage", ["vide", "zeros", "coupe"])
+def test_damaged_config_comes_back_from_the_previous_version(tmp_path, damage):
+    path = tmp_path / "config.json"
+    cfg = _save_with_pad(path, "Klaxon")
+    cfg["theme"] = "light"
+    cfg.save()  # la version d'avant (avec le bouton) est gardée
+    good = path.read_bytes()
+    path.write_bytes({"vide": b"", "zeros": b"\0" * len(good), "coupe": good[:len(good) // 2]}[damage])
+    again = Config(path)
+    assert again.load_error == config_mod.RESTORED_TEXT
+    assert [p["label"] for p in again["pads"]] == ["Klaxon"] and again["ptt_key"] == "v"
+    assert (tmp_path / "config.abime.json").exists()  # le fichier abîmé est gardé aussi
+    again.save()  # la sauvegarde suivante ne remplace pas la bonne copie par le fichier abîmé
+    assert Config(path).load_error is None
+    assert json.loads((tmp_path / "config.precedent.json").read_text("utf-8"))["pads"]
+
+
+def test_a_damaged_file_never_replaces_the_good_copy(tmp_path):
+    path = tmp_path / "config.json"
+    _save_with_pad(path, "Klaxon")
+    Config(path).save()
+    backup = (tmp_path / "config.precedent.json").read_bytes()
+    path.write_bytes(b"\0" * 50)
+    config_mod.keep_previous(path)
+    assert (tmp_path / "config.precedent.json").read_bytes() == backup
+
+
+def _refuse_read_only(monkeypatch):
+    """Comme Windows : remplacer un fichier en lecture seule est refusé."""
+    import os
+
+    real = config_mod.replace_retrying
+
+    def replace(src, dest, *a, **k):
+        if Path(dest).exists() and not os.access(dest, os.W_OK) or (
+                Path(dest).exists() and not os.stat(dest).st_mode & 0o200):
+            raise PermissionError(13, "Access is denied")
+        return real(src, dest, *a, **k)
+
+    monkeypatch.setattr(config_mod, "replace_retrying", replace)
+
+
+def test_read_only_config_is_unlocked_once_then_saved(tmp_path, monkeypatch):
+    """config.json marqué « lecture seule » (copié depuis une clé, un CD…) : la marque est
+    retirée et la sauvegarde passe (avant : chaque réglage était perdu à la fermeture)."""
+    import os
+    import stat
+
+    path = tmp_path / "config.json"
+    cfg = Config(path)
+    cfg.save()
+    os.chmod(path, stat.S_IREAD)
+    _refuse_read_only(monkeypatch)
+    cfg["theme"] = "light"
+    cfg.save()
+    assert Config(path)["theme"] == "light"
+    assert os.stat(path).st_mode & stat.S_IWRITE
+    # marque impossible à retirer : une erreur à part, pour un message clair
+    os.chmod(path, stat.S_IREAD)
+    monkeypatch.setattr(config_mod, "clear_read_only", lambda p: True)
+    cfg["theme"] = "dark"
+    with pytest.raises(config_mod.ReadOnlySettings):
+        cfg.save()
+    os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_copy_of_an_old_install_does_not_keep_the_read_only_mark(tmp_path):
+    import os
+    import stat
+
+    old = _old_install(tmp_path / "ancien")
+    os.chmod(old / "config.json", stat.S_IREAD)
+    os.chmod(old / "sounds" / "germany" / "reload" / "ma_voix.wav", stat.S_IREAD)
+    data = tmp_path / "Local" / "WT Soundboard"
+    try:
+        config_mod.copy_old_install(old, data)
+    finally:
+        os.chmod(old / "config.json", stat.S_IREAD | stat.S_IWRITE)
+        os.chmod(old / "sounds" / "germany" / "reload" / "ma_voix.wav", stat.S_IREAD | stat.S_IWRITE)
+    assert os.stat(data / "config.json").st_mode & stat.S_IWRITE
+    assert os.stat(data / "sounds" / "germany" / "reload" / "ma_voix.wav").st_mode & stat.S_IWRITE
+
+
+# ---------------------------------------------------------------- reprise de l'ancienne version
+def test_old_install_from_the_v1_zip_is_found(tmp_path):
+    """MIGRATION-7 : le zip de la 1.0.0, extrait par Windows, range l'exe un niveau plus bas
+    (Téléchargements\\WTSoundboard\\WTSoundboard\\WTSoundboard.exe)."""
+    downloads = tmp_path / "Downloads"
+    old = _old_install(downloads / "WTSoundboard" / "WTSoundboard")
+    _old_install(downloads / "Jeux" / "autre_chose")  # ailleurs : on ne descend pas partout
+    data = tmp_path / "Local" / "WT Soundboard"
+    found = config_mod.find_old_install(data=data, frozen=True, places=[downloads],
+                                        program=tmp_path)
+    assert found == old
+    assert config_mod.find_old_install(data=data, frozen=True, places=[downloads / "Jeux"],
+                                       program=tmp_path) is not None  # un niveau : comme avant
+
+
+def test_copy_cut_by_a_full_disk_never_leaves_half_a_sound(tmp_path, monkeypatch):
+    """Disque plein au milieu d'une copie : rien n'est posé sous le vrai nom ; et une copie
+    coupée net laissée par la 2.1.0 est recopiée en entier à la reprise suivante."""
+    import shutil
+
+    old = _old_install(tmp_path / "ancien")
+    voice = old / "sounds" / "germany" / "reload" / "ma_voix.wav"
+    voice.write_bytes(b"RIFF" + bytes(range(256)) * 40)
+    data = tmp_path / "Local" / "WT Soundboard"
+    real = shutil.copyfile
+
+    def full(src, dst, *a, **k):
+        if Path(src).name == "ma_voix.wav":
+            Path(dst).write_bytes(Path(src).read_bytes()[:1000])
+            raise OSError(28, "No space left on device")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(shutil, "copyfile", full)
+    with pytest.raises(OSError):
+        config_mod.copy_old_install(old, data)
+    target = data / "sounds" / "germany" / "reload" / "ma_voix.wav"
+    assert not target.exists() and not list(target.parent.glob("*.part"))
+    monkeypatch.setattr(shutil, "copyfile", real)
+    target.write_bytes(voice.read_bytes()[:1000])  # copie coupée net (version 2.1.0)
+    config_mod.copy_old_install(old, data)
+    assert target.read_bytes() == voice.read_bytes()
+    mine = data / "sounds" / "germany" / "reload" / "a_moi.wav"  # un son plus court, à moi
+    (old / "sounds" / "germany" / "reload" / "a_moi.wav").write_bytes(b"RIFF-ANCIEN-LONG")
+    mine.write_bytes(b"RIFF-NEUF")
+    config_mod.copy_old_install(old, data)
+    assert mine.read_bytes() == b"RIFF-NEUF"  # pas le début de l'ancien : jamais écrasé
+
+
+def test_second_try_merges_settings_without_losing_new_ones(tmp_path):
+    """MIGRATION-1 : la reprise refaite après une panne garde ce que le joueur a changé dans
+    la nouvelle version, et reprend le reste (boutons et modèles des deux)."""
+    old = tmp_path / "ancien"
+    _old_install(old)
+    (old / "config.json").write_text(json.dumps({
+        "cooldown": 7.0, "theme": "light", "ptt_key": "v", "sound_volume": 1.3,
+        "hotkeys": {"play": "f2"}, "first_run_done": True,
+        "pads": [{"id": "vieux", "label": "Klaxon", "file": "pads/k.wav"}]}), "utf-8")
+    data = tmp_path / "Local" / "WT Soundboard"
+    cfg = Config(data / "config.json")  # l'appli a démarré vide après la panne
+    cfg["theme"] = "dark"  # (comme au départ)
+    cfg["output_device"] = "CABLE Input"  # choisi dans la nouvelle version
+    cfg.add_pad("Nouveau", "pads/n.wav")
+    cfg.save()
+    config_mod.copy_old_install(old, data)
+    got = Config(data / "config.json")
+    assert got["ptt_key"] == "v" and got["sound_volume"] == 1.3 and got["cooldown"] == 7.0
+    assert got["theme"] == "light"  # resté comme au départ ici : celui de l'ancienne version
+    assert got["output_device"] == "CABLE Input"  # changé ici : gardé
+    assert got["hotkeys"]["play"] == "f2" and got["first_run_done"] is True
+    assert [p["label"] for p in got["pads"]] == ["Klaxon", "Nouveau"]
+    assert config_mod.copy_old_install(old, data) == 0  # rien de plus la fois d'après
+
+
+def test_old_install_status_says_when_to_ask_again(tmp_path):
+    old = _old_install(tmp_path / "ancien")
+    data = tmp_path / "data"
+    data.mkdir()
+    status = config_mod.old_install_status
+    assert status(data) == ("", None)
+    for done, refused, want in ((True, False, "done"), (False, True, "refused"),
+                                (False, False, "retry")):
+        (data / "config.json").write_text(json.dumps({
+            "old_install_dir": str(old), "old_install_done": done,
+            "old_install_refused": refused}), "utf-8")
+        assert status(data) == (want, old)
+    # réglages écrits par la 2.1.0 (sans la clé) : réussie si les réglages anciens sont là
+    (data / "config.json").write_text(json.dumps({"old_install_dir": str(old), "cooldown": 7.0}),
+                                      "utf-8")
+    assert status(data) == ("done", old)
+    (data / "config.json").write_text(json.dumps({"old_install_dir": str(old),
+                                                  "cooldown": DEFAULTS["cooldown"]}), "utf-8")
+    assert status(data) == ("retry", old)  # tout est comme au départ : la copie avait raté
+    (old / "config.json").write_text(json.dumps({"theme": "dark"}), "utf-8")
+    assert status(data) == ("done", old)  # rien de choisi là-bas : rien à reprendre
+    # l'ancien exe mis à la corbeille (ou dossier choisi à la main, sans exe) : ses sons sont
+    # encore là, la reprise ratée est toujours reproposée
+    (old / "WTSoundboard.exe").unlink()
+    (data / "config.json").write_text(json.dumps({
+        "old_install_dir": str(old), "old_install_done": False}), "utf-8")
+    assert status(data) == ("retry", old)
+    import shutil
+
+    shutil.rmtree(old / "sounds")
+    shutil.rmtree(old / "calibration")
+    assert status(data) == ("", None)  # plus rien à reprendre là-bas
+
+
+def test_exe_put_back_in_the_old_folder_uses_the_data_already_taken(tmp_path):
+    """MIGRATION-2 : après une reprise réussie, l'exe posé « à la place de l'ancien » (LISEZ-MOI)
+    travaille sur les données reprises, pas en silence sur l'ancien dossier."""
+    old = _old_install(tmp_path / "Documents" / "WTSoundboard")
+    local = tmp_path / "AppData" / "Local"
+    profile = local / "WT Soundboard"
+    profile.mkdir(parents=True)
+    (profile / "config.json").write_text(json.dumps({"old_install_dir": str(old),
+                                                     "old_install_done": True}), "utf-8")
+    assert config_mod.app_dir(frozen=True, program=old, local=str(local)) == profile
+    # reprise refusée ou ratée : l'ancien dossier reste le bon
+    for keys in ({"old_install_done": False, "old_install_refused": True},
+                 {"old_install_done": False}):
+        (profile / "config.json").write_text(json.dumps({"old_install_dir": str(old), **keys}),
+                                             "utf-8")
+        assert config_mod.app_dir(frozen=True, program=old, local=str(local)) == old
+    # un autre ancien dossier : pas concerné
+    other = _old_install(tmp_path / "Bureau" / "WTSoundboard")
+    (profile / "config.json").write_text(json.dumps({"old_install_dir": str(old),
+                                                     "old_install_done": True}), "utf-8")
+    assert config_mod.app_dir(frozen=True, program=other, local=str(local)) == other
+
+
+def test_note_and_moved_text_after_taking_the_old_install(tmp_path):
+    old = _old_install(tmp_path / "ancien")
+    data = tmp_path / "data"
+    config_mod.note_old_install(data, old, "retry")
+    raw = json.loads((data / "config.json").read_text("utf-8"))
+    assert raw["old_install_dir"] == str(old) and raw["old_install_done"] is False
+    assert config_mod.leave_moved_note(old, data)
+    text = (old / config_mod.MOVED_NOTE).read_text("utf-8")
+    assert str(data) in text and "copiés" in text
+    raw = (old / config_mod.MOVED_NOTE).read_bytes()  # fins de ligne propres (pas de \r\r\n)
+    assert b"\r\r" not in raw and raw.count(b"\n") == 5
+    if sys.platform == "win32":
+        assert raw.count(b"\r\n") == 5
+
+
+def test_one_unreadable_sound_does_not_stop_the_settings_coming_back(tmp_path, monkeypatch):
+    """Un seul fichier illisible là-bas (OneDrive pas synchronisé, fichier occupé…) : les autres
+    sons ET les réglages sont repris ; la reprise est dite incomplète (reproposée), et la fois
+    d'après le fichier manquant arrive. Le disque plein, lui, arrête tout de suite."""
+    import shutil
+
+    old = _old_install(tmp_path / "ancien")
+    (old / "config.json").write_text(json.dumps({"cooldown": 7.0, "ptt_key": "v"}), "utf-8")
+    (old / "sounds" / "germany" / "reload" / "autre.wav").write_bytes(b"RIFF-AUTRE")
+    data = tmp_path / "Local" / "WT Soundboard"
+    real = shutil.copyfile
+
+    def locked(src, dst, *a, **k):
+        if Path(src).name == "ma_voix.wav":
+            raise PermissionError(13, "fichier occupé")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(shutil, "copyfile", locked)
+    with pytest.raises(config_mod.PartialCopy):
+        config_mod.copy_old_install(old, data)
+    assert (data / "sounds" / "germany" / "reload" / "autre.wav").read_bytes() == b"RIFF-AUTRE"
+    assert (data / "calibration" / "gate_x.png").exists()
+    assert Config(data / "config.json")["ptt_key"] == "v"  # réglages repris quand même
+    assert not (data / "sounds" / "germany" / "reload" / "ma_voix.wav").exists()
+    monkeypatch.setattr(shutil, "copyfile", real)
+    config_mod.copy_old_install(old, data)
+    assert (data / "sounds" / "germany" / "reload" / "ma_voix.wav").read_bytes() == b"RIFF"
+    # disque plein : on n'essaie pas tous les autres fichiers
+    tried: list[str] = []
+
+    def full(src, dst, *a, **k):
+        tried.append(Path(src).name)
+        raise OSError(28, "No space left on device")
+
+    other = tmp_path / "Local2"
+    monkeypatch.setattr(shutil, "copyfile", full)
+    with pytest.raises(OSError) as exc:
+        config_mod.copy_old_install(old, other)
+    assert not isinstance(exc.value, config_mod.PartialCopy) and len(tried) == 1
+    assert not (other / "config.json").exists()
+
+
+def test_second_try_does_not_bring_back_a_sound_deleted_meanwhile(tmp_path):
+    """Après une reprise ratée, le joueur supprime ici un son déjà repris (il part dans la
+    corbeille) : la reprise suivante ne le remet pas. Mais un son que l'ancienne version avait
+    à la fois dans sa corbeille et à sa place revient bien à sa place."""
+    old = _old_install(tmp_path / "ancien")
+    reload_dir = old / "sounds" / "germany" / "reload"
+    (reload_dir / "garde.wav").write_bytes(b"RIFF-GARDE")
+    (old / "sounds" / ".corbeille" / "germany" / "reload").mkdir(parents=True)
+    (old / "sounds" / ".corbeille" / "germany" / "reload" / "garde.wav").write_bytes(b"RIFF-GARDE")
+    data = tmp_path / "Local" / "WT Soundboard"
+    config_mod.copy_old_install(old, data, with_settings=False)
+    here = data / "sounds" / "germany" / "reload"
+    trash = data / "sounds" / ".corbeille" / "germany" / "reload"
+    (here / "ma_voix.wav").rename(trash / "ma_voix.wav")  # 🗑 dans la nouvelle version
+    (here / "garde.wav").unlink()  # pas encore copié la première fois (panne)
+    config_mod.copy_old_install(old, data)
+    assert not (here / "ma_voix.wav").exists() and (trash / "ma_voix.wav").exists()
+    assert (here / "garde.wav").read_bytes() == b"RIFF-GARDE"
+
+
+def test_second_try_does_not_give_a_new_shortcut_a_key_taken_in_the_old_version(tmp_path):
+    """Comme à la première reprise : un raccourci que l'ancienne version ne connaissait pas ne
+    prend pas une touche que le joueur y avait choisie (sinon F6 = parler ET garder le son)."""
+    old = _old_install(tmp_path / "ancien")
+    (old / "config.json").write_text(json.dumps({"ptt_key": "f6", "hotkeys": {"play": "f2"}}),
+                                     "utf-8")
+    first = tmp_path / "premier"
+    config_mod.copy_old_install(old, first)
+    data = tmp_path / "Local" / "WT Soundboard"
+    Config(data / "config.json").save()  # l'appli a démarré vide après une reprise ratée
+    config_mod.copy_old_install(old, data)
+    for folder in (first, data):
+        got = Config(folder / "config.json")
+        assert got["ptt_key"] == "f6" and got["hotkeys"]["play"] == "f2"
+        assert got["hotkeys"]["save_capture"] == ""  # f6 est déjà la touche pour parler
+        assert got["hotkeys"]["toggle"] == DEFAULTS["hotkeys"]["toggle"]
