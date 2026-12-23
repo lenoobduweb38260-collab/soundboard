@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-__all__ = ["RadioVoice", "LiveFxError", "available", "MAX_BLOCK"]
+__all__ = ["RadioVoice", "LiveFxError", "available", "MAX_BLOCK", "GATE_HOLD"]
 
 MAX_BLOCK = 8192                 # au-delà, le bloc est traité par morceaux (même résultat)
 _USE_CORE = True                 # False : toujours passer par scipy.signal.lfilter (voir _pick_lfilter)
@@ -38,9 +38,20 @@ _MAKEUP = 1.32                   # gain de rattrapage : exp(_MAKEUP * amount^0,6
 _SAT_DRIVE, _SAT_ASYM = 0.6, 0.15
 _KNEE, _CEIL = 0.80, 0.98        # limiteur doux : rien en dessous de 0,80, jamais plus de 0,98
 _LIM_FADE = 0.05                 # sous cet amount le limiteur s'efface (genou et plafond -> 1,0 à amount=0)
-_HOLD = 0.25                     # s de maintien de la porte après la dernière syllabe
+# s de maintien de la porte après la dernière syllabe : une pause normale entre deux groupes de
+# mots (~0,5 s) ne ferme pas le canal (pas de « pschit… clic » au milieu d'une phrase). Le
+# mixeur (audio.VOICE_HOLD) garde le même maintien pour « tu parles ».
+GATE_HOLD = 0.7
+_HOLD = GATE_HOLD
+_TRACK_HOLD = 0.25               # s : le niveau de la voix n'est suivi que si on a parlé il y a moins que ça
 _GATE_UP, _GATE_DOWN = 0.006, 0.040
 _PAD = 0.006
+# Bruit de fond pendant une pause (porte encore ouverte) : le rattrapage de niveau de l'effet
+# (jusqu'à +8 dB) ne s'applique qu'à ce qui est proche du niveau de la voix. Ce qui est plus de
+# _QUIET_HI dB sous la voix en reçoit de moins en moins, et plus du tout à _QUIET_LO dB :
+# le souffle du micro ne « respire » plus entre les mots.
+_QUIET_TAU = 0.030               # s : lissage de l'enveloppe qui décide (pas de gain qui vibre)
+_QUIET_HI, _QUIET_LO = -14.0, -24.0
 _HISS = 10 ** (-20.0 / 20)       # souffle à crackle=1, par rapport au niveau de la voix
 _CRK_AMP = 1.0                   # crête d'un craquement moyen (x niveau de la voix) à crackle=1
 _CRK_RATE = (8.0, 28.0, 500.0)    # craquements/s : fond, suivi de la voix, pendant une « friture »
@@ -158,6 +169,7 @@ class RadioVoice:
             num[:len(t)] += t
         self._res_b, self._res_a = num, den
         self._env_b, self._env_a, _ = lp1(0.008)
+        self._es_b, self._es_a, _ = lp1(_QUIET_TAU)
         self._ref_b, self._ref_a, self._ref_rho = lp1(_REF_TAU)
         self._lv_n0 = max(1, int(round(_REF_N0 * sr)))
         self._lv_N = max(0, int(round(1.0 / (1.0 - self._ref_rho))) - self._lv_n0)   # durée du rodage
@@ -185,6 +197,7 @@ class RadioVoice:
 
         # porte (compteurs entiers : fondus exacts quel que soit le découpage)
         self._hold_n = max(1, int(round(_HOLD * sr)))
+        self._track_n = max(1, int(round(_TRACK_HOLD * sr)))
         up_n, dn_n = max(1, int(round(_GATE_UP * sr))), max(1, int(round(_GATE_DOWN * sr)))
         self._c_max, self._c_up, self._c_dn = up_n * dn_n, dn_n, up_n
         self._pad_n = max(2, int(round(_PAD * sr)))
@@ -285,6 +298,7 @@ class RadioVoice:
         self._z_bp2 = np.zeros(4)
         self._z_res = np.zeros(len(self._res_a) - 1)
         self._z_env = np.zeros(1)
+        self._z_es = np.zeros(1)
         self._z_df = np.zeros(1)
         self._z_ds = np.zeros(1)
         self._z_gs = np.array([self._gs_rho])                      # gain lissé = 1 au départ
@@ -297,6 +311,8 @@ class RadioVoice:
         self._open = False        # porte ouverte (on parle)
         self._lv_n = 0            # échantillons de parole entendus depuis le départ (plafonné : rodage)
         self._below = 0           # échantillons consécutifs sous le seuil bas
+        self._since = 1 << 40     # échantillons depuis le dernier passage au-dessus du seuil bas
+        self._tracking = False    # le bloc d'avant suivait le niveau de la voix
         self._c = 0               # fondu de la porte (0.._c_max)
         self._act = 0             # échantillons de bruit restant à produire après la fermeture
         self._op = -1             # position dans le clic d'ouverture (-1 : inactif)
@@ -342,7 +358,9 @@ class RadioVoice:
         lf = self._lfilter
         ari = self._ari[:n]
         bp1, self._z_bp1 = lf(self._bp_b, self._bp_a, x, self._z_bp1)
-        env, self._z_env = lf(self._env_b, self._env_a, np.abs(bp1, out=self._w[:n]), self._z_env)
+        mag = np.abs(bp1, out=self._w[:n])
+        env, self._z_env = lf(self._env_b, self._env_a, mag, self._z_env)
+        slow, self._z_es = lf(self._es_b, self._es_a, mag, self._z_es)
         open0 = self._open
         toggles = self._gate(env, n, th_on, 0.5 * th_on)
         cuts = (*toggles, n) if toggles else None      # fins des tronçons où la porte ne change pas
@@ -368,9 +386,19 @@ class RadioVoice:
         full = self._lv_N
         cnt = self._lv_n
         warm = cnt < full                          # rodage : voir _track
+        segs = self._segments(env, n, 0.5 * th_on, open0, toggles)
         if cuts is None:
             ramp = self._gate_ramp(n, open0)
-            if open0:
+        else:
+            ramp = self._rp[:n]
+            pos, op = 0, open0
+            for t in cuts:
+                if t > pos:
+                    ramp[pos:t] = self._gate_ramp(t - pos, op)
+                op = not op
+                pos = t
+        if segs is None:                           # tout le bloc pareil (suivi ou figé)
+            if self._tracking:
                 pin, self._z_pin = self._track(x * x, self._z_pin, cnt)
                 lam = np.minimum((cnt + ari) * (1.0 / full), 1.0) if warm else None
             else:
@@ -378,23 +406,19 @@ class RadioVoice:
                 lam = cnt / full if warm else None
         else:
             sq = x * x
-            pin, ramp = self._pin[:n], self._rp[:n]
+            pin = self._pin[:n]
             lam = self._lam[:n] if warm else None
-            pos, op, c = 0, open0, cnt
-            for t in cuts:
-                if t > pos:
-                    ramp[pos:t] = self._gate_ramp(t - pos, op)
-                    if op:
-                        pin[pos:t], self._z_pin = self._track(sq[pos:t], self._z_pin, c)
-                        if warm:
-                            lam[pos:t] = np.minimum((c + ari[:t - pos]) * (1.0 / full), 1.0)
-                        c = min(c + t - pos, full)
-                    else:
-                        pin[pos:t] = float(self._z_pin[0]) / rho
-                        if warm:
-                            lam[pos:t] = c / full
-                op = not op
-                pos = t
+            c = cnt
+            for s0, s1, on in segs:
+                if on:
+                    pin[s0:s1], self._z_pin = self._track(sq[s0:s1], self._z_pin, c)
+                    if warm:
+                        lam[s0:s1] = np.minimum((c + ari[:s1 - s0]) * (1.0 / full), 1.0)
+                    c = min(c + s1 - s0, full)
+                else:
+                    pin[s0:s1] = float(self._z_pin[0]) / rho
+                    if warm:
+                        lam[s0:s1] = c / full
         p = pin if lam is None else pin * (_REF_BETA0 + (1.0 - _REF_BETA0) * lam)
         if isinstance(p, float):
             ref = math.sqrt(min(max(p, self._ref_lo), self._ref_hi))
@@ -427,8 +451,8 @@ class RadioVoice:
         v += bp2
         v *= ref                                   # retour au niveau d'origine
         # 5) rattrapage : même niveau moyen qu'à l'entrée (mesuré pendant la parole)
-        if cuts is None:
-            if open0:
+        if segs is None:
+            if self._tracking:
                 pout, self._z_pout = self._track(v * v, self._z_pout, cnt)
                 self._lv_n = min(cnt + n, full)
             else:
@@ -436,16 +460,13 @@ class RadioVoice:
         else:
             vv = v * v
             pout = self._pout[:n]
-            pos, op, c = 0, open0, cnt
-            for t in cuts:
-                if t > pos:
-                    if op:
-                        pout[pos:t], self._z_pout = self._track(vv[pos:t], self._z_pout, c)
-                        c = min(c + t - pos, full)
-                    else:
-                        pout[pos:t] = float(self._z_pout[0]) / rho
-                op = not op
-                pos = t
+            c = cnt
+            for s0, s1, on in segs:
+                if on:
+                    pout[s0:s1], self._z_pout = self._track(vv[s0:s1], self._z_pout, c)
+                    c = min(c + s1 - s0, full)
+                else:
+                    pout[s0:s1] = float(self._z_pout[0]) / rho
             self._lv_n = c
         ratio = (pin + 1e-12) / (pout + 1e-12)
         if lam is not None:                        # rodage : on part du rattrapage typique
@@ -457,10 +478,12 @@ class RadioVoice:
         gfix = 1.0 + np.minimum(a * 4.0, 1.0) * (gm - 1.0)
         v *= gfix
         # porte fermée : on retire le gain ajouté par l'effet (le bruit de fond du micro ne doit pas
-        # ressortir plus fort qu'il n'est entré), en fondu avec la porte
-        if not (isinstance(ramp, float) and ramp == 1.0):
+        # ressortir plus fort qu'il n'est entré), en fondu avec la porte. Porte ouverte, on le
+        # retire aussi en douceur sur ce qui est loin sous la voix (bruit de fond entre les mots).
+        keep = self._keep_gain(slow, ref, ramp, n)
+        if keep is not None:
             gc = np.maximum(mk * gfix, 1.0)
-            v *= ramp + (1.0 - ramp) / gc
+            v *= keep + (1.0 - keep) / gc
         # 6) grésillement / clics (seulement pendant la parole et la courte queue de fermeture)
         if cuts is None:
             k = n if open0 else min(n, self._act)
@@ -474,7 +497,8 @@ class RadioVoice:
                 if t > pos:
                     kk = t - pos if op else min(t - pos, self._act)
                     if kk > 0:
-                        nz[pos:pos + kk] = self._noise(kk, op, ef[pos:], ref[pos:], ramp[pos:])
+                        nz[pos:pos + kk] = self._noise(kk, op, ef[pos:], ref if isinstance(ref, float) else ref[pos:],
+                                                         ramp[pos:])
                 if t < n:                          # la porte change d'état ici
                     op = not op
                     if op:
@@ -511,7 +535,7 @@ class RadioVoice:
         out[:] = yo
         if e == 0.0:                           # entrée muette : on éteint les queues minuscules
             zeroed = True
-            for name in ("_z_bp1", "_z_env", "_z_res", "_z_df", "_z_ds", "_z_bp2"):
+            for name in ("_z_bp1", "_z_env", "_z_es", "_z_res", "_z_df", "_z_ds", "_z_bp2"):
                 z = getattr(self, name)
                 if z.any():
                     if float(np.max(np.abs(z))) < 1e-25:
@@ -521,6 +545,69 @@ class RadioVoice:
             self._zeroed = zeroed
         else:
             self._zeroed = False
+
+    def _segments(self, env: np.ndarray, n: int, th_off: float, open0: bool,
+                  toggles: list[int]) -> list[tuple[int, int, bool]] | None:
+        """Où suivre le niveau de la voix : porte ouverte ET moins de ``_TRACK_HOLD`` après le
+        dernier passage au-dessus du seuil bas (le silence d'une pause, porte encore ouverte,
+        ne tire pas le niveau vers le bas). Rend des tronçons (début, fin, suivi), ou None si
+        tout le bloc est pareil : ``self._tracking`` dit alors si on suit."""
+        tn = self._track_n
+        since0 = self._since
+        ab = env >= th_off
+        if not toggles and (not open0 or since0 + n < tn):
+            # porte fermée tout le bloc (rien à suivre), ou ouverte et parole toute récente
+            self._since = self._next_since(ab, since0, n)
+            self._tracking = open0
+            return None
+        pos = self._ari[:n] - 1
+        last = np.maximum.accumulate(np.where(ab, pos, -1))
+        since = np.where(last >= 0, pos - last, since0 + pos + 1)
+        self._since = int(min(int(since[-1]), 1 << 40))
+        track = since < tn
+        if toggles:
+            gate = np.empty(n, dtype=bool)
+            p, op = 0, open0
+            for t in (*toggles, n):
+                gate[p:t] = op
+                op = not op
+                p = t
+            track &= gate
+        change = np.flatnonzero(track[1:] != track[:-1]) + 1
+        self._tracking = bool(track[-1])
+        if not len(change):
+            return None
+        edges = (0, *change.tolist(), n)
+        first = bool(track[0])
+        return [(edges[i], edges[i + 1], first if i % 2 == 0 else not first)
+                for i in range(len(edges) - 1)]
+
+    @staticmethod
+    def _next_since(ab: np.ndarray, since0: int, n: int) -> int:
+        """Échantillons depuis le dernier passage au-dessus du seuil bas, à la fin du bloc."""
+        idx = np.flatnonzero(ab)
+        return int(min(since0 + n if not len(idx) else n - 1 - int(idx[-1]), 1 << 40))
+
+    def _keep_gain(self, slow: np.ndarray, ref, ramp, n: int):
+        """Part du rattrapage gardée (0..1, nombre ou tableau) ; None = tout (rien à faire).
+
+        Porte fermée : 0. Porte ouverte : 1 près du niveau de la voix, 0 pour ce qui est plus de
+        ``-_QUIET_LO`` dB en dessous (bruit de fond), en pente douce entre les deux.
+        """
+        if isinstance(ramp, float) and ramp == 0.0:
+            return 0.0
+        rel = slow / ref
+        hi = 10.0 ** (_QUIET_HI / 20.0)
+        if float(rel.min()) >= hi:
+            return None if isinstance(ramp, float) else ramp   # tout près de la voix : rien à retirer
+        rel = np.maximum(rel, 1e-6, out=self._u[:n])
+        np.log10(rel, out=rel)
+        rel *= 20.0
+        rel -= _QUIET_LO
+        rel *= 1.0 / (_QUIET_HI - _QUIET_LO)
+        np.clip(rel, 0.0, 1.0, out=rel)
+        rel *= ramp
+        return rel
 
     def _gate(self, env: np.ndarray, n: int, th_on: float, th_off: float) -> list[int]:
         """Porte à hystérésis + maintien. Rend les indices où l'état change (ouvre/ferme)."""

@@ -202,7 +202,9 @@ class World:
         with self.lock:
             natives = list(self.natives)
             captures = list(self.captures)
-        return all(not n._buffer for n in natives) and all(not c._busy for c in captures)
+        # (une capture arrêtée ne remettra jamais ce qui restait dans son tampon)
+        return (all(not n._capturing or not (n._buffer or n._handing) for n in natives)
+                and all(not c._busy for c in captures))
 
     def pump(self, pid: int, data: bytes) -> None:
         self.play(pid, data)
@@ -393,6 +395,7 @@ def make_proctap(world: World) -> dict[str, types.ModuleType]:
             self._capturing = False
             self._buffer: list[bytes] = []
             self._lock = threading.Lock()
+            self._handing = False   # a rendu du son, pas encore relu (le lecteur s'en occupe)
             self.reads = 0
             with world.lock:
                 world.natives.append(self)
@@ -415,9 +418,11 @@ def make_proctap(world: World) -> dict[str, types.ModuleType]:
             self.reads += 1
             with self._lock:
                 if not self._buffer:
+                    self._handing = False
                     return None
                 data = b"".join(self._buffer)
                 self._buffer.clear()
+                self._handing = True
             return data
 
         def get_format(self):
@@ -2131,3 +2136,188 @@ def test_denied_process_names_do_not_break(world):
     source.start()
     assert wait_until(lambda: attached(source, ids["root"]))
     assert [a.exe for a in appaudio.list_audio_apps()] == ["Spotify.exe"]
+
+
+# ---------------------------------------------------------------- musique branchée mais muette
+def test_attached_but_silent_says_nothing_plays(world, monkeypatch):
+    """MUSIQUE-1 : lecteur en pause, ou coupé / mis à zéro dans le mélangeur de Windows : la
+    capture est branchée mais ne reçoit que du silence. L'appli ne dit plus en vert « tes
+    coéquipiers entendent la musique » : elle dit que rien ne joue."""
+    monkeypatch.setattr(appaudio, "_SILENT_AFTER", 0.3)
+    ids = spotify(world)
+    source = new_source("Spotify.exe", 48000)
+    source.start()
+    assert wait_until(lambda: attached(source))
+    assert source.status == "Spotify : branché, tes coéquipiers entendent la musique."
+    zeros = stereo_bytes(np.zeros(480, dtype=np.float32))
+    began = time.monotonic()
+    while time.monotonic() - began < 0.6:               # flux ouvert, mais muet (coupé dans Windows)
+        world.pump(ids["audio"], zeros)
+        source.read(480)
+        time.sleep(0.005)
+    assert source.silent and source.silent_for > 0.3
+    assert source.status == appaudio._msg_silent("Spotify")
+    assert "ne joue rien" in source.status and "n'entendent pas" in source.status
+    feed_and_read(world, source, ids["audio"], sine(4800, 48000, 440.0, 0.3), 48000)
+    assert not source.silent and source.silent_for < 0.3  # la musique reprend : tout de suite
+    assert source.status == "Spotify : branché, tes coéquipiers entendent la musique."
+    time.sleep(0.45)                                      # plus rien n'arrive du tout (pause)
+    assert source.silent and "ne joue rien" in source.status
+    source.close()
+    assert not source.silent and source.silent_for == 0.0
+
+
+# ---------------------------------------------------------------- plus de 4 lancements, muets
+def test_many_silent_launches_do_not_hide_the_one_that_plays(world, monkeypatch):
+    """MUSIQUE-2 : 4 lancements ouverts mais muets (Windows les dit « joue » quand même), puis
+    un 5e qui joue vraiment. Avant : les 4 muets étaient gardés pour toujours, rien ne partait.
+    Maintenant une capture muette depuis _QUIET_SWAP laisse sa place à un autre lancement."""
+    monkeypatch.setattr(appaudio, "_QUIET_SWAP", 0.4)
+    pids = webviews(world, 4)
+    for pid in pids:
+        world.session(pid, state=1)                        # flux ouvert, « joue » d'après Windows
+    source = new_source("msedgewebview2.exe", 48000)
+    source.start()
+    assert wait_until(lambda: sorted(source.pids) == pids)
+    host = world.spawn("hote9.exe", ppid=world.explorer)
+    player = world.spawn("msedgewebview2.exe", ppid=host)
+    world.session(player, state=1)
+    tone = stereo_bytes(sine(480, 48000, 440.0, 0.3))
+    zeros = stereo_bytes(np.zeros(480, dtype=np.float32))
+    began = time.monotonic()
+    while player not in source.pids and time.monotonic() - began < 5.0:
+        for pid in pids:
+            world.play(pid, zeros)
+        world.play(player, tone)
+        source.read(480)
+        time.sleep(0.005)
+    assert player in source.pids and len(source.pids) == appaudio._MAX_CAPTURES
+    y = feed_and_read(world, source, player, sine(9600, 48000, 440.0, 0.3), 48000)
+    assert np.max(np.abs(y)) == pytest.approx(0.3, abs=0.01)  # la musique part
+    swapped = len(world.captures)
+    time.sleep(1.0)                                        # celui qui joue reste ; pas de valse
+    assert player in source.pids and len(world.captures) <= swapped + 1
+
+
+def test_paused_player_is_kept_while_others_take_turns(world, monkeypatch):
+    """5 lancements, celui qui joue est capté. Tu mets la musique en pause longtemps : l'appli
+    essaie tour à tour les autres lancements, mais en lâchant ceux qui n'ont jamais rien
+    donné, jamais celui qui jouait. Quand tu relances la musique, elle repart tout de suite
+    (avant : le lecteur pouvait être lâché, puis mis de côté pendant 60 s)."""
+    monkeypatch.setattr(appaudio, "_QUIET_SWAP", 0.2)
+    monkeypatch.setattr(appaudio, "_BENCH", 0.3)
+    pids = webviews(world, 5)
+    for pid in pids:
+        world.session(pid, state=1)
+    player = pids[3]                                       # le plus récent des 4 captés
+    source = new_source("msedgewebview2.exe", 48000)
+    source.start()
+    assert wait_until(lambda: sorted(source.pids) == pids[:4])
+    began = time.monotonic()
+    while time.monotonic() - began < 0.6:                  # la musique joue
+        feed_and_read(world, source, player, sine(480, 48000, 440.0, 0.3), 48000)
+        time.sleep(0.008)
+    assert player in source.pids
+    opened = len(world.captures)
+    began, seen = time.monotonic(), set()
+    while time.monotonic() - began < 2.5:                  # longue pause : on fait tourner les autres
+        seen.add(player in source.pids)
+        time.sleep(0.01)
+    assert len(world.captures) > opened                    # les autres ont bien été essayés
+    assert seen == {True}                                  # mais le lecteur n'a jamais été lâché
+    y = feed_and_read(world, source, player, sine(4800, 48000, 440.0, 0.3), 48000)
+    assert np.max(np.abs(y)) == pytest.approx(0.3, abs=0.01)  # la musique repart tout de suite
+
+
+def test_all_launches_paused_are_not_reopened_in_a_loop(world, monkeypatch):
+    """Tout est en pause (6 lancements muets) : on essaie les autres, mais pas en boucle."""
+    monkeypatch.setattr(appaudio, "_QUIET_SWAP", 0.2)
+    monkeypatch.setattr(appaudio, "_BENCH", 30.0)
+    pids = webviews(world, 6)
+    for pid in pids:
+        world.session(pid, state=1)
+    source = new_source("msedgewebview2.exe", 48000)
+    source.start()
+    assert wait_until(lambda: len(source.pids) == 4)
+    time.sleep(1.5)
+    assert len(source.pids) == 4
+    assert len(world.captures) <= 6                        # 4 + les 2 autres une fois, c'est tout
+
+
+# ---------------------------------------------------------------- lecture par notre propre fil
+def test_captures_are_read_by_one_thread_of_ours(world):
+    """MUSIQUE-3 : le fil de proc-tap (réveillé toutes les millisecondes, ~2 % d'un cœur par
+    capture sous Windows) n'est plus lancé. Un seul fil de l'appli lit toutes les captures
+    toutes les 10 ms, et il dort quand il n'y a rien à lire."""
+    ids = spotify(world)
+    other = world.spawn("Spotify.exe", ppid=world.explorer)
+    world.session(other, state=1)
+    source = new_source("Spotify.exe", 48000)
+    source.start()
+    assert wait_until(lambda: len(source.pids) == 2)
+    names = [t.name for t in threading.enumerate() if t.is_alive()]
+    assert WORKER_NAME not in names                        # aucun fil de proc-tap
+    assert names.count("appaudio-lecture") == 1
+    assert all(not c.is_running for c in world.captures)
+    assert all(n._capturing for n in world.started()) and len(world.started()) == 2
+    y = feed_and_read(world, source, ids["audio"], sine(9600, 48000, 440.0, 0.3), 48000)
+    assert np.max(np.abs(y)) == pytest.approx(0.3, abs=0.01)
+    reads = sum(n.reads for n in world.started())
+    time.sleep(0.5)
+    rate = (sum(n.reads for n in world.started()) - reads) / 0.5 / 2
+    assert 20 < rate < 160, rate                           # ~1 lecture / 10 ms par capture, pas 1000/s
+    world.kill(ids["root"])
+    world.kill(other)
+    assert wait_until(lambda: not source.attached)
+    assert source._readers == ()
+    calls = sum(n.reads for n in world.natives)
+    time.sleep(0.2)
+    assert sum(n.reads for n in world.natives) == calls   # plus de capture : il dort
+
+
+def test_capture_stopped_while_being_read_is_never_read_again(world):
+    """On arrête une capture depuis la surveillance : le fil de lecture ne la touche plus
+    (lire une capture arrêtée lève une erreur dans proc-tap)."""
+    ids = spotify(world)
+    source = new_source("Spotify.exe", 48000)
+    source.start()
+    assert wait_until(lambda: attached(source))
+    native = world.started()[0]
+    world.kill(ids["root"])
+    assert wait_until(lambda: not source.attached)
+    assert not native._capturing
+    before = native.reads
+    time.sleep(0.1)
+    assert native.reads == before and source.read_errors == 0
+
+
+def test_changed_proctap_falls_back_to_its_own_thread(world, monkeypatch):
+    """Si proc-tap change (plus de ``_backend`` lisible), on le laisse lire lui-même."""
+    ids = spotify(world)
+    monkeypatch.setattr(appaudio, "_backend_of", lambda capture: None)
+    source = new_source("Spotify.exe", 48000)
+    source.start()
+    assert wait_until(lambda: attached(source))
+    assert world.captures[-1].is_running                   # le fil de proc-tap tourne
+    y = feed_and_read(world, source, ids["audio"], sine(9600, 48000, 440.0, 0.3), 48000)
+    assert np.max(np.abs(y)) == pytest.approx(0.3, abs=0.01)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="vrai proc-tap : Windows seulement")
+def test_real_proctap_still_has_the_reader_we_use():
+    """Garde-fou : la version de proc-tap livrée a bien le lecteur interne qu'on lit nous-mêmes
+    (``_backend`` avec start, read, stop). Sinon cet essai échoue (et l'appli repasse sur le fil
+    de proc-tap, plus gourmand)."""
+    import os
+
+    proctap = pytest.importorskip("proctap")
+    capture = proctap.ProcessAudioCapture(os.getpid())
+    try:
+        backend = appaudio._backend_of(capture)
+        assert backend is not None
+        backend.start()
+        time.sleep(0.05)
+        data = backend.read()
+        assert data is None or isinstance(data, (bytes, bytearray))
+    finally:
+        appaudio._quiet_stop(capture)

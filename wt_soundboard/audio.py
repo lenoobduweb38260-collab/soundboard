@@ -54,16 +54,29 @@ MUSIC_DUCK_GAIN = 0.25  # musique pendant un son ou pendant que tu parles : envi
 MUSIC_DUCK_DB = (-30.0, -3.0)  # bornes du réglage « de combien » (config music_duck_db)
 MUSIC_DUCK_ATTACK = 0.08  # secondes pour baisser la musique
 MUSIC_DUCK_RELEASE = 0.4  # secondes pour la remonter
-# « tu parles » (pour baisser la musique) : le niveau moyen (RMS) du vrai micro passe le seuil
-# de radio_threshold_db pendant VOICE_ATTACK de suite (un clic de clavier ou le souffle du micro
-# ne suffisent pas), puis on reste « en train de parler » VOICE_HOLD après le dernier bout de
-# voix (pas de pompage entre les mots). Pendant le maintien, 6 dB de moins suffisent à tenir,
-# mais seulement VOICE_KEEP_MAX après la dernière fois au-dessus du seuil : un micro qui souffle
+# « Tu parles » : UN seul détecteur, dans le mixeur du faux micro, pour le voyant de la page
+# Ma voix ET la baisse de la musique ; l'effet radio ouvre sa porte au même seuil.
+# Le niveau moyen (RMS) du vrai micro passe le seuil pendant VOICE_ATTACK de suite (un clic de
+# clavier ou le souffle du micro ne suffisent pas), puis on reste « en train de parler »
+# VOICE_HOLD après le dernier bout de voix (le même maintien que la porte de l'effet radio : pas
+# de pompage entre les mots). Pendant le maintien, 6 dB de moins suffisent à tenir, mais
+# seulement VOICE_KEEP_MAX après la dernière fois au-dessus du seuil : un micro qui souffle
 # juste sous le seuil ne garde pas la musique baissée pour toujours.
 VOICE_ATTACK = 0.03
-VOICE_HOLD = 0.5
+VOICE_HOLD = livefx.GATE_HOLD
 VOICE_KEEP = 0.5  # seuil × 0,5 (-6 dB) pour prolonger le maintien
-VOICE_KEEP_MAX = 1.0  # secondes au plus de prolongation par une voix faible
+VOICE_KEEP_MAX = 0.8  # secondes au plus de prolongation par une voix faible (avec VOICE_HOLD : 1,5 s)
+# Seuil automatique : le bruit de fond du micro (le plus bas des niveaux moyens sur 50 ms, sur
+# les ~3 dernières secondes) + VOICE_MARGIN_DB. Il ne descend jamais sous VOICE_AUTO_MIN_DB et ne
+# monte jamais au-dessus de radio_threshold_db (-40 dB) : un micro réglé un peu bas compte
+# quand même comme « tu parles », un ventilateur fort ne compte jamais. Tant que le bruit de
+# fond n'est pas connu (micro qui ne rend que des zéros), on garde radio_threshold_db.
+VOICE_MARGIN_DB = 10.0
+VOICE_AUTO_MIN_DB = -55.0
+NOISE_SEGMENT = 0.05  # secondes par mesure
+NOISE_WINDOW = 1.0  # secondes par fenêtre (on garde le plus bas de chaque fenêtre)
+NOISE_WINDOWS = 3  # fenêtres gardées : le seuil suit un bruit qui monte en ~3 s
+NOISE_SILENT = 1e-9  # puissance (-90 dB) : en dessous, des zéros (micro muet), pas du bruit
 MUSIC_FADE = 0.05  # secondes pour que le volume de la musique passe de 0 à 1 (pas de clic)
 LIVE_SETTLE = 0.15  # attente maximale d'un fondu fait par le rappel audio
 CALLBACK_STALL = 2.0  # flux « actif » mais sans rappel depuis ce temps : il ne tourne plus
@@ -89,6 +102,29 @@ def beep(rate: int = 48000, channels: int = 2, freq: float = 880.0, dur: float =
     env = np.minimum(1.0, np.minimum(t / 0.01, (dur - t) / 0.05))
     tone = 0.4 * np.sin(2 * np.pi * freq * t) * env
     return fit_channels(tone.astype(np.float32), channels)
+
+
+def voice_auto_level(floor_power: float | None, top: float) -> float:
+    """Seuil « tu parles » (RMS, 0..1) d'après la puissance du bruit de fond du micro :
+    bruit + ``VOICE_MARGIN_DB``, au moins ``VOICE_AUTO_MIN_DB``, jamais plus que ``top``."""
+    if floor_power is None or not floor_power >= 0.0:
+        return top
+    auto = max(10.0 ** (VOICE_AUTO_MIN_DB / 20.0),
+               math.sqrt(floor_power) * 10.0 ** (VOICE_MARGIN_DB / 20.0))
+    return min(top, auto)
+
+
+def noise_floor(voice: np.ndarray, rate: int) -> float | None:
+    """Puissance du bruit de fond d'un enregistrement du micro (le plus bas des niveaux moyens
+    sur 50 ms, zéros exclus), ou None s'il n'y a que des zéros."""
+    seg = max(1, int(NOISE_SEGMENT * rate))
+    count = len(voice) // seg
+    if count <= 0:
+        return None
+    x = np.asarray(voice[:count * seg], dtype=np.float64).reshape(count, seg)
+    power = np.einsum("ij,ij->i", x, x) / seg
+    power = power[np.isfinite(power) & (power >= NOISE_SILENT)]
+    return float(power.min()) if len(power) else None
 
 
 # ---------------------------------------------------------------- PortAudio partagé
@@ -617,6 +653,16 @@ class OutputMixer:
         self._voice_run = 0.0  # secondes de suite au-dessus du seuil
         self._voice_hold = 0.0  # secondes de maintien restantes (> 0 : tu parles)
         self._voice_quiet = 0.0  # secondes depuis le dernier bloc au-dessus du seuil
+        # bruit de fond du micro (seuil automatique, voir VOICE_MARGIN_DB)
+        self._nz_energy = 0.0  # somme des puissances du morceau de 50 ms en cours
+        self._nz_frames = 0
+        self._nz_min = math.inf  # plus basse puissance de la fenêtre en cours
+        self._nz_time = 0.0  # secondes dans la fenêtre en cours
+        self._nz_mins: collections.deque = collections.deque(maxlen=NOISE_WINDOWS)
+        self._nz_floor: float | None = None  # puissance du bruit de fond, None = pas connue
+        # (effet, seuil en dB) déjà donnés à l'effet. On garde l'effet lui-même, pas son id() :
+        # un effet coupé puis rallumé est souvent rangé à la même adresse que l'ancien.
+        self._radio_th_sent: tuple | None = None
         self.music_on = True  # False : la musique descend à zéro (avant de la débrancher)
         self._music_gain = 0.0  # volume réellement appliqué (rejoint music_volume en douceur)
         self._duck = 1.0  # baisse pendant un son (1 = aucune)
@@ -746,6 +792,7 @@ class OutputMixer:
                 else:
                     self.mic_meter.feed_peak(0.0)
                 if self.radio is not None or self._radio_live is not None:
+                    self._radio_threshold()
                     voice = self._radio_voice(voice, frames)
                 voice = voice * self.mic_volume
                 tap = self.tap
@@ -820,10 +867,58 @@ class OutputMixer:
                     pass
             return voice
 
+    def _track_noise(self, rms: float, frames: int, seconds: float) -> None:
+        """Mesure le bruit de fond du micro : le plus bas des niveaux moyens sur 50 ms."""
+        if not rms == rms:  # NaN : ce bloc ne compte pas
+            return
+        self._nz_energy += rms * rms * frames
+        self._nz_frames += frames
+        if self._nz_frames >= NOISE_SEGMENT * self.samplerate:
+            power = self._nz_energy / self._nz_frames
+            self._nz_energy, self._nz_frames = 0.0, 0
+            if power >= NOISE_SILENT:  # des zéros (micro muet, trou) ne sont pas du bruit
+                self._nz_min = min(self._nz_min, power)
+        self._nz_time += seconds
+        if self._nz_time >= NOISE_WINDOW - 1e-9:
+            self._nz_time = 0.0
+            if self._nz_min < math.inf:
+                self._nz_mins.append(self._nz_min)
+            elif self._nz_mins:
+                self._nz_mins.popleft()  # que des zéros : l'ancien bruit s'oublie peu à peu
+            self._nz_min = math.inf
+            self._nz_floor = min(self._nz_mins) if self._nz_mins else None
+
+    @property
+    def voice_level(self) -> float:
+        """Seuil « tu parles » en ce moment (RMS du micro, 0..1) : automatique, voir
+        ``VOICE_MARGIN_DB``, jamais au-dessus de ``voice_threshold`` (radio_threshold_db)."""
+        return voice_auto_level(self._nz_floor, self.voice_threshold)
+
+    @property
+    def voice_level_db(self) -> float:
+        level = self.voice_level
+        return 20.0 * math.log10(level) if level > 0.0 else -80.0
+
+    def _radio_threshold(self) -> None:
+        """Donne à l'effet radio le même seuil que « tu parles » (arrondi à 0,5 dB)."""
+        radio = self.radio
+        if radio is None:
+            return
+        db = max(-80.0, min(0.0, round(self.voice_level_db * 2.0) / 2.0))
+        sent = self._radio_th_sent
+        if sent is not None and sent[0] is radio and sent[1] == db:
+            return
+        try:
+            radio.set(threshold_db=db)
+        except Exception:  # un seuil refusé ne doit pas couper la voix
+            pass
+        self._radio_th_sent = (radio, db)
+
     def _detect_voice(self, rms: float, frames: int) -> None:
         """Suit « tu parles » d'après le niveau du vrai micro dans ce bloc (sans allocation)."""
         seconds = frames / float(self.samplerate)
-        threshold = self.voice_threshold
+        self._track_noise(rms, frames, seconds)
+        threshold = self.voice_level
         if not rms >= threshold:  # (un NaN compte comme du silence)
             self._voice_run = 0.0
             self._voice_quiet += seconds
@@ -1401,7 +1496,10 @@ class AudioEngine:
         radio, cable = self._radio, self.cable
         try:
             if radio is not None:
-                radio.set(**self._radio_settings())
+                settings = self._radio_settings()
+                if cable is not None and cable.mic is not None:
+                    del settings["threshold_db"]  # le mixeur lui donne le seuil automatique
+                radio.set(**settings)
             if cable is not None:
                 self._apply_music_settings(cable)
         except Exception:  # un réglage ne doit jamais faire planter l'interface
@@ -1594,6 +1692,17 @@ class AudioEngine:
 
     # ------------------------------------------------------------ direct : états
     @property
+    def voice_talking(self) -> bool:
+        """« Tu parles » d'après ton vrai micro (pour le voyant de la page Ma voix). C'est le
+        même détecteur que celui qui baisse la musique, effet radio allumé ou non."""
+        cable = self.cable
+        try:
+            return bool(cable is not None and cable.mic is not None and cable.alive
+                        and cable.talking)
+        except Exception:
+            return False
+
+    @property
     def radio_talking(self) -> bool:
         """Ta voix est active dans l'effet radio (pour un voyant). Faux si l'effet est coupé."""
         cable = self.cable
@@ -1656,7 +1765,9 @@ class AudioEngine:
         ``available`` / ``reason`` : possible sur ce PC, sinon pourquoi ; ``enabled`` : cochée ;
         ``app`` : programme choisi (« Spotify.exe ») ; ``attached`` : son repris en ce moment ;
         ``level`` : niveau du son de l'application (0..1, avant ton volume) ; ``error`` :
-        message s'il y a un problème ; ``status`` : une phrase à afficher.
+        message s'il y a un problème ; ``status`` : une phrase à afficher. Quand la source
+        tourne, ``silent`` en plus : branché, mais l'application ne donne que du silence depuis
+        3 s (en pause, ou baissée à zéro dans Windows) ; tes coéquipiers n'entendent rien.
         """
         self.poll_live()
         avail = self._music_avail
@@ -1682,14 +1793,19 @@ class AudioEngine:
         elif source is None:
             status = "La musique se prépare…"
         else:
+            silent = False
             try:
                 error = source.error
                 attached = bool(source.attached) and cable.alive
                 level = float(source.level)
+                silent = attached and bool(getattr(source, "silent", False))
                 status = str(source.status)
             except Exception:
                 log.exception("État de la musique illisible")
                 status = error = MUSIC_PROBLEM
+            return {"available": bool(avail[0]), "reason": avail[1], "enabled": enabled,
+                    "app": app, "attached": attached, "level": level, "error": error,
+                    "status": status, "silent": silent}
         return {"available": bool(avail[0]), "reason": avail[1], "enabled": enabled, "app": app,
                 "attached": attached, "level": level, "error": error, "status": status}
 
@@ -1775,7 +1891,11 @@ class AudioEngine:
                             "Windows autorise les applis à l'utiliser.")
         if cfg.get("radio_enabled"):
             try:
-                voice = livefx.RadioVoice(rate, **self._radio_settings()).process(voice)
+                settings = self._radio_settings()  # même seuil automatique que dans le faux micro
+                top = 10.0 ** (settings["threshold_db"] / 20.0)
+                level = voice_auto_level(noise_floor(voice, rate), top)
+                settings["threshold_db"] = 20.0 * math.log10(level) if level > 0.0 else -80.0
+                voice = livefx.RadioVoice(rate, **settings).process(voice)
             except Exception as exc:  # effet indisponible : on rend la voix telle quelle
                 log.warning("Écoute sans effet radio : %s", exc)
         voice = voice * np.float32(self._num("mic_volume", 1.0, 0.0, 4.0))

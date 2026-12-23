@@ -77,6 +77,12 @@ DUCK_SOUND_TEXT = "Baisser la musique quand un son joue"
 DUCK_VOICE_TEXT = "Baisser la musique quand je parle"
 DUCK_AMOUNT_TEXT = "De combien"
 DUCK_HINT = "Elle remonte toute seule quand tu te tais."
+MUSIC_SUBTITLE = "Tes coéquipiers entendront la musique d'une de tes applications, derrière ta voix."
+# Baisser l'appli de musique (dans l'appli ou dans le volume de Windows) la baisse AUSSI pour
+# les coéquipiers : l'appli reprend le son tel que Windows le donne. On ne promet rien d'autre.
+METER_HINT = ("Ce que tes coéquipiers reçoivent. Si tu baisses ta musique dans ton lecteur "
+              "(Spotify…) ou dans Windows, elle baisse aussi pour eux. Pour régler ce qu'ils "
+              "entendent, utilise plutôt « Volume » ici.")
 
 
 def _duck_db(value: Any) -> float:
@@ -131,6 +137,9 @@ def music_view(status: dict[str, Any], problem: str = "") -> tuple[str, str]:
     if status.get("error"):
         return "error", str(status["error"])
     if status.get("attached"):
+        if status.get("silent"):  # branché, mais rien ne part : pas de vert trompeur
+            name = appaudio.pretty_name(str(status.get("app") or "")) or "L'application"
+            return "warn", text if "ne joue rien" in text else appaudio._msg_silent(name)
         return "ok", text
     if not status.get("app"):
         return "warn", text or "Aucune application n'est choisie pour la musique."
@@ -272,10 +281,7 @@ class VoicePage(Page):
         self.listen_dot.pack(fill="x", pady=(px(12), 0))
 
     def _build_music(self) -> None:
-        card = self.music_card = self.card(
-            "Musique de fond",
-            subtitle="Tes coéquipiers entendront cette musique. Toi, tu l'entends déjà "
-                     "normalement.")
+        card = self.music_card = self.card("Musique de fond", subtitle=MUSIC_SUBTITLE)
         body = card.body
         self.music_switch = ttk.Checkbutton(
             body, text="Mettre le son d'une application derrière ma voix",
@@ -352,8 +358,8 @@ class VoicePage(Page):
         ttk.Label(row, text="Musique", style="Muted.TLabel").pack(side="left")
         self.music_meter = widgets.VuMeter(row, width=110, height=10)
         self.music_meter.pack(side="left", padx=(px(10), 0))
-        widgets.WrapLabel(right, text="Ce que tes coéquipiers reçoivent.",
-                          style="Small.TLabel").pack(fill="x", pady=(px(6), 0))
+        self.meter_hint = widgets.WrapLabel(right, text=METER_HINT, style="Small.TLabel")
+        self.meter_hint.pack(fill="x", pady=(px(6), 0))
 
     # ------------------------------------------------------------------ rendez-vous du socle
     def on_show(self) -> None:
@@ -533,11 +539,12 @@ class VoicePage(Page):
         mic_level = self._number(levels.get("mic"))
         self.mic_meter.set(mic_level)
         self.music_meter.set(self._number(levels.get("music")))
-        if radio.get("active"):
-            talking = bool(radio.get("talking"))
-        else:  # effet coupé : le voyant suit simplement le niveau du micro
-            threshold = self._number(self.app.cfg.get("radio_threshold_db", -40.0), -40.0)
-            talking = mic_level >= 10.0 ** (max(-80.0, min(0.0, threshold)) / 20.0)
+        # Le voyant suit LE détecteur du son (celui qui baisse la musique et dont le seuil sert
+        # à l'effet radio) : la même règle, que l'effet soit allumé ou non.
+        try:
+            talking = bool(getattr(audio, "voice_talking", False))
+        except Exception:  # noqa: BLE001 - son en cours de redémarrage
+            talking = False
         if not hardware[2] and not talking:
             self.talk_dot.set("off", "Pas de micro")
         else:

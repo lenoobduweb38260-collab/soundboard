@@ -83,6 +83,8 @@ class FakeLive:
         # ``previewing`` est une propriété de la classe : remplacée là (rendue à la fin de l'essai)
         monkeypatch.setattr(type(audio), "previewing",
                             property(lambda _audio: time.monotonic() < self.preview_until))
+        self.talking = False  # « tu parles » d'après le détecteur du son (engine.voice_talking)
+        monkeypatch.setattr(type(audio), "voice_talking", property(lambda _audio: self.talking))
         monkeypatch.setattr(audio, "apply_live_settings", self.apply_live_settings, raising=True)
         monkeypatch.setattr(audio, "levels", lambda: dict(self.levels), raising=True)
         monkeypatch.setattr(audio, "radio_status", self.radio_status, raising=True)
@@ -241,6 +243,23 @@ def test_music_view_gives_a_dot_and_a_sentence():
                  "status": "Raté."}) == ("error", "Raté.")
     assert view({"available": False, "reason": OLD_WINDOWS, "status": OLD_WINDOWS}) == (
         "warn", OLD_WINDOWS)
+
+
+def test_music_view_is_not_green_when_nothing_plays():
+    """MUSIQUE-1 : branché, mais Spotify ne joue rien (pause, coupé ou baissé à zéro dans le
+    mélangeur de Windows). Avant : pastille verte « tes coéquipiers entendent la musique »."""
+    view = voice_mod.music_view
+    silent = appaudio._msg_silent("Spotify")
+    assert view({"available": True, "enabled": True, "app": "Spotify.exe", "attached": True,
+                 "silent": True, "status": silent}) == ("warn", silent)
+    # même si le texte du cœur n'a pas suivi : jamais de vert
+    kind, text = view({"available": True, "enabled": True, "app": "Spotify.exe",
+                       "attached": True, "silent": True,
+                       "status": "Spotify : branché, tes coéquipiers entendent la musique."})
+    assert kind == "warn" and text == silent
+    assert "ne joue rien" in text and "n'entendent pas" in text
+    assert view({"available": True, "enabled": True, "app": "Spotify.exe", "attached": True,
+                 "silent": False, "status": "ok"})[0] == "ok"
     assert view({"available": True, "enabled": False, "status": "Musique coupée."},
                 "Musique en panne.") == ("error", "Musique en panne.")
     assert view({})[1]
@@ -362,19 +381,34 @@ def test_music_ducks_when_you_talk_setting_is_saved_and_applied(app, live):
 def test_talk_light_and_meters_follow_the_engine(app, live):
     page = open_page(app)
     assert page.talk_dot.text == "Tu ne parles pas" and page.talk_dot.kind == "off"
-    # effet coupé : le voyant suit le niveau du micro
     live.levels.update(mic=0.4, music=0.2)
+    live.talking = True
     assert wait_for(app, lambda: page.talk_dot.kind == "ok")
     assert page.talk_dot.text == "Tu parles"
     assert page.mic_meter.level > 0.5 and page.music_meter.level > 0.3
-    # effet en marche : le voyant suit ce que dit l'effet (ici : il ne parle pas)
-    page.radio_switch.invoke()
-    assert wait_for(app, lambda: page.talk_dot.kind == "off")
-    live.radio["talking"] = True
-    assert wait_for(app, lambda: page.talk_dot.kind == "ok")
-    live.levels.update(mic=0.0, music=0.0)
-    live.radio["talking"] = False
+    live.talking = False
     assert wait_for(app, lambda: page.talk_dot.text == "Tu ne parles pas")
+
+
+def test_talk_light_keeps_the_same_rule_when_the_effect_is_switched_on(app, live):
+    """RADIO-4 : le voyant suit le détecteur du son (le même que la musique qui baisse), effet
+    radio allumé ou non. Avant : effet coupé, il suivait la crête du micro ; effet allumé, la
+    porte de l'effet. Il passait du vert au clignotement en allumant l'effet."""
+    page = open_page(app)
+    live.levels.update(mic=0.4)  # crête bien au-dessus de -40 dB…
+    live.talking = False         # …mais le détecteur dit que tu ne parles pas
+    pump(app, 0.3)
+    assert page.talk_dot.kind == "off"
+    page.radio_switch.invoke()
+    assert wait_for(app, lambda: page.radio_dot.kind == "ok")
+    live.talking = True
+    live.radio["talking"] = False  # la porte de l'effet ne change pas le voyant
+    assert wait_for(app, lambda: page.talk_dot.kind == "ok")
+    pump(app, 0.3)
+    assert page.talk_dot.kind == "ok"
+    page.radio_switch.invoke()  # effet coupé : même voyant
+    pump(app, 0.3)
+    assert page.talk_dot.kind == "ok" and page.talk_dot.text == "Tu parles"
 
 
 def test_radio_reason_from_the_engine_is_shown(app, live):
@@ -570,6 +604,12 @@ def test_refresh_lists_the_apps_in_background(app, live, monkeypatch):
     live.music["attached"] = True
     assert wait_for(app, lambda: page.music_dot.kind == "ok")
     assert page.music_dot.text == "Google Chrome : branché, tes coéquipiers entendent la musique."
+    live.music["silent"] = True  # Chrome en pause, ou coupé dans le mélangeur de Windows
+    live.music["status"] = appaudio._msg_silent("Google Chrome")
+    assert wait_for(app, lambda: page.music_dot.kind == "warn")
+    assert page.music_dot.text.startswith("Google Chrome ne joue rien en ce moment")
+    live.music["silent"], live.music["status"] = False, ""
+    assert wait_for(app, lambda: page.music_dot.kind == "ok")
     live.music["error"] = "Impossible de reprendre le son de Google Chrome pour l'instant. Je réessaie."
     assert wait_for(app, lambda: page.music_dot.kind == "error")
     assert page.music_dot.text == live.music["error"]
@@ -921,3 +961,15 @@ def test_closing_during_replay_does_not_crash(tmp_path, monkeypatch):
         a.close()
     assert a.live_threads() == [] and errors == [] and violations == []
     assert fake.stopped == 1  # la réécoute est arrêtée en quittant
+
+
+def test_music_card_says_lowering_the_app_lowers_it_for_the_team_too(app, live):
+    """MUSIQUE-1 : baisser Spotify (dans Spotify ou dans Windows) la baisse aussi pour les
+    coéquipiers. La carte ne dit plus « Toi, tu l'entends déjà normalement » (qui faisait
+    croire à deux réglages séparés) et le dit sous le vumètre de la musique."""
+    page = open_page(app)
+    assert "déjà normalement" not in page.music_card.subtitle_label.cget("text")
+    hint = page.meter_hint.cget("text").replace("\u00a0", " ")
+    assert "baisse aussi pour eux" in hint and "Windows" in hint and "Volume" in hint
+    # « l'application » se lirait comme cette appli-ci, où « Volume » est justement le bon réglage
+    assert "Spotify" in hint and "l'application" not in hint
