@@ -476,8 +476,10 @@ class PadsPage(Page):
         self.stop_key_box.pack(side="right", padx=(px(6), 0))
         ttk.Label(self.stop_key_box, text="Touche", style="Small.TLabel").pack(
             side="left", padx=(0, px(4)))
+        # (assez large pour « Pause Attn », la touche donnée d'office : une largeur en lettres
+        # coupe le texte, elle ne l'agrandit pas)
         self.stop_key_picker = widgets.KeyPicker(self.stop_key_box, app, self.stop_key,
-                                                 compact=True, width=6)
+                                                 compact=True, width=10)
         self.stop_key_picker.pack(side="left")
         widgets.Tooltip(self.stop_key_picker.button,
                         "Touche pour tout couper, même en plein jeu")

@@ -1338,6 +1338,28 @@ def test_stop_key_is_on_the_pads_page(app, toasts, monkeypatch):
     assert wait_for(app, lambda: stops == [1])
 
 
+def test_stop_key_name_is_shown_whole(app):
+    """La touche de « Tout couper » (Pause d'office) s'écrit « Pause Attn » : la case la
+    montrait coupée (« Pause A »), à la taille de l'appli comme à la plus petite fenêtre."""
+    from tkinter import font as tkfont
+
+    page = pads_page(app)
+    assert app.cfg["hotkeys"]["stop"] == "pause"
+    button = page.stop_key_picker.button
+    for size in ("1200x760", f"{px(940)}x{px(640)}"):
+        app.geometry(size)
+        pump(app, 0.3)
+        text = str(button.cget("text"))
+        assert text == widgets.key_label("pause") == "Pause Attn"
+        style = str(button.cget("style")) or "TButton"
+        name = widgets.ttk.Style().lookup(style, "font") or "TkDefaultFont"
+        font = tkfont.nametofont(name)
+        # (une largeur en lettres coupe le texte : ttk ne dessine que « largeur × un chiffre »)
+        letters = int(str(button.cget("width")) or 0)
+        assert letters <= 0 or letters * font.measure("0") >= font.measure(text), (size, letters)
+        assert button.winfo_width() >= font.measure(text), (size, button.winfo_width())
+
+
 def test_click_again_on_a_playing_pad_stops_it(app, toasts, monkeypatch):
     """BOUTONS-1 : un 2e clic (ou la touche) sur un bouton qui joue l'arrête, au lieu de le
     relancer du début. Vrai moteur ; seul le son est faux (pas de carte son ici)."""
