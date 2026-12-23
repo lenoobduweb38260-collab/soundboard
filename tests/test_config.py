@@ -52,6 +52,20 @@ def test_new_config_keys_have_defaults(tmp_path):
     assert DEFAULTS["pads"] == []  # les valeurs par défaut ne sont pas partagées
 
 
+def test_auto_restart_audio_is_a_real_setting(tmp_path):
+    """La relance automatique du son est un vrai réglage : présente par défaut, gardée quand on
+    la coupe, et une valeur abîmée dans config.json ne la coupe pas en douce."""
+    path = tmp_path / "config.json"
+    cfg = Config(path)
+    assert DEFAULTS["auto_restart_audio"] is True and cfg["auto_restart_audio"] is True
+    cfg["auto_restart_audio"] = False
+    cfg.save()
+    assert Config(path)["auto_restart_audio"] is False
+    for broken in (0, "", None, "non"):
+        path.write_text(json.dumps({"auto_restart_audio": broken}), encoding="utf-8")
+        assert Config(path)["auto_restart_audio"] is True, broken
+
+
 def test_old_config_is_migrated(tmp_path):
     """Un config.json de la version 1 (sans les nouvelles clés) est relu sans erreur."""
     old = {"enabled": False, "sounds_dir": "sounds", "cooldown": 3.5, "fire_key": "space",

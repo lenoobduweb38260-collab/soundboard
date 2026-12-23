@@ -225,6 +225,7 @@ DEFAULTS: dict[str, Any] = {
     "mic_volume": 1.0,
     "preview_volume": 0.8,  # écoute d'un son dans le casque (éditeur, bibliothèque)
     "audio_latency": "low",
+    "auto_restart_audio": True,  # Windows coupe un appareil : relancer le son tout seul
     "ptt_key": "",  # touche push-to-talk à maintenir pendant le son (vide = aucune)
     "one_at_a_time": True,
     # --- direct : effet radio sur ta voix ---
