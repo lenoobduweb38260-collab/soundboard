@@ -634,6 +634,22 @@ def test_pressing_again_without_one_at_a_time_does_not_stack_a_copy(tmp_path):
     assert eng.press_pad(music["id"]) == "played"
 
 
+def test_restarting_the_sound_forgets_the_pads_that_were_playing(tmp_path):
+    """« Relancer le son » perd les sons en cours : la musique n'est plus « en cours ». Sinon,
+    un son de tir lancé après la relance rendait le flux occupé, et la touche de la musique
+    coupait ce son de tir au lieu de rejouer la musique."""
+    cfg, eng, now = _engine2(tmp_path, auto_restart_audio=False)
+    eng.audio.duration = 60.0
+    _write_wav(cfg.pads_path / "musique.wav")
+    music = cfg.add_pad("Musique", "pads/musique.wav", "f15")
+    assert eng.press_pad(music["id"]) == "played"
+    eng.restart_audio()
+    eng.audio.busy = True  # un autre son (un tir) joue depuis la relance
+    now[0] += 2
+    assert not eng.pad_playing(music["id"])
+    assert eng.press_pad(music["id"]) == "played"
+
+
 def test_pad_on_the_push_to_talk_key_is_not_wired(tmp_path):
     """L'appli appuie elle-même la touche pour parler pendant un son : un bouton sur cette
     touche s'arrêterait aussitôt lancé (rappui). Il n'est donc pas branché."""

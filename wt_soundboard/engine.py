@@ -374,6 +374,9 @@ class Engine:
         self.library.clear_cache()
         self.library.root = self.cfg.sounds_path
         self.audio.start()
+        # les sons en cours sont perdus : un bouton qui jouait n'est plus « en cours » (sinon son
+        # prochain appui couperait un AUTRE son, lancé depuis, au lieu de le rejouer)
+        self._pads_on.clear()
         self.preload(self.nation)  # le cache vient d'être vidé
         self._no_output_said = False
         if self._dead_outputs:

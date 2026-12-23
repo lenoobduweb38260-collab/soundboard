@@ -1137,9 +1137,15 @@ def test_click_again_on_a_playing_pad_stops_it(app, toasts, monkeypatch):
     monkeypatch.setattr(type(audio), "busy", property(lambda self: on[0]))
     monkeypatch.setattr(audio, "stop_sounds", stop_sounds)
     tile = page.tiles[pad["id"]]
+    # un double-clic (habitude de beaucoup de joueurs) lance le son, il ne l'arrête pas aussitôt
+    tile.button.invoke()
     tile.button.invoke()
     assert wait_for(app, lambda: tile.button.playing)
-    assert len(played) == 1 and "clique encore pour l'arrêter" in tile._tooltip()
+    started = len(stops)  # (« un son à la fois » coupe ce qui jouait avant de lancer)
+    pump(app, 0.2)
+    assert len(played) == 1 and len(stops) == started and tile.button.playing
+    assert "clique encore pour l'arrêter" in tile._tooltip()
+    pump(app, pads_mod.DOUBLE_CLICK)
     tile.button.invoke()
     assert wait_for(app, lambda: not tile.button.playing)
     idle(app)
@@ -1192,7 +1198,7 @@ def test_move_a_pad_earlier_or_later(app, toasts):
         dlg.after_button.invoke()
         seen["last"] = (dlg.after_button.instate(["disabled"]), str(dlg.place_label.cget("text")))
         dlg.after_button.invoke()  # déjà au bout : rien
-        dlg.cancel()
+        dlg.accept()  # « Enregistrer »
 
     auto_answer(answer)
     page.tiles[a["id"]].edit_button.invoke()
@@ -1209,6 +1215,22 @@ def test_move_a_pad_earlier_or_later(app, toasts):
     assert wait_for(app, lambda: app._save_job is None, 2.0)
     saved = (app.base / "config.json").read_text(encoding="utf-8")
     assert saved.index(f'"{b["id"]}"') < saved.index(f'"{a["id"]}"')
+
+    # « Annuler » remet le bouton à sa place d'avant (comme pour le nom)
+    def cancel(dlg):
+        dlg.before_button.invoke()
+        dlg.before_button.invoke()
+        seen["cancel"] = str(dlg.place_label.cget("text"))
+        dlg.cancel()
+
+    auto_answer(cancel)
+    page.tiles[a["id"]].edit_button.invoke()
+    idle(app)
+    assert seen["cancel"] == "1 sur 3"
+    assert [p["id"] for p in app.cfg["pads"]] == [b["id"], c["id"], a["id"]]
+    assert page._order == [b["id"], c["id"], a["id"]]
+    assert _note(page.tiles[a["id"]]) == "⚠ F13 lance déjà le bouton « B » : celui-ci ne partira pas."
+    assert "f13" in app.inputs.dynamic
 
 
 def test_pad_comes_back_with_its_sound_from_the_trash(app, toasts):
@@ -1244,7 +1266,10 @@ def test_pad_comes_back_with_its_sound_from_the_trash(app, toasts):
     idle(app)
     back = app.cfg.pad(pad["id"])
     assert back is not None and back["key"] == "" and app.cfg.pad(other["id"])["key"] == "f13"
-    assert toasts.has("1 bouton est revenu dans « Boutons ».", "ok")
+    # (« Tout remettre » dit aussi pourquoi la touche n'est pas revenue)
+    assert toasts.has("Le bouton « Rire du chef » est revenu. Sa touche F13 sert maintenant "
+                      "ailleurs : donne-lui-en une autre.", "ok")
+    assert pad["id"] in page.tiles
     dlg.cancel()
     # un son des boutons sans souvenir (vieille corbeille) : un bouton au nom du fichier
     path = app.engine.pad_path(back)
@@ -1259,6 +1284,23 @@ def test_pad_comes_back_with_its_sound_from_the_trash(app, toasts):
     pump(app, 0.2)
     assert [p["label"] for p in app.cfg["pads"]] == ["Hourra", "Rire du chef"]
     assert toasts.has("Le bouton « Rire du chef » est revenu.", "ok")
+    dlg.cancel()
+    idle(app)
+    # « Tout remettre » de plusieurs boutons, dont un a perdu sa touche : c'est dit aussi
+    x = add_pad(app, "Klaxon", key="f15")
+    y = add_pad(app, "Sirène", key="f16")
+    page.delete(x["id"])
+    page.delete(y["id"])
+    app.var("hotkeys.stop").set("f15")
+    pump(app, 0.1)
+    dlg = sounds.open_trash()
+    pump(app, 0.2)
+    toasts.clear()
+    dlg.restore_all()
+    idle(app)
+    assert app.cfg.pad(x["id"])["key"] == "" and app.cfg.pad(y["id"])["key"] == "f16"
+    assert toasts.has("2 boutons sont revenus dans « Boutons ». Certains ont perdu leur touche, "
+                      "qui sert maintenant ailleurs : donne-leur-en une autre.", "ok")
     dlg.cancel()
     idle(app)
 

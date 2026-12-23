@@ -25,6 +25,9 @@ from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
 
 
+_KEY_TAKEN = "sert maintenant ailleurs"  # même mots que pads.KEY_TAKEN (touche reprise)
+
+
 def _bring_back_pad(app: Any, trashed: Path, back: Path) -> str:
     """Un son remis depuis la corbeille : s'il est revenu dans « Boutons », son bouton aussi
     (voir ``pads.bring_back_pad``). Rend la phrase à dire, ou "" si aucun bouton n'a été refait."""
@@ -1131,13 +1134,17 @@ class SoundsPage(Page):
                         drop_line(path, timers=False)
                     refresh_empty()
                 n = len(back)
-                pads_back = sum(1 for old, new in put_back if _bring_back_pad(app, old, new))
+                pads_back = bring_back_pads()
                 if n:
                     app.toast("1 son est revenu à sa place." if n == 1 else
                               f"{n} sons sont revenus à leur place.", "ok")
-                if pads_back:
-                    app.toast("1 bouton est revenu dans « Boutons »." if pads_back == 1 else
-                              f"{pads_back} boutons sont revenus dans « Boutons ».", "ok")
+                if len(pads_back) == 1:  # (sa touche, ou qu'elle sert maintenant ailleurs)
+                    app.toast(pads_back[0], "ok", 6000)
+                elif pads_back:
+                    lost = sum(1 for text in pads_back if _KEY_TAKEN in text)
+                    app.toast(f"{len(pads_back)} boutons sont revenus dans « Boutons »."
+                              + (" Certains ont perdu leur touche, qui sert maintenant ailleurs : "
+                                 "donne-leur-en une autre." if lost else ""), "ok", 6000)
                 if forgotten:
                     app.toast("Les voix toutes prêtes que tu avais supprimées reviendront à la "
                               "prochaine récupération.", "ok", 6000)
@@ -1146,10 +1153,16 @@ class SoundsPage(Page):
                     app.toast(errors[0] + more, "error", 7000)
                 app.refresh_library()
 
+            def bring_back_pads() -> list[str]:
+                """Les sons des boutons remis : leurs boutons aussi (une seule fois)."""
+                done_pairs, put_back[:] = list(put_back), []
+                return [text for old, new in done_pairs if (text := _bring_back_pad(app, old, new))]
+
             def failed(exc: BaseException) -> None:
                 busy[0] = False
                 if not dlg.closed:
                     refresh_empty()
+                bring_back_pads()  # (ceux déjà remis avant la panne)
                 app.refresh_library()
                 self._report("Je n'ai pas pu tout remettre.", exc)
 

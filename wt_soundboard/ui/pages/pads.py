@@ -36,6 +36,10 @@ UNDO_MS = 8000
 AUDIO_EXTS = (".wav", ".mp3", ".ogg", ".flac")
 FILE_TYPES = [("Sons", "*.wav *.mp3 *.ogg *.flac"), ("Tous les fichiers", "*.*")]
 TRASH_MEMORY = 100  # boutons enlevés dont on se souvient (pour les refaire depuis la corbeille)
+KEY_TAKEN = "sert maintenant ailleurs"  # (bring_back_pad ; « Tout remettre » le repère)
+# un double-clic (deux clics en moins d'une demi-seconde sur la même case) ne doit pas lancer
+# le son puis l'arrêter aussitôt (un clic sur un bouton qui joue l'arrête) : le 2e est ignoré
+DOUBLE_CLICK = 0.5
 MISSING_BEEP_EVERY = 3.0  # petit son « rien » au casque : pas plus d'une fois toutes les 3 s
 
 
@@ -156,8 +160,8 @@ def bring_back_pad(app: Any, trashed: Path, back: Path) -> str:
     app.rebind_inputs()
     app.schedule_save()
     if lost_key:
-        return (f"Le bouton « {label} » est revenu. Sa touche {key_label(lost_key)} sert "
-                "maintenant ailleurs : donne-lui-en une autre.")
+        return (f"Le bouton « {label} » est revenu. Sa touche {key_label(lost_key)} "
+                f"{KEY_TAKEN} : donne-lui-en une autre.")
     if pad["key"]:
         return f"Le bouton « {label} » est revenu, avec sa touche {key_label(pad['key'])}."
     return f"Le bouton « {label} » est revenu."
@@ -505,6 +509,7 @@ class PadsPage(Page):
         self.grid_box.bind("<Configure>", self._on_grid_width, add="+")
         self.hint = WrapLabel(self.body, style="Small.TLabel", text="")
         self._missing_beep = float("-inf")
+        self._last_click: tuple[str, float] = ("", float("-inf"))  # (bouton, heure) : double-clic
         self._show_hint()
         self.reload()
 
@@ -727,6 +732,10 @@ class PadsPage(Page):
         if pad is None:
             self.reload()
             return
+        now = time.monotonic()
+        if self._last_click[0] == pad_id and now - self._last_click[1] < DOUBLE_CLICK:
+            return  # 2e clic d'un double-clic : le son vient de partir, on le laisse jouer
+        self._last_click = ("", float("-inf"))
         name = pad.get("label") or "Sans nom"
         path = self._path(pad)
         engine = app.engine
@@ -744,6 +753,7 @@ class PadsPage(Page):
             self.reload()
             return
         lib = engine.library
+        self._last_click = (pad_id, now)  # (oublié si le son n'est pas parti : on peut réessayer)
 
         def work() -> tuple[bool, str]:
             if engine.press_pad(pad_id):
@@ -757,6 +767,7 @@ class PadsPage(Page):
             ok, problem = result
             if ok:
                 return
+            self._forget_click(pad_id)
             kind, text, detail = app.status()
             # seulement l'explication : le titre du bandeau la répéterait (« le son… le son… »)
             detail = str(detail).strip() or f"{str(text).strip().rstrip('.')}."
@@ -772,11 +783,16 @@ class PadsPage(Page):
                           "journal d'activité, sur l'Accueil.", "error", 7000)
 
         def failed(exc: BaseException) -> None:
+            self._forget_click(pad_id)
             log.warning("Bouton : lecture impossible", exc_info=exc)
             app.toast(f"Le son du bouton « {name} » n'est pas parti. {app.error_text(exc)}",
                       "error", 7000)
 
         app.run_bg(work, done, failed)
+
+    def _forget_click(self, pad_id: str) -> None:
+        if self._last_click[0] == pad_id:
+            self._last_click = ("", float("-inf"))
 
     def stop_all(self) -> None:
         """« Tout couper » : arrête tous les sons en cours."""
@@ -1025,8 +1041,13 @@ class PadsPage(Page):
         place_label = ttk.Label(place, text="", style="Small.TLabel")
         place_label.pack(side="left", padx=(px(10), 0))
         dlg.place_label = place_label  # type: ignore[attr-defined]
-        widgets.Tooltip(dlg.before_button, "Mettre ce bouton une place plus tôt")  # type: ignore[attr-defined]
-        widgets.Tooltip(dlg.after_button, "Mettre ce bouton une place plus loin")  # type: ignore[attr-defined]
+        widgets.Tooltip(dlg.before_button,  # type: ignore[attr-defined]
+                        "Mettre ce bouton une place avant (vers le début de la page)")
+        widgets.Tooltip(dlg.after_button,  # type: ignore[attr-defined]
+                        "Mettre ce bouton une place après (vers la fin de la page)")
+        # « Annuler » remet aussi le bouton à sa place d'avant (la grille change tout de suite)
+        pads_list = app.cfg.get("pads")
+        order_before = list(pads_list) if isinstance(pads_list, list) else None
 
         def show_place() -> None:
             order = [p["id"] for p in self._pads()]
@@ -1083,6 +1104,7 @@ class PadsPage(Page):
         result = dlg.wait()
         self._stop_preview()
         if not isinstance(result, tuple):
+            self._undo_moves(order_before)
             return
         action, label = result
         pad = app.cfg.pad(pad_id)
@@ -1096,6 +1118,18 @@ class PadsPage(Page):
             self.trim(pad_id)
         elif action == "file":
             self.change_file(pad_id)
+
+    def _undo_moves(self, order_before: list[Any] | None) -> None:
+        """« Annuler » dans « Modifier » : les boutons reprennent l'ordre d'avant, s'il a changé
+        (et seulement si la liste a encore les mêmes boutons)."""
+        pads = self.app.cfg.get("pads")
+        if order_before is None or not isinstance(pads, list) or pads == order_before:
+            return
+        if len(pads) != len(order_before) or any(
+                not any(p is q for q in pads) for p in order_before):
+            return
+        pads[:] = order_before
+        self._changed()
 
     def move(self, pad_id: str, step: int) -> bool:
         """Déplace un bouton d'une place (``step`` = -1 : plus tôt, +1 : plus loin) dans la
