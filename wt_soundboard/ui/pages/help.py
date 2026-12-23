@@ -25,8 +25,8 @@ ADMIN_QUESTION = ("Les touches (tir, F8, F9, touche pour parler) ne marchent pas
                   "joue.")
 # GeForce Now : seul Ctrl+G (son menu, sous Windows) est dit par NVIDIA ; rien ne dit que le
 # micro y est coupé au départ, d'où « vérifie ».
-GFN_MIC = ("Dans GeForce Now, vérifie aussi que le micro est allumé : Ctrl+G, pendant la "
-           "partie, ouvre son menu.")
+GFN_MIC = ("Dans GeForce Now, vérifie aussi que le micro est allumé : pendant la partie, "
+           "appuie sur Ctrl+G pour ouvrir son menu.")
 
 # (nom du raccourci dans la config, ce qu'il fait)
 KEYS: list[tuple[str, str]] = [

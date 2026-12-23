@@ -4,7 +4,7 @@
 de ta nation.** Ceux qui t'entendent l'entendent aussi, en plus de ta voix.
 
 > Dans War Thunder, seuls les joueurs de ton escouade t'entendent (et tes amis sur Discord).
-> Seul en bataille, personne n'entend ton micro.
+> Sans escouade, personne n'entend ton micro dans le jeu.
 
 Tu peux enregistrer ta propre voix, garder des répliques que joue le jeu, ajouter des effets
 (radio, canon…), faire des boutons de soundboard, parler comme dans une radio de char avec de
@@ -56,7 +56,7 @@ L'appli envoie ta voix et les sons dans un « faux micro » : **VB-Cable** (grat
 3. Dans **War Thunder** (Options → Voix) ou **Discord**, choisis **`CABLE Output`** comme micro.
    Avec **GeForce Now** : clic droit sur le haut-parleur en bas à droite de Windows →
    **Paramètres du son** → **Entrée** → **`CABLE Output`**. Puis vérifie que le micro est
-   allumé dans GeForce Now : **Ctrl+G**, pendant la partie, ouvre son menu.
+   allumé dans GeForce Now : pendant la partie, appuie sur **Ctrl+G** pour ouvrir son menu.
 
 En haut de la fenêtre, l'appli dit **✅ Prêt** quand tout est en place.
 
@@ -163,9 +163,8 @@ premiers tirs. Le calcul d'artillerie n'envoie aucune touche ni aucun clic au je
 | **F10** | Nation suivante |
 | **F6** | Garder les dernières secondes du son du jeu |
 | **F4** | Mesurer sur la carte (artillerie) |
-| F7 | Photo de l'écran (réglages avancés seulement) |
-
 | *(aucune au départ)* | Couper tous les sons (une musique de bouton…) |
+| F7 | Photo de l'écran (réglages avancés seulement) |
 
 Tu peux les changer dans **Réglages**, onglet **Raccourcis**. Sur un ordinateur portable,
 appuie aussi sur **Fn** (par exemple **Fn + F9**).
@@ -176,7 +175,7 @@ appuie aussi sur **Fn** (par exemple **Fn + F9**).
 
 | Problème | Solution |
 |---|---|
-| Mes coéquipiers n'entendent pas les sons | Dans War Thunder, seuls les joueurs de ton escouade t'entendent (et tes amis sur Discord). Seul en bataille, personne n'entend ton micro. Dans le jeu ou Discord, le micro doit être **`CABLE Output`**. En haut de l'appli : **✅ Prêt** ? S'il dit « Le faux micro n'est pas le bon », remets **Automatique** dans **Réglages** → **Audio** → **Faux micro**. |
+| Mes coéquipiers n'entendent pas les sons | Dans War Thunder, seuls les joueurs de ton escouade t'entendent (et tes amis sur Discord). Sans escouade, personne n'entend ton micro dans le jeu. Dans le jeu ou Discord, le micro doit être **`CABLE Output`**. En haut de l'appli : **✅ Prêt** ? S'il dit « Le faux micro n'est pas le bon », remets **Automatique** dans **Réglages** → **Audio** → **Faux micro**. |
 | Mes coéquipiers n'entendent plus ma voix | **Réglages** → **Audio** : allume **Envoyer ma voix dans le faux micro** et vérifie **Ton micro**. |
 | Le son ne part jamais quand je tire | Sur l'Accueil, « En bataille : non » alors que tu joues ? Décoche **Jouer seulement en bataille** (**Réglages** → **Déclenchement**). Vérifie aussi **Touche de tir**. Si rien ne marche pendant que tu joues, ton jeu est peut-être lancé en administrateur : voir plus bas. |
 | Trop de sons | **Réglages** → **Déclenchement** : augmente **Temps minimum entre deux sons**, ou baisse **Chance de jouer**. Au départ, un son part à chaque tir. Trop de sons peut agacer ton escouade : tu peux être signalé, rendu muet, ou exclu d'un serveur Hell Let Loose. |
@@ -185,7 +184,7 @@ appuie aussi sur **Fn** (par exemple **Fn + F9**).
 | La musique de fond ne marche pas | Il faut Windows 11, et l'application doit être lancée. La page **Ma voix** dit ce qui manque. |
 | La capture du son du jeu ne marche pas | Elle ne marche que sous Windows. Sinon, enregistre avec un autre logiciel et utilise **📁 Ajouter des fichiers…**. |
 | Les touches (tir, F8, F9, touche pour parler) ne marchent pas pendant que je joue | Sur un ordinateur portable, appuie sur Fn en même temps que F9. Ou choisis d'autres touches dans **Réglages**, onglet **Raccourcis**. Si l'appli n'entend aucune de tes touches pendant que tu joues (ni tes tirs, ni F8), ton jeu est sans doute lancé en administrateur. Alors ta touche pour parler n'arrive pas non plus, ni au jeu ni à Discord. Dans ce cas seulement : ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. Si Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli s'ouvrirait sans tes sons ni tes réglages. |
-| Je joue avec GeForce Now | Choisis **`CABLE Output`** comme micro dans Windows (**Paramètres du son** → **Entrée**). Dans GeForce Now, vérifie aussi que le micro est allumé : **Ctrl+G**, pendant la partie, ouvre son menu. Choisis ta nation sur l'Accueil, et mets l'appli en pause (**F9**) quand tu es en avion. |
+| Je joue avec GeForce Now | Choisis **`CABLE Output`** comme micro dans Windows (**Paramètres du son** → **Entrée**). Dans GeForce Now, vérifie aussi que le micro est allumé : pendant la partie, appuie sur **Ctrl+G** pour ouvrir son menu. Choisis ta nation sur l'Accueil, et mets l'appli en pause (**F9**) quand tu es en avion. |
 | Rien n'y fait | Page **Aide** → **Copier le journal**, et envoie-le à la personne qui t'aide. |
 
 ---

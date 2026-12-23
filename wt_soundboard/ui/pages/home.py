@@ -41,7 +41,7 @@ CABLE_HINT = ("Choisis « CABLE Output » comme micro dans War Thunder ou Discor
 # du jeu, 2022 ; rien d'autre depuis) : ne jamais dire « tes coéquipiers l'entendent » sans le
 # dire. (Repris par l'Aide.)
 SQUAD_ONLY = ("Dans War Thunder, seuls les joueurs de ton escouade t'entendent (et tes amis sur "
-              "Discord). Seul en bataille, personne n'entend ton micro.")
+              "Discord). Sans escouade, personne n'entend ton micro dans le jeu.")
 SQUAD_TEST = "Dans War Thunder, seule ton escouade l'entend (et tes amis sur Discord)."
 # Sur l'Accueil, CABLE_HINT (4 lignes dans la carte étroite) laisse la place à ce lien d'une
 # ligne, sinon le lien du journal passe sous le bas de la fenêtre (mesuré sous Windows). Il

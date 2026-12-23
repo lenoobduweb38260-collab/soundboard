@@ -186,8 +186,17 @@ def test_readme_keys_are_the_keys_of_the_app():
     from wt_soundboard import config
 
     readme = (ROOT / "README.md").read_text("utf-8")
+    # seulement les lignes du tableau des touches : une ligne vide le coupe, et ce qui suit
+    # s'affiche alors en texte brut, avec ses « | » (vu sur GitHub)
+    lines = readme.splitlines()
+    start = lines.index("| Touche | Ce qu'elle fait |")
+    table = []
+    for line in lines[start + 2:]:
+        if not line.startswith("|"):
+            break
+        table.append(line)
     rows = {line.split("|")[2].strip(): line.split("|")[1].strip()
-            for line in readme.splitlines() if line.startswith("| ") and line.count("|") == 3}
+            for line in table if line.count("|") == 3}
     keys = config.DEFAULTS["hotkeys"]
     for name, what in (("play", "Jouer un son tout de suite"), ("toggle", "Pause / reprise"),
                        ("next_nation", "Nation suivante")):
