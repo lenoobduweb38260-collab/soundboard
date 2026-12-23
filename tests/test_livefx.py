@@ -21,6 +21,8 @@ from wt_soundboard.livefx import RadioVoice
 ROOT = Path(__file__).resolve().parent.parent
 REAL_CLIP = ROOT / "sounds" / "france" / "reload" / "voix_2.mp3"  # une vraie voix livrée avec l'appli
 SR = 48000
+HOLD = livefx.GATE_HOLD   # maintien de la porte après la dernière syllabe (0,6 s)
+AFTER = HOLD + 0.25       # maintien + « pschit » (~105 ms) + marge : plus rien ensuite
 
 
 # ------------------------------------------------------------------ signaux et outils
@@ -273,7 +275,7 @@ def test_amount_zero_keeps_voice_and_only_adds_noise_while_talking():
     fx = RadioVoice(SR, amount=0.0, crackle=1.0, squelch=True, seed=1)
     y = run(fx, x)
     assert np.array_equal(y[:a], x[:a])                     # avant la parole : rien
-    assert np.array_equal(y[b + SR // 2:], x[b + SR // 2:])  # après les queues : rien
+    assert np.array_equal(y[b + int(AFTER * SR):], x[b + int(AFTER * SR):])  # après les queues : rien
     d = (y - x)[a:b]
     assert 0.002 < rms(d) < 0.5 * rms(x[a:b])               # du grésillement, sous la voix
 
@@ -293,8 +295,8 @@ def test_output_is_exactly_zero_after_tails():
         y = run(fx, x)
         after = y[b:]
         last = np.flatnonzero(after)[-1] / sr                # dernier échantillon non nul après la voix
-        assert 0.25 < last < 0.45, last                      # maintien 250 ms + « pschit » ~105 ms
-        assert not after[int(0.5 * sr):].any()               # ensuite : zéros exacts, pas « presque »
+        assert HOLD < last < HOLD + 0.2, last                # maintien + « pschit » ~105 ms
+        assert not after[int(AFTER * sr):].any()             # ensuite : zéros exacts, pas « presque »
         assert fx.talking is False
 
 
@@ -367,7 +369,7 @@ def test_crackle_only_while_talking(source):
     x, a, b = phrase(SR, lead=0.5) if source == "synth" else real_voice(SR, lead=0.5)
     nz = _noise_part(x, SR, crackle=0.5, squelch=False)
     assert not nz[:a].any()                                  # avant : rien du tout
-    assert not nz[b + int(0.4 * SR):].any()                  # après le maintien et le fondu : rien
+    assert not nz[b + int((HOLD + 0.15) * SR):].any()        # après le maintien et le fondu : rien
     talk = nz[a + int(0.05 * SR):b]
     voice = run(RadioVoice(SR, seed=11, crackle=0.0, squelch=False), x)[a:b]
     rel = db(rms(talk)) - db(rms(voice))
@@ -399,8 +401,53 @@ def test_gate_hold_bridges_short_pauses_and_closes_after_hold():
     assert not flags[t <= a].any()
     assert flags[(t > a + int(0.03 * SR)) & (t <= b)].all()  # ne retombe pas entre les syllabes
     closed_at = t[np.flatnonzero(flags)[-1]] - b
-    assert 0.20 * SR < closed_at < 0.32 * SR                 # maintien ~250 ms
-    assert not flags[t > b + int(0.35 * SR)].any()
+    assert (HOLD - 0.05) * SR < closed_at < (HOLD + 0.07) * SR   # maintien ~0,6 s
+    assert not flags[t > b + int((HOLD + 0.1) * SR)].any()
+
+
+def test_normal_pause_in_a_sentence_keeps_the_channel_open():
+    """RADIO-2 : une pause normale entre deux groupes de mots (~0,45 s) ne fait ni « pschit » ni
+    clic au milieu de la phrase : la porte reste ouverte, comme un talkie dont on tient le bouton."""
+    x1, a1, b1 = phrase(SR, lead=0.3, tail=0.0)
+    gap = int(0.45 * SR)
+    x = np.concatenate([x1, np.zeros(gap, np.float32), x1[a1:], np.zeros(SR, np.float32)])
+    fx = RadioVoice(SR, seed=1)
+    flags = []
+    for i in range(0, len(x), 480):
+        fx.process(x[i:i + 480])
+        flags.append(fx.talking)
+    t = (np.arange(len(flags)) + 1) * 480
+    flags = np.array(flags)
+    second_end = b1 + gap + (b1 - a1)
+    inside = (t > a1 + int(0.03 * SR)) & (t <= second_end)
+    assert flags[inside].all()                               # ouverte d'un bout à l'autre
+    on = _noise_part(x, SR, crackle=0.0, squelch=True)
+    assert np.max(np.abs(on[b1 + int(0.15 * SR):b1 + gap + int(0.12 * SR)])) < 1e-9   # aucun bruit de talkie
+
+
+@pytest.mark.parametrize("amount", [0.6, 1.0])
+def test_room_noise_does_not_breathe_between_words(amount):
+    """RADIO-3 : porte encore ouverte juste après un mot, le bruit de fond du micro (ventilateur,
+    -50 dBFS) ne ressort pas beaucoup plus fort que quand la porte est fermée (pas de souffle qui
+    « respire »), et la voix garde son niveau."""
+    x1, a1, b1 = phrase(SR, tail=0.0)
+    x = np.concatenate([x1, x1, np.zeros(int(1.8 * SR), np.float32)])   # 2e phrase : régime établi
+    x *= 10 ** (-26 / 20) / rms(x1[a1:b1])
+    n = len(x)
+    w = np.random.default_rng(3).standard_normal(n)
+    fan = np.convolve(w, np.ones(12) / 12, "same")               # plus de graves qu'un souffle blanc
+    fan *= 10 ** (-50 / 20) / rms(fan)
+    xin = (x + fan).astype(np.float32)
+    fx = RadioVoice(SR, amount=amount, crackle=0.0, squelch=False, seed=1)
+    y = run(fx, xin)
+    b = len(x1) + b1
+    held = slice(b + int(0.08 * SR), b + int((HOLD - 0.1) * SR))     # pause, porte ouverte
+    closed = slice(b + int((HOLD + 0.3) * SR), b + int((HOLD + 1.1) * SR))
+    g_held = band_db(y[held], SR, 300, 3400) - band_db(xin[held], SR, 300, 3400)
+    g_closed = band_db(y[closed], SR, 300, 3400) - band_db(xin[closed], SR, 300, 3400)
+    assert g_held - g_closed < 3.0, (g_held, g_closed)
+    voice = slice(len(x1) + a1, b)
+    assert abs(db(rms(y[voice])) - db(rms(xin[voice]))) <= 2.0
 
 
 def test_squelch_open_click_and_closing_pschit():
@@ -410,7 +457,7 @@ def test_squelch_open_click_and_closing_pschit():
     on = _noise_part(x, SR, crackle=0.0, squelch=True)
     off = _noise_part(x, SR, crackle=0.0, squelch=False)
     assert not off.any()                                     # sans talkie ni grésillement : rien d'ajouté
-    assert not on[:a1].any() and not on[b1 + SR // 2:a].any()
+    assert not on[:a1].any() and not on[b1 + int(AFTER * SR):a].any()
     assert np.max(np.abs(on[a1:a1 + int(0.09 * SR)])) > 0.005    # 1re ouverture : clic aussi (plus discret)
     voice = rms(run(RadioVoice(SR, crackle=0.0, squelch=False), x)[a:b])
     # clic + bouffée à l'ouverture, dans les 90 premières ms
@@ -419,11 +466,11 @@ def test_squelch_open_click_and_closing_pschit():
     head = on[o:o + int(0.085 * SR)]
     assert 0.3 * voice < np.max(np.abs(head)) < 3.0 * voice
     assert np.max(np.abs(head[:int(0.004 * SR)])) > 2 * np.max(np.abs(head[int(0.03 * SR):]))   # un clic, puis ça s'éteint
-    assert np.max(np.abs(on[o + int(0.12 * SR):b + int(0.2 * SR)])) < 1e-9
+    assert np.max(np.abs(on[o + int(0.12 * SR):b + int((HOLD - 0.05) * SR)])) < 1e-9
     # « pschit » de fermeture : 60–150 ms, juste après le maintien, puis plus rien
     idx = np.flatnonzero(on[b:])
     start, end = idx[0] / SR, idx[-1] / SR
-    assert 0.2 < start < 0.3 and 0.06 <= end - start <= 0.15, (start, end)
+    assert HOLD - 0.05 < start < HOLD + 0.05 and 0.06 <= end - start <= 0.15, (start, end)
     tail = on[b + idx[0]:b + idx[-1] + 1]
     assert 0.05 * voice < rms(tail) < 0.6 * voice
     # pas de bip : c'est du souffle, pas une note (aucune raie ne domine le spectre)
@@ -635,14 +682,14 @@ def test_talking_is_false_after_reset_even_if_it_lands_during_a_block():
 # ------------------------------------------------------------------ tailles, fréquences, formes
 @pytest.mark.parametrize("sr", [8000, 16000, 22050, 44100, 48000, 96000])
 def test_all_samplerates_and_block_sizes(sr):
-    x, a, b = phrase(sr, dur=0.8, tail=0.6)
+    x, a, b = phrase(sr, dur=0.8, tail=1.0)
     fx = RadioVoice(sr, seed=1)
     sizes = [1, 2, 3, 5, 17, 100, 479, 480, 481, 1023, 1024, 4096, 8191, 8192]
     y = run_sizes(fx, x, sizes * (len(x) // sum(sizes) + 2))
     assert y.shape == x.shape and y.dtype == np.float32 and np.isfinite(y).all()
     assert np.max(np.abs(y)) <= 0.98 + 1e-6
     assert abs(db(rms(y[a:b])) - db(rms(x[a:b]))) < 4.0
-    assert not y[:a].any() and not y[b + int(0.5 * sr):].any()
+    assert not y[:a].any() and not y[b + int(AFTER * sr):].any()
 
 
 def test_shapes_dtypes_and_out_argument():
