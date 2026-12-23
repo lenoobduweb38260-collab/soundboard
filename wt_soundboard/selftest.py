@@ -278,6 +278,20 @@ class SelfTest:
             if missing:
                 raise RuntimeError("manquantes : " + ", ".join(missing))
 
+    def exe_marker(self) -> None:
+        """Le fichier témoin (--add-data dans build.yml et build_exe.bat) : sans lui, l'appli ne
+        reconnaît pas ses restes dans %TEMP% après un arrêt brutal et ne les efface jamais."""
+        from wt_soundboard import tempclean
+
+        with self.step("fichier témoin dans l'exe") as info:
+            own = tempclean.own_folder()
+            if own is not None:  # l'exe : dans son dossier déballé
+                info["folder"] = str(own)
+                if not tempclean.is_ours(own):
+                    raise RuntimeError(f"{tempclean.MARKER_NAME} manque dans l'exe (--add-data)")
+            elif not tempclean.is_ours(tempclean.MARKER_SOURCE.parent):
+                raise RuntimeError(f"{tempclean.MARKER_SOURCE} manque ou est faux")
+
     def effects(self) -> None:
         import numpy as np
 
@@ -556,6 +570,7 @@ class SelfTest:
         try:
             self.environment()
             self.libraries()
+            self.exe_marker()
             self.effects()
             self.functions()
             self.artillery()

@@ -1,0 +1,3 @@
+wt-soundboard-exe
+Fichier témoin de WT Soundboard : ce dossier a été déballé par WTSoundboard.exe.
+Si l'appli a été coupée net, elle efface ce dossier toute seule à un prochain lancement.

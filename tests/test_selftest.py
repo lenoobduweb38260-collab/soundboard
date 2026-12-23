@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -86,6 +87,42 @@ def test_each_function_is_tried_with_its_real_parts(tmp_path, monkeypatch):
         assert all(name.startswith(("pynput.keyboard.", "pynput.mouse.")) for name in listen["backends"])
     if sys.platform == "win32":
         assert listen["ok"] and listen["backends"] == ["pynput.keyboard._win32", "pynput.mouse._win32"]
+
+
+def _marker_step(tmp_path, monkeypatch, unpacked=None) -> dict:
+    from wt_soundboard import tempclean
+
+    if unpacked is not None:  # comme dans l'exe : sys._MEIPASS = son dossier déballé
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(unpacked), raising=False)
+    assert (tempclean.own_folder() is None) is (unpacked is None)
+    test = selftest.SelfTest(tmp_path / "rapport")
+    (tmp_path / "rapport").mkdir(parents=True)
+    test.exe_marker()
+    return {s["name"]: s for s in test.report.data["steps"]}["fichier témoin dans l'exe"]
+
+
+def test_selftest_checks_the_marker_file_of_the_exe(tmp_path, monkeypatch):
+    """Sans le fichier témoin (--add-data oublié), l'appli ne reconnaîtrait jamais ses restes
+    dans %TEMP% : l'exe est arrêté par son auto-test."""
+    from wt_soundboard import tempclean
+
+    step = _marker_step(tmp_path, monkeypatch)  # depuis le code source : le fichier du dépôt
+    assert step["ok"] and step["required"]
+    good = tmp_path / "_MEI100"
+    good.mkdir()
+    shutil.copy2(tempclean.MARKER_SOURCE, good / tempclean.MARKER_NAME)
+    step = _marker_step(tmp_path / "a", monkeypatch, good)
+    assert step["ok"] and step["folder"] == str(good)
+
+
+def test_an_exe_without_its_marker_file_fails_its_selftest(tmp_path, monkeypatch):
+    bad = tmp_path / "_MEI200"
+    bad.mkdir()
+    step = _marker_step(tmp_path, monkeypatch, bad)
+    assert step["required"] and not step["ok"] and "--add-data" in step["error"]
+    assert "fichier témoin dans l'exe" in [
+        s["name"] for s in _functions_report(tmp_path / "b", monkeypatch)["report"]["steps"]]
 
 
 def test_a_missing_mp3_reader_gives_exit_code_1(tmp_path, monkeypatch):
