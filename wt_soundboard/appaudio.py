@@ -18,7 +18,7 @@ Ce qu'il faut savoir (lu dans le code de proc-tap 1.1.1, ``_native.cpp`` et ``co
   baissée ou coupée dans le mélangeur de Windows, elle arrive baissée ou muette (pour les
   coéquipiers aussi : ``silent`` le dit au bout de 3 s) ;
 * le fil de lecture de proc-tap se réveille toutes les millisecondes : on ne le lance pas, on
-  lit nous-mêmes son lecteur interne (``_backend``) toutes les 5 ms, pour toutes les captures ;
+  lit nous-mêmes son lecteur interne (``_backend``) toutes les 10 ms, pour toutes les captures ;
 * ouvrir une capture prend jusqu'à ~0,75 s la première fois, mais Python n'est figé qu'une
   petite partie de ce temps (42 ms au plus mesuré sous Windows, 5 ms pour les ouvertures
   suivantes) : le rappel audio du faux micro peut attendre autant, la voix peut avoir un tout
@@ -69,7 +69,7 @@ _FADE = 64               # échantillons de fondu à la reprise et à la coupure
 _DRIFT_GAIN = 0.05       # correction de vitesse par seconde d'écart de remplissage
 _DRIFT_MAX = 0.005       # jamais plus de 0,5 % (inaudible)
 _DRIFT_TAU = 2.0         # secondes de lissage de la mesure de remplissage
-_READ_INTERVAL = 0.005   # secondes entre deux lectures des captures (notre propre fil, voir _reader)
+_READ_INTERVAL = 0.010   # secondes entre deux lectures des captures (notre propre fil, voir _reader)
 _SOUND_PEAK = 1e-4       # crête (-80 dBFS) au-dessus de laquelle une capture « reçoit du son »
 _SILENT_AFTER = 3.0      # secondes branché sans aucun son : on dit que rien ne joue
 _QUIET_SWAP = 10.0       # plus de _MAX_CAPTURES lancements : capture muette depuis ça -> on essaie un autre
@@ -1024,7 +1024,7 @@ class AppAudioSource:
     combien de temps l'ouverture a duré et ``open_count`` combien de fois c'est arrivé (les
     deux sont aussi écrits dans le journal).
 
-    Les captures ouvertes sont lues par UN fil de l'appli (``_reader``, toutes les 5 ms), pas
+    Les captures ouvertes sont lues par UN fil de l'appli (``_reader``, toutes les 10 ms), pas
     par le fil de proc-tap (un par capture, réveillé toutes les millisecondes). ``silent`` dit
     quand l'application, branchée, ne donne que du silence (en pause, coupée dans Windows).
     """
@@ -1166,7 +1166,7 @@ class AppAudioSource:
             np.clip(out, -1.0, 1.0, out=out)
         return out
 
-    # -- lecture des captures (fil à part, toutes les 5 ms ; jamais dans le rappel audio)
+    # -- lecture des captures (fil à part, toutes les 10 ms ; jamais dans le rappel audio)
     def _reader(self, stop: threading.Event) -> None:
         """Vide le tampon de Windows de chaque capture et range le son dans son flux.
 
@@ -1308,7 +1308,7 @@ class AppAudioSource:
         plan = _plan(psutil, table, self._key, own_pid=_own_pid(), allow_game=self.allow_game,
                      audio=audio, current=tuple(captures), quiet=quiet, benched=tuple(bench))
         for pid in quiet:
-            if pid not in plan.targets and plan.error is None:
+            if pid not in plan.targets and plan.error is None and pid in table:
                 bench[pid] = now  # lâchée parce que muette : réessayée plus tard, en dernier
                 log.info("capture de %s (pid %s) muette depuis %.0f s : on essaie un autre "
                          "lancement", self.exe, pid, _QUIET_SWAP)

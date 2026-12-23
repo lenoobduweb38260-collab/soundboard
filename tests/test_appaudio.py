@@ -2218,7 +2218,7 @@ def test_all_launches_paused_are_not_reopened_in_a_loop(world, monkeypatch):
 def test_captures_are_read_by_one_thread_of_ours(world):
     """MUSIQUE-3 : le fil de proc-tap (réveillé toutes les millisecondes, ~2 % d'un cœur par
     capture sous Windows) n'est plus lancé. Un seul fil de l'appli lit toutes les captures
-    toutes les 5 ms, et il dort quand il n'y a rien à lire."""
+    toutes les 10 ms, et il dort quand il n'y a rien à lire."""
     ids = spotify(world)
     other = world.spawn("Spotify.exe", ppid=world.explorer)
     world.session(other, state=1)
@@ -2235,7 +2235,7 @@ def test_captures_are_read_by_one_thread_of_ours(world):
     reads = sum(n.reads for n in world.started())
     time.sleep(0.5)
     rate = (sum(n.reads for n in world.started()) - reads) / 0.5 / 2
-    assert 20 < rate < 260, rate                           # ~1 lecture / 5 ms par capture, pas 1000/s
+    assert 20 < rate < 160, rate                           # ~1 lecture / 10 ms par capture, pas 1000/s
     world.kill(ids["root"])
     world.kill(other)
     assert wait_until(lambda: not source.attached)
