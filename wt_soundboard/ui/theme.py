@@ -159,6 +159,22 @@ def _screen_factor(root: tk.Misc) -> float:
     return min(3.0, max(1.0, round(factor * 20) / 20))
 
 
+MIN_WINDOW = (940, 640)  # taille la plus petite de la fenêtre principale, avant l'échelle
+
+
+def _fitting_scale(root: tk.Misc) -> float:
+    """La plus grande échelle où MIN_WINDOW (cadre compris) tient dans la zone de travail."""
+    try:
+        from wt_soundboard.ui import widgets
+
+        left, top, right, bottom = widgets.work_area(root)
+        frame_w, frame_h = widgets.frame_extra(root)
+    except Exception:  # noqa: BLE001 - par prudence : pas de limite
+        return 3.0
+    width, height = MIN_WINDOW
+    return max(0.5, min((right - left - frame_w) / width, (bottom - top - frame_h) / height))
+
+
 def apply(root: tk.Tk, theme_name: str = "dark", ui_scale: float = 1.0) -> None:
     """Installe le thème, les polices et les styles nommés. Peut être rappelé (changement de thème)."""
     global name, scale, family
@@ -169,7 +185,14 @@ def apply(root: tk.Tk, theme_name: str = "dark", ui_scale: float = 1.0) -> None:
         ui_scale = float(ui_scale)
     except (TypeError, ValueError):
         ui_scale = 1.0
-    scale = _screen_factor(root) * min(3.0, max(0.5, ui_scale))
+    ui_scale = min(3.0, max(0.5, ui_scale))
+    base = _screen_factor(root)
+    scale = base * min(1.0, ui_scale)
+    if ui_scale > 1.0:
+        # « Grande » ou « Très grande » : jamais plus grand que l'écran (la plus petite fenêtre
+        # de l'appli, MIN_WINDOW, cadre compris, doit tenir dans la zone de travail). Sinon le
+        # menu de gauche et les boutons du bas des fenêtres passent sous la barre des tâches.
+        scale = max(scale, min(base * ui_scale, _fitting_scale(root)))
     previous = dict(colors) if getattr(root, "_wt_themed", False) else {}
     root._wt_themed = True  # noqa: SLF001
     colors.clear()

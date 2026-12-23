@@ -1319,8 +1319,29 @@ def test_help_texts_answer_the_known_problems(app):
     assert "sauf si le jeu est lancé en administrateur" in blob and "appuie aussi sur Fn" in blob
     # « Tout couper » en jeu : la touche réglée, ou où en donner une
     assert help_mod.stop_text(app.cfg["hotkeys"]) in blob
-    assert ("donne une touche à « Couper tous les sons » dans Réglages, onglet « Raccourcis »"
+    assert ("donne une touche à « Couper tous les sons » sur la page Boutons"
             in help_mod.stop_text({"stop": ""}))
+    # BOUTONS-1 : rappuyer arrête un bouton ; Pause (donnée au départ) coupe tout
+    for hotkeys in ({"stop": ""}, {"stop": "pause"}, {"stop": "f11"}):
+        assert help_mod.stop_text(hotkeys).startswith(
+            "Pour arrêter un bouton en jeu, rappuie sur sa touche.")
+    paused = help_mod.stop_text({"stop": "pause"})
+    assert "La touche Pause du clavier (en haut à droite, souvent « Pause Attn »)" in paused
+    assert "sur la page Boutons, à côté de « Tout couper »" in paused
+    assert app.cfg["hotkeys"]["stop"] == "pause"  # donnée par le moteur au premier lancement
+    # textes ajoutés en 2.2.0 (éditeur, musique, artillerie, F6, touches tenues, reprise)
+    for needle in ("« Autre version » : la même scène avec d'autres bruits autour de ta voix.",
+                   "Le volume monte jusqu'à 150 %.",
+                   "Si tu la baisses dans Spotify ou dans Windows, elle baisse aussi pour eux",
+                   "Canadiens (Juno Beach) et Afrikakorps (cartes d'Afrique)",
+                   "ajoute toujours une sous-case", "Entrée ne suffit pas",
+                   "Allume d'abord l'écoute dans « Son du jeu »",
+                   "« ◀ Avant » et « Après ▶ » changent la place du bouton",
+                   help_mod.CHORD_TIP):
+        assert needle in blob, needle
+    lost = answers["J'ai perdu mes sons après la mise à jour."]
+    assert help_mod.TAKE_OLD_BUTTON in lost and "Rien n'est effacé" in lost
+    assert help_mod.CHORD_TIP in readme and help_mod.TAKE_OLD_BUTTON in readme
     assert help_mod.STOP_KEY_NAME == app_mod.HOTKEY_LABELS["stop"]  # (le nom dans Réglages)
     assert "Ce que l'appli fait sur ton PC" in blob
     assert "en avion, mets-la en pause (F9)" in blob
@@ -1334,7 +1355,7 @@ def test_help_texts_answer_the_known_problems(app):
     assert "en avion, mets-la en pause (F6)" in blob and "(F9)" not in blob
     app.cfg["hotkeys"] = {**app.cfg["hotkeys"], "stop": "f11"}
     help_page._refresh_keys()
-    assert "Pour couper un son en jeu (une musique…), appuie sur F11." in str(
+    assert "La touche F11 coupe tous les sons d'un coup" in str(
         help_page._stop_text.cget("text")).replace("\u00a0", " ")
     assert "Couper tous les sons" in help_mod.stop_text({"stop": "  "})  # vide = aucune touche
     assert "pause (bouton « Pause » en haut de l'appli)" in help_mod.with_keys(gfn, {"toggle": ""})

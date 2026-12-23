@@ -986,3 +986,30 @@ def test_music_status_says_when_the_app_plays_nothing(tmp_path):
     assert status["status"] == appaudio._msg_silent("Spotify")
     stream.on_data(np.full(960, 0.2, np.float32).tobytes())  # la musique reprend
     assert engine.music_status()["silent"] is False
+
+
+def test_own_sounds_are_copied_for_the_capture_of_the_pc_sound(tmp_path, monkeypatch):
+    """CAPTURE-2 (branchement) : ce que l'appli joue au casque (écoute permanente et aperçu)
+    est copié vers la capture du son du PC (``own_sound_tap``), qui le retire de ce qu'elle
+    garde. Le faux micro, lui, n'est jamais copié (il porte aussi la musique de fond)."""
+    sd = FakeSD([CABLE_IN, HEADSET, MIC, CABLE_OUT], default_out=1, default_in=2)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, monitor_enabled=True)
+    assert engine.monitor is not None and engine.cable is not None
+    seen: list[tuple[str, int, int]] = []
+    engine.monitor.mix(64)  # rien de posé : rien ne se passe
+    engine.own_sound_tap = lambda block, rate, source: seen.append((source, rate, len(block)))
+    engine.monitor.mix(64)
+    engine.cable.mix(64)
+    assert seen == [("monitor", engine.monitor.samplerate, 64)]
+    assert engine.cable.out_tap is None
+    engine.preview(_tone(0.2), 44100)
+    engine._preview.mix(32)
+    assert seen[-1] == ("preview", engine._preview.samplerate, 32)
+    # une copie qui plante ne coupe jamais le son : elle est seulement débranchée
+    def boom(*_a):
+        raise RuntimeError("capture cassée")
+
+    engine.own_sound_tap = boom
+    assert engine.monitor.mix(16).shape == (16, engine.monitor.channels)
+    assert engine.monitor.out_tap is None
+    engine.stop()

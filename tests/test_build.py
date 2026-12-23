@@ -440,8 +440,13 @@ def test_readme_keys_are_the_keys_of_the_app():
     for name, what in (("play", "Jouer un son tout de suite"), ("toggle", "Pause / reprise"),
                        ("next_nation", "Nation suivante")):
         assert rows.get(what) == f"**{keys[name].upper()}**", (name, rows.get(what))
+    # « Couper tous les sons » : vide dans DEFAULTS, l'appli lui donne Pause au premier
+    # lancement (Engine._give_stop_key), nommée « Pause Attn » comme sur un clavier français
+    from wt_soundboard import engine
+
+    given = keys["stop"] or engine.STOP_KEY
     stop = rows.get("Couper tous les sons (une musique de bouton…)")
-    assert stop == (f"**{keys['stop'].upper()}**" if keys["stop"] else "*(aucune au départ)*")
+    assert stop == ("**Pause Attn**" if given == "pause" else f"**{given.upper()}**")
     # sur un portable, F1 à F12 règlent souvent le son d'abord : il faut Fn
     assert "**Fn**" in readme
 

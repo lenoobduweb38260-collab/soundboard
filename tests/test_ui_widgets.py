@@ -567,3 +567,10 @@ def test_game_keys_warn_that_the_game_gets_them_too(app):
     assert fire.choose("f2") is True and fake.toasts == []
     picker.destroy()
     fire.destroy()
+
+
+def test_pause_key_has_its_keyboard_name():
+    """BOUTONS : la touche Pause du clavier (« Tout couper » au départ) porte le nom écrit sur un
+    clavier français, pour ne pas la confondre avec le bouton « Pause » de l'appli."""
+    assert widgets.key_label("pause") == "Pause Attn"
+    assert widgets.key_label("f9") == "F9"

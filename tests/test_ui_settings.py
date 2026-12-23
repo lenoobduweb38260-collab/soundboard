@@ -1549,3 +1549,34 @@ def test_closing_during_background_work(tmp_path, monkeypatch):
         time.sleep(0.02)
     assert a.live_threads() == []
     assert page._capture_job is None and page._restart_guard is None and page._check_guard is None
+
+
+def test_ctrl_alt_and_windows_cannot_be_a_shortcut(app, page):
+    """RACCOURCIS-4 : tenues, Ctrl, Alt et Windows empêchent tout raccourci de partir : elles
+    sont refusées comme raccourci (et comme touche de bouton), avec une phrase simple. La
+    touche pour parler, elle, peut rester sur Ctrl (Discord)."""
+    from wt_soundboard import inputs
+
+    open_tab(app, page, "keys")
+    picker = page.key_pickers["play"]
+    before = app.cfg["hotkeys"]["play"]
+    for name in ("ctrl_l", "alt_l", "alt_gr", "cmd"):
+        assert picker.choose(name) is False, name
+        assert app.cfg["hotkeys"]["play"] == before
+    assert has_toast(app, inputs.MODIFIER_KEY_TEXT, "error")
+    assert picker.choose("shift_r") is True  # Maj, si (le sprint de Hell Let Loose)
+    open_tab(app, page, "audio")
+    assert page.ptt_picker.choose("ctrl_r") is True and app.cfg["ptt_key"] == "ctrl_r"
+
+
+def test_take_old_install_button_is_in_the_app_tab(app, page, monkeypatch):
+    """MIGRATION-1 : le bouton « Reprendre mes sons de l'ancienne version… » (onglet Appli)
+    lance la reprise du socle (App.take_old_install), le même nom que dans l'Aide."""
+    from wt_soundboard.ui.pages import help as help_mod
+
+    calls = []
+    monkeypatch.setattr(app, "take_old_install", lambda *a, **k: calls.append((a, k)))
+    open_tab(app, page, "app")
+    assert str(page.take_old_button.cget("text")) == help_mod.TAKE_OLD_BUTTON
+    page.take_old_button.invoke()
+    assert calls == [((), {})]

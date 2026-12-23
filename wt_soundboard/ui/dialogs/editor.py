@@ -647,10 +647,6 @@ class EditorDialog(Dialog):
         except (tk.TclError, ValueError):
             log.debug("Mesure de l'écran impossible", exc_info=True)
 
-    @property
-    def scrolling(self) -> bool:
-        return self.fit.scrolling
-
     def show_widget(self, widget: tk.Misc) -> None:
         """Fait défiler (petit écran) pour que ``widget`` soit visible."""
         self.fit.see(widget)

@@ -1046,9 +1046,13 @@ class CapturePage(Page):
                     problems.append(f"« {src.name} » n'est pas un son reconnu (il faut du wav, "
                                     "mp3, ogg ou flac).")
                     continue
-                if _file_seconds(src) is None:
+                seconds = _file_seconds(src)
+                if seconds is None:
                     problems.append(f"Impossible de lire « {src.name} » : ce n'est pas un son "
                                     "(ou le fichier est abîmé).")
+                    continue
+                if seconds > clips.MAX_OPEN_SECONDS:  # l'éditeur le refuserait (trop de mémoire)
+                    problems.append(str(clips._too_long(src.name)))
                     continue
                 try:
                     folder.mkdir(parents=True, exist_ok=True)

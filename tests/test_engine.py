@@ -712,6 +712,22 @@ def test_bind_inputs_wires_hotkeys_pads_and_fire_key(tmp_path):
     assert eng.audio.names()[-1] == "a.wav" and len(eng.audio.played) == 4
 
 
+def test_bind_inputs_gives_the_talk_key_and_the_event_exit(tmp_path):
+    """Branchements de inputs.py : la touche pour parler (tenue, Ctrl sur Discord n'empêche pas
+    les raccourcis, même avant le premier son) et la sortie des événements de l'écoute (jeu
+    lancé en administrateur) vers la boucle de l'interface."""
+    cfg, eng, _now = _engine2(tmp_path)
+    cfg["ptt_key"] = "ctrl_l"
+    im = InputManager()
+    eng.bind_inputs(im)
+    assert im.talk_key == "ctrl_l" and im.notify == eng.post
+    im.notify("input_blocked", {"exe": "aces.exe", "sure": True, "game": True})
+    assert ("input_blocked", {"exe": "aces.exe", "sure": True, "game": True}) in _drain(eng)
+    cfg["ptt_key"] = ""  # changée dans les Réglages : le rebranchement la suit
+    eng.bind_inputs(im)
+    assert im.talk_key == ""
+
+
 def test_unreadable_reload_sound_is_skipped_and_reported_once(tmp_path, monkeypatch):
     from wt_soundboard import library as library_mod
 
@@ -1547,6 +1563,53 @@ def test_wt_api_reads_the_kind_of_vehicle(monkeypatch):
     for broken in (None, [], "texte"):
         monkeypatch.setattr(api, "_get", lambda path, broken=broken: broken)
         assert api.poll() == wt_api.unreachable()
+
+
+def test_wt_api_needs_no_secure_connection(monkeypatch):
+    """LONGUE-PARTIE-1 : l'API du jeu est en http sur ce PC. Son ouvreur ne prépare plus de
+    connexion sûre (https : ~0,15 s de calcul qui bloque Python, juste avant le son), mais lit
+    toujours la réponse du jeu, sans passer par un proxy."""
+    import http.server
+    import ssl
+    import threading
+    import urllib.request
+
+    made = []
+    real = ssl.create_default_context
+    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: made.append(1) or real(*a, **k))
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "__init__",
+                        lambda *a, **k: made.append(2) or None)
+    api = wt_api.WTApi()
+    assert made == []
+    assert not any(isinstance(h, urllib.request.HTTPSHandler) for h in api._opener.handlers)
+    assert not any(isinstance(h, urllib.request.ProxyHandler) and h.proxies
+                   for h in api._opener.handlers)
+    # un proxy réglé dans Windows (ou l'environnement) n'est jamais utilisé pour le jeu
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+
+    class Game(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = b'{"valid": true, "type": "tankModels/us_m4a1_sherman", "army": "tank"}'
+            self.send_response(200 if self.path == "/indicators" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_a):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Game)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        api = wt_api.WTApi(f"http://127.0.0.1:{server.server_port}", timeout=2.0)
+        status = api.poll()
+        assert status["reachable"] and status["nation"] == "usa" and status["army"] == "tank"
+        assert api._get("/rien") is None  # une erreur du jeu (404) : pas de réponse, pas d'erreur
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert made == []
 
 
 def test_a_slow_game_api_never_delays_the_fire_sound(tmp_path, monkeypatch):

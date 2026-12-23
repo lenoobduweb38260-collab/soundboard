@@ -1384,7 +1384,7 @@ def test_tiny_screen_scrolls_instead_of_hiding(app, audio, monkeypatch):
     tiny = full + margin - theme.px(260)  # même compacte et forme d'onde au minimum, trop haute
     monkeypatch.setattr(editor.EditorDialog, "winfo_screenheight", lambda self: tiny)
     dlg = open_editor(app)
-    assert dlg.compact is True and dlg.scrolling is True
+    assert dlg.compact is True and dlg.fit.scrolling is True
     assert dlg.winfo_reqheight() + margin <= tiny
     pump(app, 0.2)
     assert dlg.save_button.winfo_ismapped() and dlg.cancel_button.winfo_ismapped()
@@ -1404,7 +1404,7 @@ def test_tiny_screen_scrolls_instead_of_hiding(app, audio, monkeypatch):
 
 def test_normal_screen_does_not_scroll(app, audio):
     dlg = open_editor(app)
-    assert dlg.scrolling is False and not dlg.scroller.can_scroll()
+    assert dlg.fit.scrolling is False and not dlg.scroller.can_scroll()
     assert not dlg.scroller.vbar.winfo_ismapped()
     dlg.close()
 

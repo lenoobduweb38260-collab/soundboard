@@ -343,7 +343,7 @@ class PadTile(ttk.Frame):
         self.key_var = tk.StringVar(master=self, value=str(pad.get("key") or ""))
         # (warn_typing : les boutons jouent même en pause, une lettre partirait en écrivant)
         self.key_picker = widgets.KeyPicker(self, page.app, self.key_var, compact=True, width=6,
-                                            warn_typing=True,
+                                            warn_typing=True, who=f"pad:{self.pad_id}",
                                             on_change=lambda name: page.key_changed(self.pad_id, name))
         self.key_picker.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(px(8), 0))
 

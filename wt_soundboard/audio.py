@@ -669,6 +669,9 @@ class OutputMixer:
         self._ramps: dict[int, np.ndarray] = {}
         self._rounding = False  # l'étage final arrondit en ce moment (voir _finish)
         self.tap: collections.deque | None = None  # copie de la voix après effet (capture_mic)
+        # appelé avec (bloc, fréquence) à chaque bloc qui sort : copie pour la capture du son
+        # du PC, qui retire ensuite les sons de l'appli de ce qu'elle garde (F6)
+        self.out_tap: Callable[[np.ndarray, int], None] | None = None
         self.problems: collections.deque = collections.deque(maxlen=8)  # (quoi, exception)
         self.stream = None
         if open_stream and sd is not None:
@@ -808,6 +811,12 @@ class OutputMixer:
                     self._music_gain = 0.0
                     self.problems.append(("music", exc))
         self.out_meter.feed_peak(self._finish(out))
+        tap = self.out_tap
+        if tap is not None:
+            try:
+                tap(out, self.samplerate)
+            except Exception:  # noqa: BLE001 - une copie ratée ne doit jamais couper le son
+                self.out_tap = None
         return out
 
     def _finish(self, out: np.ndarray) -> float:
@@ -1048,6 +1057,19 @@ class AudioEngine:
         self.default_is_cable = False
         self.devices: list[dict] = []  # appareils vus au dernier démarrage (pour full_name)
         self._started_once = False
+        # posé par la page « Son du jeu » (LoopbackCapture.feed_reference) : reçoit une copie de
+        # ce que l'appli joue au casque et en écoute, ``(bloc, fréquence, source)``
+        self.own_sound_tap: Callable[[np.ndarray, int, str], None] | None = None
+
+    def _own_tap(self, source: str) -> Callable[[np.ndarray, int], None]:
+        """Le ``out_tap`` d'une sortie : passe chaque bloc à ``own_sound_tap`` s'il est posé
+        (une source par sortie : leurs retards diffèrent). Le faux micro n'en a pas : il porte
+        aussi la musique de fond, qui peut venir d'un jeu à garder."""
+        def tap(out: np.ndarray, rate: int) -> None:
+            fn = self.own_sound_tap
+            if fn is not None:
+                fn(out, rate, source)
+        return tap
 
     def start(self) -> None:
         """Démarre le son. Une relance relit d'abord la liste des appareils : un appareil
@@ -1100,6 +1122,7 @@ class AudioEngine:
         if (mon_idx is not None and mon_idx != out_idx
                 and not is_virtual_cable_input(devices[mon_idx]["name"])):
             self.monitor = OutputMixer(mon_idx, cfg["monitor_volume"], latency=latency)
+            self.monitor.out_tap = self._own_tap("monitor")
             self.monitor_name = devices[mon_idx]["name"]
 
     def _close_part(self, name: str) -> None:
@@ -1377,6 +1400,7 @@ class AudioEngine:
                                       "impossible d'écouter le son.")
                 return None
             mixer = OutputMixer(idx, self._preview_volume(), latency=self.cfg["audio_latency"])
+            mixer.out_tap = self._own_tap("preview")
             mixer.start()
         except Exception:  # le détail technique (souvent en anglais) reste dans le journal
             log.exception("Aperçu impossible")

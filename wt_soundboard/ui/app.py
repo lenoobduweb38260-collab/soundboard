@@ -114,6 +114,21 @@ CLOSE_TEXT = ("Si tu fermes l'appli, tes coéquipiers n'entendent plus ta voix n
 PTT_LEFT_DOWN_TEXT = ("Ta touche pour parler ({key}) était restée appuyée (l'appli s'était mal "
                       "fermée) : je l'ai relâchée.")
 LISTEN_AGAIN_TEXT = "L'écoute du clavier et de la souris s'était arrêtée : je l'ai relancée."
+# jeu (ou autre programme) lancé en administrateur : l'écoute ne l'entend plus (événement
+# ``input_blocked`` de inputs.py, une fois par programme lancé)
+ADMIN_GAME_TEXT = ("Ton jeu ({exe}) est lancé en administrateur. L'appli n'entend pas tes tirs ni "
+                   "tes touches, et ta touche pour parler n'arrive pas. Ferme l'appli, puis "
+                   "relance-la : clic droit → « Exécuter en tant qu'administrateur ».")
+ADMIN_MAYBE_TEXT = ("Ton jeu est sans doute lancé en administrateur. L'appli n'entend pas tes tirs "
+                    "ni tes touches. Relance l'appli : clic droit → « Exécuter en tant "
+                    "qu'administrateur ».")
+ADMIN_OTHER_TEXT = ("« {exe} » est lancé en administrateur : tant qu'il est devant, l'appli "
+                    "n'entend pas tes touches. Si c'est ton jeu, ferme l'appli, puis relance-la : "
+                    "clic droit → « Exécuter en tant qu'administrateur ».")
+# touches qui mettent une fenêtre Windows en « mode menu » (l'appli n'a pas de menus) : Tk y
+# renvoie la touche à Windows, et la fenêtre ne répond plus jusqu'à Échap (mesuré sous Windows)
+MENU_KEYS = ("<KeyPress-F10>", "<KeyRelease-F10>", "<KeyPress-Alt_L>", "<KeyRelease-Alt_L>",
+             "<KeyPress-Alt_R>", "<KeyRelease-Alt_R>")
 INPUTS_CHECK_EVERY = 5.0  # secondes entre deux contrôles de l'écoute du clavier et de la souris
 # nations sûres, gardées dans last_nation (« API du jeu » : nom d'avant de engine.API_SOURCE)
 CONFIRMED_SOURCES = ("manuel", engine_mod.API_SOURCE, "API du jeu", "raccourci")
@@ -181,6 +196,8 @@ def github_error_text(exc: BaseException | None, repo: str = "", *, sounds: bool
         return GITHUB_DISK_TEXT
     elif isinstance(exc, ValueError):  # page de connexion d'un Wi-Fi à la place de GitHub
         return GITHUB_PORTAL_TEXT
+    if updater.broken_https(exc):  # (une réponse de GitHub, HTTPError, n'en est jamais une)
+        return updater.BROKEN_HTTPS
     if sounds:
         return "Impossible de joindre GitHub (pas d'internet ?)."
     return UPDATE_UNKNOWN_TEXT
@@ -227,11 +244,12 @@ def _audio_text(name: str) -> str:
 
 def feedback_tone(what: str, sr: int = 48000) -> tuple[Any, int]:
     """Petits sons du casque : « on » monte, « pause » descend, « nothing » deux notes graves,
-    « nation » un bip court. Rend ``(tableau, fréquence)``."""
+    « nation » un bip court, F6 (« keep » : deux notes qui montent, la réplique est gardée ;
+    « keep_fail » : deux notes graves, rien de gardé). Rend ``(tableau, fréquence)``."""
     import numpy as np
 
-    notes = {"on": (523.0, 784.0), "pause": (784.0, 523.0), "nothing": (330.0, 330.0)}.get(
-        what, (660.0,))
+    notes = {"on": (523.0, 784.0), "pause": (784.0, 523.0), "nothing": (330.0, 330.0),
+             "keep": (660.0, 990.0), "keep_fail": (330.0, 330.0)}.get(what, (660.0,))
     parts = []
     for freq in notes:
         t = np.arange(int(sr * 0.09)) / sr
@@ -518,6 +536,7 @@ class App(tk.Tk):
         self.protocol("WM_SAVE_YOURSELF", self._session_ending)
         self._poll_job = self.after(POLL_MS, self._poll)
         self.bind("<Map>", self._on_map, add="+")
+        self._block_menu_keys()
         mark("affichage")
         close_splash()
         self.deiconify()
@@ -1767,6 +1786,11 @@ class App(tk.Tk):
                 self._feedback("nation", self.engine.nation)  # la voix de la nation, au casque
         elif kind == "no_sound":
             self._say_no_sound(payload)
+        elif kind == "pad_stopped":
+            name = (payload or {}).get("label") if isinstance(payload, dict) else ""
+            self.log(f"⏹ Bouton « {name or 'sans nom'} » arrêté")
+        elif kind == "input_blocked":
+            self._say_input_blocked(payload)
         elif kind == "sound_error":
             path, message = payload.get("path"), payload.get("message", "")
             name = getattr(path, "name", str(path))
@@ -1850,6 +1874,37 @@ class App(tk.Tk):
         except Exception:  # noqa: BLE001
             log.exception("Relance de l'écoute du clavier et de la souris")
 
+    def _say_input_blocked(self, payload: Any) -> None:
+        """Le jeu (ou un autre programme) est lancé en administrateur : l'écoute n'entend plus
+        rien (événement ``input_blocked`` de inputs.py). Un message qui reste, avec un lien vers
+        la bonne réponse de l'Aide ; un petit son au casque si c'est le jeu."""
+        info = payload if isinstance(payload, dict) else {}
+        exe = str(info.get("exe") or "").strip()
+        sure, game = bool(info.get("sure")), bool(info.get("game"))
+        help_link = ("Aide", self.show_admin_help)
+        if sure and exe and not game:  # un installateur, un outil… : peut-être pas le jeu
+            self.toast(ADMIN_OTHER_TEXT.format(exe=exe), "warn", 8000, action=help_link)
+            return
+        text = ADMIN_GAME_TEXT.format(exe=exe) if sure and exe else ADMIN_MAYBE_TEXT
+        self.toast(text, "warn", 0, action=help_link)
+        self._feedback("nothing")
+
+    def show_admin_help(self) -> None:
+        """L'Aide, ouverte sur « Ça ne marche pas ? » (la réponse sur le jeu en administrateur)."""
+        self.show_page("help")
+        page = self.pages.get("help")
+        show = getattr(page, "show_section", None)
+        if callable(show):
+            self.after_idle(lambda: show("problems"))
+
+    def _block_menu_keys(self) -> None:
+        """F10 ou Alt seule : Windows met la fenêtre en « mode menu » (Tk lui renvoie ces touches
+        pour les barres de menus) et toute l'appli se fige jusqu'à Échap. L'appli n'a pas de
+        menus : ces touches ne vont plus à Windows. Alt+F4 et Alt+Espace marchent toujours
+        (autre liaison de Tk, « Alt-KeyPress »)."""
+        for sequence in MENU_KEYS:
+            self.bind_class("all", sequence, lambda _event: "break")
+
     def _say_no_sound(self, payload: Any) -> None:
         """Un tir sans aucun son à jouer (événement ``no_sound`` du moteur) : dit une fois par
         lancement et par nation, avec un petit son dans le casque (le joueur est en jeu)."""
@@ -1871,7 +1926,8 @@ class App(tk.Tk):
     def _feedback(self, what: str, nation: str | None = None) -> None:
         """Petit son de confirmation dans le casque SEULEMENT (jamais dans le micro), pour ce que
         le joueur fait en jeu sans voir la fenêtre : F9 (« on » / « pause »), F10 (« nation » :
-        une voix de la nation, sinon un bip), tir sans son (« nothing »). Rien si l'option
+        une voix de la nation, sinon un bip), F6 (« keep » / « keep_fail »), tir sans son ou
+        bouton sans son (« nothing »). Rien si l'option
         « hotkey_beeps » est coupée, ou si la fenêtre est devant (il voit déjà le changement)."""
         if not self.cfg.get("hotkey_beeps", True) or self._closing:
             return

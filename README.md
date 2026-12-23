@@ -27,8 +27,10 @@ L'appli range ses réglages et tes sons dans ton profil Windows
 par une nouvelle version sans rien perdre. Pour l'ouvrir : page **Réglages**, onglet
 **Appli**, bouton **📁 Ouvrir le dossier de l'appli**.
 
-**Tu avais déjà l'appli ?** Ferme-la. Puis mets le nouveau fichier **à la place de l'ancien**,
-dans le même dossier. Comme ça, tu gardes tes sons et tes réglages.
+**Tu avais déjà l'appli ?** Ferme-la. Pose le nouveau fichier où tu veux, ou à la place de
+l'ancien : au premier lancement, l'appli te propose de reprendre tes sons et tes réglages (elle
+les copie, rien n'est effacé). Si ça rate, elle te le reproposera. Tu peux aussi le faire plus
+tard : **Réglages**, onglet **Appli**, **Reprendre mes sons de l'ancienne version…**.
 
 Le premier lancement prend quelques secondes : une image « Démarrage en cours… » s'affiche,
 ne double-clique pas une deuxième fois.
@@ -91,6 +93,7 @@ Page **Son du jeu** : l'appli peut écouter ce que joue ton PC.
 2. Allume **Écoute du son du PC**, puis joue.
 3. Quand une réplique te plaît, appuie sur **F6** (ou **● Garder maintenant**) : les dernières
    secondes sont gardées dans **Tes captures**. **✏ Rogner et ranger** les met avec tes sons.
+   Allume d'abord l'écoute (sinon le premier appui sur **F6** l'allume seulement).
 
 Ça marche aussi avec GeForce Now. Ces enregistrements sont pour ton usage perso : l'appli ne
 fournit ni ne télécharge aucun son du jeu.
@@ -103,6 +106,8 @@ L'**éditeur de son** s'ouvre après un enregistrement, une capture ou **✏** s
 - **Mettre au bon niveau** met tous tes sons au même volume ;
 - **Effet** : des voix (**Radio du char**, **Mégaphone**, **Chef de char**…) ou des scènes
   (**Coup de canon**, **Film de guerre**, **En pleine bataille**, **Alerte !**), avec **Force** ;
+  **Autre version** : la même scène avec d'autres bruits autour de ta voix ;
+- le **volume** monte jusqu'à 150 % ;
 - **Ranger** : le nom, à quoi il sert (**Rechargement**, **Canon prêt** ou **Bouton de
   soundboard**) et la nation, puis **Enregistrer**.
 
@@ -113,9 +118,11 @@ Tout est calculé par l'appli : aucun son pris ailleurs.
 Page **Boutons** : des sons libres, lancés d'un clic ou d'une touche (un rire, un cri…). Ils
 partent dans ton micro, même quand l'appli est en pause.
 **➕ Nouveau bouton** : un fichier, ta voix ou un bruitage. Sur chaque bouton : **Touche**,
-**Volume**, **✏ Modifier**, **🗑 Enlever**. **⏹ Tout couper** arrête tous les sons.
-Pour couper un son en jeu (une musique…), donne une touche à **Couper tous les sons**
-(**Réglages**, onglet **Raccourcis**).
+**Volume**, **✏ Modifier**, **🗑 Enlever**. Dans **✏ Modifier**, **◀ Avant** / **Après ▶**
+changent la place du bouton.
+Pour arrêter un bouton en jeu, rappuie sur sa touche. La touche **Pause** du clavier (en haut à
+droite, souvent **Pause Attn**) coupe tous les sons d'un coup, comme **⏹ Tout couper**. Tu peux
+la changer sur la page **Boutons**, à côté de **⏹ Tout couper**.
 
 ## 🎙 7. Ma voix : radio et musique
 
@@ -125,7 +132,9 @@ Page **Ma voix** :
   Règle **Force de l'effet** et **Grésillement**, puis **🎧 M'écouter 5 secondes** pour
   t'entendre (toi seul).
 - **Mettre le son d'une application derrière ma voix** : choisis l'application (Spotify,
-  navigateur…) et son volume. Ceux qui t'entendent entendent aussi la musique.
+  navigateur…) et son volume. Ceux qui t'entendent entendent aussi la musique. Si tu la
+  baisses dans Spotify ou dans Windows, elle baisse aussi pour eux : règle plutôt **Volume**
+  sur la page **Ma voix**.
   Elle baisse toute seule quand tu parles (**Baisser la musique quand je parle**) et pendant
   un son (**Baisser la musique quand un son joue**) ; **De combien** règle la baisse, et elle
   remonte quand tu te tais. **Il faut Windows 11** pour la musique.
@@ -139,14 +148,19 @@ Page **Artillerie** : un calcul de tir pour **Hell Let Loose** (un autre jeu).
 Choisis ta faction et ta pièce (artillerie fixe ou canon automoteur), donne la distance de la
 cible : l'appli te dit quel nombre régler sur ton viseur (en millièmes).
 
+- Canadiens (Juno Beach) et Afrikakorps (cartes d'Afrique) sont dans la liste des factions.
 - **Mesurer sur la carte** (ou **F4** en jeu, carte ouverte) : l'appli prend une photo de ton
-  écran ; tu tires un trait le long d'un côté de case pour l'échelle (une seule fois), tu
-  cliques sur ta pièce, puis sur la cible. Le jeu doit être en « fenêtré sans bordure ».
+  écran ; tu tires un trait sur une ligne de la grille pour l'échelle, sur plusieurs cases si
+  tu peux (c'est plus juste), tu cliques sur ta pièce, puis sur la cible. La place de ta pièce
+  est redemandée à chaque nouvelle carte. Le jeu doit être en « fenêtré sans bordure ».
+- **Par cases** : ajoute toujours une sous-case, et si possible deux (exemple : E5-7-3). Sans
+  elles, la distance peut être fausse de plus de 100 m.
 - **Garder le résultat au-dessus du jeu** : une mini-fenêtre reste par-dessus le jeu (jeu en
   « fenêtré sans bordure »), avec une saisie rapide au clavier. **Attention** : dans Hell Let
   Loose, des joueurs ont été bannis pour de bon à cause d'un calculateur affiché par-dessus le
   jeu. Si tu ne veux prendre aucun risque, n'allume pas cette mini-fenêtre : fais ton calcul
-  dans l'appli, avec Alt+Tab ou sur un autre écran.
+  dans l'appli, avec Alt+Tab ou sur un autre écran. L'appli te prévient avant de l'allumer : il
+  faut cliquer sur **Allumer quand même** (Entrée ne suffit pas).
 
 **Limites** : l'appli ne lit pas le ping toute seule, c'est toi qui cliques dessus. Les chiffres
 viennent de calculateurs de la communauté et **n'ont pas été vérifiés en jeu** : contrôle tes
@@ -163,11 +177,12 @@ premiers tirs. Le calcul d'artillerie n'envoie aucune touche ni aucun clic au je
 | **F10** | Nation suivante |
 | **F6** | Garder les dernières secondes du son du jeu |
 | **F4** | Mesurer sur la carte (artillerie) |
-| *(aucune au départ)* | Couper tous les sons (une musique de bouton…) |
+| **Pause Attn** | Couper tous les sons (une musique de bouton…) |
 | F7 | Photo de l'écran (réglages avancés seulement) |
 
 Tu peux les changer dans **Réglages**, onglet **Raccourcis**. Sur un ordinateur portable,
-appuie aussi sur **Fn** (par exemple **Fn + F9**).
+appuie aussi sur **Fn** (par exemple **Fn + F9**). Si tu tiens Ctrl, Alt ou la touche Windows,
+tes raccourcis et tes boutons ne partent pas (avec Maj, si).
 
 ---
 
@@ -185,6 +200,7 @@ appuie aussi sur **Fn** (par exemple **Fn + F9**).
 | La capture du son du jeu ne marche pas | Elle ne marche que sous Windows. Sinon, enregistre avec un autre logiciel et utilise **📁 Ajouter des fichiers…**. |
 | Les touches (tir, F8, F9, touche pour parler) ne marchent pas pendant que je joue | Sur un ordinateur portable, appuie sur Fn en même temps que F9. Ou choisis d'autres touches dans **Réglages**, onglet **Raccourcis**. Si l'appli n'entend aucune de tes touches pendant que tu joues (ni tes tirs, ni F8), ton jeu est sans doute lancé en administrateur. Alors ta touche pour parler n'arrive pas non plus, ni au jeu ni à Discord. Dans ce cas seulement : ferme l'appli, puis relance-la avec un clic droit → **Exécuter en tant qu'administrateur**. Si Windows demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli s'ouvrirait sans tes sons ni tes réglages. |
 | Je joue avec GeForce Now | Choisis **`CABLE Output`** comme micro dans Windows (**Paramètres du son** → **Entrée**). Dans GeForce Now, vérifie aussi que le micro est allumé : pendant la partie, appuie sur **Ctrl+G** pour ouvrir son menu. Choisis ta nation sur l'Accueil, et mets l'appli en pause (**F9**) quand tu es en avion. |
+| J'ai perdu mes sons après la mise à jour | Rien n'est effacé. **Réglages** → **Appli** → **Reprendre mes sons de l'ancienne version…** : l'appli retrouve l'ancien dossier et copie tes sons et tes réglages. |
 | Rien n'y fait | Page **Aide** → **Copier le journal**, et envoie-le à la personne qui t'aide. |
 
 ---

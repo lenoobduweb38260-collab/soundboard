@@ -3598,3 +3598,124 @@ def test_main_window_fits_the_work_area(tmp_path, monkeypatch):
         assert application.winfo_height() <= 708 - 46
     finally:
         application.close()
+
+
+# ---------------------------------------------------------------- branchements de la 2.2.0
+def _toast_button(toast, text):
+    return next(w for w in toast.winfo_children()
+                if isinstance(w, widgets.ttk.Button) and str(w.cget("text")) == text)
+
+
+def test_game_run_as_admin_is_said_with_a_link_to_the_help(app, monkeypatch):
+    """ANTI-TRICHE-1 : l'écoute voit que le jeu est lancé en administrateur (inputs.py,
+    événement « input_blocked ») : un message qui reste, un petit son au casque, et le bouton
+    « Aide » ouvre la bonne réponse."""
+    assert app.inputs.notify == app.engine.post  # branché par Engine.bind_inputs
+    beeps: list[str] = []
+    monkeypatch.setattr(app, "_feedback", lambda what, nation=None: beeps.append(what))
+    app.inputs.notify("input_blocked", {"exe": "aces.exe", "sure": True, "game": True})
+    assert wait_for(app, lambda: app.toasts.toasts)
+    toast = app.toasts.toasts[-1]
+    assert toast.text == app_mod.ADMIN_GAME_TEXT.format(exe="aces.exe") and toast.kind == "warn"
+    assert toast.job is None  # reste jusqu'à ce qu'on le ferme
+    assert "aces.exe" in toast.text and "Exécuter en tant qu'administrateur" in toast.text
+    assert beeps == ["nothing"]
+    shown: list[str] = []
+    monkeypatch.setattr(app.pages["help"], "show_section", shown.append)
+    _toast_button(toast, "Aide").invoke()
+    pump(app, 0.2)
+    assert app.current_page == "help" and shown == ["problems"]
+    # pas sûr (niveau illisible) : la phrase « sans doute »
+    app.toasts.clear()
+    app.engine.post("input_blocked", {"exe": "", "sure": False, "game": False})
+    assert wait_for(app, lambda: app.toasts.toasts)
+    assert app.toasts.toasts[-1].text == app_mod.ADMIN_MAYBE_TEXT and beeps == ["nothing"] * 2
+    # un autre programme (installateur) : un message qui s'en va, pas de son
+    app.toasts.clear()
+    app.engine.post("input_blocked", {"exe": "setup.exe", "sure": True, "game": False})
+    assert wait_for(app, lambda: app.toasts.toasts)
+    toast = app.toasts.toasts[-1]
+    assert toast.text == app_mod.ADMIN_OTHER_TEXT.format(exe="setup.exe") and toast.job is not None
+    assert beeps == ["nothing"] * 2
+    app.toasts.clear()
+
+
+def test_f6_beeps_are_two_different_sounds():
+    """F6 en jeu : « keep » (gardé, deux notes qui montent) et « keep_fail » (rien gardé, deux
+    notes graves) ne sont plus le même bip."""
+    keep, _sr = app_mod.feedback_tone("keep")
+    fail, _sr = app_mod.feedback_tone("keep_fail")
+    nothing, _sr = app_mod.feedback_tone("nothing")
+    beep, _sr = app_mod.feedback_tone("nation")
+    assert len(keep) == len(fail) > len(beep)
+    assert not np.allclose(keep, fail) and np.allclose(fail, nothing)
+
+    def pitch(x):  # passages par zéro de la première note
+        half = x[: len(x) // 2]
+        return int(np.count_nonzero(np.diff(np.signbit(half))))
+
+    assert pitch(keep) > pitch(fail)
+
+
+def test_stopped_pad_is_written_in_the_activity_log(app):
+    app.engine.post("pad_stopped", {"pad": "p1", "label": "Rire"})
+    assert wait_for(app, lambda: any("Bouton « Rire » arrêté" in t for _, t in app.activity))
+
+
+def test_f10_and_alt_alone_no_longer_freeze_the_window(app):
+    """F10 ou Alt seule, fenêtre devant : Tk renvoyait la touche à Windows (barres de menus),
+    qui mettait la fenêtre en « mode menu » et figeait toute l'appli jusqu'à Échap (mesuré
+    sous Windows). L'appli n'a pas de menus : ces touches s'arrêtent là."""
+    for sequence in app_mod.MENU_KEYS:
+        script = app.bind_class("all", sequence)
+        assert script and "WinMenuKey" not in script and "FirstMenu" not in script, sequence
+    entry = widgets.ttk.Entry(app)
+    entry.place(x=0, y=0)
+    pump(app, 0.05)
+    entry.focus_force()
+    entry.event_generate("<KeyPress-F10>")
+    entry.event_generate("<KeyRelease-F10>")
+    pump(app, 0.05)
+    entry.destroy()
+
+
+def test_broken_https_is_not_called_a_missing_internet():
+    """Exe sans de quoi faire du https (« unknown url type: https ») : le joueur lisait « pas
+    d'internet ? » alors qu'Internet marche. Une vraie panne de GitHub (500) n'est jamais
+    prise pour une appli abîmée."""
+    import urllib.error
+
+    broken = urllib.error.URLError("unknown url type: https")
+    assert app_mod.github_error_text(broken, "a/b") == updater.BROKEN_HTTPS
+    assert app_mod.github_error_text(broken, sounds=False) == updater.BROKEN_HTTPS
+    assert updater.network_problem(broken) == updater.BROKEN_HTTPS
+    for text in (updater.BROKEN_HTTPS, app_mod.github_error_text(broken)):
+        assert "internet" not in text.lower()
+    server = urllib.error.HTTPError("u", 500, "x", {}, None)
+    assert app_mod.github_error_text(server, "a/b") != updater.BROKEN_HTTPS
+    assert updater.network_problem(server) != updater.BROKEN_HTTPS
+    offline = urllib.error.URLError(OSError("hors ligne"))
+    assert "pas d'internet" in app_mod.github_error_text(offline, "a/b")
+    assert updater.network_problem(offline) == updater.NO_INTERNET
+
+
+def test_bigger_interface_is_capped_to_the_screen(app, monkeypatch):
+    """ECRAN-2 : « Très grande » sur un portable 1366x768 faisait passer « Aide » et
+    « Réglages » sous la barre des tâches. L'agrandissement choisi s'arrête là où la plus petite
+    fenêtre de l'appli tient encore ; jamais plus petit qu'à « Normale »."""
+    monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 1366, 720))
+    monkeypatch.setattr(widgets, "frame_extra", lambda _w: (16, 40))
+    base = theme._screen_factor(app)
+    try:
+        theme.apply(app, "dark", 1.5)
+        width, height = theme.MIN_WINDOW
+        assert theme.scale <= base * 1.5
+        assert width * theme.scale + 16 <= 1366 and height * theme.scale + 40 <= 720 + 1e-6
+        assert theme.scale >= base
+        theme.apply(app, "dark", 0.8)  # plus petit que « Normale » : toujours permis
+        assert theme.scale == pytest.approx(base * 0.8)
+        monkeypatch.setattr(widgets, "work_area", lambda _w: (0, 0, 3840, 2100))
+        theme.apply(app, "dark", 1.5)  # grand écran : l'agrandissement est entier
+        assert theme.scale == pytest.approx(base * 1.5)
+    finally:
+        theme.apply(app, "dark", app._ui_scale)

@@ -352,6 +352,21 @@ def test_unavailable_buttons_add_files_and_record_voice(app, toasts, tmp_path, m
     assert toasts.has("L'enregistrement ne s'ouvre pas", "error")
 
 
+def test_too_long_file_is_refused_when_added(app, toasts, tmp_path, monkeypatch):
+    """EDITEUR-1 : un fichier trop long pour l'éditeur (plus de 20 minutes) est refusé dès
+    l'ajout, avec la phrase de l'éditeur, au lieu d'être refusé plus tard à l'ouverture."""
+    no_capture(app)
+    page = capture_page(app)
+    monkeypatch.setattr(clips, "MAX_OPEN_SECONDS", 1.0)
+    long = clips.save_clip(tmp_path / "ailleurs" / "Toute la partie.wav", tone(1.5), SR)
+    monkeypatch.setattr(page, "_ask_files", lambda: [str(long)])
+    page.add_files()
+    idle(app)
+    assert captures(app) == []
+    assert toasts.has("« Toute la partie.wav » dure plus de", "error")
+    assert toasts.has("Coupe-le d'abord avec un autre logiciel.", "error")
+
+
 def test_listening_switch_starts_and_stops_off_the_main_thread(app, cap, toasts):
     page = capture_page(app)
     assert page.keep_button is not None and page._state.text == "Écoute arrêtée."
@@ -1201,14 +1216,26 @@ def test_key_change_rebinds_and_reports_conflicts(app, toasts, monkeypatch):
 def test_letter_key_on_a_pad_warns_it_also_types(app, toasts):
     """Une lettre, un chiffre ou Espace sur un bouton : le son partirait aussi quand le joueur
     écrit dans Discord ou le tchat du jeu (les boutons jouent même en pause). Prévenu, mais
-    la touche est gardée ; F1 à F12 et le pavé numérique ne préviennent pas."""
+    la touche est gardée ; F5, F11 et le pavé numérique ne préviennent pas."""
     pad = add_pad(app, "Rire")
     tile = pads_page(app).tiles[pad["id"]]
     assert tile.key_picker.choose("num7") and not toasts.has("sert aussi à écrire")
     assert tile.key_picker.choose("g")
     assert app.cfg.pad(pad["id"])["key"] == "g"
     assert toasts.has("Attention : G sert aussi à écrire.", "warn")
-    assert toasts.has("Mieux vaut F1 à F12 ou le pavé numérique.", "warn")
+    assert toasts.has("Mieux vaut le pavé numérique, ou une touche comme F5 ou F11.", "warn")
+
+
+def test_ctrl_or_alt_cannot_be_the_key_of_a_pad(app, toasts):
+    """RACCOURCIS-4 : tenues, Ctrl, Alt et Windows empêchent les boutons de partir : elles sont
+    refusées comme touche de bouton (le bouton sait qu'il est « pad:<id> »)."""
+    from wt_soundboard import inputs
+
+    pad = add_pad(app, "Rire")
+    tile = pads_page(app).tiles[pad["id"]]
+    assert tile.key_picker.owner() == f"pad:{pad['id']}"
+    assert tile.key_picker.choose("alt_l") is False and not app.cfg.pad(pad["id"])["key"]
+    assert toasts.has(inputs.MODIFIER_KEY_TEXT, "error")
 
 
 def test_volume_slider_is_saved(app):
@@ -1260,7 +1287,8 @@ def test_duplicate_key_notes_say_which_one_really_plays(app, toasts):
     assert _note(page.tiles[second["id"]]) == (
         "⚠ F13 lance déjà le bouton « La 440 » : celui-ci ne partira pas.")
     assert _note(page.tiles[stop["id"]]) == (
-        "⚠ Pause sert déjà à « Couper tous les sons » : ce bouton ne partira pas avec Pause.")
+        "⚠ Pause Attn sert déjà à « Couper tous les sons » : ce bouton ne partira pas avec "
+        "Pause Attn.")
     # la touche de tir : le bouton part (ou s'arrête) à chaque tir
     app.var("fire_key").set("f17")
     page.tiles[second["id"]].key_picker.choose("f17")

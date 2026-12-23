@@ -42,6 +42,9 @@ API = "https://api.github.com"
 SITE = "https://github.com"
 USER_AGENT = "wt-soundboard-auto"  # le même que sync.py
 TAG = "latest"
+# l'exe a perdu de quoi faire des connexions sûres (https) : ce n'est pas la faute d'Internet
+BROKEN_HTTPS = ("L'appli est abîmée : elle ne peut plus rien télécharger. Retélécharge-la au "
+                "même endroit que la première fois.")
 EXE_NAME = "WTSoundboard.exe"
 NEW_EXE_NAME = "WTSoundboard-nouveau.exe"
 OLD_EXE_NAME = "WTSoundboard-ancien.exe"  # l'ancienne version, gardée le temps du relais
@@ -238,6 +241,8 @@ def network_problem(exc: BaseException) -> str:
         if exc.code >= 500:
             return "GitHub a un souci en ce moment. Réessaie plus tard."
         return f"GitHub a répondu par une erreur ({exc.code}). Réessaie plus tard."
+    if broken_https(exc):
+        return BROKEN_HTTPS
     if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
         # une page web à la place de la réponse : souvent un Wi-Fi public pas encore connecté
         return ("La réponse reçue ne vient pas de GitHub. Si tu es sur un Wi-Fi public "
@@ -247,6 +252,16 @@ def network_problem(exc: BaseException) -> str:
     if isinstance(exc, (OSError, http.client.HTTPException)):  # coupure, délai, nom introuvable…
         return NO_INTERNET
     return "Ça n'a pas marché pour l'instant. Réessaie plus tard."
+
+
+def broken_https(exc: BaseException | None) -> bool:
+    """« unknown url type: https » : l'exe n'a plus de quoi faire une connexion sûre (ssl
+    manquant). Une URLError dont la raison n'est pas une erreur du réseau (OSError), hors
+    réponse de GitHub (HTTPError). Une erreur ssl.SSLError (antivirus, heure du PC) est un
+    OSError : pas ici."""
+    return (isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError)
+            and not isinstance(exc.reason, OSError)
+            and "unknown url type" in str(exc.reason).lower())
 
 
 def _rate_limited(exc: urllib.error.HTTPError) -> bool:

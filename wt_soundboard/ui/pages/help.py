@@ -28,6 +28,12 @@ ADMIN_QUESTION = ("Les touches (tir, F8, F9, touche pour parler) ne marchent pas
 GFN_MIC = ("Dans GeForce Now, vérifie aussi que le micro est allumé : pendant la partie, "
            "appuie sur Ctrl+G pour ouvrir son menu.")
 
+# Ctrl, Alt ou Windows tenue : aucun raccourci ne part (Alt+F10 de NVIDIA…), voir inputs.py
+CHORD_TIP = ("Si tu tiens Ctrl, Alt ou la touche Windows, tes raccourcis et tes boutons ne "
+             "partent pas (avec Maj, si).")
+# Reprise d'une ancienne version (bouton des Réglages, App.take_old_install)
+TAKE_OLD_BUTTON = "Reprendre mes sons de l'ancienne version…"
+
 # (nom du raccourci dans la config, ce qu'il fait)
 KEYS: list[tuple[str, str]] = [
     ("play", "jouer un son tout de suite"),
@@ -79,6 +85,9 @@ PROBLEMS: list[tuple[str, str]] = [
      "puis relance-la avec un clic droit → « Exécuter en tant qu'administrateur ». Si Windows "
      "demande le mot de passe d'un autre compte (celui d'un parent), ne le fais pas : l'appli "
      "s'ouvrirait sans tes sons ni tes réglages."),
+    ("J'ai perdu mes sons après la mise à jour.",
+     "Rien n'est effacé. Dans Réglages, onglet « Appli », clique sur « " + TAKE_OLD_BUTTON
+     + " » : l'appli retrouve l'ancien dossier et copie tes sons et tes réglages."),
     ("Je joue avec GeForce Now.",
      f"Tout marche pareil. Dans Windows, choisis « CABLE Output » comme micro : "
      f"{SOUND_SETTINGS} → Entrée. {GFN_MIC} Puis choisis ta nation sur l'Accueil : l'appli "
@@ -99,14 +108,22 @@ STOP_KEY_NAME = "Couper tous les sons"
 
 
 def stop_text(hotkeys: Any) -> str:
-    """Comment couper un son de bouton (une musique…) en jeu, avec la touche vraiment réglée."""
+    """Comment couper un son de bouton (une musique…) en jeu, avec la touche vraiment réglée
+    (Pause au départ : le moteur la donne au premier lancement)."""
     key = hotkeys.get("stop", "") if isinstance(hotkeys, dict) else ""
-    key = key.strip() if isinstance(key, str) else ""
+    key = key.strip().lower() if isinstance(key, str) else ""
+    again = "Pour arrêter un bouton en jeu, rappuie sur sa touche."
+    if key == "pause":
+        return (f"{again} La touche Pause du clavier (en haut à droite, souvent « Pause Attn ») "
+                "coupe tous les sons d'un coup, comme « ⏹ Tout couper ». Tu peux la changer sur "
+                "la page Boutons, à côté de « Tout couper ».")
     if key:
-        return (f"Pour couper un son en jeu (une musique…), appuie sur {key_label(key)}. Dans "
-                "l'appli, « ⏹ Tout couper » fait pareil.")
-    return ("« ⏹ Tout couper » arrête tous les sons. Pour couper un son en jeu (une musique…), "
-            f"donne une touche à « {STOP_KEY_NAME} » dans Réglages, onglet « Raccourcis ».")
+        return (f"{again} La touche {key_label(key)} coupe tous les sons d'un coup, comme "
+                "« ⏹ Tout couper ». Tu peux la changer sur la page Boutons, à côté de « Tout "
+                "couper ».")
+    return (f"{again} « ⏹ Tout couper » arrête tous les sons. Pour tout couper en jeu, donne une "
+            f"touche à « {STOP_KEY_NAME} » sur la page Boutons, à côté de « Tout couper » (ou "
+            "dans Réglages, onglet « Raccourcis »).")
 
 
 def with_keys(answer: str, hotkeys: Any) -> str:
@@ -248,6 +265,8 @@ class HelpPage(Page):
             "« Effet » : des voix (« Voix : Radio du char », « Voix : Mégaphone »…) ou des scènes "
             "(« Scène : Coup de canon », « Scène : Film de guerre »…). « Force » dose l'effet ; "
             "« Écouter avec l'effet » fait un essai.",
+            "« Autre version » : la même scène avec d'autres bruits autour de ta voix.",
+            "Le volume monte jusqu'à 150 %.",
             "« Ranger » : le nom, « Sert à » (« Rechargement », « Canon prêt » ou « Bouton de "
             "soundboard ») et la nation. Puis « Enregistrer ».",
             "Si tu fermes sans enregistrer, l'appli te demande avant de jeter ton son.",
@@ -261,6 +280,7 @@ class HelpPage(Page):
             "bruitage.",
             "Sur chaque bouton : « Touche » pour le lancer en jeu, « Volume », « ✏ Modifier » et "
             "« Enlever ».",
+            "Dans « ✏ Modifier », « ◀ Avant » et « Après ▶ » changent la place du bouton.",
         ], top=8)
         self._stop_text = self._text(card, "", top=6)  # rempli par _refresh_keys (la touche)
         self._link(card, "Ouvrir « Boutons »", "pads")
@@ -272,6 +292,8 @@ class HelpPage(Page):
             "t'entendre (toi seul).",
             "« Mettre le son d'une application derrière ma voix » : choisis l'« Application » "
             "(Spotify…) et son « Volume ». Ceux qui t'entendent entendent aussi la musique. "
+            "Si tu la baisses dans Spotify ou dans Windows, elle baisse aussi pour eux : règle "
+            "plutôt « Volume » sur la page Ma voix. "
             "Elle baisse toute seule quand tu parles et pendant un son (« De combien » règle "
             "la baisse). Il faut Windows 11 (sous Windows 10, la page donne une autre solution).",
             "Pour que ça marche, « Envoyer ma voix dans le faux micro » doit être allumé "
@@ -284,12 +306,16 @@ class HelpPage(Page):
                          "avec les sons : tu donnes une distance, il te donne le nombre à régler "
                          "sur ton viseur.")
         self._bullets(card, [
-            "Choisis « Faction » et « Pièce », puis tape la « Distance de la cible ».",
+            "Choisis « Faction » et « Pièce », puis tape la « Distance de la cible ». Canadiens "
+            "(Juno Beach) et Afrikakorps (cartes d'Afrique) sont dans la liste des factions.",
+            "Par cases : ajoute toujours une sous-case, et si possible deux (exemple : E5-7-3). "
+            "Sans elles, la distance peut être fausse de plus de 100 m.",
             "« Mesurer sur la carte » (ou F4 en jeu, carte ouverte) : l'appli prend une photo de "
             "ton écran, tu cliques sur ta pièce, puis sur la cible. L'appli ne lit pas le ping "
             "toute seule : tu cliques dessus. Le jeu doit être en « fenêtré sans bordure ».",
             "« Garder le résultat au-dessus du jeu » montre une mini-fenêtre par-dessus le jeu "
-            "(jeu en fenêtré sans bordure). " + OVERLAY_WARNING,
+            "(jeu en fenêtré sans bordure). " + OVERLAY_WARNING + " Pour l'allumer, il faut "
+            "cliquer sur « Allumer quand même » : Entrée ne suffit pas.",
             "Les chiffres viennent de calculateurs de la communauté : vérifie-les en jeu.",
         ], top=8)
         self._link(card, "Ouvrir « Artillerie »", "artillery")
@@ -300,7 +326,7 @@ class HelpPage(Page):
         self._text(card, "Elles marchent même quand le jeu est au premier plan (sauf si le jeu "
                          "est lancé en administrateur : voir « Ça ne marche pas ? »). Sur un "
                          "ordinateur portable, appuie aussi sur Fn. Tu peux les changer dans "
-                         "Réglages, onglet « Raccourcis ».", muted=True, top=8)
+                         "Réglages, onglet « Raccourcis ». " + CHORD_TIP, muted=True, top=8)
 
         card = self.sections["problems"] = self.card("Ça ne marche pas ?")
         self._answers: list[tuple[WrapLabel, str]] = []  # (texte, réponse) : touches à jour
@@ -365,7 +391,9 @@ class HelpPage(Page):
         self._capture_text.configure(
             text="L'appli peut écouter ce que joue ton PC. Quand ton équipage dit une réplique "
                  f"qui te plaît, {press} : les dernières secondes sont gardées. Tu les coupes, "
-                 "puis tu les ranges avec tes sons. Ça marche aussi avec GeForce Now.")
+                 "puis tu les ranges avec tes sons. Ça marche aussi avec GeForce Now. Allume "
+                 "d'abord l'écoute dans « Son du jeu » (sinon le premier appui l'allume "
+                 "seulement).")
         for label, answer in self._answers:
             label.configure(text=with_keys(answer, hotkeys))
         self._stop_text.configure(text=stop_text(hotkeys))

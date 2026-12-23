@@ -752,6 +752,13 @@ class Engine:
         """
         inputs.configure(self.hotkey_actions(), self.cfg["fire_key"], self.on_fire)
         inputs.set_dynamic(self.pad_actions())
+        try:
+            # tenue, la touche pour parler (Ctrl sur Discord…) n'empêche pas les raccourcis ;
+            # et ce que l'écoute signale (jeu en administrateur) arrive comme un événement
+            inputs.talk_key = str(self.cfg.get("ptt_key") or "")
+            inputs.notify = self.post
+        except AttributeError:  # (écoute de remplacement sans ces attributs)
+            pass
         return [key for key, _ in self.key_conflicts()]
 
     @property

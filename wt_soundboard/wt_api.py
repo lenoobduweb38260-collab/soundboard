@@ -13,12 +13,24 @@ import urllib.request
 from wt_soundboard.nations import nation_from_vehicle_type
 
 
+def local_opener() -> urllib.request.OpenerDirector:
+    """Ouvreur pour l'API du jeu (http, sur ce PC) : sans proxy, et SANS https. build_opener
+    ajoute un HTTPSHandler, qui prépare tout de suite une connexion sûre (lecture de tous les
+    certificats de Windows, ~0,15 s qui bloque Python) : inutile ici, et fait juste avant
+    l'ouverture du son, en même temps que celle préparée en fond pour GitHub."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler({}), urllib.request.UnknownHandler(),
+                    urllib.request.HTTPHandler(), urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPRedirectHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
+
+
 class WTApi:
     def __init__(self, base_url: str = "http://127.0.0.1:8111", timeout: float = 0.3):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        # pas de proxy pour localhost
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = local_opener()
 
     def _get(self, path: str) -> dict | None:
         try:

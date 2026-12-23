@@ -40,6 +40,8 @@ KEY_LABELS: dict[str, str] = {
     "ctrl": "Ctrl", "ctrl_l": "Ctrl gauche", "ctrl_r": "Ctrl droite",
     "alt": "Alt", "alt_l": "Alt gauche", "alt_r": "Alt droite", "alt_gr": "Alt Gr",
     "cmd": "Touche Windows", "cmd_l": "Touche Windows", "cmd_r": "Touche Windows droite",
+    # (son nom sur un clavier français : pas le bouton « Pause » de l'appli)
+    "pause": "Pause Attn",
 }
 
 # touche vue par Tk (repli quand l'écoute globale du clavier ne marche pas) -> nom de touche de l'appli
@@ -1845,8 +1847,16 @@ class KeyPicker(ttk.Frame):
         if name and self.must_press and not can_press(name):
             app.toast(CANNOT_PRESS.format(key=key_label(name)), "error", 6000)
             return False
-        users: list[tuple[str, str]] = []
         me = self.owner()
+        if name and me and me.startswith(("hotkey:", "pad:")):
+            from wt_soundboard import inputs as inputs_mod
+
+            # tenues, Ctrl, Alt et Windows empêchent les raccourcis de partir (Alt+F10 de
+            # NVIDIA…) : elles ne peuvent donc pas en être un (la touche pour parler, si)
+            if inputs_mod.is_modifier(name):
+                app.toast(inputs_mod.MODIFIER_KEY_TEXT, "error", 6000)
+                return False
+        users: list[tuple[str, str]] = []
         if name and hasattr(app, "key_users"):
             users = [(who, label) for who, label in app.key_users(name) if who != me]
         if users:

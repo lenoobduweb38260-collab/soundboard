@@ -21,6 +21,7 @@ from wt_soundboard.config import DEFAULTS
 from wt_soundboard.nations import NATIONS, nation_label
 from wt_soundboard.ui import widgets
 from wt_soundboard.ui.pages.base import Page
+from wt_soundboard.ui.pages.help import TAKE_OLD_BUTTON
 from wt_soundboard.ui.pages.home import monitor_reason
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import WrapLabel, key_label
@@ -1259,6 +1260,14 @@ class SettingsPage(Page):
         self.sounds_button.pack(side="left", padx=px(8))
         self.log_button = ttk.Button(row, text="Copier le journal", command=app.copy_log)
         self.log_button.pack(side="left")
+        # sons et réglages d'une ancienne version (exe posé ailleurs que l'ancien, reprise ratée)
+        row = ttk.Frame(card.body)
+        row.pack(fill="x", pady=(px(10), 0))
+        self.take_old_button = ttk.Button(row, text=TAKE_OLD_BUTTON,
+                                          command=lambda: self.app.take_old_install())
+        self.take_old_button.pack(side="left")
+        widgets.Tooltip(self.take_old_button, "Copie les sons et les réglages d'une ancienne "
+                                              "version (rien n'est effacé là-bas).")
 
         card = self.card("Sons partagés sur GitHub (avancé)", parent=tab,
                          subtitle="L'appli peut récupérer des sons rangés sur Internet, dans un "
