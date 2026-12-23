@@ -366,10 +366,23 @@ _LB_NO_DEVICE = ("Aucune sortie audio à capturer. Vérifie qu'un casque ou des 
 _LB_OPEN = ("Impossible de capturer le son du PC. Vérifie que ton casque ou tes haut-parleurs "
             "sont branchés, puis réessaie.")
 _LB_LOST = ("La sortie audio a été débranchée ou a changé : la capture du son du PC s'est "
-            "arrêtée. Relance-la.")
+            "arrêtée.")  # (la page la relance toute seule : pas de « Relance-la »)
 _LB_SLOW = "La capture du son du PC ne démarre pas. Réessaie dans un instant."
 _LB_GAP = 0.5  # secondes sans paquet avant de compter du silence
 _LB_BLOCK = 512  # trames par paquet (valeur des exemples de PyAudioWPatch)
+_LB_FOLLOW = 2.0  # « Automatique » : toutes les 2 s, on regarde si Windows a changé de sortie
+
+# Sons de l'appli elle-même (casque, petits sons, écoute) : la capture du son du PC les entend
+# aussi. L'appli sait ce qu'elle a joué : on le retire de la capture (voir _remove_own).
+_OWN_MARGIN = 1.0  # secondes gardées en plus du tampon de la capture
+_OWN_LAG_MIN = -0.25  # décalage cherché entre « joué » et « entendu par la capture » (s)
+_OWN_LAG_MAX = 0.6
+_OWN_TAPS = 16  # petit filtre : retard non entier, changement de fréquence par Windows
+_OWN_HALF = 7  # nombre de coefficients avant le décalage trouvé
+_OWN_FLOOR = 1e-4  # en dessous : l'appli ne jouait rien
+_OWN_BLOCK = 2.0  # secondes par morceau ajusté (mémoire bornée)
+_OWN_SEARCH = 4.0  # secondes au plus pour chercher le décalage
+_OWN_MIN_GAIN = 0.05  # on ne retire que si ça enlève au moins 5 % de l'énergie du morceau
 
 
 def _platform() -> str:
@@ -403,6 +416,163 @@ def _default_loopback(p: Any, loopbacks: list[dict]) -> dict | None:
         return loopbacks[0] if loopbacks else None
 
 
+_com_ready = threading.local()
+
+
+def _default_output_id() -> str | None:
+    """Identifiant de la sortie par défaut de Windows (sons « multimédia »), demandé à Windows.
+
+    PortAudio ne relit pas la liste des sorties tant qu'il est ouvert : pendant l'écoute,
+    PyAudio rendrait encore l'ancienne sortie. None hors Windows ou si Windows ne répond pas.
+    """
+    if _platform() != "win32":
+        return None
+    try:
+        import comtypes
+        from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+        from pycaw.constants import CLSID_MMDeviceEnumerator, EDataFlow, ERole
+
+        if not getattr(_com_ready, "done", False):
+            try:
+                comtypes.CoInitialize()
+            except Exception:  # déjà prêt dans un autre mode : sans gravité
+                pass
+            _com_ready.done = True
+        enumerator = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator,
+                                               comtypes.CLSCTX_INPROC_SERVER)
+        device = enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender.value,
+                                                    ERole.eMultimedia.value)
+        ident = device.GetId()
+        del device, enumerator  # relâchés dans ce fil-ci
+        return str(ident) if ident else None
+    except Exception:
+        log.debug("Sortie par défaut de Windows illisible", exc_info=True)
+        return None
+
+
+class _OwnSound:
+    """Ce que l'appli a joué sur une de ses sorties (mono), daté avec l'horloge de la capture."""
+
+    def __init__(self, rate: int, frames: int):
+        self.rate = rate
+        self.buf = np.zeros(max(1, frames), dtype=np.float32)
+        self.pos = 0
+        self.filled = 0
+        self.t_last = 0.0  # heure de la fin du dernier bloc
+        self.t_loud = -1e18  # heure du dernier bloc qui n'était pas muet
+
+    def _put(self, x: np.ndarray) -> None:
+        cap = len(self.buf)
+        x = x[-cap:]
+        n = len(x)
+        first = min(n, cap - self.pos)
+        self.buf[self.pos:self.pos + first] = x[:first]
+        self.buf[:n - first] = x[first:]
+        self.pos = (self.pos + n) % cap
+        self.filled = min(cap, self.filled + n)
+
+    def write(self, mono: np.ndarray, now: float) -> None:
+        if self.filled:
+            gap = now - self.t_last - len(mono) / self.rate
+            if gap > _LB_GAP:  # flux arrêté un moment : du silence pour ce temps-là
+                self._put(np.zeros(min(len(self.buf), int(gap * self.rate)), dtype=np.float32))
+        self._put(mono)
+        self.t_last = now
+
+    def chrono(self) -> np.ndarray:
+        """Copie de tout ce qui est gardé, du plus ancien au plus récent."""
+        cap, keep = len(self.buf), self.filled
+        first = (self.pos - keep) % cap
+        k = min(keep, cap - first)
+        return np.concatenate([self.buf[first:first + k], self.buf[:keep - k]])
+
+
+def _resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:
+    if src == dst or not len(x):
+        return x
+    try:
+        from math import gcd
+
+        from scipy.signal import resample_poly  # paresseux : l'import de ce module reste léger
+
+        g = gcd(int(src), int(dst))
+        return resample_poly(x, int(dst) // g, int(src) // g).astype(np.float32)
+    except Exception:  # pas de scipy : moins propre, mais le petit filtre rattrape une partie
+        n = int(round(len(x) * dst / src))
+        return np.interp(np.arange(n) * (src / dst), np.arange(len(x)), x).astype(np.float32)
+
+
+def _remove_own(y: np.ndarray, ref: np.ndarray, pad: int, rate: int) -> float:
+    """Retire de ``y`` (SUR PLACE) ce qui ressemble à ``ref`` : le son joué par l'appli.
+
+    ``ref[pad + i]`` est ce que l'appli jouait au moment de ``y[i]`` (à l'horloge près) ;
+    le vrai décalage, entre ``_OWN_LAG_MIN`` et ``_OWN_LAG_MAX``, est cherché morceau par
+    morceau, puis un petit filtre est ajusté par moindres carrés. Un son qui ne ressemble pas
+    au son de l'appli (le jeu) n'est presque pas touché : on ne retire que ce qui lui est
+    corrélé. Rend la part de l'énergie retirée (0 à 1).
+    """
+    m = len(y)
+    lag_min, lag_max = int(_OWN_LAG_MIN * rate), int(_OWN_LAG_MAX * rate)
+    taps, half = _OWN_TAPS, _OWN_HALF
+    loud = np.flatnonzero(np.abs(ref) > _OWN_FLOOR)
+    if not loud.size or not m:
+        return 0.0
+    before = float(np.dot(y.astype(np.float64), y.astype(np.float64)))
+    if before <= 0.0:
+        return 0.0
+    join = (lag_max - lag_min) + 2 * taps + int(0.3 * rate)
+    cuts = np.flatnonzero(np.diff(loud) > join)
+    starts = np.r_[loud[0], loud[cuts + 1]]
+    ends = np.r_[loud[cuts], loud[-1]] + 1
+    removed = 0.0
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        w0 = max(0, s - pad + lag_min - taps)
+        w1 = min(m, e - pad + lag_max + taps)
+        if w1 - w0 < 4 * taps:
+            continue
+        # 1) décalage : corrélation (FFT) sur le début du morceau
+        n = min(w1 - w0, int(_OWN_SEARCH * rate))
+        yw = y[w0:w0 + n].astype(np.float64)
+        lo = pad + w0 - lag_max
+        seg = ref[lo:lo + n + lag_max - lag_min].astype(np.float64)
+        if len(seg) < n + lag_max - lag_min or lo < 0:
+            continue
+        nfft = 1 << int(np.ceil(np.log2(len(seg) + n)))
+        corr = np.fft.irfft(np.fft.rfft(seg, nfft) * np.conj(np.fft.rfft(yw, nfft)), nfft)
+        k = int(np.argmax(np.abs(corr[:lag_max - lag_min + 1])))
+        lag = lag_max - k
+        # 2) petit filtre autour de ce décalage, ajusté par morceaux de _OWN_BLOCK secondes
+        step = max(4 * taps, int(_OWN_BLOCK * rate))
+        for b0 in range(w0, w1, step):
+            b1 = min(w1, b0 + step)
+            if b1 - b0 < 2 * taps:
+                continue
+            base = pad + b0 - lag
+            if base - (taps - half - 1) < 0 or base + half + (b1 - b0) > len(ref):
+                continue
+            x = np.stack([ref[base - d:base - d + (b1 - b0)] for d in range(-half, taps - half)],
+                         axis=1).astype(np.float64)
+            if not np.any(x):
+                continue
+            yb = y[b0:b1].astype(np.float64)
+            energy = float(np.dot(yb, yb))
+            if energy <= 0.0:
+                continue
+            gram = x.T @ x
+            gram[np.diag_indices_from(gram)] += 1e-9 * (np.trace(gram) / taps + 1e-12)
+            try:
+                h = np.linalg.solve(gram, x.T @ yb)
+            except np.linalg.LinAlgError:
+                continue
+            rest = yb - x @ h
+            gone = energy - float(np.dot(rest, rest))
+            if not np.isfinite(gone) or gone < _OWN_MIN_GAIN * energy:
+                continue  # rien de reconnaissable ici : on ne touche à rien
+            y[b0:b1] = rest.astype(np.float32)
+            removed += gone
+    return min(1.0, max(0.0, removed / before))
+
+
 def _downmix_weights(channels: int) -> np.ndarray:
     """Poids pour passer en mono (ordre Windows : avant G, avant D, centre, basses, arrières…)."""
     if channels == 1:
@@ -423,12 +593,21 @@ class LoopbackCapture:
     Si la sortie disparaît, ``running`` repasse à False et ``error`` dit pourquoi ; il
     suffit de rappeler ``start()`` : ce qui était déjà capturé est gardé, avec un blanc
     pour le temps où la capture était arrêtée.
+
+    En « Automatique » (sans ``device_name``), si Windows passe sur une autre sortie pendant
+    l'écoute (casque branché après coup), ``default_moved`` passe à True : il faut alors
+    ``stop()`` puis ``start()`` pour suivre (le tampon est gardé).
+
+    Les sons que l'appli joue elle-même (casque, petits sons) sont aussi dans ce que joue le
+    PC. Si on lui donne une copie de ce qu'elle joue (``feed_reference``, depuis le rappel
+    audio de chaque sortie), ``snapshot`` les retire : la capture garde le jeu.
     """
 
     _clock: Callable[[], float] = staticmethod(time.monotonic)
     _start_timeout: float = 8.0
     _stop_timeout: float = _CLOSE_TIMEOUT
     _poll: float = 0.25  # période de surveillance de la sortie
+    _follow: float = _LB_FOLLOW  # période du coup d'œil sur la sortie de Windows
 
     @staticmethod
     def available() -> tuple[bool, str]:
@@ -485,6 +664,10 @@ class LoopbackCapture:
         self._filled = 0
         self._t_last = 0.0  # heure de la fin du dernier paquet reçu
         self._meter = _Meter(lambda: self._clock())
+        self.default_moved = False  # « Automatique » : Windows a changé de sortie (voir start)
+        self.own_removed = 0.0  # part du son retirée au dernier snapshot (sons de l'appli)
+        self._ref_lock = threading.Lock()
+        self._refs: dict[str, _OwnSound] = {}  # sons joués par l'appli, par sortie
 
     # -- état
     @property
@@ -510,6 +693,7 @@ class LoopbackCapture:
                 self._gen += 1
                 gen = self._gen
                 self.error = None
+                self.default_moved = False
             self._meter.reset()
             ready, stop = threading.Event(), threading.Event()
             self._stop_evt = stop
@@ -538,6 +722,7 @@ class LoopbackCapture:
         with self._lock:
             rate = self.samplerate
             cap = len(self._buf)
+            t_end = self._t_last  # heure de la fin de ce qui est dans le tampon
             silence = self._pending_silence(self._clock()) if self._running else 0
             want = cap
             if last_seconds is not None and cap:
@@ -551,10 +736,82 @@ class LoopbackCapture:
                 k = min(keep, cap - first)
                 out[:k] = self._buf[first:first + k]
                 out[k:keep] = self._buf[:keep - k]
+        self.own_removed = self._clean_own(out[:keep], rate, t_end) if keep else 0.0
         peak = float(np.max(np.abs(out))) if out.size else 0.0
         if peak > 1.0:  # le passage en mono de 6 ou 8 canaux peut dépasser
             out /= peak
         return out, rate
+
+    # -- sons joués par l'appli elle-même
+    def feed_reference(self, block: Any, rate: int, source: str = "monitor") -> None:
+        """Copie de ce que l'appli vient d'envoyer sur une sortie (casque, écoute d'un son).
+
+        À appeler depuis le rappel audio de ce flux, à chaque bloc, avec ce qui part vraiment
+        (tableau (trames,) ou (trames, canaux)). Ne fait rien tant que l'écoute ne tourne pas ;
+        jamais d'exception. ``source`` : un nom par flux (leurs retards diffèrent).
+        """
+        if not self._accept:
+            return
+        try:
+            a = np.asarray(block, dtype=np.float32)
+            if a.ndim == 2:
+                mono = a.mean(axis=1, dtype=np.float32) if a.shape[1] > 1 else a[:, 0]
+            elif a.ndim == 1:
+                mono = a
+            else:
+                return
+            rate = int(rate)
+            if rate <= 0 or not len(mono):
+                return
+            loud = bool(np.any(np.abs(mono) > _OWN_FLOOR))
+            now = self._clock()
+            frames = int((self.seconds + _OWN_MARGIN) * rate)
+            with self._ref_lock:
+                ring = self._refs.get(source)
+                if ring is None or ring.rate != rate or len(ring.buf) != frames:
+                    ring = self._refs[source] = _OwnSound(rate, frames)
+                ring.write(mono, now)
+                if loud:
+                    ring.t_loud = now
+        except Exception:  # jamais d'erreur dans le rappel audio de l'appelant
+            log.debug("Copie d'un son de l'appli refusée", exc_info=True)
+
+    def _clean_own(self, y: np.ndarray, rate: int, t_end: float) -> float:
+        """Retire de ``y`` (SUR PLACE) les sons de l'appli entendus par la capture."""
+        if not len(y) or rate <= 0:
+            return 0.0
+        t_start = t_end - len(y) / rate
+        with self._ref_lock:
+            rings = [(r.rate, r.chrono(), r.t_last) for r in self._refs.values()
+                     if r.filled and r.t_loud >= t_start - _OWN_LAG_MAX - 1.0]
+        removed = 0.0
+        pad = int(_OWN_LAG_MAX * rate) + _OWN_TAPS + 1
+        right = int(-_OWN_LAG_MIN * rate) + _OWN_TAPS + 1
+        for ref_rate, data, t_last in rings:
+            try:
+                # morceau utile (avec de la marge), puis à la fréquence de la capture
+                t0 = t_start - (pad + 8) / rate
+                t1 = t_end + (right + 8) / rate
+                j0 = max(0, len(data) - int((t_last - t0) * ref_rate))
+                j1 = min(len(data), len(data) - int((t_last - t1) * ref_rate))
+                if j1 - j0 < _OWN_TAPS:
+                    continue
+                part = _resample(data[j0:j1], ref_rate, rate)
+                first = t_last - (len(data) - j0) / ref_rate  # heure du début de ``part``
+                # aligned[pad + i] : ce que l'appli jouait au moment de y[i]
+                shift = int(round((t_start - first) * rate)) - pad
+                aligned = np.zeros(pad + len(y) + right, dtype=np.float32)
+                lo, hi = max(0, -shift), min(len(aligned), len(part) - shift)
+                if hi <= lo:
+                    continue
+                aligned[lo:hi] = part[lo + shift:hi + shift]
+                gone = _remove_own(y, aligned, pad, rate)
+                removed = 1.0 - (1.0 - removed) * (1.0 - gone)
+            except Exception:  # jamais au point de perdre la capture
+                log.warning("Sons de l'appli non retirés de la capture", exc_info=True)
+        if removed > 0.0:
+            log.info("Sons de l'appli retirés de la capture (%.0f %% de l'énergie)", removed * 100)
+        return removed
 
     # -- interne (tampon)
     def _pending_silence(self, now: float) -> int:
@@ -649,6 +906,9 @@ class LoopbackCapture:
                     raise RecorderError(_LB_NOT_WINDOWS) from None
                 raise
             p = pa.PyAudio()
+            # « Automatique » : quelle sortie Windows utilise maintenant (pour voir s'il change)
+            follow = not self.device_name
+            watched = _default_output_id() if follow else None
             info = self._pick_device(p)
             rate = int(info["defaultSampleRate"])
             channels = int(info["maxInputChannels"])
@@ -690,9 +950,19 @@ class LoopbackCapture:
                 if gen == self._gen:
                     self._running = True
             ready.set()
+            next_look = time.monotonic() + self._follow
             while not stop.wait(self._poll):
                 if not stream.is_active():
                     raise RecorderError(_LB_LOST)
+                if watched is not None and time.monotonic() >= next_look:
+                    next_look = time.monotonic() + self._follow
+                    now_id = _default_output_id()
+                    if now_id is not None and now_id != watched:
+                        watched = now_id  # dit une seule fois par changement
+                        with self._lock:
+                            if gen == self._gen:
+                                self.default_moved = True
+                        log.info("Windows a changé de sortie audio : l'écoute doit suivre")
         except RecorderError as exc:
             self._set_error(gen, str(exc))
         except Exception:

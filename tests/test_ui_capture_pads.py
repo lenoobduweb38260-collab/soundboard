@@ -414,7 +414,8 @@ def test_hotkey_keeps_the_sound_while_the_page_is_hidden(app, cap, toasts):
 def test_keep_says_why_nothing_is_kept(app, cap, toasts):
     page = capture_page(app)
     page.keep_button.invoke()  # écoute arrêtée : rien cette fois, mais elle s'allume
-    assert toasts.has("l'écoute du son du PC était arrêtée. Je viens de la lancer", "warn")
+    assert toasts.has("l'écoute du son du PC était arrêtée. Je viens de l'allumer", "warn")
+    assert toasts.has("Elle se rallumera à chaque lancement", "warn")
     assert wait_for(app, lambda: cap.running)
     assert page._listen_var.get() is True and app.cfg["capture_listen"] is True
     assert captures(app) == []
@@ -422,7 +423,10 @@ def test_keep_says_why_nothing_is_kept(app, cap, toasts):
     cap.buffer = np.zeros(48000 * 8, np.float32)  # rien ne sortait du PC
     page.keep_button.invoke()
     idle(app)
-    assert toasts.has("aucun son ne sortait de ton PC", "warn")
+    # la sortie écoutée est nommée, et on dit où en changer (CAPTURE-4)
+    assert toasts.has("Rien n'est gardé : je n'ai rien entendu sur « Casque (Realtek Audio) ». "
+                      "Si ton jeu sort ailleurs (un casque, par exemple), choisis-le avec "
+                      "« Changer d'appareil ».", "warn")
     cap.buffer = np.zeros(0, np.float32)  # l'écoute vient de démarrer
     page.keep_button.invoke()
     idle(app)
@@ -494,13 +498,22 @@ def test_hotkey_while_listening_is_off_turns_it_on(app, cap, toasts):
     pump(app, 0.1)
     app.engine.post("hotkey", "save_capture")
     assert wait_for(app, lambda: cap.running)
-    assert toasts.has("Je viens de la lancer : la prochaine fois, ce sera gardé", "warn")
-    assert toasts.action("Je viens de la lancer")[0] == "Voir"
+    assert toasts.has("Je viens de l'allumer : la prochaine fois, ce sera gardé", "warn")
+    # (CAPTURE-3) on dit qu'elle reste allumée, le message attend ton retour, et il l'arrête
+    text = next(t for t in toasts.texts("warn") if "Je viens de l'allumer" in t)
+    assert "Elle se rallumera à chaque lancement de l'appli." in text
+    assert any(getattr(t, "text", "") == text for t in app.toasts.toasts)
+    assert toasts.action("Je viens de l'allumer")[0] == "Arrêter l'écoute"
     assert any("l'écoute du son du PC était arrêtée" in t for _, t in app.activity)
+    assert app.cfg["capture_listen"] is True
     idle(app)
     app.engine.post("hotkey", "save_capture")
     assert wait_for(app, lambda: len(captures(app)) == 1)
     idle(app)
+    toasts.action("Je viens de l'allumer")[1]()  # « Arrêter l'écoute »
+    assert wait_for(app, lambda: not cap.running)
+    idle(app)
+    assert app.cfg["capture_listen"] is False and capture_page(app)._listen_var.get() is False
 
 
 def test_keep_during_a_lasting_failure_tells_the_reason(app, cap, toasts):
@@ -598,6 +611,132 @@ def test_choose_device_restarts_listening_on_it(app, cap, toasts):
     pump(app, 0.2)
     assert app.cfg["capture_device"] == "Haut-parleurs (USB Audio)"
     assert cap.names() == ["start", "stop", "start"]
+
+
+def test_f6_gives_a_little_sound_in_the_headset(app, cap, toasts, monkeypatch):
+    """En jeu, la fenêtre est cachée : F6 répond par un petit son, joué APRÈS la copie du son
+    (sinon il finirait dans la capture)."""
+    heard: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(app, "_feedback", lambda what, nation=None: heard.append(
+        (what, cap.names())))
+    app.show_page("home")
+    pump(app, 0.1)
+    app.engine.post("hotkey", "save_capture")  # écoute éteinte : rien n'est gardé
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    assert [w for w, _ in heard] == ["keep_fail"]
+    app.engine.post("hotkey", "save_capture")  # gardé
+    assert wait_for(app, lambda: len(captures(app)) == 1)
+    idle(app)
+    assert heard[-1][0] == "keep" and "snapshot" in heard[-1][1]
+    cap.buffer = np.zeros(48000 * 8, np.float32)  # rien entendu
+    app.engine.post("hotkey", "save_capture")
+    assert wait_for(app, lambda: len(heard) == 3)
+    idle(app)
+    assert heard[-1][0] == "keep_fail" and len(captures(app)) == 1
+    assert toasts.has("Rien n'est gardé : je n'ai rien entendu sur « Casque (Realtek Audio) »",
+                      "warn")
+    assert toasts.action("je n'ai rien entendu")[0] == "Voir"  # page cachée : un bouton
+
+
+def test_listening_follows_windows_when_it_switches_output(app, cap, toasts):
+    """« Automatique » : Windows passe sur le casque branché après coup, l'écoute suit seule
+    (CAPTURE-1). Ce qui est déjà capturé reste (``start`` le garde)."""
+    page = capture_page(app)
+    real_start = cap.start
+
+    def start():
+        real_start()
+        cap.default_moved = False
+        if cap.names().count("start") > 1:
+            cap.device = "Casque USB (Logitech G Pro)"
+
+    cap.start = start
+    cap.default_moved = False
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    pump(app, 0.2)
+    assert cap.names() == ["start"]  # rien ne bouge tant que Windows ne change pas
+    cap.default_moved = True
+    assert wait_for(app, lambda: cap.names() == ["start", "stop", "start"] and cap.running)
+    idle(app)
+    page.on_tick()
+    assert "Casque USB (Logitech G Pro)" in page._state.text and page._state.kind == "ok"
+    assert toasts.has("L'écoute passe sur « Casque USB (Logitech G Pro) »")
+    assert any("L'écoute passe sur" in t for _, t in app.activity)
+    pump(app, 0.3)
+    assert cap.names() == ["start", "stop", "start"]  # une seule relance par changement
+    # appareil choisi à la main : on ne le change jamais tout seul
+    app.cfg["capture_device"] = "Casque (Realtek Audio)"
+    cap.default_moved = True
+    pump(app, 0.3)
+    assert cap.names() == ["start", "stop", "start"]
+    page.set_listening(False)
+    idle(app)
+
+
+def test_fake_mic_is_named_and_put_last_in_the_device_list(app, cap, toasts, monkeypatch):
+    """Le faux micro (VB-Cable) s'appelle « Speakers (VB-Audio…) » : on ne le montre pas comme
+    des haut-parleurs (CAPTURE-5). La config garde le vrai nom."""
+    monkeypatch.setattr(FakeCapture, "devices", staticmethod(lambda: [
+        "Speakers (VB-Audio Virtual Cable)", "Casque (Realtek Audio)",
+        "CABLE In 16 Ch (VB-Audio Virtual Cable)", "Haut-parleurs (USB Audio)"]))
+    page = capture_page(app)
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    seen = {}
+
+    def answer(dlg):
+        seen["values"] = list(dlg.combo.cget("values"))
+        seen["texts"] = [str(w.cget("text")) for w in _labels(dlg.body)]
+        dlg.var.set(capture_mod.FAKE_MIC)
+        dlg.accept()
+
+    auto_answer(answer)
+    page.device_button.invoke()
+    assert wait_for(app, lambda: app.cfg["capture_device"] == "Speakers (VB-Audio Virtual Cable)")
+    assert seen["values"] == [capture_mod.AUTO_DEVICE, "Casque (Realtek Audio)",
+                              "Haut-parleurs (USB Audio)", capture_mod.FAKE_MIC,
+                              "Faux micro 2 (ce que tes coéquipiers entendent)"]
+    assert any("Le jeu n'y est pas" in t for t in seen["texts"])
+    assert not any("Speakers" in v for v in seen["values"])
+    assert wait_for(app, lambda: cap.running and cap.device == "Speakers (VB-Audio Virtual Cable)")
+    idle(app)
+    page.on_tick()
+    assert page._state.kind == "warn" and "faux micro" in page._state.text
+    assert "Speakers" not in page._state.text and "Choisis ton casque" in page._state.text
+
+    def look(dlg):
+        seen["shown"] = dlg.var.get()
+        dlg.cancel()
+
+    auto_answer(look)
+    page.device_button.invoke()
+    idle(app)
+    pump(app, 0.2)
+    assert seen["shown"] == capture_mod.FAKE_MIC  # le choix actuel, sous son nom clair
+    assert app.cfg["capture_device"] == "Speakers (VB-Audio Virtual Cable)"
+    # « Automatique » tombé sur le faux micro : nom clair aussi, sans alarme (l'Accueil prévient)
+    app.cfg["capture_device"] = ""
+    page.on_tick()
+    assert page._state.kind == "ok" and "faux micro" in page._state.text
+    page.set_listening(False)
+    idle(app)
+
+
+def test_app_sounds_are_given_to_the_capture(app, cap):
+    """Le son reçoit de quoi copier ce que l'appli joue au casque, pour le retirer (CAPTURE-2)."""
+    fed: list = []
+    cap.feed_reference = lambda block, rate, source="monitor": fed.append(source)
+    page = capture_page(app)
+    page.set_listening(True)
+    assert wait_for(app, lambda: cap.running)
+    idle(app)
+    assert app.engine.audio.own_sound_tap == cap.feed_reference
+    page.set_listening(False)
+    idle(app)
 
 
 def test_seconds_and_key_settings_update_the_explanation(app, cap):

@@ -1603,3 +1603,176 @@ def test_capture_to_clip_file(monkeypatch, tmp_path):
     assert out.name == "Feuer frei !.wav"
     y, sr2 = clips.load_clip(out)
     assert sr2 == 48000 and len(y) == len(cleaned) and clips.peak_level_db(y) <= -1.4
+
+
+# ---------------------------------------------------------------------- sons de l'appli (CAPTURE-2)
+def noise_voice(seconds: float, sr: int, seed: int, amp: float = 0.15) -> np.ndarray:
+    """Une « voix » : bruit filtré, modulé comme des syllabes (rien de périodique)."""
+    rng = np.random.default_rng(seed)
+    n = int(round(seconds * sr))
+    x = np.convolve(rng.standard_normal(n), np.ones(6) / 6, mode="same")
+    env = 0.5 + 0.5 * np.sin(2 * np.pi * 4.0 * np.arange(n) / sr) ** 2
+    x = x * env
+    return (amp * x / np.max(np.abs(x))).astype(np.float32)
+
+
+def play_with_app(world, clock, cap, game, app_at, app_sound, *, ref_rate=48000,
+                  delay=0.08, gain=0.7, block=None, windows_resampler=None, feed=True):
+    """Le PC joue ``game`` (48 kHz) ; l'appli joue ``app_sound`` (à ``ref_rate``) dans le casque
+    à partir de ``app_at`` secondes. Windows le mélange au jeu ``delay`` s plus tard, à
+    ``gain``. L'appli donne une copie de chaque bloc à la capture (sauf ``feed=False``)."""
+    n_app = int(round((len(game) / 48000 + 1.0) * ref_rate))
+    ref = np.zeros(n_app, np.float32)
+    a0 = int(round(app_at * ref_rate))
+    ref[a0:a0 + len(app_sound)] = app_sound[:max(0, n_app - a0)]
+    heard = windows_resampler(ref) if windows_resampler else ref  # ce que Windows en fait
+    heard = heard[:len(game)] if ref_rate == 48000 or windows_resampler else heard
+    pc = game.copy()
+    d = int(round(delay * 48000))
+    pc[d:] += gain * heard[:len(pc) - d]
+    stream = world.stream
+    step = stream.frames_per_buffer
+    block = block or ref_rate // 100
+    t0, fed = clock(), 0
+    for i in range(0, len(pc), step):
+        chunk = pc[i:i + step]
+        clock.advance(len(chunk) / stream.rate)
+        while feed and fed + block <= len(ref) and t0 + (fed + block) / ref_rate <= clock() + 1e-9:
+            stereo = np.repeat(ref[fed:fed + block, None], 2, axis=1)
+            cap.feed_reference(stereo, ref_rate, "monitor")
+            fed += block
+        assert stream.feed(chunk)
+    return pc
+
+
+def db(x: np.ndarray) -> float:
+    return 10 * np.log10(max(1e-20, float(np.mean(np.square(x, dtype=np.float64)))))
+
+
+def test_app_sounds_are_taken_out_of_the_capture(monkeypatch):
+    """Le « Canon prêt » de l'appli tombe en plein sur la réplique du jeu : il est retiré."""
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=10)
+    cap.start()
+    game = noise_voice(6.0, 48000, seed=1)
+    beep = noise_voice(1.2, 48000, seed=2, amp=0.3)
+    play_with_app(world, clock, cap, game, 2.0, beep)
+    x, sr = cap.snapshot(6.0)
+    assert sr == 48000 and len(x) == len(game)
+    app_part = x - game
+    assert db(app_part) < db(game) - 40  # le son de l'appli n'y est plus (avant : -6 dB)
+    assert np.max(np.abs(app_part)) < 0.01 and cap.own_removed > 0.2
+    cap.stop()
+    assert_clean(world)
+
+
+def test_app_sounds_out_even_with_another_samplerate_and_delay(monkeypatch):
+    """Casque ouvert à 44 100 Hz (MME), Windows mélange à 48 000 Hz avec son propre filtre."""
+    from scipy.signal import resample
+
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=10)
+    cap.start()
+    game = noise_voice(6.0, 48000, seed=3)
+    beep = noise_voice(0.8, 44100, seed=4, amp=0.3)
+
+    def windows(x):
+        return resample(x, int(round(len(x) * 48000 / 44100))).astype(np.float32)
+
+    pc = play_with_app(world, clock, cap, game, 3.5, beep, ref_rate=44100, delay=0.31,
+                       gain=0.5, block=441, windows_resampler=windows)
+    x, _ = cap.snapshot(6.0)
+    before = db(pc - game)
+    assert db(x - game) < before - 20  # au moins 100 fois moins fort
+    cap.stop()
+
+
+def test_capture_without_app_sound_is_left_alone(monkeypatch):
+    """L'appli joue sur une autre sortie (la capture ne l'entend pas) : rien n'est touché."""
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=10)
+    cap.start()
+    game = noise_voice(5.0, 48000, seed=5)
+    beep = noise_voice(1.0, 48000, seed=6, amp=0.3)
+    play_with_app(world, clock, cap, game, 1.0, beep, gain=0.0)  # copie donnée, mais pas entendu
+    x, _ = cap.snapshot(5.0)
+    assert np.max(np.abs(x - game)) < 1e-4 and cap.own_removed == 0.0
+    cap.stop()
+
+
+def test_reference_is_ignored_while_not_listening_and_never_raises(monkeypatch):
+    world = FakeWorld()
+    install(monkeypatch, world)
+    cap, clock = make_capture(world, seconds=5)
+    cap.feed_reference(np.ones((480, 2), np.float32), 48000)  # écoute arrêtée : rien gardé
+    assert cap._refs == {}
+    cap.start()
+    for bad in (None, "abc", np.ones((2, 2, 2)), np.ones(0), [[1.0, 2.0]]):
+        cap.feed_reference(bad, 48000)  # jamais d'exception dans le rappel audio
+    cap.feed_reference(np.ones(480, np.float32), 0)
+    cap.feed_reference(np.ones(480, np.float32), "x")
+    play(world, clock, tone(1.0, 48000))
+    x, _ = cap.snapshot()
+    assert len(x) == 48000
+    cap.stop()
+
+
+# ---------------------------------------------------------------------- sortie de Windows changée (CAPTURE-1)
+def test_automatic_listening_sees_windows_switch_to_another_output(monkeypatch):
+    """Casque branché après le lancement : Windows change de sortie, l'écoute le voit."""
+    world = FakeWorld(outputs=(STEREO, SURROUND), default=0)
+    install(monkeypatch, world)
+    current = {"id": "{haut-parleurs}"}
+    monkeypatch.setattr(recorder, "_default_output_id", lambda: current["id"])
+    cap, clock = make_capture(world, seconds=5)
+    cap._follow = 0.02
+    cap.start()
+    assert cap.device == "Haut-parleurs (Realtek(R) Audio)" and not cap.default_moved
+    time.sleep(0.1)
+    assert not cap.default_moved  # rien n'a changé
+    play(world, clock, tone(1.0, 48000))
+    current["id"] = "{casque}"
+    world.default_output += 1
+    assert wait_until(lambda: cap.default_moved)
+    assert cap.running and cap.error is None  # elle continue en attendant qu'on la relance
+    cap.stop()
+    cap.start()  # la relance suit la nouvelle sortie et garde ce qui était déjà capturé
+    assert cap.device == "Casque (HyperX 7.1 Audio)" and not cap.default_moved
+    assert len(cap.snapshot()[0]) >= 48000
+    time.sleep(0.1)
+    assert not cap.default_moved
+    cap.stop()
+    assert_clean(world)
+
+
+def test_chosen_device_or_unreadable_windows_never_moves(monkeypatch):
+    world = FakeWorld(outputs=(STEREO, SURROUND), default=0)
+    install(monkeypatch, world)
+    ids = iter(["{a}", "{b}", "{c}", "{d}"] * 100)
+    monkeypatch.setattr(recorder, "_default_output_id", lambda: next(ids))
+    cap, _ = make_capture(world, device_name="Haut-parleurs (Realtek(R) Audio)")
+    cap._follow = 0.01
+    cap.start()
+    time.sleep(0.1)
+    assert not cap.default_moved  # appareil choisi à la main : on ne le change pas
+    cap.stop()
+    monkeypatch.setattr(recorder, "_default_output_id", lambda: None)  # Windows ne répond pas
+    cap2, _ = make_capture(world)
+    cap2._follow = 0.01
+    cap2.start()
+    time.sleep(0.1)
+    assert cap2.running and not cap2.default_moved
+    cap2.stop()
+
+
+def test_default_output_id_outside_windows_is_none(monkeypatch):
+    monkeypatch.setattr(recorder, "_platform", lambda: "linux")
+    assert recorder._default_output_id() is None
+
+
+def test_lost_output_does_not_ask_to_restart_by_hand():
+    """La page relance l'écoute toute seule : le message ne dit pas « Relance-la »."""
+    assert "Relance" not in recorder._LB_LOST and "débranchée" in recorder._LB_LOST
