@@ -387,8 +387,9 @@ def _plan(psutil: Any, table: dict[int, _Proc], exe: str, *, own_pid: int, allow
     """Décide quels processus capter pour ce programme (ou pourquoi on refuse).
 
     Plus de ``_MAX_CAPTURES`` lancements : ``quiet`` = captures en cours qui ne reçoivent que du
-    silence depuis ``_QUIET_SWAP`` (on préfère essayer un autre lancement), ``benched`` =
-    lancements lâchés pour ça il y a peu (essayés en dernier).
+    silence depuis ``_QUIET_SWAP`` (on préfère essayer un autre lancement), rangées de celle à
+    garder le plus longtemps à celle à lâcher d'abord ; ``benched`` = lancements lâchés pour ça
+    il y a peu (essayés en dernier).
 
     ``audio`` n'est appelé que s'il le faut (arbre du programme qui contient le jeu ou cette
     appli, ou programme lancé plus de fois qu'on ne peut en suivre) : il dit quels processus ont
@@ -453,18 +454,20 @@ def _plan(psutil: Any, table: dict[int, _Proc], exe: str, *, own_pid: int, allow
         # vient de lâcher pour ça ; à égalité ceux qui ont du son ouvert, puis les plus anciens.
         order = list(plan.targets)
         found = heard()
-        kept, mute, bench = set(current), set(quiet), set(benched)
+        kept, bench = set(current), set(benched)
+        mute = {pid: index for index, pid in enumerate(quiet)}  # ordre : à garder d'abord
 
-        def rank(pid: int) -> int:
+        def rank(pid: int) -> tuple[int, int]:
             if pid in kept:
-                return 2 if pid in mute else 0
-            return 3 if pid in bench else 1
+                return (2, mute[pid]) if pid in mute else (0, 0)
+            return (3, 0) if pid in bench else (1, 0)
 
         if found is not None:
             order.sort(key=lambda pid: (not (plan.members[pid] & found.playing), rank(pid),
                                         not (plan.members[pid] & found.open)))
         elif mute or bench:
-            order.sort(key=lambda pid: rank(pid) // 2)  # sans Windows : seulement les muets
+            # sans Windows : seulement les muets (et ceux qu'on vient de lâcher) après les autres
+            order.sort(key=lambda pid: (rank(pid)[0] // 2, rank(pid)))
         chosen = set(order[:_MAX_CAPTURES])
         plan.targets = {pid: born for pid, born in plan.targets.items() if pid in chosen}
         plan.members = {pid: plan.members[pid] for pid in plan.targets}
@@ -1303,8 +1306,14 @@ class AppAudioSource:
         bench: dict[int, float] = state.setdefault("bench", {})
         for pid in [p for p, since in bench.items() if now - since >= _BENCH]:
             del bench[pid]
-        quiet = tuple(pid for pid, item in captures.items()
-                      if now - max(item.opened, item.stream.last_sound) > _QUIET_SWAP)
+        # Captures muettes depuis _QUIET_SWAP. Celle qui a déjà donné du son (le lecteur mis en
+        # pause) est gardée le plus longtemps : on lâche d'abord celles qui n'ont jamais rien
+        # donné, sinon la musique ne repartirait pas quand tu la relances.
+        silent = [(pid, item) for pid, item in captures.items()
+                  if now - max(item.opened, item.stream.last_sound) > _QUIET_SWAP]
+        silent.sort(key=lambda entry: (entry[1].stream.last_sound <= entry[1].opened,
+                                       -entry[1].stream.last_sound))
+        quiet = tuple(pid for pid, _item in silent)
         plan = _plan(psutil, table, self._key, own_pid=_own_pid(), allow_game=self.allow_game,
                      audio=audio, current=tuple(captures), quiet=quiet, benched=tuple(bench))
         for pid in quiet:

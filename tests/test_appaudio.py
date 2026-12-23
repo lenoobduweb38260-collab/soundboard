@@ -2199,6 +2199,36 @@ def test_many_silent_launches_do_not_hide_the_one_that_plays(world, monkeypatch)
     assert player in source.pids and len(world.captures) <= swapped + 1
 
 
+def test_paused_player_is_kept_while_others_take_turns(world, monkeypatch):
+    """5 lancements, celui qui joue est capté. Tu mets la musique en pause longtemps : l'appli
+    essaie tour à tour les autres lancements, mais en lâchant ceux qui n'ont jamais rien
+    donné, jamais celui qui jouait. Quand tu relances la musique, elle repart tout de suite
+    (avant : le lecteur pouvait être lâché, puis mis de côté pendant 60 s)."""
+    monkeypatch.setattr(appaudio, "_QUIET_SWAP", 0.2)
+    monkeypatch.setattr(appaudio, "_BENCH", 0.3)
+    pids = webviews(world, 5)
+    for pid in pids:
+        world.session(pid, state=1)
+    player = pids[3]                                       # le plus récent des 4 captés
+    source = new_source("msedgewebview2.exe", 48000)
+    source.start()
+    assert wait_until(lambda: sorted(source.pids) == pids[:4])
+    began = time.monotonic()
+    while time.monotonic() - began < 0.6:                  # la musique joue
+        feed_and_read(world, source, player, sine(480, 48000, 440.0, 0.3), 48000)
+        time.sleep(0.008)
+    assert player in source.pids
+    opened = len(world.captures)
+    began, seen = time.monotonic(), set()
+    while time.monotonic() - began < 2.5:                  # longue pause : on fait tourner les autres
+        seen.add(player in source.pids)
+        time.sleep(0.01)
+    assert len(world.captures) > opened                    # les autres ont bien été essayés
+    assert seen == {True}                                  # mais le lecteur n'a jamais été lâché
+    y = feed_and_read(world, source, player, sine(4800, 48000, 440.0, 0.3), 48000)
+    assert np.max(np.abs(y)) == pytest.approx(0.3, abs=0.01)  # la musique repart tout de suite
+
+
 def test_all_launches_paused_are_not_reopened_in_a_loop(world, monkeypatch):
     """Tout est en pause (6 lancements muets) : on essaie les autres, mais pas en boucle."""
     monkeypatch.setattr(appaudio, "_QUIET_SWAP", 0.2)
