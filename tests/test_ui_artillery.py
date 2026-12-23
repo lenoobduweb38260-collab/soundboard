@@ -583,6 +583,23 @@ def test_redo_scale_button_of_the_page(app, page, fake_grab):
     measure.close()
 
 
+def test_new_scale_forgets_the_gun_also_for_next_time(app, page, fake_grab):
+    """Nouveau trait puis fermeture sans reposer la pièce : à la prochaine ouverture, l'ancienne
+    place (d'avant le zoom) n'est pas reprise non plus."""
+    app.cfg["arty_scale"] = {"screen": list(SCREEN), "m_per_px": 2.0}
+    app.cfg["arty_map_gun"] = {"screen": list(SCREEN), "pos": [300, 500], "t": time.time() - 5,
+                               "gun": "fixe_us"}
+    page.on_show()
+    measure = open_measure(app, page, button=page.rescale_button)
+    draw_scale(measure, 100)
+    assert measure.mode == "gun" and app.cfg.get("arty_map_gun") is None
+    measure.close()
+    pump(app, 0.1)
+    measure = open_measure(app, page)
+    assert measure.mode == "gun" and measure.gun_pos is None
+    measure.close()
+
+
 @pytest.mark.parametrize("saved", [
     {"pos": [300, 500]},                                            # version d'avant : sans heure
     {"pos": [300, 500], "t": 1.0, "gun": "fixe_us"},                # il y a longtemps

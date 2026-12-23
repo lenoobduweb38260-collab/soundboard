@@ -582,8 +582,10 @@ class MapMeasure(tk.Toplevel):
             return
         self._end = end
         self._scale_length = length
+        # nouvelle échelle = carte zoomée ou déplacée : l'ancienne place de la pièce ne vaut plus,
+        # ni ici ni à la prochaine ouverture (oubliée aussi dans la config)
+        self.app.cfg["arty_map_gun"] = None
         self._save_scale(length)
-        # nouvelle échelle = carte zoomée ou déplacée : l'ancienne place de la pièce ne vaut plus
         self.gun_pos = None
         self.gun_kept = False
         self.target = None
