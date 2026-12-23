@@ -15,6 +15,7 @@ donner à peu près la même force sans scipy.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
 import threading
@@ -41,7 +42,7 @@ log = logging.getLogger(__name__)
 TARGET_LUFS = fx.TARGET_LUFS  # le « bon niveau » : celui des voix livrées, du pack et des scènes
 CEILING_DB = -1.5  # crête maximum après mise au bon niveau
 VOLUME_MAX = 1.5  # au-delà, le son partait 6 dB plus fort que tous les autres, crêtes salies
-LOUD_FROM = 1.05  # volume à partir duquel on prévient
+LOUD_FROM = 1.0  # au-dessus (105 % et plus), on prévient
 SCREEN_MARGIN = 90  # barre de titre de la fenêtre + barre des tâches de Windows
 WAVE_MIN_HEIGHT = 48
 WAVE_MIN_WIDTH = 360  # largeur minimum de la forme d'onde sur un écran étroit
@@ -69,23 +70,24 @@ PREPARING = "Je prépare le son… Ça peut prendre quelques secondes."
 MAX_MINUTES = int(library_mod.MAX_SECONDS // 60)
 
 
-def duration_text(seconds: float) -> str:
-    """« 12,5 s », « 5 min », « 10 min 30 s » : une durée lisible."""
+def duration_text(seconds: float, up: bool = False) -> str:
+    """« 12,5 s », « 5 min », « 10 min 30 s » : une durée lisible. ``up`` : arrondi à la seconde
+    du dessus (une durée qui dépasse 5 min ne s'écrit jamais « 5 min »)."""
     if seconds < 60:
         return widgets.seconds(seconds)
-    total = int(round(seconds))
+    total = math.ceil(seconds - 1e-6) if up else int(round(seconds))
     minutes, rest = divmod(total, 60)
     return f"{minutes} min {rest} s" if rest else f"{minutes} min"
 
 
 def too_long_text(seconds: float) -> str:
     """La partie gardée dépasse la limite d'un son : quoi faire."""
-    return (f"Tu gardes {duration_text(seconds)} : {MAX_MINUTES} minutes au plus. "
+    return (f"Tu gardes {duration_text(seconds, up=True)} : {MAX_MINUTES} minutes au plus. "
             "Tire les poignées pour en garder moins.")
 
 
 def long_open_text(seconds: float) -> str:
-    return (f"Ton son dure {duration_text(seconds)} : je garde les {int(LONG_OPEN_KEEP)} premières "
+    return (f"Ton son dure {duration_text(seconds, up=True)} : je garde les {int(LONG_OPEN_KEEP)} premières "
             f"secondes. Tire les poignées pour choisir le bon morceau ({MAX_MINUTES} minutes au plus).")
 
 
@@ -764,7 +766,7 @@ class EditorDialog(Dialog):
         return not self.broken and end - start > library_mod.MAX_SECONDS + 1e-6
 
     def _loud(self) -> bool:
-        return self._number(self.volume_var, 1.0, 0.0, VOLUME_MAX) > LOUD_FROM
+        return self._number(self.volume_var, 1.0, 0.0, VOLUME_MAX) > LOUD_FROM + 1e-3
 
     def _notices(self) -> None:
         """Dit tout de suite ce qui ne va pas (partie trop longue, volume trop fort), dans la
@@ -1021,21 +1023,22 @@ class EditorDialog(Dialog):
         if done.levelled is not None:
             self._level_cache = done.levelled
         self._final_cache = (s, done.y, done.sr)
-        if done.muted:
+        if job.action == "play" and (job.restart or (
+                not job.cancel.is_set() and self._stale(job))):
+            # réglages changés pendant le calcul : on n'écoute pas l'ancien son, on relance
+            # (aussi quand l'ancien était muet : le volume vient peut-être d'être remonté)
+            if done.played > 0:
+                self._silence()
+            self._refresh()
+            self.listen()
+            return
+        if done.muted and not job.cancel.is_set():
             self.set_status("error", done.play_error or MUTED)
             self._refresh()
             return
         if job.action == "save":
             if done.stored is not None:
                 self._store(done.stored)
-            return
-        if job.action == "play" and (job.restart or (
-                not job.cancel.is_set() and self._stale(job))):
-            # réglages changés pendant le calcul : on n'écoute pas l'ancien son, on relance
-            if done.played > 0:
-                self._silence()
-            self._refresh()
-            self.listen()
             return
         if job.cancel.is_set():
             if done.played > 0:

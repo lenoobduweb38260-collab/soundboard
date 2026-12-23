@@ -1499,6 +1499,9 @@ def test_volume_stops_at_one_and_a_half_and_warns(app, audio):
     dlg.volume_var.set(1.0)
     pump(app, 0.3)
     assert dlg.status.kind == "info" and dlg.status.text == editor.HINT
+    dlg.volume_var.set(1.05)  # le premier cran au-dessus de 100 % prévient déjà
+    pump(app, 0.3)
+    assert dlg.status.text == editor.LOUD
     dlg.close()
 
 
@@ -1642,3 +1645,35 @@ def test_fallback_level_gives_the_same_strength():
         assert abs(l1 - fx.TARGET_LUFS) <= 0.3
         assert abs(l2 - l1) <= 1.5, (name, l1, l2)
         assert float(np.max(np.abs(backup))) <= 10 ** (editor.CEILING_DB / 20) + 1e-4
+
+
+def test_too_long_never_reads_five_minutes():
+    """5 min 0,3 s s'écrivait « Tu gardes 5 min : 5 minutes au plus » : incompréhensible."""
+    assert editor.too_long_text(300.3).startswith("Tu gardes 5 min 1 s : 5 minutes au plus")
+    assert editor.long_open_text(300.3).startswith("Ton son dure 5 min 1 s : je garde")
+    assert editor.duration_text(630.0) == "10 min 30 s" and editor.duration_text(600.2) == "10 min"
+
+
+def test_muted_then_volume_up_during_the_computation_plays(app, audio, monkeypatch):
+    """Volume à 0, « Écouter », puis le volume remonté pendant le calcul : l'écoute repart avec le
+    nouveau volume (avant : « Ton son est muet » alors que le curseur n'était plus à 0)."""
+    release = threading.Event()
+    real = editor.level
+
+    def slow_level(*a, **k):
+        release.wait(5)
+        return real(*a, **k)
+
+    monkeypatch.setattr(editor, "level", slow_level)
+    dlg = open_editor(app)
+    dlg.volume_var.set(0.0)
+    dlg.play_button.invoke()
+    pump(app, 0.2)
+    assert dlg.busy
+    dlg.volume_var.set(1.0)
+    pump(app, 0.3)
+    release.set()
+    wait_idle(app, dlg)
+    assert len(audio.previews) == 1 and dlg.status.text != editor.MUTED
+    assert float(np.max(np.abs(audio.previews[0][0]))) > 0.1
+    dlg.close()
