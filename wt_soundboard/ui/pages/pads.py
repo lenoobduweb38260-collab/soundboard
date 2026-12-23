@@ -16,6 +16,7 @@ from tkinter import filedialog, ttk
 from typing import Any, Callable
 
 from wt_soundboard import clips, fx
+from wt_soundboard.config import new_pad
 from wt_soundboard.library import LibraryError
 from wt_soundboard.nations import PADS
 from wt_soundboard.ui import theme, widgets
@@ -34,6 +35,136 @@ VOLUME_STEP = 0.05
 UNDO_MS = 8000
 AUDIO_EXTS = (".wav", ".mp3", ".ogg", ".flac")
 FILE_TYPES = [("Sons", "*.wav *.mp3 *.ogg *.flac"), ("Tous les fichiers", "*.*")]
+TRASH_MEMORY = 100  # boutons enlevés dont on se souvient (pour les refaire depuis la corbeille)
+KEY_TAKEN = "sert maintenant ailleurs"  # (bring_back_pad ; « Tout remettre » le repère)
+# un double-clic (deux clics en moins d'une demi-seconde sur la même case) ne doit pas lancer
+# le son puis l'arrêter aussitôt (un clic sur un bouton qui joue l'arrête) : le 2e est ignoré
+DOUBLE_CLICK = 0.5
+MISSING_BEEP_EVERY = 3.0  # petit son « rien » au casque : pas plus d'une fois toutes les 3 s
+
+
+# ---------------------------------------------------------------- touches en double
+def key_note(app: Any, pad: dict[str, Any],
+             users: list[tuple[str, str]] | None = None) -> str:
+    """Ce que fait VRAIMENT la touche d'un bouton quand elle sert aussi ailleurs (vide sinon).
+
+    Même règle que le moteur (``InputManager._dispatch``, ``Engine.pad_actions``) : un
+    raccourci fixe passe avant les boutons, puis le premier bouton de la liste ; un bouton sur
+    la touche pour parler n'est jamais branché ; la touche de tir lance le son de tir ET le
+    bouton. ``users`` : ``app.key_users(touche)`` si on l'a déjà.
+    """
+    key = str(pad.get("key") or "")
+    if not key:
+        return ""
+    if users is None:
+        users = list(app.key_users(key))
+    me = f"pad:{pad.get('id')}"
+    label = key_label(key)
+    others = [(who, text) for who, text in users if who != me]
+    if not others:
+        return ""
+    if any(who == "ptt_key" for who, _ in others):
+        return f"⚠ {label} est ta touche pour parler : ce bouton ne partira pas. Prends une autre touche."
+    hotkeys = [text for who, text in others if who.startswith("hotkey:")]
+    if hotkeys:
+        return f"⚠ {label} sert déjà à {hotkeys[0]} : ce bouton ne partira pas avec {label}."
+    pads = [who for who, _ in users if who.startswith("pad:")]
+    if pads and pads[0] != me:
+        first = next(text for who, text in users if who == pads[0])
+        return f"⚠ {label} lance déjà {first} : celui-ci ne partira pas."
+    if any(who == "fire_key" for who, _ in others):
+        if app.cfg.get("one_at_a_time", True):
+            return (f"⚠ {label} est aussi ta touche de tir : chaque tir lance ou arrête ce bouton, "
+                    "et ton son de tir ne part pas pendant ce bouton.")
+        return (f"⚠ {label} est aussi ta touche de tir : chaque tir lance ou arrête ce bouton, "
+                "en plus de ton son de tir.")
+    later = [text for who, text in others if who.startswith("pad:")]
+    if later:
+        return f"⚠ {label} est aussi sur {', '.join(later)} : seul celui-ci part."
+    return f"⚠ {label} sert aussi pour {', '.join(text for _, text in others)}"
+
+
+# ---------------------------------------------------------------- corbeille
+def _trash_key(cfg: Any, path: Path) -> str:
+    return cfg.pad_file(path)
+
+
+def _trash_memory(cfg: Any) -> dict[str, Any]:
+    memory = cfg.get("pads_trash")
+    if not isinstance(memory, dict):
+        memory = {}
+        cfg["pads_trash"] = memory
+    return memory
+
+
+def remember_trashed(cfg: Any, pad: dict[str, Any], trashed: Path) -> None:
+    """Un bouton enlevé : on garde son nom, sa touche et son volume avec son son dans la
+    corbeille, pour le refaire si ce son est remis (page « Mes sons »)."""
+    memory = _trash_memory(cfg)
+    key = _trash_key(cfg, trashed)
+    memory.pop(key, None)
+    memory[key] = {k: pad.get(k) for k in ("id", "label", "key", "volume")}
+    while len(memory) > TRASH_MEMORY:
+        memory.pop(next(iter(memory)))
+
+
+def forget_trashed(cfg: Any, trashed: Path | None) -> None:
+    if trashed is not None:
+        _trash_memory(cfg).pop(_trash_key(cfg, trashed), None)
+
+
+def bring_back_pad(app: Any, trashed: Path, back: Path) -> str:
+    """Un son vient d'être remis depuis la corbeille. S'il est revenu dans « Boutons » et
+    qu'aucun bouton ne le joue, son bouton est refait (nom, volume, et sa touche si elle est
+    encore libre). Rend la phrase à dire au joueur, ou "" si aucun bouton n'a été refait.
+
+    À appeler dans le fil principal ; rebranche les touches et range la config.
+    """
+    cfg = app.cfg
+    try:
+        if Path(back).resolve().parent != cfg.pads_path.resolve():
+            return ""
+        wanted = Path(back).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    engine = app.engine
+    for pad in cfg.get("pads", []) or []:
+        if not isinstance(pad, dict):
+            continue
+        try:
+            other = engine.pad_path(pad)
+            if other is not None and other.resolve() == wanted:
+                forget_trashed(cfg, trashed)
+                return ""  # un bouton le joue déjà (« Annuler », son partagé)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    old = _trash_memory(cfg).pop(_trash_key(cfg, trashed), None)
+    old = old if isinstance(old, dict) else {}
+    label = clean_label(old.get("label")) or clean_label(Path(back).stem.replace("_", " ")) \
+        or "Sans nom"
+    volume = old.get("volume", 1.0)
+    pad = new_pad(label, cfg.pad_file(back), "", volume if isinstance(volume, (int, float))
+                  and not isinstance(volume, bool) else 1.0)
+    if isinstance(old.get("id"), str) and old["id"] and cfg.pad(old["id"]) is None:
+        pad["id"] = old["id"]
+    key = str(old.get("key") or "").strip().lower()
+    lost_key = ""
+    if key:
+        if app.key_users(key):
+            lost_key = key  # sa touche sert maintenant ailleurs : on ne la vole pas
+        else:
+            pad["key"] = key
+    if not isinstance(cfg.get("pads"), list):
+        cfg["pads"] = []
+    cfg["pads"].append(pad)
+    app.rebind_inputs()
+    app.schedule_save()
+    if lost_key:
+        return (f"Le bouton « {label} » est revenu. Sa touche {key_label(lost_key)} "
+                f"{KEY_TAKEN} : donne-lui-en une autre.")
+    if pad["key"]:
+        return f"Le bouton « {label} » est revenu, avec sa touche {key_label(pad['key'])}."
+    return f"Le bouton « {label} » est revenu."
 
 
 # ---------------------------------------------------------------- aides (remplaçables dans les essais)
@@ -254,7 +385,9 @@ class PadTile(ttk.Frame):
         name = self.button.full_text
         if self.button.missing:
             return f"{name} : son introuvable"
-        return f"{name} : clique pour l'envoyer dans ton micro"
+        if self.button.playing:
+            return f"{name} : clique encore pour l'arrêter"
+        return f"{name} : clique pour l'envoyer dans ton micro (rappuie pour l'arrêter)"
 
     def _show_volume(self) -> None:
         try:
@@ -336,6 +469,18 @@ class PadsPage(Page):
         self._build_job: str | None = None
         self._reloads = 0
 
+        # la touche de « Tout couper » (même réglage que Réglages → Raccourcis) : sans elle, un
+        # long bouton lancé en jeu ne s'arrêterait qu'en sortant du jeu
+        self.stop_key = app.var("hotkeys.stop", default="", on_change=self._show_hint)
+        self.stop_key_box = ttk.Frame(self.header_actions)
+        self.stop_key_box.pack(side="right", padx=(px(6), 0))
+        ttk.Label(self.stop_key_box, text="Touche", style="Small.TLabel").pack(
+            side="left", padx=(0, px(4)))
+        self.stop_key_picker = widgets.KeyPicker(self.stop_key_box, app, self.stop_key,
+                                                 compact=True, width=6)
+        self.stop_key_picker.pack(side="left")
+        widgets.Tooltip(self.stop_key_picker.button,
+                        "Touche pour tout couper, même en plein jeu")
         self.stop_button = ttk.Button(self.header_actions, text="⏹ Tout couper",
                                       command=self.stop_all)
         self.stop_button.pack(side="right")
@@ -362,10 +507,30 @@ class PadsPage(Page):
 
         self.grid_box = ttk.Frame(self.body)
         self.grid_box.bind("<Configure>", self._on_grid_width, add="+")
-        self.hint = WrapLabel(self.body, style="Small.TLabel",
-                              text="Les touches marchent même quand le jeu est au premier plan. "
-                                   "« Tout couper » arrête tous les sons d'un coup.")
+        self.hint = WrapLabel(self.body, style="Small.TLabel", text="")
+        self._missing_beep = float("-inf")
+        self._last_click: tuple[str, float] = ("", float("-inf"))  # (bouton, heure) : double-clic
+        self._show_hint()
         self.reload()
+
+    def hint_text(self) -> str:
+        key = str(self.app.cfg["hotkeys"].get("stop") or "") \
+            if isinstance(self.app.cfg.get("hotkeys"), dict) else ""
+        start = ("Les touches marchent même quand le jeu est au premier plan. Rappuie sur la "
+                 "touche d'un bouton pour l'arrêter. ")
+        if key == "pause":  # (à ne pas confondre avec le bouton « Pause » de l'appli)
+            return start + ("La touche Pause du clavier (en haut à droite, souvent « Pause Attn ») "
+                            "coupe tous les sons d'un coup.")
+        if key:
+            return start + f"La touche {key_label(key)} coupe tous les sons d'un coup."
+        return start + ("Pour tout couper en jeu, donne une touche à « Tout couper », en haut "
+                        "à droite.")
+
+    def _show_hint(self) -> None:
+        text = self.hint_text()
+        if getattr(self, "_hint_shown", None) != text:
+            self._hint_shown = text
+            self.hint.configure(text=text)
 
     # ------------------------------------------------------------------ lecture de la config
     def _pads(self) -> list[dict[str, Any]]:
@@ -402,11 +567,7 @@ class PadsPage(Page):
         key = str(pad.get("key") or "")
         if key:
             found = users.get(key) if users is not None else None
-            if found is None:
-                found = list(self.app.key_users(key))
-            others = [label for who, label in found if who != f"pad:{pad['id']}"]
-            if others:
-                return f"⚠ {key_label(key)} sert aussi pour {', '.join(others)}"
+            return key_note(self.app, pad, found)
         return ""
 
     def _refresh_tile(self, tile: PadTile, pad: dict[str, Any],
@@ -564,14 +725,24 @@ class PadsPage(Page):
 
     # ------------------------------------------------------------------ jouer, couper
     def play(self, pad_id: str) -> None:
-        """Clic sur un bouton : le son part dans le micro (lecture lancée hors du fil principal)."""
+        """Clic sur un bouton : le son part dans le micro, ou s'arrête s'il joue encore
+        (lecture lancée hors du fil principal ; même règle que la touche du bouton)."""
         app = self.app
         pad = app.cfg.pad(pad_id)
         if pad is None:
             self.reload()
             return
+        now = time.monotonic()
+        if self._last_click[0] == pad_id and now - self._last_click[1] < DOUBLE_CLICK:
+            return  # 2e clic d'un double-clic : le son vient de partir, on le laisse jouer
+        self._last_click = ("", float("-inf"))
         name = pad.get("label") or "Sans nom"
         path = self._path(pad)
+        engine = app.engine
+        if engine.pad_playing(pad_id):
+            app.run_bg(lambda: engine.press_pad(pad_id), lambda _r: None,
+                       lambda exc: self._report("Impossible d'arrêter ce son.", exc))
+            return
         if path is None:
             app.toast(f"Le bouton « {name} » n'a pas encore de son. Clique sur « Modifier » pour "
                       "lui en donner un.", "warn", 6000)
@@ -581,11 +752,11 @@ class PadsPage(Page):
                       "« Modifier » pour en choisir un autre.", "warn", 7000)
             self.reload()
             return
-        engine = app.engine
         lib = engine.library
+        self._last_click = (pad_id, now)  # (oublié si le son n'est pas parti : on peut réessayer)
 
         def work() -> tuple[bool, str]:
-            if engine.play_pad(pad_id):
+            if engine.press_pad(pad_id):
                 return True, ""
             try:  # le fichier est-il en cause ? (lecture de l'en-tête, hors du fil principal)
                 return False, str(lib.check(path) or "").strip()
@@ -596,6 +767,7 @@ class PadsPage(Page):
             ok, problem = result
             if ok:
                 return
+            self._forget_click(pad_id)
             kind, text, detail = app.status()
             # seulement l'explication : le titre du bandeau la répéterait (« le son… le son… »)
             detail = str(detail).strip() or f"{str(text).strip().rstrip('.')}."
@@ -611,11 +783,16 @@ class PadsPage(Page):
                           "journal d'activité, sur l'Accueil.", "error", 7000)
 
         def failed(exc: BaseException) -> None:
+            self._forget_click(pad_id)
             log.warning("Bouton : lecture impossible", exc_info=exc)
             app.toast(f"Le son du bouton « {name} » n'est pas parti. {app.error_text(exc)}",
                       "error", 7000)
 
         app.run_bg(work, done, failed)
+
+    def _forget_click(self, pad_id: str) -> None:
+        if self._last_click[0] == pad_id:
+            self._last_click = ("", float("-inf"))
 
     def stop_all(self) -> None:
         """« Tout couper » : arrête tous les sons en cours."""
@@ -851,6 +1028,41 @@ class PadsPage(Page):
                   justify="left").pack(anchor="w")
         row = ttk.Frame(sound)
         row.pack(anchor="w", pady=(px(8), 0))
+        ttk.Label(form, text="Place").grid(row=2, column=0, sticky="w", padx=(0, px(12)),
+                                           pady=(px(14), 0))
+        place = ttk.Frame(form)
+        place.grid(row=2, column=1, sticky="w", pady=(px(14), 0))
+        dlg.before_button = ttk.Button(  # type: ignore[attr-defined]
+            place, text="◀ Avant", command=lambda: moved(-1))
+        dlg.before_button.pack(side="left")  # type: ignore[attr-defined]
+        dlg.after_button = ttk.Button(  # type: ignore[attr-defined]
+            place, text="Après ▶", command=lambda: moved(1))
+        dlg.after_button.pack(side="left", padx=(px(8), 0))  # type: ignore[attr-defined]
+        place_label = ttk.Label(place, text="", style="Small.TLabel")
+        place_label.pack(side="left", padx=(px(10), 0))
+        dlg.place_label = place_label  # type: ignore[attr-defined]
+        widgets.Tooltip(dlg.before_button,  # type: ignore[attr-defined]
+                        "Mettre ce bouton une place avant (vers le début de la page)")
+        widgets.Tooltip(dlg.after_button,  # type: ignore[attr-defined]
+                        "Mettre ce bouton une place après (vers la fin de la page)")
+        # « Annuler » remet aussi le bouton à sa place d'avant (la grille change tout de suite)
+        pads_list = app.cfg.get("pads")
+        order_before = list(pads_list) if isinstance(pads_list, list) else None
+
+        def show_place() -> None:
+            order = [p["id"] for p in self._pads()]
+            where = order.index(pad_id) if pad_id in order else -1
+            dlg.before_button.state(  # type: ignore[attr-defined]
+                ["!disabled"] if where > 0 else ["disabled"])
+            dlg.after_button.state(  # type: ignore[attr-defined]
+                ["!disabled"] if 0 <= where < len(order) - 1 else ["disabled"])
+            place_label.configure(text=f"{where + 1} sur {len(order)}" if where >= 0 else "")
+
+        def moved(step: int) -> None:
+            self.move(pad_id, step)
+            show_place()
+
+        show_place()
         hint = "« Écouter » joue le son dans ton casque seulement, pas dans ton micro."
         error = ttk.Label(dlg.body, text=widgets.fr(hint), style="Small.TLabel",
                           wraplength=px(460), justify="left")
@@ -892,6 +1104,7 @@ class PadsPage(Page):
         result = dlg.wait()
         self._stop_preview()
         if not isinstance(result, tuple):
+            self._undo_moves(order_before)
             return
         action, label = result
         pad = app.cfg.pad(pad_id)
@@ -905,6 +1118,43 @@ class PadsPage(Page):
             self.trim(pad_id)
         elif action == "file":
             self.change_file(pad_id)
+
+    def _undo_moves(self, order_before: list[Any] | None) -> None:
+        """« Annuler » dans « Modifier » : les boutons reprennent l'ordre d'avant, s'il a changé
+        (et seulement si la liste a encore les mêmes boutons)."""
+        pads = self.app.cfg.get("pads")
+        if order_before is None or not isinstance(pads, list) or pads == order_before:
+            return
+        if len(pads) != len(order_before) or any(
+                not any(p is q for q in pads) for p in order_before):
+            return
+        pads[:] = order_before
+        self._changed()
+
+    def move(self, pad_id: str, step: int) -> bool:
+        """Déplace un bouton d'une place (``step`` = -1 : plus tôt, +1 : plus loin) dans la
+        grille. Attention : avec deux boutons sur la même touche, c'est le premier qui part
+        (les avertissements des cases sont refaits). Faux s'il ne peut pas bouger."""
+        pads = self.app.cfg.get("pads", [])
+        if not isinstance(pads, list):
+            return False
+        index = next((i for i, p in enumerate(pads)
+                      if isinstance(p, dict) and p.get("id") == pad_id), None)
+        if index is None:
+            return False
+        # le voisin : la prochaine vraie case dans ce sens (une entrée abîmée ne compte pas)
+        other = index + step
+        while 0 <= other < len(pads) and not (isinstance(pads[other], dict)
+                                             and isinstance(pads[other].get("id"), str)):
+            other += step
+        if not 0 <= other < len(pads):
+            return False
+        pads[index], pads[other] = pads[other], pads[index]
+        self._changed()
+        tile = self.tiles.get(pad_id)
+        if tile is not None and self.scroller is not None:
+            self.after(60, lambda: self.scroller.see(tile) if tile.winfo_exists() else None)
+        return True
 
     def preview(self, pad_id: str) -> None:
         """Fait écouter le son d'un bouton dans le casque seulement (jamais dans le micro)."""
@@ -1041,6 +1291,7 @@ class PadsPage(Page):
                 trashed = moved if moved != path else None
                 if trashed is not None:
                     self._moved[self._file_key(path)] = trashed
+                    remember_trashed(cfg, pad, trashed)  # pour le refaire depuis la corbeille
             except LibraryError as exc:
                 log.warning("Son du bouton non déplacé à la corbeille : %s", exc)
         self._changed(files=True)
@@ -1049,6 +1300,7 @@ class PadsPage(Page):
         def undo() -> None:
             if cfg.pad(pad_id) is not None:
                 return
+            forget_trashed(cfg, trashed)
             problem = self._bring_back(pad, path, trashed)
             key = str(pad.get("key") or "")
             if key and any(who == "ptt_key" for who, _ in app.key_users(key)):
@@ -1146,9 +1398,35 @@ class PadsPage(Page):
                 self._clear_playing()  # un son de tir vient de prendre la place
         elif kind == "hotkey" and payload == "stop":
             self._clear_playing()  # « couper tous les sons » au clavier
+        elif kind == "pad_stopped":
+            self._clear_playing()  # rappui sur la touche d'un bouton qui jouait : tout s'arrête
+        elif kind == "pad_missing":
+            self._say_missing(payload)
         elif kind in ("library", "audio", "audio_problem"):
             self.reload()
         elif kind == "config":
-            if payload is None or payload in ("fire_key", "ptt_key") or (
+            if payload is None or payload in ("fire_key", "ptt_key", "one_at_a_time") or (
                     isinstance(payload, str) and payload.startswith("hotkeys.")):
+                self._show_hint()
                 self.reload()
+
+    def _say_missing(self, payload: Any) -> None:
+        """La touche d'un bouton sans son a été appuyée (en jeu, le plus souvent) : la case le
+        montre, un message le dit, et un petit son part dans le casque (jamais dans le micro).
+        Le moteur ne l'envoie pas plus d'une fois toutes les quelques secondes par bouton."""
+        info = payload if isinstance(payload, dict) else {}
+        self.reload()
+        name = str(info.get("label") or "Sans nom")
+        file = str(info.get("file") or "")
+        if file:
+            text = (f"Le son du bouton « {name} » est introuvable ({file}). Clique sur "
+                    "« Modifier » pour en choisir un autre.")
+        else:
+            text = (f"Le bouton « {name} » n'a pas encore de son. Clique sur « Modifier » pour "
+                    "lui en donner un.")
+        self.app.toast(text, "warn", 7000)
+        now = time.monotonic()
+        feedback = getattr(self.app, "_feedback", None)  # (petit son « rien » du socle)
+        if callable(feedback) and now - self._missing_beep >= MISSING_BEEP_EVERY:
+            self._missing_beep = now
+            feedback("nothing")

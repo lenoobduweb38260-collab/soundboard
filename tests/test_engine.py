@@ -517,7 +517,7 @@ def test_pad_with_unreadable_file_and_without_audio(tmp_path):
 def test_hotkeys_for_the_interface_are_only_forwarded(tmp_path):
     cfg, eng, now = _engine2(tmp_path)
     actions = eng.hotkey_actions()
-    assert set(actions) == {"f6", "f7", "f8", "f9", "f10"}  # « stop » n'a pas de touche par défaut
+    assert set(actions) == {"f6", "f7", "f8", "f9", "f10", "pause"}  # Pause : « tout couper »
     actions["f6"]()
     assert _drain(eng) == [("hotkey", "save_capture")]
     cfg["hotkeys"]["stop"] = "f11"
@@ -530,6 +530,160 @@ def test_hotkeys_for_the_interface_are_only_forwarded(tmp_path):
     # raccourci vidé ou abîmé : simplement absent
     cfg["hotkeys"].update({"play": "", "toggle": None, "stop": "  "})
     assert set(eng.hotkey_actions()) == {"f6", "f7", "f10"}
+
+
+# ------------------------------------------------------------------ boutons : rappui, touche stop
+def test_stop_key_is_given_once_when_free(tmp_path):
+    """« Couper tous les sons » reçoit la touche Pause une fois (installation neuve, ou config
+    d'avant où elle était vide), jamais si Pause sert déjà ; enlevée ensuite, elle ne revient pas."""
+    cfg = Config(tmp_path / "config.json")
+    assert cfg["hotkeys"]["stop"] == "" and cfg["stop_key_given"] is False
+    Engine(cfg)
+    assert cfg["hotkeys"]["stop"] == "pause" and cfg["stop_key_given"] is True
+    cfg["hotkeys"]["stop"] = ""  # le joueur l'enlève
+    cfg.save()
+    again = Config(tmp_path / "config.json")
+    Engine(again)
+    assert again["hotkeys"]["stop"] == ""
+    # config d'avant (2.1.0) : touche vide, pas de repère -> Pause donnée
+    import json
+    old = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    old.pop("stop_key_given")
+    (tmp_path / "config.json").write_text(json.dumps(old), encoding="utf-8")
+    cfg = Config(tmp_path / "config.json")
+    Engine(cfg)
+    assert cfg["hotkeys"]["stop"] == "pause"
+    # Pause déjà prise (un bouton, la touche pour parler, un raccourci) : rien ne change
+    for where in ("pad", "ptt_key", "hotkey"):
+        cfg = Config(tmp_path / f"{where}.json")
+        if where == "pad":
+            cfg.add_pad("Klaxon", "pads/k.wav", "Pause")
+        elif where == "ptt_key":
+            cfg["ptt_key"] = "pause"
+        else:
+            cfg["hotkeys"]["play"] = "pause"
+        Engine(cfg)
+        assert cfg["hotkeys"]["stop"] == "" and cfg["stop_key_given"] is True
+    # une touche déjà choisie par le joueur est gardée
+    cfg = Config(tmp_path / "mien.json")
+    cfg["hotkeys"]["stop"] = "f11"
+    Engine(cfg)
+    assert cfg["hotkeys"]["stop"] == "f11"
+
+
+def test_pressing_a_playing_pad_again_stops_it(tmp_path):
+    """BOUTONS-1 : rappuyer sur la touche d'un bouton qui joue l'ARRÊTE (avant : il repartait
+    du début, et une musique de 5 min ne s'arrêtait qu'en sortant du jeu)."""
+    cfg, eng, now = _engine2(tmp_path, ptt_key="v")
+    eng.ptt = FakePTT()
+    eng.audio.duration = 300.0
+    _write_wav(cfg.pads_path / "musique.wav")
+    _write_wav(cfg.pads_path / "rire.wav")
+    music = cfg.add_pad("Musique", "pads/musique.wav", "f13")
+    rire = cfg.add_pad("Rire", "pads/rire.wav", "f14")
+    im = InputManager()
+    eng.bind_inputs(im)
+    im._dispatch("f13")
+    eng.audio.busy = True  # la musique joue
+    assert eng.audio.names() == ["musique.wav"] and eng.pad_playing(music["id"])
+    _drain(eng)
+    now[0] += 3
+    im._dispatch("f13")  # rappui : arrêt, pas de 2e lecture
+    assert eng.audio.names() == ["musique.wav"]
+    assert eng.audio.stops[-1] is False  # (l'écoute d'un son dans l'éditeur continue)
+    assert eng.ptt.held is None and eng._playing == ("", 0.0)
+    assert _drain(eng) == [("pad_stopped", {"pad": music["id"], "label": "Musique"})]
+    assert not eng.pad_playing(music["id"])
+    im._dispatch("f13")  # encore : elle repart
+    assert eng.audio.names() == ["musique.wav", "musique.wav"]
+    # un AUTRE bouton pendant la musique : il la remplace (un son à la fois), il ne l'arrête pas
+    eng.audio.busy = True
+    im._dispatch("f14")
+    eng.audio.busy = True  # (le faux son n'est plus « en cours » après la coupure)
+    assert eng.audio.names()[-1] == "rire.wav" and eng.pad_playing(rire["id"])
+    assert not eng.pad_playing(music["id"])
+    # le son est fini (ou coupé par quelqu'un d'autre) : la touche le relance
+    eng.audio.busy = False
+    assert eng.press_pad(rire["id"]) == "played"
+    now[0] += 301
+    eng.audio.busy = True
+    assert eng.press_pad(rire["id"]) == "played"  # 300 s plus tard : fini, donc rejoué
+    eng.audio.busy = True
+    assert eng.press_pad(rire["id"]) == "stopped"
+    assert eng.press_pad("inconnu") == ""
+
+
+def test_pressing_again_without_one_at_a_time_does_not_stack_a_copy(tmp_path):
+    """« Un son à la fois » décoché : avant, le rappui lançait une 2e copie par-dessus la 1re
+    (écho pour les coéquipiers, touche pour parler tenue jusqu'au bout)."""
+    cfg, eng, now = _engine2(tmp_path, ptt_key="v", one_at_a_time=False)
+    eng.ptt = FakePTT()
+    eng.audio.duration = 60.0
+    _write_wav(cfg.pads_path / "musique.wav")
+    music = cfg.add_pad("Musique", "pads/musique.wav", "f15")
+    assert eng.press_pad(music["id"]) == "played"
+    eng.audio.busy = True
+    now[0] += 2
+    assert eng.press_pad(music["id"]) == "stopped"
+    assert len(eng.audio.played) == 1 and eng.ptt.held is None
+    # « Tout couper » oublie aussi les boutons en cours
+    assert eng.press_pad(music["id"]) == "played"
+    eng.audio.busy = True
+    eng.stop_sounds()
+    eng.audio.busy = True  # (un autre son joue encore)
+    assert eng.press_pad(music["id"]) == "played"
+
+
+def test_restarting_the_sound_forgets_the_pads_that_were_playing(tmp_path):
+    """« Relancer le son » perd les sons en cours : la musique n'est plus « en cours ». Sinon,
+    un son de tir lancé après la relance rendait le flux occupé, et la touche de la musique
+    coupait ce son de tir au lieu de rejouer la musique."""
+    cfg, eng, now = _engine2(tmp_path, auto_restart_audio=False)
+    eng.audio.duration = 60.0
+    _write_wav(cfg.pads_path / "musique.wav")
+    music = cfg.add_pad("Musique", "pads/musique.wav", "f15")
+    assert eng.press_pad(music["id"]) == "played"
+    eng.restart_audio()
+    eng.audio.busy = True  # un autre son (un tir) joue depuis la relance
+    now[0] += 2
+    assert not eng.pad_playing(music["id"])
+    assert eng.press_pad(music["id"]) == "played"
+
+
+def test_pad_on_the_push_to_talk_key_is_not_wired(tmp_path):
+    """L'appli appuie elle-même la touche pour parler pendant un son : un bouton sur cette
+    touche s'arrêterait aussitôt lancé (rappui). Il n'est donc pas branché."""
+    cfg, eng, now = _engine2(tmp_path, ptt_key="V")
+    _write_wav(cfg.pads_path / "a.wav")
+    cfg.add_pad("Sur parler", "pads/a.wav", "v")
+    ok = cfg.add_pad("Ok", "pads/a.wav", "f13")
+    assert set(eng.pad_actions()) == {"f13"}
+    eng.pad_actions()["f13"]()
+    assert [e[1]["pad"] for e in _drain(eng) if e[0] == "played"] == [ok["id"]]
+
+
+def test_missing_pad_sound_is_told_to_the_interface(tmp_path):
+    """BOUTONS-4 : la touche d'un bouton dont le son a disparu ne faisait rien, sans aucun
+    signal (seulement une ligne de journal). L'interface reçoit maintenant ``pad_missing``,
+    au plus une fois toutes les 3 s par bouton."""
+    cfg, eng, now = _engine2(tmp_path)
+    wav = cfg.pads_path / "la880.wav"
+    _write_wav(wav)
+    pad = cfg.add_pad("La 880", "pads/la880.wav", "f14")
+    empty = cfg.add_pad("Vide", "", "f16")
+    wav.unlink()
+    assert eng.press_pad(pad["id"]) == ""
+    events = _drain(eng)
+    assert ("log", "Le son du bouton « La 880 » est introuvable (la880.wav).") in events
+    assert ("pad_missing", {"pad": pad["id"], "label": "La 880", "file": "la880.wav"}) in events
+    now[0] += 1
+    assert eng.press_pad(pad["id"]) == ""  # martelé : le journal oui, le signal non
+    assert [k for k, _ in _drain(eng)] == ["log"]
+    now[0] += 3
+    eng.press_pad(pad["id"])
+    assert "pad_missing" in [k for k, _ in _drain(eng)]
+    eng.press_pad(empty["id"])
+    assert ("pad_missing", {"pad": empty["id"], "label": "Vide", "file": ""}) in _drain(eng)
 
 
 def test_bind_inputs_wires_hotkeys_pads_and_fire_key(tmp_path):
