@@ -767,3 +767,21 @@ def test_second_try_does_not_bring_back_a_sound_deleted_meanwhile(tmp_path):
     config_mod.copy_old_install(old, data)
     assert not (here / "ma_voix.wav").exists() and (trash / "ma_voix.wav").exists()
     assert (here / "garde.wav").read_bytes() == b"RIFF-GARDE"
+
+
+def test_second_try_does_not_give_a_new_shortcut_a_key_taken_in_the_old_version(tmp_path):
+    """Comme à la première reprise : un raccourci que l'ancienne version ne connaissait pas ne
+    prend pas une touche que le joueur y avait choisie (sinon F6 = parler ET garder le son)."""
+    old = _old_install(tmp_path / "ancien")
+    (old / "config.json").write_text(json.dumps({"ptt_key": "f6", "hotkeys": {"play": "f2"}}),
+                                     "utf-8")
+    first = tmp_path / "premier"
+    config_mod.copy_old_install(old, first)
+    data = tmp_path / "Local" / "WT Soundboard"
+    Config(data / "config.json").save()  # l'appli a démarré vide après une reprise ratée
+    config_mod.copy_old_install(old, data)
+    for folder in (first, data):
+        got = Config(folder / "config.json")
+        assert got["ptt_key"] == "f6" and got["hotkeys"]["play"] == "f2"
+        assert got["hotkeys"]["save_capture"] == ""  # f6 est déjà la touche pour parler
+        assert got["hotkeys"]["toggle"] == DEFAULTS["hotkeys"]["toggle"]

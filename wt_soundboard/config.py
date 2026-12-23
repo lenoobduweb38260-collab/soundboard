@@ -459,7 +459,9 @@ def merge_old_settings(old: dict[str, Any], current: dict[str, Any]) -> dict[str
     hotkeys = dict(old.get("hotkeys") or {}) if isinstance(old.get("hotkeys"), dict) else {}
     mine = current.get("hotkeys") if isinstance(current.get("hotkeys"), dict) else {}
     for name, key in mine.items():
-        if key != DEFAULTS["hotkeys"].get(name) or name not in hotkeys:
+        # (un raccourci resté comme au départ et inconnu de l'ancienne version n'est pas noté :
+        # Config le remet, sauf s'il vole une touche choisie là-bas)
+        if key != DEFAULTS["hotkeys"].get(name):
             hotkeys[name] = key
     if "hotkeys" in old or "hotkeys" in current:
         merged["hotkeys"] = hotkeys
