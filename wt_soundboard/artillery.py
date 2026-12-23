@@ -28,6 +28,7 @@ __all__ = [
     "second_opinion",
     "parse_grid", "grid_distance", "grid_cell_size", "pixel_distance", "scale_from_square",
     "parse_distance", "GRID_SQUARE_M", "TILT_LIMIT_MIL", "HEIGHT_LIMIT_M", "APPROX_MESSAGE",
+    "MEASURE_SLACK", "END_OF_RANGE_MESSAGE",
 ]
 
 
@@ -71,11 +72,17 @@ APPROX_MESSAGE: str = ("Valeur approximative : la cible est plus haute que toi e
                        "Fais un tir d'essai, puis corrige.")
 
 
+# Factions du jeu (mise à jour 22). Canada (mise à jour 20, Juno Beach) : même artillerie fixe que le
+# Royaume-Uni ; Afrikakorps (cartes d'Afrique : Tobruk, El Alamein) : même artillerie fixe que
+# l'Allemagne (tables CAN = GB et AFRIKA KORPS rangé avec GER chez l1tku/hll-arty-map-calculator,
+# canons automoteurs « Canada: Churchill AVRE » et « DAK: Panzer III Ausf.N » chez l1tku/hll-spa-calculator).
 FACTIONS: dict[str, str] = {
     "us": "États-Unis",
     "ger": "Allemagne",
+    "dak": "Afrikakorps (Afrique)",
     "urss": "Union soviétique",
     "gb": "Royaume-Uni",
+    "can": "Canada",
 }
 
 # Ce que voit le joueur (une phrase simple) ; le détail des sources est dans ``SOURCES``.
@@ -90,6 +97,8 @@ SOURCES: list[str] = [
     "Recoupement : formules simples d'IanRos pour les canons automoteurs (patch 19.1). "
     "La formule de wagner-12 (février 2026, avant le patch 19.1) ne correspond plus au viseur actuel : "
     "elle n'est pas utilisée.",
+    "Factions Canada et Afrikakorps, taille des cartes : l1tku/hll-arty-map-calculator v1.4.7 "
+    "(licence MIT, « Update 22 ») et README de l1tku/hll-spa-calculator.",
 ]
 
 # Carte de HLL : colonnes A–J, lignes 1–10, une case = 200 m.
@@ -174,6 +183,8 @@ _SPA: dict[str, _Spa] = {
         tail_max_m=250, tail_cap_deg=14.42, hm_m=0.94, turret=(-89, 356), min_dist=17,
         ianros=(1.04456, -4.860, 100, 250)),
 }
+
+_SPA["spa_avre_can"] = _SPA["spa_avre"]   # le Canada a le même char que le Royaume-Uni
 
 _SPA_G = 9.8                # SPA_G
 _SPA_MIL_DEG = 0.05625      # SPA_MIL_DEG : 1 millième = 0,05625° (6400 par tour)
@@ -449,9 +460,10 @@ def gun_note(gun: Gun, tilt_mil: float = 0.0) -> str:
     return text + (" " + extra if extra else "")
 
 
-def _fixed_gun(key: str, faction: str) -> Gun:
+def _fixed_gun(key: str, faction: str, extra: str = "") -> Gun:
     return Gun(key=key, label=f"Artillerie fixe — {FACTIONS[faction]}", faction=faction, kind="fixe",
-               min_m=_FIXED_MIN_M, max_m=_FIXED_MAX_M, needs_tilt=False, note=_NOTE_FIXE)
+               min_m=_FIXED_MIN_M, max_m=_FIXED_MAX_M, needs_tilt=False,
+               note=_NOTE_FIXE + (" " + extra if extra else ""))
 
 
 def _spa_gun(key: str, name: str, faction: str, extra: str = "") -> Gun:
@@ -461,19 +473,25 @@ def _spa_gun(key: str, name: str, faction: str, extra: str = "") -> Gun:
 
 
 # formule fixe utilisée par chaque pièce fixe
-_FIXED_OF: dict[str, str] = {"fixe_us": "us_ger", "fixe_ger": "us_ger", "fixe_urss": "urss", "fixe_gb": "gb"}
+_FIXED_OF: dict[str, str] = {"fixe_us": "us_ger", "fixe_ger": "us_ger", "fixe_dak": "us_ger",
+                             "fixe_urss": "urss", "fixe_gb": "gb", "fixe_can": "gb"}
 
 GUNS: dict[str, Gun] = {g.key: g for g in (
     _fixed_gun("fixe_us", "us"),
     _spa_gun("spa_sherman105", "Sherman M4A3 (105)", "us"),
     _fixed_gun("fixe_ger", "ger"),
     _spa_gun("spa_sturmpanzer", "Sturmpanzer IV", "ger"),
-    _spa_gun("spa_panzer3n", "Panzer III Ausf. N", "ger", "Char de l'Afrikakorps."),
+    # (clé « spa_panzer3n » gardée : une config d'avant reste valable, la pièce passe à l'Afrikakorps)
+    _fixed_gun("fixe_dak", "dak", "Même canon que l'Allemagne."),
+    _spa_gun("spa_panzer3n", "Panzer III Ausf. N", "dak"),
     _fixed_gun("fixe_urss", "urss"),
     _spa_gun("spa_kv2", "KV-2", "urss"),
     _fixed_gun("fixe_gb", "gb"),
     _spa_gun("spa_bishop", "Bishop", "gb"),
-    _spa_gun("spa_avre", "Churchill AVRE", "gb", "Mortier à très courte portée. Le Canada a le même char."),
+    _spa_gun("spa_avre", "Churchill AVRE", "gb", "Mortier à très courte portée."),
+    _fixed_gun("fixe_can", "can", "Même canon que le Royaume-Uni."),
+    _spa_gun("spa_avre_can", "Churchill AVRE", "can",
+             "Mortier à très courte portée. Même char que le Royaume-Uni."),
 )}
 
 
@@ -503,7 +521,17 @@ def _fail(message: str, lo: float, hi: float) -> Solution:
                     min_m=float(lo), max_m=float(hi), flight_s=None)
 
 
-def solve(gun_key: str, distance_m: float, *, tilt_mil: float = 0.0, height_diff_m: float = 0.0) -> Solution:
+# Mesure (cases ou carte) : sur 14 cartes sur 21, la carte fait 1 984 m et non 2 000 m (cases de 198,4 m
+# d'après l1tku/hll-arty-map-calculator, js/maps.js). Une vraie distance de 1 600 m y est mesurée
+# jusqu'à 1 613 m : pour l'artillerie fixe, une distance MESURÉE jusqu'à 1 % au-delà du bout de la
+# portée est tirée au bout de la portée, avec ``END_OF_RANGE_MESSAGE``. Tapée à la main : refusée.
+MEASURE_SLACK: float = 0.01
+END_OF_RANGE_MESSAGE: str = ("Tout au bout de la portée : réglé pour 1600 m. "
+                             "Fais un tir d'essai, puis corrige.")
+
+
+def solve(gun_key: str, distance_m: float, *, tilt_mil: float = 0.0, height_diff_m: float = 0.0,
+          measured: bool = False) -> Solution:
     """Millièmes à régler pour toucher à ``distance_m`` mètres.
 
     ``tilt_mil`` : le nombre rouge du viseur d'un canon automoteur (pente du char ; + nez en l'air, − nez en bas).
@@ -512,6 +540,9 @@ def solve(gun_key: str, distance_m: float, *, tilt_mil: float = 0.0, height_diff
     donne ``in_range=False`` et un message.
     Canon automoteur, cible plus haute et tir court : le nombre est rendu avec ``approx=True`` et
     ``message=APPROX_MESSAGE`` (à afficher avec le nombre).
+    ``measured`` : la distance vient d'une mesure (cases, carte), pas de la main du joueur. Artillerie
+    fixe un peu au-delà du bout de la portée (``MEASURE_SLACK``) : tir au bout de la portée, avec
+    ``approx=True`` et ``message=END_OF_RANGE_MESSAGE``.
     """
     gun = GUNS.get(gun_key) if isinstance(gun_key, str) else None
     if gun is None:
@@ -523,6 +554,10 @@ def solve(gun_key: str, distance_m: float, *, tilt_mil: float = 0.0, height_diff
         return _fail("Donne une distance en mètres, plus grande que zéro.", gun.min_m, gun.max_m)
     try:
         if gun.kind == "fixe":
+            if measured and gun.max_m < dist <= gun.max_m * (1 + MEASURE_SLACK):
+                end = _solve_fixed(gun, gun.max_m)
+                end.message, end.approx = END_OF_RANGE_MESSAGE, True
+                return end
             return _solve_fixed(gun, dist)
         return _solve_spa(gun, dist, _to_float(tilt_mil), _to_float(height_diff_m))
     except (ArithmeticError, ValueError):   # filet de sécurité : jamais d'exception vers l'appelant

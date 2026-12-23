@@ -1,8 +1,10 @@
 """Fenêtre « Mesurer sur la carte » (artillerie de Hell Let Loose).
 
 On affiche en plein écran une photo de l'écran (le joueur a sa carte ouverte dans le jeu) et il
-clique dessus : d'abord un trait le long d'un côté de case (= 200 m) pour l'échelle, puis sa
-pièce, puis la cible. La distance et les millièmes s'affichent à côté du curseur.
+clique dessus : d'abord un trait sur une ligne de la grille, sur une ou plusieurs cases (une case
+= 200 m), pour l'échelle, puis sa pièce, puis la cible. La distance et les millièmes s'affichent
+à côté du curseur. La place de la pièce n'est reprise que si elle a été posée il y a peu, pour la
+même pièce (``GUN_MEMORY_S``) : sur une autre carte, elle est ailleurs.
 
 L'appli ne lit rien toute seule sur l'image et n'envoie ni touche ni clic.
 
@@ -10,13 +12,15 @@ L'appli ne lit rien toute seule sur l'image et n'envoie ni touche ni clic.
     MapMeasure(app, image, monitor, gun_key="fixe_us", on_result=lambda metres: ...)
 
 Réglages gardés dans la config :
-- ``arty_scale`` = {"screen": [largeur, hauteur], "m_per_px": mètres par pixel} ;
-- ``arty_map_gun`` = {"screen": [largeur, hauteur], "pos": [x, y]} (la pièce sur la carte).
+- ``arty_scale`` = {"screen": [largeur, hauteur], "m_per_px": mètres par pixel, "squares": cases du trait} ;
+- ``arty_map_gun`` = {"screen": [largeur, hauteur], "pos": [x, y], "t": heure de la pose (secondes),
+  "gun": clé de la pièce} (la pièce sur la carte).
 """
 
 from __future__ import annotations
 
 import math
+import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
@@ -25,7 +29,9 @@ from wt_soundboard import artillery
 from wt_soundboard.ui import flags, overlay, theme, widgets
 from wt_soundboard.ui.theme import px
 
-MIN_SCALE_PX = 20  # un trait plus court ne peut pas être un côté de case
+MIN_SCALE_PX = 20  # moins que ça par case : le trait ne peut pas suivre une case
+MAX_SQUARES = 10  # la carte fait 10 cases de côté
+GUN_MEMORY_S = 10 * 60  # la place de la pièce n'est reprise que si elle a été posée il y a moins que ça
 GRAB_RADIUS = 16  # à moins de ça du rond de la pièce, on l'attrape pour la déplacer
 CORNERS = (("nw", 0.0, 0.0), ("ne", 1.0, 0.0), ("se", 1.0, 1.0), ("sw", 0.0, 1.0))
 
@@ -38,14 +44,20 @@ LABEL_BG = "#101214"
 LABEL_FG = "#ffffff"
 
 STEP_SCALE = ("Étape 1 sur 3 : l'échelle",
-              "Maintiens le clic et tire un trait bien droit le long d'UN côté d'une case de "
-              "la carte (une case = 200 m). Relâche au bout.")
+              "Maintiens le clic et tire un trait bien droit sur une ligne de la grille, d'un "
+              "coin de case à un autre. Relâche au bout. Plus ton trait est long, plus c'est "
+              "juste : prends plusieurs cases si tu peux, et dis combien juste en dessous.")
+SQUARES_LABEL = "Ton trait couvre combien de cases ?"
 STEP_GUN = ("Étape 2 sur 3 : ta pièce",
             "Clique à l'endroit où se trouve ta pièce (le rond bleu se pose là).")
 STEP_TARGET = ("Étape 3 sur 3 : la cible",
                "Clique sur la cible ou sur le ping. Tu peux recliquer autant que tu veux. "
                "Pour déplacer ta pièce, tire le rond bleu.")
+STEP_TARGET_KEPT = ("Étape 3 sur 3 : la cible",
+                    "Ta pièce est-elle toujours sous le rond bleu ? Si elle a bougé, tire le rond "
+                    "bleu dessus. Puis clique sur la cible ou sur le ping.")
 TOO_SHORT = "Trait trop court : recommence en suivant tout un côté de case."
+TOO_SHORT_SQUARES = ("Trait trop court pour {n} cases : recommence, ou dis moins de cases.")
 HONEST = ("L'appli ne lit pas le ping toute seule : tu cliques dessus. Si tu zoomes ou "
           "déplaces ta carte dans le jeu, refais l'échelle et replace ta pièce.")
 CAPTURE_FAILED = ("Impossible de prendre une photo de ton écran. Réessaie ; si ça continue, "
@@ -196,8 +208,38 @@ def valid_scale(value: Any, size: tuple[int, int]) -> float | None:
     return scale if math.isfinite(scale) and 0.0 < scale < 1000.0 else None
 
 
+def saved_squares(value: Any) -> int:
+    """Nombre de cases du dernier trait d'échelle (1 par défaut)."""
+    try:
+        squares = value["squares"]
+        if isinstance(squares, bool) or not isinstance(squares, (int, float)):
+            return 1
+        squares = int(squares)
+    except (TypeError, KeyError, ValueError, IndexError, OverflowError):
+        return 1
+    return squares if 1 <= squares <= MAX_SQUARES else 1
+
+
+def recent_gun_pos(value: Any, size: tuple[int, int], gun_key: str,
+                   now: float | None = None) -> tuple[float, float] | None:
+    """Place de la pièce à reprendre : même écran, même pièce, posée il y a moins de
+    ``GUN_MEMORY_S`` secondes. Sinon None : sur une nouvelle carte, la pièce est ailleurs."""
+    pos = valid_gun_pos(value, size)
+    if pos is None:
+        return None
+    try:
+        placed = float(value["t"])
+        same_gun = value.get("gun") == gun_key
+    except (TypeError, KeyError, ValueError, OverflowError, AttributeError):
+        return None
+    age = (time.time() if now is None else now) - placed
+    if not same_gun or not math.isfinite(age) or not 0 <= age <= GUN_MEMORY_S:
+        return None
+    return pos
+
+
 def valid_gun_pos(value: Any, size: tuple[int, int]) -> tuple[float, float] | None:
-    """Place de la pièce mémorisée pour cette taille d'écran, ou None."""
+    """Place de la pièce mémorisée pour cette taille d'écran, ou None (sans regarder son âge)."""
     try:
         if [int(v) for v in value["screen"]] != [int(size[0]), int(size[1])]:
             return None
@@ -287,7 +329,11 @@ class MapMeasure(tk.Toplevel):
         cfg = app.cfg
         self.m_per_px: float | None = None if force_scale else valid_scale(
             cfg.get("arty_scale"), self.size)
-        self.gun_pos: tuple[float, float] | None = valid_gun_pos(cfg.get("arty_map_gun"), self.size)
+        self.gun_pos: tuple[float, float] | None = recent_gun_pos(cfg.get("arty_map_gun"),
+                                                                  self.size, gun_key)
+        self.gun_kept = self.gun_pos is not None  # reprise d'une mesure d'il y a peu : à vérifier
+        self.squares = saved_squares(cfg.get("arty_scale"))
+        self._scale_length: float | None = None  # trait d'échelle tiré dans cette fenêtre (pixels)
         self.target: tuple[float, float] | None = None
         self.distance: float | None = None  # dernière distance validée par un clic
         self.mode = "scale"
@@ -345,6 +391,14 @@ class MapMeasure(tk.Toplevel):
         width = px(430)
         self.help_label = ttk.Label(inner, text="", wraplength=width, justify="left")
         self.help_label.pack(fill="x", pady=(px(6), 0))
+        self.squares_row = ttk.Frame(inner)
+        ttk.Label(self.squares_row, text=SQUARES_LABEL).pack(side="left")
+        self.squares_var = tk.StringVar(master=self, value=str(self.squares))
+        self.squares_box = ttk.Spinbox(self.squares_row, from_=1, to=MAX_SQUARES, increment=1,
+                                       width=3, state="readonly", textvariable=self.squares_var,
+                                       command=self._squares_changed)
+        self.squares_box.pack(side="left", padx=(px(8), 0))
+        self.squares_row.pack(fill="x", pady=(px(6), 0))
         self.result_label = ttk.Label(inner, text="", style="Title.TLabel")
         self.result_detail = ttk.Label(inner, text="", wraplength=width, justify="left")
         self.error_label = ttk.Label(inner, text="", style="Error.TLabel", wraplength=width,
@@ -382,10 +436,17 @@ class MapMeasure(tk.Toplevel):
     # ------------------------------------------------------------ étapes
     def set_mode(self, mode: str) -> None:
         self.mode = mode
-        title, text = {"scale": STEP_SCALE, "gun": STEP_GUN}.get(mode, STEP_TARGET)
+        title, text = {"scale": STEP_SCALE, "gun": STEP_GUN}.get(
+            mode, STEP_TARGET_KEPT if self.gun_kept else STEP_TARGET)
         self.step_label.configure(text=title)
         self.help_label.configure(text=widgets.fr(text))
         self._set_error("")
+        # (le nombre de cases : avant le trait, et après pour le corriger tant que la fenêtre est là)
+        if mode == "scale" or self._scale_length is not None:
+            if not self.squares_row.winfo_manager():
+                self.squares_row.pack(fill="x", pady=(px(6), 0), after=self.help_label)
+        elif self.squares_row.winfo_manager():
+            self.squares_row.pack_forget()
         self.gun_button.state(["!disabled"] if mode == "target" else ["disabled"])
         self.scale_button.state(["disabled"] if mode == "scale" else ["!disabled"])
         if self.m_per_px:
@@ -395,6 +456,33 @@ class MapMeasure(tk.Toplevel):
         else:
             self.scale_label.configure(text="Échelle : pas encore réglée.")
         self._draw()
+
+    def _squares_changed(self) -> None:
+        """Nombre de cases du trait changé : l'échelle (et la mesure en cours) suit."""
+        try:
+            squares = int(self.squares_var.get())
+        except (TypeError, ValueError):
+            squares = self.squares
+        squares = min(max(squares, 1), MAX_SQUARES)
+        if self._scale_length is not None and self.mode != "scale":
+            if self._scale_length / squares < MIN_SCALE_PX:
+                self.squares_var.set(str(self.squares))
+                self._set_error(TOO_SHORT_SQUARES.format(n=squares))
+                return
+            self.squares = squares
+            self._save_scale(self._scale_length)
+            self.set_mode(self.mode)
+            if self.target is not None:
+                self._set_target(self.target)
+            return
+        self.squares = squares
+        self._draw()
+
+    def _save_scale(self, length: float) -> None:
+        self.m_per_px = artillery.scale_from_square(length / self.squares)
+        self.app.cfg["arty_scale"] = {"screen": [self.size[0], self.size[1]],
+                                      "m_per_px": self.m_per_px, "squares": self.squares}
+        self.app.schedule_save()
 
     def redo_scale(self) -> None:
         self._start = self._end = None
@@ -487,21 +575,30 @@ class MapMeasure(tk.Toplevel):
             return
         end = self._straight(self._start, x, y)
         length = math.hypot(end[0] - self._start[0], end[1] - self._start[1])
-        if length < MIN_SCALE_PX:
+        if length / self.squares < MIN_SCALE_PX:
             self._start = self._end = None
-            self._set_error(TOO_SHORT)
+            self._set_error(TOO_SHORT if self.squares == 1 else
+                            TOO_SHORT_SQUARES.format(n=self.squares))
             return
         self._end = end
-        self.m_per_px = artillery.scale_from_square(length)
-        self.app.cfg["arty_scale"] = {"screen": [self.size[0], self.size[1]],
-                                      "m_per_px": self.m_per_px}
-        self.app.schedule_save()
-        self.set_mode("gun" if self.gun_pos is None else "target")
+        self._scale_length = length
+        self._save_scale(length)
+        # nouvelle échelle = carte zoomée ou déplacée : l'ancienne place de la pièce ne vaut plus
+        self.gun_pos = None
+        self.gun_kept = False
+        self.target = None
+        self._show_result(None)
+        self.set_mode("gun")
 
     def _set_gun(self, pos: tuple[float, float]) -> None:
         self.gun_pos = pos
+        if self.gun_kept:
+            self.gun_kept = False
+            if self.mode == "target":
+                self.help_label.configure(text=widgets.fr(STEP_TARGET[1]))
         self.app.cfg["arty_map_gun"] = {"screen": [self.size[0], self.size[1]],
-                                        "pos": [round(pos[0], 1), round(pos[1], 1)]}
+                                        "pos": [round(pos[0], 1), round(pos[1], 1)],
+                                        "t": round(time.time(), 1), "gun": self.gun_key}
         self.app.schedule_save()
 
     def _measure(self, point: tuple[float, float]) -> float | None:
@@ -522,7 +619,7 @@ class MapMeasure(tk.Toplevel):
     def describe(self, metres: float) -> tuple[str, str, bool]:
         """(texte court pour le curseur, phrase de détail, tir possible ?)."""
         sol = artillery.solve(self.gun_key, metres, tilt_mil=self.tilt_mil,
-                              height_diff_m=self.height_diff_m)
+                              height_diff_m=self.height_diff_m, measured=True)
         if sol.in_range and sol.mil_rounded is not None:
             return (f"{format_metres(metres)}  →  {sol.mil_rounded} millièmes", sol.message, True)
         return (f"{format_metres(metres)}  :  tir impossible", sol.message, False)
@@ -600,7 +697,10 @@ class MapMeasure(tk.Toplevel):
                 self._line(self._start, self._end, LINE)
                 length = math.hypot(self._end[0] - self._start[0], self._end[1] - self._start[1])
                 if length >= 1:
-                    self._label(self._end, f"{length:.0f} pixels = 200 m", LINE)
+                    squares = self.squares
+                    cases = f" ({squares} cases)" if squares > 1 else ""
+                    metres = format_metres(squares * artillery.GRID_SQUARE_M)
+                    self._label(self._end, f"{length:.0f} pixels = {metres}{cases}", LINE)
             return
         if self.gun_pos is not None:
             point = self.target
@@ -668,4 +768,5 @@ class MapMeasure(tk.Toplevel):
 
 
 __all__ = ["MapMeasure", "grab_screen", "prepare", "checked", "is_blank", "BlankPhoto", "photo_size",
-           "valid_scale", "valid_gun_pos", "format_metres", "CAPTURE_FAILED", "BLANK_PHOTO"]
+           "valid_scale", "valid_gun_pos", "recent_gun_pos", "saved_squares", "format_metres",
+           "CAPTURE_FAILED", "BLANK_PHOTO"]

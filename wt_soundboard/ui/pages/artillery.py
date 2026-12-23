@@ -2,7 +2,8 @@
 
 Que du calcul et de l'affichage : cette page n'envoie ni touche ni clic au jeu.
 Clés de config (créées ici) : ``arty_gun``, ``arty_distance``, ``arty_tilt``, ``arty_height``,
-``arty_scale``, ``arty_map_gun``, ``arty_overlay``, ``arty_overlay_pos``, et les raccourcis
+``arty_scale``, ``arty_map_gun``, ``arty_overlay``, ``arty_overlay_pos``, ``arty_overlay_ok`` (vrai une
+fois que le joueur a lu l'avertissement de la mini-fenêtre et l'a allumée quand même), et les raccourcis
 ``hotkeys.arty_map`` (F4) et ``hotkeys.arty_quick`` (aucun).
 """
 
@@ -39,11 +40,26 @@ MAP_HELP_NO_KEY = ("Ouvre ta carte dans le jeu, puis clique sur « Mesurer sur l
                    "Choisis une touche ci-dessus pour le faire sans quitter le jeu.")
 MAP_DEFAULT_KEY = "f4"
 MAP_HONEST = "L'appli ne lit pas le ping toute seule : tu cliques dessus."
-GRID_COARSE = ("Sans sous-case, c'est précis à 100 m près seulement : ajoute la sous-case "
+GRID_COARSE = ("Sans sous-case, ça peut être faux de 150 m ou plus. Ajoute la sous-case "
                "(par exemple E5-7) ou mesure sur la carte.")
+GRID_ONE_SUB = ("Avec une seule sous-case, c'est juste à 50 m près environ. Pour viser juste, "
+                "ajoute un 2e chiffre (par exemple E5-7-3) ou mesure sur la carte.")
+# marge d'erreur de la mesure par cases selon la plus grosse des deux cases (pièce et cible
+# n'importe où dans leur case : 95 % des cas, d'après 200 000 tirages au hasard)
+GRID_MARGINS = ((150.0, "peut être faux de 150 m ou plus"), (50.0, "à 50 m près"),
+                (0.0, "à 20 m près"))
 OVERLAY_HELP = ("Une petite fenêtre reste par-dessus le jeu avec ta pièce, la distance et les "
                 "millièmes. Tu peux la glisser où tu veux. Ça marche si le jeu est en "
                 "« fenêtré sans bordure ».")
+OVERLAY_RISK = ("Attention : dans Hell Let Loose, des joueurs ont été bannis pour toujours à cause "
+                "d'un calculateur affiché par-dessus le jeu. Si tu ne veux prendre aucun risque, "
+                "laisse cette mini-fenêtre éteinte. Fais ton calcul dans l'appli, avec Alt+Tab "
+                "ou sur un autre écran.")
+OVERLAY_RISK_TITLE = "Allumer la mini-fenêtre ?"
+OVERLAY_RISK_ASK = OVERLAY_RISK + "\n\nTu veux l'allumer quand même ?"
+OVERLAY_RISK_OK = "Allumer quand même"
+OVERLAY_TURNED_OFF = ("J'ai éteint la mini-fenêtre : lis l'avertissement ci-dessous avant de la "
+                      "rallumer.")
 QUICK_HELP = ("Saisie rapide : en jeu, appuie sur cette touche, tape la distance, puis Entrée. "
               "Le clavier revient au jeu tout seul.")
 DISCLAIMER = ("Calcul valable pour Hell Let Loose. Les chiffres viennent de calculateurs faits "
@@ -110,6 +126,7 @@ class ArtilleryPage(Page):
         self._table_gun = ""
         self._table_cells: list[tuple[int, ttk.Label, ttk.Label]] = []
         self._table_mark: int | None = None
+        self._measured: int | None = None  # distance venue d'une mesure (cases, carte)
 
         # --- variables liées à la config
         self.gun_var = app.var("arty_gun", default="fixe_us", on_change=self._gun_changed)
@@ -123,12 +140,21 @@ class ArtilleryPage(Page):
                                   show=show_number)
         self.overlay_var = app.var("arty_overlay", tk.BooleanVar, default=False,
                                    on_change=self._apply_overlay)
+        self._overlay_turned_off = False
+        if self.overlay_var.get() and app.cfg.get("arty_overlay_ok") is not True:
+            # allumée avant l'avertissement (version d'avant) : éteinte, le joueur choisit en sachant
+            self._overlay_turned_off = True
+            self.overlay_var.set(False)
+            app.log("Artillerie : mini-fenêtre éteinte (avertissement pas encore lu).")
+        self._asking_overlay = False
         self.map_key = app.var("hotkeys.arty_map", default=self._free_default_key(),
                                on_change=self._refresh_map_card)
         self.quick_key = app.var("hotkeys.arty_quick", default="")
         app.hotkey_labels["arty_map"] = "Mesurer sur la carte (artillerie)"
         app.hotkey_labels["arty_quick"] = "Saisie rapide de la distance (artillerie)"
-        for variable in (self.distance_var, self.tilt_var, self.height_var):
+        self._setting_distance = False
+        self.distance_var.trace_add("write", lambda *_a: self._distance_written())
+        for variable in (self.tilt_var, self.height_var):
             variable.trace_add("write", lambda *_a: self.refresh())
 
         top = ttk.Frame(self.body)
@@ -286,10 +312,18 @@ class ArtilleryPage(Page):
         card = self.card("Mini-fenêtre par-dessus le jeu")
         self.overlay_card = card
         body = card.body
+        # (l'interrupteur a sa propre variable : la mini-fenêtre ne s'allume qu'après la question)
+        self.overlay_switch = tk.BooleanVar(master=self, value=bool(self.overlay_var.get()))
         self.overlay_check = ttk.Checkbutton(body, text="Garder le résultat au-dessus du jeu",
                                              style="Switch.TCheckbutton",
-                                             variable=self.overlay_var)
+                                             variable=self.overlay_switch,
+                                             command=self._overlay_switched)
         self.overlay_check.pack(anchor="w")
+        self.overlay_off_label = widgets.WrapLabel(body, text=OVERLAY_TURNED_OFF, style="Warn.TLabel")
+        if self._overlay_turned_off:
+            self.overlay_off_label.pack(fill="x", pady=(px(6), 0))
+        self.overlay_risk = widgets.WrapLabel(body, text=OVERLAY_RISK, style="Warn.TLabel")
+        self.overlay_risk.pack(fill="x", pady=(px(6), 0))
         widgets.WrapLabel(body, text=OVERLAY_HELP, style="Muted.TLabel").pack(
             fill="x", pady=(px(6), 0))
         row = ttk.Frame(body)
@@ -357,13 +391,27 @@ class ArtilleryPage(Page):
     def gun(self) -> artillery.Gun:
         return artillery.GUNS.get(self.gun_var.get()) or artillery.GUNS["fixe_us"]
 
-    def set_distance(self, metres: float) -> None:
-        """Range une distance (carte, cases, saisie rapide, boutons) : tout se recalcule."""
+    def set_distance(self, metres: float, measured: bool = False) -> None:
+        """Range une distance (carte, cases, saisie rapide, boutons) : tout se recalcule.
+
+        ``measured`` : elle vient d'une mesure (cases, carte). Tout au bout de la portée, une mesure
+        peut dépasser un peu (cartes de 1 984 m) : ``artillery.solve(..., measured=True)``.
+        """
         try:
             value = int(round(max(0.0, min(float(MAX_DISTANCE), float(metres)))))
         except (TypeError, ValueError, OverflowError):
             return
-        self.distance_var.set(str(value))
+        self._measured = value if measured else None
+        self._setting_distance = True
+        try:
+            self.distance_var.set(str(value))
+        finally:
+            self._setting_distance = False
+
+    def _distance_written(self) -> None:
+        if not self._setting_distance:
+            self._measured = None  # tapée à la main : plus une mesure
+        self.refresh()
 
     def nudge(self, step: int) -> None:
         """Boutons −10 / −1 / +1 / +10."""
@@ -428,7 +476,9 @@ class ArtilleryPage(Page):
         height = parse_number(self.height_var.get()) if gun.needs_tilt else 0.0
         try:
             self.distance = artillery.parse_distance(self.distance_var.get())
-            sol = artillery.solve(gun.key, self.distance, tilt_mil=tilt, height_diff_m=height)
+            measured = self._measured is not None and self.distance == self._measured
+            sol = artillery.solve(gun.key, self.distance, tilt_mil=tilt, height_diff_m=height,
+                                  measured=measured)
         except ValueError as exc:  # champ vide ou illisible : phrase en français d'artillery
             self.distance = None
             sol = artillery.Solution(None, None, False, str(exc), gun.min_m, gun.max_m, None)
@@ -536,18 +586,22 @@ class ArtilleryPage(Page):
                     text = str(exc)
                     raise ValueError(f"{name} : {text[:1].lower()}{text[1:]}") from exc
             metres = artillery.grid_distance(mine, target)
-            coarse = max(artillery.grid_cell_size(mine), artillery.grid_cell_size(target)) \
-                >= artillery.GRID_SQUARE_M
+            biggest = max(artillery.grid_cell_size(mine), artillery.grid_cell_size(target))
         except ValueError as exc:
             self.grid_error.configure(text=str(exc))
             self.grid_error.pack(fill="x", pady=(px(8), 0))
             return
-        self.set_distance(metres)
+        self.set_distance(metres, measured=True)
+        # (la distance reportée en haut reste au mètre : c'est elle qui donne les millièmes)
+        margin = next(text for size, text in GRID_MARGINS if biggest >= size)
         self.grid_result.configure(
-            text=f"Distance : {mapmeasure.format_metres(metres)}. C'est reporté en haut de la page.")
+            text=keep_units(f"Distance : environ {mapmeasure.format_metres(metres)} ({margin}). "
+                            "C'est reporté en haut de la page."))
         self.grid_result.pack(fill="x", pady=(px(8), 0))
-        if coarse:
-            self.grid_warning.configure(text=GRID_COARSE)
+        warning = GRID_COARSE if biggest >= artillery.GRID_SQUARE_M - 1e-6 else \
+            GRID_ONE_SUB if biggest >= artillery.GRID_SQUARE_M / 3 - 1e-6 else ""
+        if warning:
+            self.grid_warning.configure(text=warning)
             self.grid_warning.pack(fill="x", pady=(px(4), 0))
 
     # ================================================================ mesure sur la carte
@@ -565,7 +619,7 @@ class ArtilleryPage(Page):
                 raise ValueError
         except (TypeError, KeyError, ValueError, IndexError, ZeroDivisionError, OverflowError):
             self.scale_dot.set("off", "Échelle pas encore réglée : on te la demandera au "
-                                      "premier essai (un trait le long d'un côté de case).")
+                                      "premier essai (un trait sur une ligne de la grille).")
             self.rescale_button.state(["disabled"])
             return
         self.scale_dot.set("ok", f"Échelle réglée pour un écran {width} × {height} : une case "
@@ -641,7 +695,8 @@ class ArtilleryPage(Page):
                 self.app, image, monitor, ppm=ppm, gun_key=gun.key,
                 tilt_mil=parse_number(self.tilt_var.get()) if gun.needs_tilt else 0.0,
                 height_diff_m=parse_number(self.height_var.get()) if gun.needs_tilt else 0.0,
-                force_scale=force_scale, on_result=self.set_distance,
+                force_scale=force_scale,
+                on_result=lambda metres: self.set_distance(metres, measured=True),
                 on_closed=self._measure_closed)
         except Exception as exc:  # noqa: BLE001 - image inattendue : on le dit, sans planter
             self.measure = None
@@ -668,6 +723,8 @@ class ArtilleryPage(Page):
         if not self._built:
             return
         wanted = bool(self.overlay_var.get())
+        if bool(self.overlay_switch.get()) != wanted:
+            self.overlay_switch.set(wanted)
         if wanted:
             if self.overlay is None:
                 self.overlay = Overlay(self.app, on_distance=self.set_distance,
@@ -680,6 +737,43 @@ class ArtilleryPage(Page):
             self.overlay.hide()
         state = ["!disabled"] if wanted else ["disabled"]
         self.overlay_reset.state(state)
+
+    def _overlay_switched(self) -> None:
+        """Interrupteur de la mini-fenêtre : pour l'allumer, l'avertissement d'abord."""
+        if not self.overlay_switch.get():
+            self.overlay_var.set(False)
+            return
+        self.overlay_switch.set(bool(self.overlay_var.get()))  # rien ne s'allume avant la réponse
+        self.turn_on_overlay()
+
+    def turn_on_overlay(self) -> bool:
+        """Allume la mini-fenêtre si le joueur le veut après l'avertissement. Vrai si elle est allumée."""
+        if self.overlay_var.get():
+            return True
+        if self._asking_overlay:
+            return False
+        self._asking_overlay = True
+        try:
+            try:  # (raccourci en jeu : l'appli peut être derrière le jeu, la question doit se voir)
+                if self.app.state() in ("withdrawn", "iconic"):
+                    self.app.deiconify()
+                self.app.lift()
+            except tk.TclError:
+                pass
+            sure = widgets.confirm(self, OVERLAY_RISK_TITLE, OVERLAY_RISK_ASK,
+                                   ok_text=OVERLAY_RISK_OK, cancel_text="Annuler", danger=True)
+        finally:
+            self._asking_overlay = False
+        if not sure or not self._built:
+            self.overlay_switch.set(bool(self.overlay_var.get()))
+            return bool(self.overlay_var.get())
+        self.app.cfg["arty_overlay_ok"] = True
+        self.app.schedule_save()
+        if self._overlay_turned_off:
+            self._overlay_turned_off = False
+            self.overlay_off_label.pack_forget()
+        self.overlay_var.set(True)
+        return True
 
     def _overlay_moved(self, x: int, y: int) -> None:
         self.app.cfg["arty_overlay_pos"] = [int(x), int(y)]
@@ -708,8 +802,10 @@ class ArtilleryPage(Page):
         """Saisie rapide : la mini-fenêtre prend le clavier le temps de taper la distance."""
         if self._capturing or (self.measure is not None and not self.measure.closed):
             return  # photo ou mesure en cours : la mini-fenêtre reste cachée
-        if not self.overlay_var.get():
-            self.overlay_var.set(True)  # la saisie rapide a besoin de la mini-fenêtre
+        if not self.overlay_var.get() and not self.turn_on_overlay():
+            return  # la saisie rapide a besoin de la mini-fenêtre : le joueur a dit non
+        if self._capturing or (self.measure is not None and not self.measure.closed):
+            return  # (une photo a pu commencer pendant la question)
         self._apply_overlay()
         if self.overlay is not None:
             self.overlay.begin_quick()
