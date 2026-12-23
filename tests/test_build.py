@@ -311,6 +311,34 @@ def test_check_start_catches_a_broken_start(tmp_path, mode, problem):
     assert not report["ok"] and any(problem in p for p in report["problems"]), report
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="fermeture par SIGTERM (hors Windows)")
+def test_check_start_waits_for_the_welcome_window(tmp_path, monkeypatch):
+    """L'exe sur un profil vide ouvre « Bienvenue » 0,7 s après sa fenêtre : check_start
+    l'attend (au lieu d'un temps fixe, trop court sur une machine lente) et exige qu'elle
+    vienne : c'est le premier lancement du joueur (ask_first_run, jamais vu par l'auto-test)."""
+    tool = _load_tool("check_start")
+    app = tmp_path / "fausse_appli.py"
+    app.write_text(FAKE_APP, encoding="utf-8")
+    monkeypatch.setattr(tool, "WELCOME_TIMEOUT", 0.5)
+    monkeypatch.setattr(tool, "windows_of", lambda pid: [(1, "WT Soundboard")])
+    report = tool.check([sys.executable, str(app), "ok"], tmp_path / "sans", second=False,
+                        welcome=True, ready_timeout=10.0)
+    assert not report["ok"] and report["welcome"] is False, report
+    assert any("« Bienvenue » ne s'ouvre pas" in p for p in report["problems"]), report
+    seen = []
+
+    def windows(pid):
+        seen.append(pid)  # la fenêtre « Bienvenue » arrive un peu après
+        return [(1, "WT Soundboard")] + ([(2, "Bienvenue")] if len(seen) > 2 else [])
+
+    monkeypatch.setattr(tool, "WELCOME_TIMEOUT", 10.0)
+    monkeypatch.setattr(tool, "windows_of", windows)
+    report = tool.check([sys.executable, str(app), "ok"], tmp_path / "avec", second=False,
+                        welcome=True, ready_timeout=10.0)
+    assert report["ok"] and report["welcome"] is True, report
+    assert report["windows"] == ["WT Soundboard", "Bienvenue"]
+
+
 def test_check_start_catches_a_real_start_that_the_selftest_would_not_see(tmp_path):
     """Le vrai démarrage (run.py → gui.main) cassé, ici « une seule appli à la fois » :
     l'auto-test passait quand même (il crée l'appli lui-même). check_start le voit."""

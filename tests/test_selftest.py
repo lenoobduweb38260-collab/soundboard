@@ -149,6 +149,14 @@ def test_network_errors_are_sorted_between_the_exe_and_github():
         urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed"))) == broken
     assert selftest.network_verdict(ssl.SSLError(1, "x")) == broken
     assert selftest.network_verdict(json_mod.JSONDecodeError("x", "<html>", 0)) == broken
+    # connexion coupée en plein téléchargement : le réseau, pas l'exe (la publication ne doit
+    # pas rater au hasard)
+    import http.client
+
+    assert selftest.network_verdict(http.client.IncompleteRead(b"abc", 100)) == warn
+    assert selftest.network_verdict(http.client.RemoteDisconnected("x")) == warn
+    assert selftest.network_verdict(ssl.SSLEOFError(8, "EOF occurred")) == warn
+    assert selftest.network_verdict(urllib.error.URLError(ssl.SSLEOFError(8, "EOF"))) == warn
 
 
 class _FakeGitHub:
@@ -265,6 +273,15 @@ def test_a_voice_that_does_not_decode_fails_the_internet_step(tmp_path, monkeypa
     assert not step["ok"] and "Impossible de lire" in step["error"]
 
 
+def test_a_voice_that_is_not_the_announced_file_fails_the_internet_step(tmp_path, monkeypatch):
+    """La voix reçue doit avoir l'empreinte annoncée par GitHub (sinon : mauvaise lecture)."""
+    pytest.importorskip("soundfile")
+    github = _FakeGitHub(tmp_path)
+    github.sha = "0" * 40
+    _test, step = _internet_step(tmp_path, monkeypatch, github, required=True)
+    assert not step["ok"] and "pas celui annoncé" in step["error"], step
+
+
 # ---------------------------------------------------------------- vrai appareil son
 class _FakeMixer:
     def __init__(self, sound_comes_out=True):
@@ -300,6 +317,24 @@ class _FakeCapture:
         return np.zeros(48000, np.float32), 48000
 
 
+class _Cable:
+    def __init__(self):
+        self.mic_volume = 1.0
+
+
+class _NoisyMicMixer(_FakeMixer):
+    """Le vrai micro passe dans le faux : un bruit de fond (ou la voix du joueur) y fait déjà
+    du niveau, que le son joué sorte ou non."""
+
+    def __init__(self, sound_comes_out):
+        super().__init__(sound_comes_out)
+        self.cable = _Cable()
+
+    def levels(self):
+        mic = 0.3 if self.cable.mic_volume > 0 else 0.0
+        return {"out": max(mic, self.out)}
+
+
 def _audio_steps(tmp_path, audio, capture):
     from types import SimpleNamespace
 
@@ -316,6 +351,7 @@ def test_with_a_fake_mic_a_sound_really_goes_into_it(tmp_path, monkeypatch):
     ressortir, et le son du PC s'écouter ; sans appareil son (machine qui fabrique l'exe), les
     deux étapes sont sautées. Jamais obligatoires."""
     monkeypatch.setattr(selftest, "LOOPBACK_SECONDS", 0.05)
+    monkeypatch.setattr(selftest, "CABLE_QUIET_SECONDS", 0.05)
     audio, capture = _FakeMixer(), _FakeCapture()
     steps = _audio_steps(tmp_path, audio, capture)
     played = steps["son joué dans le faux micro"]
@@ -490,3 +526,19 @@ def test_requirements_never_take_a_new_major_version():
             continue
         assert "==" in spec or re.search(r"<\d", spec), f"{name} sans borne haute : {line}"
         assert re.search(r">=\d|==\d", spec), f"{name} sans version minimum : {line}"
+
+
+def test_the_real_mic_does_not_pass_for_the_sound_in_the_fake_mic(tmp_path, monkeypatch):
+    """Le niveau du faux micro compte aussi le vrai micro : coupé le temps de l'essai (puis
+    remis), sinon un bruit de fond faisait passer un son qui n'est jamais sorti."""
+    monkeypatch.setattr(selftest, "CABLE_PLAY_TIMEOUT", 0.2)
+    monkeypatch.setattr(selftest, "CABLE_QUIET_SECONDS", 0.05)
+    monkeypatch.setattr(selftest, "LOOPBACK_SECONDS", 0.05)
+    silent = _NoisyMicMixer(sound_comes_out=False)
+    steps = _audio_steps(tmp_path / "a", silent, _FakeCapture())
+    played = steps["son joué dans le faux micro"]
+    assert not played["ok"] and "pas sorti" in played["error"], played
+    assert silent.cable.mic_volume == 1.0  # remis comme avant
+    loud = _NoisyMicMixer(sound_comes_out=True)
+    steps = _audio_steps(tmp_path / "b", loud, _FakeCapture())
+    assert steps["son joué dans le faux micro"]["ok"] and loud.cable.mic_volume == 1.0

@@ -6,7 +6,8 @@ d'une ancienne version, ni par la fenêtre « Bienvenue ». Un exe qui ne s'ouvr
 passerait donc au vert. Ici, l'exe est lancé SANS option, sur un profil vide :
 
 1. la fenêtre doit être prête (« Interface prête » dans le journal) en moins de READY_TIMEOUT s ;
-2. une deuxième copie lancée pendant ce temps doit se retirer d'elle-même (Windows) ;
+2. la fenêtre « Bienvenue » du premier lancement doit s'ouvrir (Windows, exe) ;
+   une deuxième copie lancée pendant ce temps doit se retirer d'elle-même (Windows) ;
 3. la fermeture comme par la croix (message WM_CLOSE de Windows) doit finir avec le code 0 ;
 4. le journal ne doit pas dire « n'a pas pu démarrer » ni contenir d'erreur grave.
 
@@ -34,11 +35,13 @@ REPORT = "demarrage.json"
 LOG_NAME = "wt_soundboard.log"  # logsetup.LOG_NAME
 DATA_FOLDER = "WT Soundboard"  # config.DATA_FOLDER
 WINDOW_TITLE = "WT Soundboard"  # titre de la fenêtre principale
+WELCOME_TITLE = "Bienvenue"  # ui/app.py FIRST_RUN_TITLE (premier lancement, sans WT_SOUNDBOARD_DIR)
 READY_TEXT = "Interface prête"
 FAILED_TEXT = "n'a pas pu démarrer"
 SECOND_TEXT = "Deuxième lancement"
 READY_TIMEOUT = 120.0  # l'exe se déballe d'abord (~10 s) ; machine de GitHub parfois lente
-SETTLE = 3.0  # la fenêtre « Bienvenue » s'ouvre 0,7 s après la fenêtre : on la laisse venir
+SETTLE = 3.0  # hors Windows : on laisse l'appli s'installer avant la suite
+WELCOME_TIMEOUT = 30.0  # « Bienvenue » s'ouvre 0,7 s après la fenêtre (plus sur une machine lente)
 SECOND_TIMEOUT = 60.0
 CLOSE_TIMEOUT = 30.0
 BAD_LEVELS = (" CRITICAL ", " ERROR ")
@@ -171,7 +174,9 @@ def environment(out: Path, source: bool) -> tuple[dict[str, str], Path]:
 
 def check(command: list[str], out: Path, *, source: bool = False,
           ready_timeout: float = READY_TIMEOUT, settle: float = SETTLE,
-          second: bool | None = None) -> dict[str, Any]:
+          second: bool | None = None, welcome: bool | None = None) -> dict[str, Any]:
+    """``second`` / ``welcome`` : deuxième copie / attente de « Bienvenue » (par défaut : sous
+    Windows ; « Bienvenue » seulement pour l'exe, pas avec ``source``)."""
     out.mkdir(parents=True, exist_ok=True)
     env, data = environment(out, source)
     log_path = data / LOG_NAME
@@ -188,7 +193,17 @@ def check(command: list[str], out: Path, *, source: bool = False,
         elif not ready or READY_TEXT not in read_log(log_path):
             problems.append(f"fenêtre pas prête après {ready_timeout:.0f} s")
         else:
-            time.sleep(settle)
+            if welcome if welcome is not None else (sys.platform.startswith("win") and not source):
+                # attendre « Bienvenue » plutôt qu'un temps fixe : fermer la fenêtre principale
+                # juste au moment où elle s'ouvre ne serait plus le geste du joueur
+                report["welcome"] = wait_for(lambda: any(
+                    title == WELCOME_TITLE for _h, title in windows_of(proc.pid)), WELCOME_TIMEOUT)
+                if not report["welcome"]:
+                    problems.append(f"la fenêtre « {WELCOME_TITLE} » ne s'ouvre pas au premier "
+                                    f"lancement ({WELCOME_TIMEOUT:.0f} s)")
+                time.sleep(0.5)
+            else:
+                time.sleep(settle)
             report["windows"] = [title for _h, title in windows_of(proc.pid)]
             if screenshot(out / "demarrage.png"):
                 report["screenshot"] = "demarrage.png"

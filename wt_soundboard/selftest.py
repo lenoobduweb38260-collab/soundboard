@@ -52,6 +52,7 @@ NETWORK_ENV = "WT_SELFTEST_RESEAU"  # "1" : l'étape Internet est obligatoire (b
 OFFLINE_ENV = "WT_SOUNDBOARD_OFFLINE"  # "1" : pas d'Internet (essais), sauf si obligatoire
 NETWORK_TIMEOUT = 20.0  # secondes par demande à GitHub
 CABLE_PLAY_TIMEOUT = 3.0  # secondes pour qu'un son joué dans le faux micro en ressorte
+CABLE_QUIET_SECONDS = 0.8  # vrai micro coupé : le niveau du faux micro retombe avant l'essai
 LOOPBACK_SECONDS = 1.5  # écoute du son du PC (faux micro présent)
 
 # Bibliothèques : (nom à importer, obligatoire ?). Les obligatoires sont dans requirements.txt
@@ -92,25 +93,32 @@ class NetworkWarning(Exception):
 def network_verdict(exc: BaseException) -> str:
     """« avertissement » : GitHub a répondu (la connexion sûre marche donc) ou le réseau est
     coupé ; « panne » : c'est l'exe (https absent, certificats illisibles, réponse mal lue…)."""
+    import http.client
     import urllib.error
 
     try:
         import ssl
 
         ssl_errors: tuple[type[BaseException], ...] = (ssl.SSLError, ssl.CertificateError)
+        # connexion coupée en plein échange (réseau, pare-feu) : pas l'exe
+        cut: tuple[type[BaseException], ...] = (ssl.SSLEOFError, ssl.SSLZeroReturnError)
     except ImportError:  # (l'exe sans ssl : l'étape « connexion sûre » le dit déjà)
-        ssl_errors = ()
+        ssl_errors = cut = ()
     if isinstance(exc, urllib.error.HTTPError):
         return "avertissement"  # limite de 60 demandes par heure, GitHub en panne, page absente
     if isinstance(exc, urllib.error.URLError):
         reason = exc.reason
+        if cut and isinstance(reason, cut):
+            return "avertissement"
         if isinstance(reason, ssl_errors) or not isinstance(reason, OSError):
             return "panne"  # « unknown url type: https », certificat refusé…
         return "avertissement"  # nom introuvable, délai dépassé, connexion refusée
+    if cut and isinstance(exc, cut):
+        return "avertissement"
     if ssl_errors and isinstance(exc, ssl_errors):
         return "panne"
-    if isinstance(exc, (TimeoutError, ConnectionError)):
-        return "avertissement"
+    if isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException)):
+        return "avertissement"  # (HTTPException : réponse coupée en route, IncompleteRead…)
     return "panne"  # réponse mal lue (json, décodage du son…)
 
 
@@ -514,7 +522,11 @@ class SelfTest:
         if found is None:  # (check ne lève jamais : on trie l'erreur qu'il a reçue)
             problem = caught[0] if caught else RuntimeError(
                 f"réponse illisible ({updater.last_error or 'sans détail'})")
-            attempt("recherche de mise à jour", lambda: (_ for _ in ()).throw(problem))
+
+            def again() -> None:
+                raise problem
+
+            attempt("recherche de mise à jour", again)
         else:
             info["update"] = {"available": bool(found.available), "date": found.date}
         return warnings
@@ -614,18 +626,31 @@ class SelfTest:
                 info["skipped"] = "pas de faux micro (VB-Cable) ici"
             else:
                 info["device"] = getattr(audio, "cable_name", "")
-                duration = audio.play_array(synth_voice(0.6, seed=7), SR, to_mic=True,
-                                            to_monitor=False)
-                if duration <= 0:
-                    raise RuntimeError("le faux micro refuse le son")
-                peak = 0.0
-                end = time.monotonic() + CABLE_PLAY_TIMEOUT
-                while time.monotonic() < end and peak < 0.02:
-                    app.update()
-                    peak = max(peak, float(audio.levels().get("out", 0.0)))
-                    time.sleep(0.02)
+                # le vrai micro passe aussi dans le faux : coupé le temps de l'essai, sinon une
+                # voix ou un bruit de fond feraient croire que le son est sorti
+                mic_volume = getattr(cable, "mic_volume", None)
+                if mic_volume is not None:
+                    cable.mic_volume = 0.0
+                try:
+                    self.pump(CABLE_QUIET_SECONDS)
+                    base = float(audio.levels().get("out", 0.0))
+                    info["before"] = round(base, 3)
+                    threshold = max(0.02, 2 * base)
+                    duration = audio.play_array(synth_voice(0.6, seed=7), SR, to_mic=True,
+                                                to_monitor=False)
+                    if duration <= 0:
+                        raise RuntimeError("le faux micro refuse le son")
+                    peak = 0.0
+                    end = time.monotonic() + CABLE_PLAY_TIMEOUT
+                    while time.monotonic() < end and peak < threshold:
+                        app.update()
+                        peak = max(peak, float(audio.levels().get("out", 0.0)))
+                        time.sleep(0.02)
+                finally:
+                    if mic_volume is not None:
+                        cable.mic_volume = mic_volume
                 info["peak"] = round(peak, 3)
-                if peak < 0.02:
+                if peak < threshold:
                     raise RuntimeError("le son n'est pas sorti dans le faux micro")
         capture = app.capture
         with self.step("écoute du son du PC", required=False) as info:
