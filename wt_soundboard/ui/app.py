@@ -1438,7 +1438,7 @@ class App(tk.Tk):
         """Sons de l'ancienne version copiés par le bouton « Reprendre mes sons… » alors que
         les anciens sons ont déjà été remis au niveau commun : ceux-là seuls seront mesurés au
         prochain lancement (levels.py ; un son remis à 100 % par le joueur n'est pas rebaissé).
-        Une première reprise remet déjà tout à mesurer (config.merge_old_settings)."""
+        Pas encore fait (``old_levels_done`` faux) : tout sera mesuré de toute façon."""
         from wt_soundboard import levels
 
         if not sounds or self.cfg.get(levels.FLAG) is not True:

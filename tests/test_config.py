@@ -637,7 +637,10 @@ def test_second_try_merges_settings_without_losing_new_ones(tmp_path):
     assert got["output_device"] == "CABLE Input"  # changé ici : gardé
     assert got["hotkeys"]["play"] == "f2" and got["first_run_done"] is True
     assert [p["label"] for p in got["pads"]] == ["Klaxon", "Nouveau"]
-    assert got["old_levels_done"] is False  # des sons de la 2.1.0 à remesurer (levels.py)
+    # les sons d'ici ont déjà été mesurés (et peut-être remis à 100 % par le joueur) : seul le
+    # son copié de la 2.1.0 sera mesuré (levels.py)
+    assert got["old_levels_done"] is True
+    assert got["old_levels_todo"] == ["germany/reload/ma_voix.wav"]
     assert config_mod.copy_old_install(old, data) == 0  # rien de plus la fois d'après
 
 

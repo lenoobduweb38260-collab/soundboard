@@ -522,8 +522,10 @@ def merge_old_settings(old: dict[str, Any], current: dict[str, Any]) -> dict[str
             merged[key] = items + [i for i in here if id(i) not in placed]
     merged["old_install_ids"] = sorted(taken_ids | _old_ids(old))
     merged["old_settings_taken"] = True
-    if not again:  # des sons de la 2.1.0 arrivent peut-être : à remesurer (levels.py)
-        merged["old_levels_done"] = False
+    # (sons de la 2.1.0 qui arrivent : si les sons d'ici ont déjà été remis au niveau commun,
+    # seuls les sons copiés seront mesurés, notés dans old_levels_todo par _take_old_settings
+    # ou App._note_old_sounds ; un son remis à 100 % par le joueur n'est pas rebaissé. Sinon,
+    # old_levels_done reste faux et tout sera mesuré : levels.py)
     versions = [v for v in (old.get("config_version"), current.get("config_version"))
                 if isinstance(v, int) and not isinstance(v, bool)]
     if versions and len(versions) == 2:
