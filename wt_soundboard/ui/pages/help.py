@@ -11,7 +11,7 @@ from tkinter import ttk
 from typing import Any
 
 from wt_soundboard.ui.pages.base import Page
-from wt_soundboard.ui.pages.home import CABLE_HINT, SOUND_SETTINGS, SQUAD_ONLY
+from wt_soundboard.ui.pages.home import SOUND_SETTINGS, SQUAD_ONLY, VOICES_TEXT
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import WrapLabel, key_label
 
@@ -28,6 +28,29 @@ ADMIN_QUESTION = ("Les touches (tir, F8, F9, touche pour parler) ne marchent pas
 GFN_MIC = ("Dans GeForce Now, vérifie aussi que le micro est allumé : pendant la partie, "
            "appuie sur Ctrl+G pour ouvrir son menu.")
 
+# « La première fois » : où choisir « CABLE Output », un endroit par ligne. (À garder d'accord
+# avec home.CABLE_HINT, la bulle du lien « Où choisir « CABLE Output » ? » de l'Accueil, qui
+# ouvre cette carte.) Le chemin exact des menus de War Thunder n'est pas vérifié : on ne le
+# donne pas. Discord en français : Paramètres utilisateur → Voix et vidéo → Périphérique d'entrée.
+CABLE_WHERE = "Choisis « CABLE Output » comme micro, là où tu parles :"
+CABLE_PLACES: list[str] = [
+    "War Thunder : dans les options du jeu, là où tu choisis ton micro pour le chat vocal.",
+    "Discord : Paramètres (la roue dentée, en bas à gauche) → Voix et vidéo → Périphérique "
+    "d'entrée.",
+    f"GeForce Now : dans Windows, {SOUND_SETTINGS} → Entrée. Puis, pendant la partie, appuie "
+    "sur Ctrl+G pour vérifier que le micro de GeForce Now est allumé.",
+]
+# après l'installation de VB-Cable, Windows peut lui envoyer tout le son du PC (mesuré sur la
+# machine d'essai) : l'Accueil le dit une fois l'appli relancée. (Même phrase que la fenêtre
+# « Installer le faux micro », home.INSTALL_STEPS, et le LISEZ-MOI.)
+NO_SOUND_AFTER_RESTART = ("Si ton PC n'a plus de son, c'est normal : l'appli te montre où "
+                          "remettre ton casque.")
+# les voix toutes prêtes arrivent toutes seules au premier lancement (config auto_sync) ; le
+# symbole ⟳ reste collé au nom du bouton (espace insécable)
+_VOICES_NAME = VOICES_TEXT.replace(" ", "\u00a0", 1)
+VOICES_ARRIVE = ("Les voix toutes prêtes arrivent toutes seules au premier lancement (il faut "
+                 f"Internet). Sinon, clique sur « {_VOICES_NAME} » sur l'Accueil.")
+
 # Ctrl, Alt ou Windows tenue : aucun raccourci ne part (Alt+F10 de NVIDIA…), voir inputs.py
 CHORD_TIP = ("Si tu tiens Ctrl, Alt ou la touche Windows, tes raccourcis et tes boutons ne "
              "partent pas (avec Maj, si).")
@@ -40,8 +63,10 @@ KEYS: list[tuple[str, str]] = [
     ("toggle", "mettre en pause, ou reprendre"),
     ("next_nation", "passer à la nation suivante"),
     ("save_capture", "garder les dernières secondes du son du jeu"),
-    ("stop", "couper tous les sons"),
+    ("stop", "couper tous les sons (ce n'est pas la pause)"),
     ("arty_map", "mesurer sur la carte (artillerie)"),
+    ("arty_quick", "saisie rapide de la distance (artillerie)"),
+    ("capture", "prendre une photo de l'écran (Détection à l'écran)"),
 ]
 
 PROBLEMS: list[tuple[str, str]] = [
@@ -111,6 +136,15 @@ STOP_KEY_NAME = "Couper tous les sons"
 NO_PAUSE_KEY = "Pas de touche Pause sur ton clavier (souvent sur un portable) ? Choisis-en une autre."
 
 
+def _pause_is(hotkeys: Any) -> str:
+    """La touche Pause du clavier ne met PAS l'appli en pause : dit laquelle le fait."""
+    key = hotkeys.get("toggle", "") if isinstance(hotkeys, dict) else ""
+    key = key.strip() if isinstance(key, str) else ""
+    if key and key.lower() != "pause":
+        return f"Pour mettre l'appli en pause, c'est {key_label(key)}."
+    return "Pour mettre l'appli en pause, c'est le bouton « Pause » en haut de l'appli."
+
+
 def stop_text(hotkeys: Any) -> str:
     """Comment couper un son de bouton (une musique…) en jeu, avec la touche vraiment réglée
     (Pause au départ : le moteur la donne au premier lancement)."""
@@ -118,9 +152,11 @@ def stop_text(hotkeys: Any) -> str:
     key = key.strip().lower() if isinstance(key, str) else ""
     again = "Pour arrêter un bouton en jeu, rappuie sur sa touche."
     if key == "pause":
+        # (la touche Pause ne met PAS l'appli en pause : on dit laquelle le fait)
         return (f"{again} La touche Pause du clavier (en haut à droite, souvent « Pause Attn ») "
                 "coupe tous les sons d'un coup, comme « ⏹ Tout couper ». Tu peux la changer sur "
-                f"la page Boutons, à côté de « Tout couper ». {NO_PAUSE_KEY}")
+                f"la page Boutons, à côté de « Tout couper ». {NO_PAUSE_KEY} "
+                + _pause_is(hotkeys))
     if key:
         return (f"{again} La touche {key_label(key)} coupe tous les sons d'un coup, comme "
                 "« ⏹ Tout couper ». Tu peux la changer sur la page Boutons, à côté de « Tout "
@@ -144,13 +180,14 @@ TRUST: list[str] = [
     "Si tu as réglé une « Touche pour parler », elle appuie dessus pendant un son. C'est la "
     "seule touche qu'elle envoie.",
     "Sur Internet, elle ne va que sur GitHub : pour les voix toutes prêtes et les mises à "
-    "jour. Tu peux couper les deux dans Réglages.",
+    "jour. Tu peux couper les deux dans Réglages, onglet « Appli ».",
     "Elle lit seulement ce que War Thunder donne lui-même sur ce PC : elle ne touche pas au "
     "jeu (ni sa mémoire, ni ses fichiers).",
     # (« plusieurs fois » et pas un nombre : la vitesse se règle)
     "L'écran : si tu crées un modèle d'image (« Détection à l'écran »), elle regarde ces coins "
     "de ton écran plusieurs fois par seconde. Sinon, elle ne prend une photo que quand tu le "
-    "demandes (artillerie, F7). Elle n'envoie aucune photo.",
+    "demandes (bouton « Mesurer sur la carte » de l'artillerie, ou ta touche « Photo de "
+    "l'écran »). Elle n'envoie aucune photo.",
     "Tes sons et tes réglages sont dans le dossier de l'appli (bouton « Ouvrir le dossier de "
     "l'appli », en bas). Pour tout effacer : ferme l'appli, puis supprime ce dossier.",
 ]
@@ -181,6 +218,7 @@ SECTIONS: list[tuple[str, str]] = [
     ("problems", "Ça ne marche pas ?"),
     ("keys", "Les touches"),
     ("trust", "Ce que l'appli fait sur ton PC"),
+    ("risk", "Risque de bannissement ?"),
 ]
 
 
@@ -188,7 +226,7 @@ class HelpPage(Page):
     key = "help"
     title = "Aide"
     icon = "❓"
-    subtitle = "Tout ce qu'il faut savoir, en quelques minutes."
+    subtitle = "Les réponses à tes questions. Clique sur un sujet pour y aller."
 
     def build(self) -> None:
         app = self.app
@@ -214,10 +252,11 @@ class HelpPage(Page):
         card = self.sections["first"] = self.card("La première fois : le faux micro")
         self._steps(card, [
             "Sur l'Accueil, clique sur « Installer VB-Cable » et suis les étapes, puis redémarre "
-            "le PC. Ce « faux micro » reçoit ta voix et les sons de l'appli.",
-            CABLE_HINT,
-            "Ajoute des sons dans « Mes sons » : ta voix, des fichiers, ou des bruitages tout "
-            "faits (« ➕ Ajouter des bruitages » sur l'Accueil).",
+            "le PC. Ce « faux micro » reçoit ta voix et les sons de l'appli. "
+            + NO_SOUND_AFTER_RESTART,
+            (CABLE_WHERE, CABLE_PLACES),
+            VOICES_ARRIVE + " Tu peux aussi enregistrer ta voix ou ajouter des bruitages "
+            "(« ➕ Ajouter des bruitages » sur l'Accueil).",
             "Choisis ta nation sur l'Accueil, ou laisse « Auto » si le jeu est installé sur ce PC.",
         ])
         self._text(card, "C'est tout. Lance une bataille et tire ! « ▶ Tester un son » sur "
@@ -256,7 +295,7 @@ class HelpPage(Page):
             "reste.",
             "Dans « Son du jeu », allume « Écoute du son du PC », puis joue.",
             "Tes répliques arrivent dans « Tes captures » : « ✏ Rogner et ranger » les met avec "
-            "tes sons. Ça ne marche que sous Windows.",
+            "tes sons, ou sur un bouton (« Sert à : Un bouton »). Ça ne marche que sous Windows.",
         ], top=8)
         self._text(card, "Ces enregistrements sont pour ton usage perso.", muted=True, top=6)
         self._link(card, "Ouvrir « Son du jeu »", "capture")
@@ -267,12 +306,13 @@ class HelpPage(Page):
             "« Rogner tout seul ». « ▶ Écouter » : toi seul l'entends.",
             "« Mettre au bon niveau » met tous tes sons au même volume.",
             "« Effet » : des voix (« Voix : Radio du char », « Voix : Mégaphone »…) ou des scènes "
-            "(« Scène : Coup de canon », « Scène : Film de guerre »…). « Force » dose l'effet ; "
-            "« Écouter avec l'effet » fait un essai.",
+            "(« Scène : Coup de canon », « Scène : Film de guerre »…). « Force » dose l'effet. "
+            "« ▶ Écouter » joue le son avec l'effet ; « Écouter sans l'effet » fait entendre ta "
+            "voix d'origine pour comparer.",
             "« Autre version » : la même scène avec d'autres bruits autour de ta voix.",
             "Le volume monte jusqu'à 150 %.",
-            "« Ranger » : le nom, « Sert à » (« Rechargement », « Canon prêt » ou « Bouton de "
-            "soundboard ») et la nation. Puis « Enregistrer ».",
+            "« Ranger » : le nom, « Sert à » (« Rechargement », « Canon prêt » ou « Un bouton "
+            "(page Boutons) ») et la nation. Puis « Enregistrer ».",
             "Si tu fermes sans enregistrer, l'appli te demande avant de jeter ton son.",
         ])
 
@@ -280,8 +320,8 @@ class HelpPage(Page):
         self._text(card, "Des sons libres, lancés d'un clic ou d'une touche, quand tu veux : un "
                          "rire, un cri, une musique… Ils partent dans ton micro, même en pause.")
         self._bullets(card, [
-            "« ➕ Nouveau bouton » : choisis un fichier, enregistre ta voix ou fabrique un "
-            "bruitage.",
+            "« ➕ Nouveau bouton » : choisis un fichier, enregistre ta voix, fabrique un "
+            "bruitage ou prends une réplique du son du jeu (« Depuis le son du jeu »).",
             "Sur chaque bouton : « Touche » pour le lancer en jeu, « Volume », « ✏ Modifier » et "
             "« Enlever ».",
             "Dans « ✏ Modifier », « ◀ Avant » et « Après ▶ » changent la place du bouton.",
@@ -368,12 +408,22 @@ class HelpPage(Page):
         label.pack(fill="x", pady=(px(top), 0))
         return label
 
-    def _steps(self, card: Any, steps: list[str]) -> None:
-        for i, text in enumerate(steps, 1):
+    def _steps(self, card: Any, steps: list[str | tuple[str, list[str]]]) -> None:
+        """Étapes numérotées ; une étape ``(texte, [puces])`` a ses puces juste en dessous."""
+        for i, step in enumerate(steps, 1):
+            text, items = step if isinstance(step, tuple) else (step, [])
             row = ttk.Frame(card.body)
             row.pack(fill="x", pady=(px(8) if i > 1 else 0, 0))
             ttk.Label(row, text=str(i), style="Accent.TLabel", width=2).pack(side="left", anchor="n")
-            WrapLabel(row, text=text).pack(side="left", fill="x", expand=True)
+            column = ttk.Frame(row)
+            column.pack(side="left", fill="x", expand=True)
+            WrapLabel(column, text=text).pack(fill="x")
+            for item in items:
+                line = ttk.Frame(column)
+                line.pack(fill="x", pady=(px(4), 0))
+                ttk.Label(line, text="•", style="Muted.TLabel", width=2).pack(side="left",
+                                                                            anchor="n")
+                WrapLabel(line, text=item).pack(side="left", fill="x", expand=True)
 
     def _bullets(self, card: Any, items: list[str], *, top: int = 0) -> None:
         for i, text in enumerate(items):
