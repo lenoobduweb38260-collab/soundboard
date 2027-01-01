@@ -2414,12 +2414,15 @@ def test_close_lets_go_of_the_push_to_talk_key_for_good(tmp_path, monkeypatch):
     settle(application)
     ptt = application.engine.ptt
     real_stop = application.engine.stop
-    monkeypatch.setattr(application.engine, "stop", lambda: real_stop() or order.append("moteur"))
+    stopped = threading.Event()  # (pas une attente fixe : sous Windows, la fermeture peut
+    # mettre plus de 0,3 s à arriver à l'arrêt du moteur quand la machine est chargée)
+    monkeypatch.setattr(application.engine, "stop",
+                        lambda: real_stop() or order.append("moteur") or stopped.set())
     if hasattr(ptt, "shutdown"):
         monkeypatch.setattr(ptt, "shutdown", lambda: order.append("touche"))
     else:
         monkeypatch.setattr(ptt, "release", lambda: order.append("touche"))
-    application.run_bg(lambda: time.sleep(0.3) or order.append("son lancé"))
+    application.run_bg(lambda: stopped.wait(2.5) and (time.sleep(0.05) or order.append("son lancé")))
     application.close()
     assert "moteur" in order and order[-2:] == ["son lancé", "touche"]
     assert order.index("moteur") < order.index("son lancé")

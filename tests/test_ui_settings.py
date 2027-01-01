@@ -643,11 +643,14 @@ def test_volumes_and_switches(app, page, monkeypatch):
     app._emit("audio", None)
     page.mic_switch.invoke()  # « Envoyer ma voix dans le faux micro » décoché
     assert app.cfg["mic_passthrough"] is False and page.mic_slider.scale.instate(["disabled"])
+    # (la relance d'abord : pendant qu'elle tourne, les pastilles disent « Je relance le son… »
+    # jusqu'à l'événement « audio » ; sous Windows, elle pouvait partir avant lui)
+    assert wait_for(app, lambda: restarts == [1, 1], 2.0)
     app._emit("audio", None)
     assert wait_for(app, lambda: "allume « Envoyer ma voix dans le faux micro »"
                     in page.device_dots["mic_device"].text, 2.0)
-    assert wait_for(app, lambda: restarts == [1, 1], 2.0)
     app._emit("audio", None)
+    pump(app, 0.1)
     assert restarts == [1, 1]
 
 
