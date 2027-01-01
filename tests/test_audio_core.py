@@ -268,6 +268,38 @@ def test_a_cut_sound_fades_out_instead_of_clicking(tmp_path, monkeypatch):
     assert not mixer._voices and not mixer.mix(10).any()
 
 
+def test_one_tagged_sound_can_be_cut_alone(tmp_path, monkeypatch):
+    """REGR-EDITEUR-BOUTONS-3 : couper le son d'UN bouton (en fondu) sans couper une musique
+    lancée par un autre bouton, dans le faux micro comme dans le casque."""
+    sd = FakeSD([CABLE_IN, HEADSET], default_out=1)
+    cfg, engine = _audio(tmp_path, monkeypatch, sd, sound_volume=1.0, monitor_volume=1.0)
+    cable, monitor = engine.cable, engine.monitor
+    assert cable is not None and monitor is not None
+    rate = cable.samplerate
+    engine.play_array(np.full(rate * 2, 0.2, np.float32), rate, tag="musique")
+    engine.play_array(np.full(rate, 0.3, np.float32), rate, tag="rire")
+    engine.play_array(np.full(rate, 0.1, np.float32), rate)  # un tir : sans étiquette
+    assert np.allclose(cable.mix(10), 0.6, atol=1e-3)
+    assert not engine.stop_tag(None) and not engine.stop_tag("autre")  # rien de coupé
+    assert engine.stop_tag("rire")
+    assert not engine.stop_tag("rire")  # (déjà en train de finir)
+    assert engine.busy and cable.busy and monitor.busy  # la musique et le tir continuent
+    for mixer in (cable, monitor):
+        fade = mixer.mix(int(rate * audio_mod.STOP_FADE) + 50)[:, 0]
+        assert np.abs(np.diff(fade)).max() < 0.05  # en fondu, pas de clic
+        assert np.allclose(fade[-50:], 0.3, atol=1e-3)  # musique + tir, plus le rire
+        assert [v[5] for v in mixer._voices] == ["musique", None]
+    engine.stop_sounds()  # « Tout couper » coupe toujours tout
+    assert not engine.busy
+    # sans flux qui tourne : coupé tout de suite, les autres restent
+    mixer = OutputMixer(None, 1.0, samplerate=48000, channels=2, open_stream=False)
+    mixer.play(np.full((480, 2), 0.5, np.float32), tag="a")
+    mixer.play(np.full((480, 2), 0.25, np.float32), tag="b")
+    assert mixer.stop_tag("a")
+    assert [v[5] for v in mixer._voices] == ["b"]
+    assert np.allclose(mixer.mix(10), 0.25)
+
+
 def test_play_file_volume_and_targets(tmp_path):
     cfg, engine = _bare_audio(tmp_path)
     wav = tmp_path / "sounds" / "pads" / "x.wav"

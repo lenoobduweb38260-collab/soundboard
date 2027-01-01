@@ -2,6 +2,7 @@
 boutons, raccourcis transmis, détection à l'écran."""
 import threading
 import time
+import types
 
 import numpy as np
 import pytest
@@ -233,7 +234,7 @@ class RichAudio:
     def stop(self):
         pass
 
-    def play_file(self, path, *, volume=1.0, to_mic=True, to_monitor=True):
+    def play_file(self, path, *, volume=1.0, to_mic=True, to_monitor=True, tag=None):
         self.played.append((path, volume))
         return self.duration
 
@@ -592,7 +593,7 @@ def test_pressing_a_playing_pad_again_stops_it(tmp_path):
     assert eng.audio.names() == ["musique.wav"]
     assert eng.audio.stops[-1] is False  # (l'écoute d'un son dans l'éditeur continue)
     assert eng.ptt.held is None and eng._playing == ("", 0.0)
-    assert _drain(eng) == [("pad_stopped", {"pad": music["id"], "label": "Musique"})]
+    assert _drain(eng) == [("pad_stopped", {"pad": music["id"], "label": "Musique", "all": True})]
     assert not eng.pad_playing(music["id"])
     im._dispatch("f13")  # encore : elle repart
     assert eng.audio.names() == ["musique.wav", "musique.wav"]
@@ -1416,7 +1417,8 @@ def test_plugged_device_is_taken_without_a_click(tmp_path, monkeypatch):
     eng.check_devices()
     now[0] += 10
     assert not eng.recover_tick() and starts == [1]
-    # un appareil qui clignote sans cesse, alors qu'il manque quelque chose : relances limitées
+    # un appareil qui clignote sans cesse (pas un micro), alors qu'il manque le micro : une
+    # seule relance pour lui (REGR-SON-2), elle n'a rien réparé
     sd.devices.pop()
     eng.restart_audio()
     assert audio.mic is None
@@ -1425,7 +1427,14 @@ def test_plugged_device_is_taken_without_a_click(tmp_path, monkeypatch):
         eng.check_devices()
         now[0] += 3
         eng.recover_tick()
-    assert len(starts) == 1 + engine_mod.DEVICE_TRIES  # (le clic, puis les relances limitées)
+    assert len(starts) == 3  # (le 1er branchement, le clic, puis une seule relance)
+    # des appareils chaque fois différents : relances limitées quand même
+    for i in range(40):
+        sig[1] = (f"Appareil {i}",) if i % 2 else ()
+        eng.check_devices()
+        now[0] += 3
+        eng.recover_tick()
+    assert len(starts) == 1 + engine_mod.DEVICE_TRIES  # (le clic, puis 5 relances en 10 min)
     audio.stop()
 
 
@@ -1496,6 +1505,292 @@ def test_a_restarted_stream_that_never_runs_is_not_called_fixed(tmp_path, monkey
     assert eng._still_missing(r) == {"cable", "monitor"}  # aucun rappel audio encore
     audio.cable.last_callback = audio.monitor.last_callback = time.monotonic()
     assert eng._still_missing(r) == set()
+    audio.stop()
+
+
+def _run(eng, now, seconds, step=0.5, starts=None, every=None):
+    """Fait tourner la boucle du moteur ``seconds`` secondes (horloge de l'essai)."""
+    for i in range(int(seconds / step)):
+        now[0] += step
+        if every is not None:
+            every(i * step)
+        eng.recover_tick()
+
+
+def test_headset_alone_comes_back_without_fake_mic(tmp_path, monkeypatch):
+    """REGR-SON-1 : pas encore de faux micro (VB-Cable pas installé), le joueur se sert de
+    l'appli au casque. Le casque décroche une fois et revient : UNE relance, « c'est reparti »,
+    puis plus rien. Avant : 8 relances en 3 min (chacune coupait le casque), un faux « redémarre
+    le PC », puis une relance cachée toutes les 5 min, sans fin."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [HEADSET])
+    assert audio.cable is None and audio.monitor is not None
+    audio.monitor.stream.active = False  # le flux tombe ; le casque, lui, est toujours là
+    assert eng.check_outputs() == ["monitor"]
+    _run(eng, now, 3600)
+    assert starts == [1]
+    events = _drain(eng)
+    assert _recoveries(events) == [{"state": "trying", "text": engine_mod.AUTO_TRYING},
+                                   {"state": "back", "text": engine_mod.AUTO_BACK}]
+    assert not any("redémarre le PC" in str(p) for _k, p in events)
+    assert audio.monitor is not None and audio.monitor.alive and audio.cable is None
+    assert not eng.recovering and eng._recover is None
+    audio.stop()
+
+
+def test_headset_alone_that_stays_away_is_retried_quietly(tmp_path, monkeypatch):
+    """Pas de faux micro, et le casque ne revient pas : plus aucun son ne sort nulle part, donc
+    un essai ne coupe rien. Le message parle du casque (pas de « redémarre le PC », pas de
+    « tes coéquipiers entendent ») ; des essais muets reprennent le casque quand il revient."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [HEADSET])
+    audio.monitor.stream.active = False
+    headset = sd.devices.pop(0)  # débranché pour de bon
+    sd.default.device[1] = -1
+    eng.check_outputs()
+    _run(eng, now, 600)
+    assert len(starts) > len(engine_mod.AUTO_RESTART_DELAYS)  # essais muets après l'abandon
+    events = _drain(eng)
+    failed = [p["text"] for p in _recoveries(events) if p["state"] == "failed"]
+    assert failed == [engine_mod.AUTO_FAILED_HEADSET]
+    assert "⟳ Relancer le son" in failed[0] and "redémarre" not in failed[0]
+    assert "coéquipiers" not in failed[0]
+    sd.devices.insert(0, headset)
+    sd.default.device[1] = 0
+    _run(eng, now, engine_mod.AUTO_QUIET_MAX + 1)
+    assert audio.monitor is not None and audio.monitor.alive
+    assert _recoveries(_drain(eng)) == [{"state": "back", "text": engine_mod.AUTO_BACK}]
+    n = len(starts)
+    _run(eng, now, 3600)
+    assert len(starts) == n  # reparti : plus d'essai
+    audio.stop()
+
+
+def test_lost_fake_mic_with_working_headset_is_not_retried_forever(tmp_path, monkeypatch):
+    """REGR-SON-1 : le faux micro disparaît, le casque marche encore. Après l'abandon, plus
+    d'essai muet toutes les 5 min (chacun coupait le casque et une écoute en cours). Le message
+    dit que le joueur entend encore les sons, mais plus ses coéquipiers."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET, MIC])
+    audio.cable.stream.active = False
+    sd.devices[0] = _dev(("Autre chose", 0, 0))  # VB-Cable retiré
+    eng.check_outputs()
+    _run(eng, now, 3600)
+    assert len(starts) == len(engine_mod.AUTO_RESTART_DELAYS)
+    assert audio.cable is None and audio.monitor is not None
+    failed = [p["text"] for p in _recoveries(_drain(eng)) if p["state"] == "failed"]
+    assert failed == [engine_mod.AUTO_FAILED_CABLE_ONLY]
+    assert "casque" in failed[0] and "coéquipiers" in failed[0]
+    assert "⟳ Relancer le son" in failed[0]
+    audio.stop()
+
+
+def _cable_only_engine(tmp_path, monkeypatch):
+    """L'état de la machine d'essai Windows : la sortie de Windows EST le faux micro (donc pas
+    de casque), pas de vrai micro. Il manque le micro et le casque."""
+    sd = FakeSD([CABLE_IN], default_out=0)
+    cfg, audio = _audio(tmp_path, monkeypatch, sd)
+    _cfg2, eng, now = _engine2(tmp_path)
+    eng.audio, eng.cfg = audio, cfg
+    eng.restart_settle = 0.0
+    eng._spawn = lambda work: work()
+    starts: list[int] = []
+    real_start = audio.start
+    audio.start = lambda: (starts.append(1), real_start())[1]
+    assert eng._missing_parts() == {"mic", "monitor"}
+    return sd, audio, eng, now, starts
+
+
+def test_plugged_device_that_fixes_nothing_restarts_once(tmp_path, monkeypatch):
+    """REGR-SON-2 : il manque déjà le micro et le casque. Un écran HDMI qui s'éteint et se
+    rallume toutes les 2 min ne relance le son qu'une fois (avant : 30 fois par heure, un clic
+    et ~0,7 s de silence pour les coéquipiers à chaque fois, sans un mot)."""
+    sd, audio, eng, now, starts = _cable_only_engine(tmp_path, monkeypatch)
+    sig = [("CABLE Input",), ("CABLE Output",)]
+    audio.device_signature = lambda: (tuple(sig[0]), tuple(sig[1]))
+    eng.check_devices()
+    hdmi = [False]
+
+    def blink(t):
+        if t % 60 == 0 and t > 0:
+            hdmi[0] = not hdmi[0]
+            sig[0] = ("CABLE Input", "Écran HDMI") if hdmi[0] else ("CABLE Input",)
+        if t % 2 == 0:
+            eng.check_devices()
+
+    _run(eng, now, 3600, every=blink)
+    assert starts == [1]
+    assert eng._missing_parts() == {"mic", "monitor"}
+    assert [k for k, _p in _drain(eng) if k in ("audio_recovery", "log")] == []
+    # un AUTRE appareil (un casque USB, cette fois) : on essaie, il peut réparer
+    sd.devices.append(_dev(("Casque USB", 0, 2)))
+    sd.default.device[1] = 1
+    sig[0] = ("CABLE Input", "Casque USB")
+    eng.check_devices()
+    now[0] += engine_mod.DEVICE_SETTLE
+    assert eng.recover_tick() and len(starts) == 2
+    assert audio.monitor is not None
+    assert ("log", engine_mod.AUTO_DEVICE) in _drain(eng)  # le casque est pris : on le dit
+    audio.stop()
+
+
+def test_plugged_device_waits_for_the_sound_to_end(tmp_path, monkeypatch):
+    """REGR-SON-2 : pas de relance « appareil branché » pendant un son, une écoute ou pendant
+    que le joueur parle (elle coupe tout) : elle attend, puis se fait."""
+    sd, audio, eng, now, starts = _cable_only_engine(tmp_path, monkeypatch)
+    sig = [("CABLE Input",), ("CABLE Output",)]
+    audio.device_signature = lambda: (tuple(sig[0]), tuple(sig[1]))
+    eng.check_devices()
+    rate = audio.cable.samplerate
+    assert audio.play_array(np.full(rate * 60, 0.2, np.float32), rate) > 0  # une musique
+    sig[0] = ("CABLE Input", "Casque USB")
+    eng.check_devices()
+    _run(eng, now, 30)
+    assert starts == []  # la musique joue : pas de coupure
+    audio.stop_sounds()
+    talking = [True]
+    monkeypatch.setattr(type(audio), "voice_talking", property(lambda self: talking[0]))
+    _run(eng, now, 30)
+    assert starts == []  # le joueur parle
+    talking[0] = False
+    audio._preview = types.SimpleNamespace(busy=True)
+    _run(eng, now, 30)
+    assert starts == []  # une écoute dans l'éditeur
+    audio._preview = None
+    now[0] += 0.5
+    assert eng.recover_tick() and starts == [1]  # tout est calme : la relance se fait
+    audio.stop()
+
+
+def _slow_restart(audio, gate, inside):
+    """``audio.start`` qui ferme les sorties puis attend ``gate`` avant de les rouvrir (comme
+    une relance sous Windows, en plus lent)."""
+    real_start = audio.start
+
+    def slow():
+        audio.stop()
+        inside.set()
+        gate.wait(5)
+        real_start()
+
+    audio.start = slow
+
+
+def test_a_shot_during_a_restart_waits_for_the_sound(tmp_path, monkeypatch):
+    """REGR-SON-3 : un tir pendant une relance automatique attend que le faux micro soit
+    rouvert (au plus ``RESTART_WAIT``), puis part. Avant : pas de son, et « ni le faux micro ni
+    ton casque ne marchent » au journal."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    gate, inside = threading.Event(), threading.Event()
+    _slow_restart(audio, gate, inside)
+    worker = threading.Thread(target=eng.restart_audio)
+    worker.start()
+    assert inside.wait(5) and audio.cable is None
+    threading.Timer(0.2, gate.set).start()
+    t0 = time.monotonic()
+    assert eng.trigger("reload", force=True, source="essai")
+    assert 0.1 < time.monotonic() - t0 < engine_mod.RESTART_WAIT + 0.5
+    worker.join(5)
+    assert audio.cable is not None and audio.cable.busy  # le son est dans le faux micro
+    logs = [p for k, p in _drain(eng) if k == "log"]
+    assert engine_mod.NO_OUTPUT not in logs
+    audio.stop()
+
+
+def test_a_pad_pressed_during_a_restart_plays_and_stays_stoppable(tmp_path, monkeypatch):
+    """REGR-SON-3 : un bouton appuyé pendant une relance attend la fin de la relance, puis
+    part. Il reste « en cours » : le rappui l'arrête (la relance ne l'oublie pas juste après
+    l'avoir laissé partir, sinon le rappui le relancerait par-dessus)."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    _write_wav(eng.cfg.pads_path / "rire.wav", seconds=3, rate=48000)
+    rire = eng.cfg.add_pad("Rire", "pads/rire.wav", "f14")
+    gate, inside = threading.Event(), threading.Event()
+    _slow_restart(audio, gate, inside)
+    ready = eng._audio_ready
+
+    class SlowReady:  # la relance rend la main, puis traîne un peu : le bouton part entre-temps
+        def __getattr__(self, name):
+            return getattr(ready, name)
+
+        def set(self):
+            ready.set()
+            time.sleep(0.3)
+
+    eng._audio_ready = SlowReady()
+    worker = threading.Thread(target=eng.restart_audio)
+    worker.start()
+    assert inside.wait(5)
+    threading.Timer(0.1, gate.set).start()
+    assert eng.press_pad(rire["id"]) == "played"
+    worker.join(5)
+    assert audio.cable is not None and audio.cable.busy
+    assert eng.pad_playing(rire["id"])
+    assert eng.press_pad(rire["id"]) == "stopped"
+    audio.stop()
+
+
+def test_a_shot_during_a_long_restart_is_not_called_a_breakdown(tmp_path, monkeypatch):
+    """REGR-SON-3 : la relance dure plus que ``RESTART_WAIT`` : le tir n'a pas de son, et le
+    journal dit que le son redémarrait (pas une panne du faux micro et du casque)."""
+    monkeypatch.setattr(engine_mod, "RESTART_WAIT", 0.1)
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    _write_wav(eng.cfg.pads_path / "rire.wav")
+    rire = eng.cfg.add_pad("Rire", "pads/rire.wav", "f14")
+    gate, inside = threading.Event(), threading.Event()
+    _slow_restart(audio, gate, inside)
+    worker = threading.Thread(target=eng.restart_audio)
+    worker.start()
+    try:
+        assert inside.wait(5)
+        assert not eng.trigger("reload", force=True, source="essai")
+        assert not eng.play_pad(rire["id"])
+    finally:
+        gate.set()
+        worker.join(5)
+    logs = [p for k, p in _drain(eng) if k == "log"]
+    assert engine_mod.NO_OUTPUT_RESTARTING in logs
+    assert engine_mod.PAD_RESTARTING.format(label="Rire") in logs
+    assert engine_mod.NO_OUTPUT not in logs and not any("ni faux micro" in t for t in logs)
+    assert not eng._no_output_said
+    # une vraie panne, elle, est toujours dite
+    audio.stop()
+    assert not eng.trigger("reload", force=True, source="essai")
+    assert ("log", engine_mod.NO_OUTPUT) in _drain(eng)
+
+
+def test_pressing_again_stops_only_this_pad_without_one_at_a_time(tmp_path, monkeypatch):
+    """REGR-EDITEUR-BOUTONS-3 : « un son à la fois » décoché, une musique (bouton 1) et un
+    rire (bouton 2) par-dessus. Rappuyer sur le rire n'arrête QUE le rire : la musique continue,
+    la touche pour parler reste tenue. Avec « un son à la fois », le rappui coupe tout."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET],
+                                               one_at_a_time=False, ptt_key="v")
+    eng.ptt = FakePTT()
+    cfg = eng.cfg
+    _write_wav(cfg.pads_path / "musique.wav", seconds=20, rate=48000)
+    _write_wav(cfg.pads_path / "rire.wav", seconds=2, rate=48000)
+    music = cfg.add_pad("Musique", "pads/musique.wav", "f13")
+    rire = cfg.add_pad("Rire", "pads/rire.wav", "f14")
+    assert eng.press_pad(music["id"]) == "played"
+    assert eng.press_pad(rire["id"]) == "played"
+    _drain(eng)
+    now[0] += 0.5
+    assert eng.press_pad(rire["id"]) == "stopped"
+    assert _drain(eng) == [("pad_stopped", {"pad": rire["id"], "label": "Rire", "all": False})]
+    for mixer in (audio.cable, audio.monitor):
+        playing = [v[5] for v in mixer._voices if v[4] is None]
+        assert playing == [music["id"]]  # la musique continue, le rire finit en fondu
+    assert audio.busy and eng.pad_playing(music["id"]) and not eng.pad_playing(rire["id"])
+    assert eng.ptt.held == "v"  # la musique part toujours dans le micro
+    assert eng.press_pad(rire["id"]) == "played"  # le rire repart
+    assert eng.press_pad(music["id"]) == "stopped"  # puis la musique seule s'arrête
+    assert eng.pad_playing(rire["id"]) and eng.ptt.held == "v"
+    assert eng.press_pad(rire["id"]) == "stopped"  # plus rien ne joue : la touche est lâchée
+    assert not audio.busy and eng.ptt.held is None and eng._playing == ("", 0.0)
+    # « un son à la fois » : un seul son joue, le rappui coupe tout, comme avant
+    cfg["one_at_a_time"] = True
+    assert eng.press_pad(music["id"]) == "played"
+    now[0] += 0.5
+    assert eng.press_pad(music["id"]) == "stopped"
+    assert not audio.busy and eng.ptt.held is None
+    assert _drain(eng)[-1] == ("pad_stopped", {"pad": music["id"], "label": "Musique",
+                                               "all": True})
     audio.stop()
 
 
