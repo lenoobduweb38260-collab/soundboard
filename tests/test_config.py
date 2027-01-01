@@ -879,3 +879,34 @@ def test_second_take_by_hand_adds_only_buttons_never_taken(tmp_path):
                                                                     ("Cloche", None)]
     assert merged["hotkeys"]["play"] == "f8"
     assert set(merged["old_install_ids"]) == {"p1", "p2", "p3"}
+
+
+def test_modifier_list_matches_inputs():
+    from wt_soundboard import inputs
+    assert config_mod.MODIFIER_KEYS == inputs.MODIFIER_KEYS
+
+
+def test_old_modifier_shortcuts_are_dropped(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({
+        "config_version": config_mod.CONFIG_VERSION,
+        "fire_key": "ctrl_l", "ptt_key": "alt_l",
+        "hotkeys": {"stop": "ctrl_l", "arty_map": "alt_gr", "save_capture": "f6", "arty_quick": "cmd"},
+        "pads": [{"id": "a1", "label": "Rire", "file": "rire.wav", "key": "ctrl_r"},
+                 {"id": "b2", "label": "Hymne", "file": "h.wav", "key": "f2"}],
+    }), encoding="utf-8")
+    cfg = Config(path)
+    hk = cfg["hotkeys"]
+    assert hk["stop"] == "" and hk["arty_map"] == "" and hk["arty_quick"] == ""
+    assert hk["save_capture"] == "f6"
+    keys = {p["id"]: p["key"] for p in cfg["pads"]}
+    assert keys == {"a1": "", "b2": "f2"}
+    # la touche de tir et la touche pour parler peuvent rester des touches tenues
+    assert cfg["fire_key"] == "ctrl_l" and cfg["ptt_key"] == "alt_l"
+    assert sorted(cfg.dropped_keys) == ["alt_gr", "cmd", "ctrl_l", "ctrl_r"]
+
+
+def test_clean_config_drops_nothing(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"config_version": config_mod.CONFIG_VERSION}), encoding="utf-8")
+    assert Config(path).dropped_keys == []

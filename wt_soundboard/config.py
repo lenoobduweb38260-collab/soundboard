@@ -19,6 +19,14 @@ from wt_soundboard.nations import COMMON, EVENTS, NATIONS, PADS
 
 log = logging.getLogger(__name__)
 
+# Ctrl, Alt (AltGr compris) et Windows : jamais un raccourci ni une touche de bouton (même liste
+# que inputs.MODIFIER_KEYS, vérifiée par les essais ; config n'importe pas inputs)
+MODIFIER_KEYS = frozenset({"alt", "alt_l", "alt_r", "alt_gr", "ctrl", "ctrl_l", "ctrl_r",
+                           "cmd", "cmd_l", "cmd_r"})
+DROPPED_KEYS_TEXT = ("Ctrl, Alt et Windows ne peuvent plus servir de raccourci : je les ai "
+                     "retirés de tes touches. Choisis-en une autre dans les Réglages, onglet "
+                     "Raccourcis, ou sous le bouton concerné.")
+
 CONFIG_VERSION = 2
 READ_TRIES = 3  # config.json verrouillé un instant (antivirus, OneDrive…) : on réessaie
 READ_WAIT = 0.1
@@ -998,6 +1006,7 @@ class Config:
     # ------------------------------------------------------------ lecture
     def load(self) -> None:
         self.load_error = None
+        self.dropped_keys: list[str] = []
         self.migrated_from = None
         self._set_aside = False
         if not self.path.exists():
@@ -1081,6 +1090,7 @@ class Config:
                 hotkeys[name] = ""
 
         self.data["pads"] = validate_pads(loaded.get("pads", []))
+        self._drop_modifier_keys()
         self.data["templates"] = [t for t in self.data["templates"] if _valid_template(t)]
         if self.data.get("manual_nation") not in NATIONS:
             self.data["manual_nation"] = "usa"
@@ -1092,6 +1102,26 @@ class Config:
         if old:
             self.migrated_from = version if isinstance(version, int) and not isinstance(version, bool) else 1
         self.data["config_version"] = CONFIG_VERSION
+
+    def _drop_modifier_keys(self) -> None:
+        """Ctrl, Alt ou Windows choisis comme raccourci ou touche de bouton par une version
+        d'avant (le choix n'était pas refusé partout) : ces touches empêchent les raccourcis de
+        partir, et Ctrl seule est une touche de jeu (s'accroupir…). Elles sont retirées, et
+        ``dropped_keys`` dit lesquelles (l'appli le dit au joueur). La touche pour parler et
+        la touche de tir ne sont pas concernées."""
+        dropped: list[str] = []
+        hotkeys = self.data["hotkeys"]
+        for name, key in list(hotkeys.items()):
+            if isinstance(key, str) and key in MODIFIER_KEYS:
+                hotkeys[name] = ""
+                dropped.append(key)
+        for pad in self.data["pads"]:
+            if pad.get("key") in MODIFIER_KEYS:
+                dropped.append(pad["key"])
+                pad["key"] = ""
+        self.dropped_keys = dropped
+        if dropped:
+            log.warning("touches Ctrl/Alt/Windows retirées des raccourcis : %s", dropped)
 
     # ------------------------------------------------------------ écriture
     def save(self) -> None:

@@ -638,6 +638,10 @@ class App(tk.Tk):
         if self.cfg.load_error:
             self.log(self.cfg.load_error)
             self.toast(self.cfg.load_error, "warn", 0)
+        if getattr(self.cfg, "dropped_keys", None):
+            self.log(config_mod.DROPPED_KEYS_TEXT)
+            self.toast(config_mod.DROPPED_KEYS_TEXT, "warn", 12000)
+            self.schedule_save()
         meta_error = getattr(self.engine.library, "meta_error", None)
         if meta_error:
             self.log(meta_error)
