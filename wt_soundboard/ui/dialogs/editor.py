@@ -51,7 +51,8 @@ SCENE_VERSIONS = 6  # les graines 0 à 5 donnent les 6 versions de chaque mise e
 LONG_OPEN_KEEP = 30.0  # son plus long que la limite : on ouvre avec les 30 premières secondes
 MUTE_PEAK = 1e-4  # crête en dessous (-80 dB) : le son est muet (un chuchotement passe largement)
 NO_EFFECT = ""
-PAD_USE = "pad"  # choix « Bouton de soundboard » de la zone Ranger
+PAD_USE = "pad"  # choix « Un bouton (page Boutons) » de la zone Ranger
+PAD_LABEL = "Un bouton (page Boutons)"
 
 NO_EFFECT_LABEL = "Aucun effet"
 NO_EFFECT_DESC = "Le son reste comme il est."
@@ -61,11 +62,13 @@ HINT = ("Tire les deux poignées pour couper le début et la fin. "
         "Quand tu écoutes, toi seul entends le son.")
 EMPTY_SOUND = "Ce son est vide : il n'y a rien à modifier."
 NATION_MISSING = "Choisis la nation de ce son (liste « Nation ») : il sera joué quand tu la joues."
-NOT_SAVED = ("Ce son n'est pas encore dans tes sons. Pour le garder, appuie sur « Continuer » "
-             "puis sur « Enregistrer ».")
+BACK_TO_EDITOR = "Revenir à l'éditeur"
+NOT_SAVED = ("Ce son n'est pas encore dans tes sons. Pour le garder, appuie sur "
+             f"« {BACK_TO_EDITOR} » puis sur « Enregistrer ».")
 LOUD = "Plus fort que tes autres sons : tes coéquipiers risquent de te couper."
 MUTED = "Ton son est muet : monte le volume ou garde une autre partie."
 OTHER_VERSION = "Autre version"
+LISTEN_PLAIN = "🎧 Écouter sans l'effet"
 PREPARING = "Je prépare le son… Ça peut prendre quelques secondes."
 MAX_MINUTES = int(library_mod.MAX_SECONDS // 60)
 
@@ -193,6 +196,7 @@ class _Job:
     settings: Settings
     cancel: threading.Event
     mode: str = ""  # pour "save" : "new" | "replace" | "both"
+    plain: bool = False  # pour "play" : le son d'origine (rogné, volume), sans l'effet
     # pour "play" : les réglages ont changé pendant le calcul, on relance l'écoute avec les
     # nouveaux (lu et écrit dans le fil principal seulement)
     restart: bool = False
@@ -452,6 +456,7 @@ class EditorDialog(Dialog):
         self._level_cache: tuple[Settings, np.ndarray, int] | None = None  # sans le volume
         self._final_cache: tuple[Settings, np.ndarray, int] | None = None
         self.seed = 0  # version de la mise en scène choisie (Settings.seed)
+        self._last_effect = NO_EFFECT  # dernier effet choisi dans la liste
         self._notice_key: tuple[bool, bool] = (False, False)  # (trop long, trop fort) déjà montrés
         self._notice_text = ""
         self._fx_enabled = True
@@ -522,7 +527,8 @@ class EditorDialog(Dialog):
         self.trim_button.pack(side="left", padx=(px(20), 0))
         self.all_button = ttk.Button(row, text="Tout garder", command=self._guard(self.keep_all))
         self.all_button.pack(side="left", padx=(px(8), 0))
-        widgets.Tooltip(self.play_button, "Écouter ce qui sera enregistré, dans ton casque seulement")
+        widgets.Tooltip(self.play_button, "Écouter ce qui sera enregistré, avec l'effet choisi, "
+                                          "dans ton casque seulement")
         widgets.Tooltip(self.trim_button, "Enlève tout seul le silence au début et à la fin")
         widgets.Tooltip(self.all_button, "Remet les poignées aux deux bouts")
 
@@ -581,12 +587,14 @@ class EditorDialog(Dialog):
         self.amount_slider.grid(row=5, column=1, sticky="ew", pady=(px(4), 0))
         actions = ttk.Frame(parent)
         actions.grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
-        self.effect_button = ttk.Button(actions, text="🎧 Écouter avec l'effet",
-                                        command=self._guard(self.listen))
+        self.effect_button = ttk.Button(actions, text=LISTEN_PLAIN,
+                                        command=self._guard(self.listen_plain))
         self.effect_button.pack(side="left")
         self.other_button = ttk.Button(actions, text=OTHER_VERSION,
                                        command=self._guard(self.other_version))
         self.other_button.pack(side="left", padx=(px(8), 0))
+        widgets.Tooltip(self.effect_button, "Ton son d'origine, sans l'effet, pour comparer. "
+                                            "« Écouter » fait entendre ce qui sera enregistré.")
         widgets.Tooltip(self.other_button, "La même scène, avec d'autres bruits autour de ta voix")
 
     def _build_store(self, parent: ttk.Frame) -> None:
@@ -599,7 +607,7 @@ class EditorDialog(Dialog):
         uses = ttk.Frame(parent)
         uses.grid(row=1, column=1, sticky="ew", pady=(px(10), 0))
         self.use_buttons: dict[str, ttk.Radiobutton] = {}
-        for key, label in (*EVENTS.items(), (PAD_USE, "Bouton de soundboard")):
+        for key, label in (*EVENTS.items(), (PAD_USE, PAD_LABEL)):
             button = ttk.Radiobutton(uses, text=label, value=key, variable=self.use_var,
                                      command=self._refresh)
             button.pack(anchor="w")
@@ -694,6 +702,10 @@ class EditorDialog(Dialog):
                         volume=round(self._number(self.volume_var, 1.0, 0.0, VOLUME_MAX), 3),
                         use_fx=use_fx, seed=self.seed if effect.startswith("scene:") else 0)
 
+    def plain_settings(self) -> Settings:
+        """Les mêmes réglages sans l'effet (« Écouter sans l'effet ») : ton son d'origine."""
+        return replace(self.settings(), effect=NO_EFFECT, amount=0.0, seed=0)
+
     def destination(self) -> tuple[str, str]:
         """(nation, événement) où ranger le son ; ("pads", "") pour un bouton."""
         if self.use_var.get() == PAD_USE:
@@ -738,6 +750,12 @@ class EditorDialog(Dialog):
 
     def _effect_chosen(self) -> None:
         effect = self._effect()
+        if effect == self._last_effect:
+            # le même effet recliqué dans la liste : on garde la version et la force réglées
+            # (sinon le son enregistré n'était plus celui qu'on venait d'écouter)
+            self.effect_box.selection_clear()
+            return
+        self._last_effect = effect
         scene = effect.startswith("scene:")
         # une voix transformée se dose à moitié, une mise en scène se joue à fond
         self.amount_var.set(1.0 if scene else 0.5)
@@ -753,6 +771,9 @@ class EditorDialog(Dialog):
             return
         self.seed = random.choice([n for n in range(SCENE_VERSIONS) if n != self.seed])
         if self.busy:
+            job = self._job
+            if job is not None and job.action == "play" and job.plain:
+                job.plain = False  # on voulait la scène : l'écoute repart avec l'effet
             return  # le calcul en cours voit le changement et repart avec la nouvelle version
         self.listen()
 
@@ -786,6 +807,7 @@ class EditorDialog(Dialog):
         fx_ok = self.fx_available()
         if not fx_ok and self._effect() != NO_EFFECT:
             self.effect_var.set(NO_EFFECT_LABEL)
+            self._last_effect = NO_EFFECT
         self._fx_enabled = fx_ok
         effect = self._effect()
         usable = not self.broken
@@ -892,6 +914,25 @@ class EditorDialog(Dialog):
         self._halt_playback()
         self._start_job("play", self.settings())
 
+    def listen_plain(self) -> None:
+        """« Écouter sans l'effet » : le son d'origine (partie gardée, niveau, volume), pour
+        comparer avec ce qui sera enregistré. Dans le casque seulement."""
+        if self.broken or self.busy:
+            return
+        if self._too_long():
+            self._notice_key = (False, False)
+            self._refresh()
+            return
+        self._halt_playback()
+        self._start_job("play", self.plain_settings(), plain=True)
+
+    def _relisten(self, job: _Job) -> None:
+        """Relance l'écoute du même genre (avec ou sans l'effet) avec les réglages du moment."""
+        if job.plain:
+            self.listen_plain()
+        else:
+            self.listen()
+
     def stop(self) -> None:
         """Arrête l'écoute, ou renonce à celle qui attend la fin du calcul."""
         job = self._job
@@ -913,9 +954,9 @@ class EditorDialog(Dialog):
             self.wave.set_playhead(None)
 
     # ------------------------------------------------------------ travail de fond
-    def _start_job(self, action: str, s: Settings, mode: str = "") -> None:
+    def _start_job(self, action: str, s: Settings, mode: str = "", plain: bool = False) -> None:
         self._job_count += 1
-        job = _Job(self._job_count, action, s, threading.Event(), mode)
+        job = _Job(self._job_count, action, s, threading.Event(), mode, plain=plain)
         self._job = job
         x, sr = self.x, self.sr
         effect_cache, level_cache, final_cache = self._effect_cache, self._level_cache, self._final_cache
@@ -1026,7 +1067,7 @@ class EditorDialog(Dialog):
             if done.played > 0:
                 self._silence()
             self._refresh()
-            self.listen()
+            self._relisten(job)
             return
         if done.muted and not job.cancel.is_set():
             self.set_status("error", done.play_error or MUTED)
@@ -1043,8 +1084,12 @@ class EditorDialog(Dialog):
         elif done.played > 0:
             scene = s.effect.startswith("scene:")
             self._play = (done.started, done.played, s.start, s.end, scene)
-            self.set_status("ok", f"Tu écoutes ce qui sera enregistré ({widgets.seconds(done.played)}). "
-                                  "Toi seul l'entends.")
+            if job.plain:
+                self.set_status("ok", f"Tu écoutes ton son sans l'effet ({widgets.seconds(done.played)}), "
+                                      "pour comparer. Toi seul l'entends.")
+            else:
+                self.set_status("ok", f"Tu écoutes ce qui sera enregistré ({widgets.seconds(done.played)}). "
+                                      "Toi seul l'entends.")
         else:
             self.set_status("error", done.play_error
                             or "Impossible d'écouter le son dans ton casque pour l'instant.")
@@ -1059,7 +1104,7 @@ class EditorDialog(Dialog):
         # viennent de casser (alors c'est cette panne qu'il faut dire, pas une écoute sans effet)
         if job.restart and self.fx_available():
             self._refresh()
-            self.listen()
+            self._relisten(job)
             return
         self._show_error(exc)
 
@@ -1076,7 +1121,8 @@ class EditorDialog(Dialog):
     def _stale(self, job: _Job) -> bool:
         """Les réglages ne sont plus ceux avec lesquels ce calcul a commencé."""
         try:
-            return self.settings() != job.settings
+            wanted = self.plain_settings() if job.plain else self.settings()
+            return wanted != job.settings
         except Exception:  # noqa: BLE001 - dans le doute, on garde ce qui est calculé
             return False
 
@@ -1209,7 +1255,7 @@ class EditorDialog(Dialog):
         if not self.broken and (changed or always):
             sure = widgets.confirm(self, "Fermer sans enregistrer ?",
                                    NOT_SAVED if always else "Tes changements ne seront pas gardés.",
-                                   ok_text="Fermer sans enregistrer", cancel_text="Continuer",
+                                   ok_text="Fermer sans enregistrer", cancel_text=BACK_TO_EDITOR,
                                    danger=True)
             self._regrab()
             if not sure or self.closed:

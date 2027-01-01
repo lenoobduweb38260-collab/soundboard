@@ -202,7 +202,8 @@ def texts(widget) -> str:
 
 
 def answer(asked: list, how: str):
-    """Répond aux questions (« stay » : Continuer, « ok » : Fermer sans enregistrer) et les note."""
+    """Répond aux questions (« stay » : Revenir à l'éditeur, « ok » : Fermer sans enregistrer)
+    et les note."""
     def reply(question) -> None:
         asked.append((question.title(), texts(question)))
         if how == "ok":
@@ -238,7 +239,9 @@ def test_opens_from_the_app_with_sensible_defaults(app, audio):
     assert dlg.play_button.cget("text") == "▶ Écouter"
     assert dlg.stop_button.cget("text") == "⏹ Arrêter"
     assert dlg.trim_button.cget("text") == "Rogner tout seul"
-    assert dlg.effect_button.cget("text") == "🎧 Écouter avec l'effet"
+    assert dlg.effect_button.cget("text") == "🎧 Écouter sans l'effet"
+    assert dlg.use_buttons["pad"].cget("text") == "Un bouton (page Boutons)"
+    assert "soundboard" not in texts(dlg)
     assert dlg.save_button.cget("text") == "Enregistrer"
     assert dlg.cancel_button.cget("text") == "Annuler"
     assert dlg.level_check.cget("text") == "Mettre au bon niveau"
@@ -250,7 +253,7 @@ def test_opens_from_the_app_with_sensible_defaults(app, audio):
         assert f"Voix : {info['label']}" in values
     for info in fx.SCENES.values():
         assert f"Scène : {info['label']}" in values
-    # au repos : pas d'effet donc pas d'écoute « avec l'effet », rien à arrêter
+    # au repos : pas d'effet donc rien à comparer « sans l'effet », rien à arrêter
     assert disabled(dlg.effect_button) and disabled(dlg.stop_button)
     assert not disabled(dlg.play_button) and not disabled(dlg.save_button)
     # un son tout neuf (pas encore dans tes sons) : Annuler demande toujours
@@ -448,13 +451,13 @@ def test_effect_is_computed_once_then_cached(app, audio, fast_fx):
     choose_effect(app, dlg, "Voix : Radio du char")
     assert dlg.amount_var.get() == 0.5 and not disabled(dlg.effect_button)
     assert fx.VOICE_STYLES["radio"]["desc"][:20] in dlg.effect_desc.cget("text").replace("\u00a0", " ")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     assert dlg.busy and disabled(dlg.play_button) and disabled(dlg.save_button)
     assert dlg.progress.winfo_manager() and dlg.status.kind == "busy"  # indicateur d'attente
     wait_idle(app, dlg)
     assert not dlg.progress.winfo_manager()
     assert fast_fx == [("style", "radio", 0.5, len(dlg.x))]
-    dlg.effect_button.invoke()  # rien n'a changé : pas de nouveau calcul
+    dlg.play_button.invoke()  # rien n'a changé : pas de nouveau calcul
     wait_idle(app, dlg)
     dlg.play_button.invoke()  # « Écouter » fait entendre la même chose
     wait_idle(app, dlg)
@@ -479,7 +482,7 @@ def test_scene_plays_full_strength_and_back_to_none(app, audio, fast_fx):
     dlg = open_editor(app)
     choose_effect(app, dlg, "Scène : Coup de canon")
     assert dlg.amount_var.get() == 1.0
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     wait_idle(app, dlg)
     assert fast_fx == [("scene", "tir", 1.0, len(dlg.x))]
     assert len(audio.previews[-1][0]) / audio.previews[-1][1] == pytest.approx(dlg.duration + 0.4, abs=0.03)
@@ -499,7 +502,7 @@ def test_fx_error_is_shown_as_is(app, audio, monkeypatch):
     monkeypatch.setattr(fx, "apply_scene", boom)
     dlg = open_editor(app)
     choose_effect(app, dlg, "Scène : Film de guerre")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     wait_idle(app, dlg)
     assert dlg.status.kind == "error"
     assert dlg.status.text == "Ce son est trop long pour un effet. Rogne-le d'abord."
@@ -515,7 +518,7 @@ def test_fx_error_is_shown_as_is(app, audio, monkeypatch):
 def test_real_fx_error_on_silent_sound(app, audio):
     dlg = open_editor(app, np.zeros(SR, np.float32))
     choose_effect(app, dlg, "Voix : Mégaphone")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     wait_idle(app, dlg)
     assert dlg.status.kind == "error" and "silencieux" in dlg.status.text
     dlg.close()
@@ -525,7 +528,7 @@ def test_unexpected_error_gets_a_french_sentence(app, audio, monkeypatch):
     monkeypatch.setattr(fx, "apply_voice_style", lambda *a, **k: 1 / 0)
     dlg = open_editor(app)
     choose_effect(app, dlg, "Voix : Chef de char")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     wait_idle(app, dlg)
     assert dlg.status.kind == "error"
     # le texte d'erreur commun de l'appli (celui de logsetup : « Ça n'a pas marché… »), sans
@@ -585,7 +588,7 @@ def test_effects_come_back_and_break_while_open(app, audio, monkeypatch):
 
     monkeypatch.setattr(fx, "apply_voice_style", broken)
     monkeypatch.setattr(fx, "available", lambda load=False: state["ok"])
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     wait_idle(app, dlg)
     assert dlg.status.text == "Les effets ne sont pas disponibles sur ce PC."
     assert str(dlg.effect_box.cget("state")) == "disabled" and dlg.effect_var.get() == "Aucun effet"
@@ -611,7 +614,7 @@ def test_stop_during_computation_cancels_the_listening(app, audio, monkeypatch):
     slow = SlowFx(monkeypatch)
     dlg = open_editor(app)
     choose_effect(app, dlg, "Voix : Radio du char")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     assert slow.started.wait(5)
     pump(app, 0.1)
     assert dlg.busy and not disabled(dlg.stop_button)
@@ -648,7 +651,7 @@ def test_effect_changed_during_computation_plays_the_new_one(app, audio, monkeyp
     dlg = open_editor(app, voice(1.0, 0, 0, level=0.4))
     dlg.level_var.set(False)  # sans mise au niveau : on reconnaît chaque effet à sa force
     choose_effect(app, dlg, "Voix : Radio du char")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     assert slow.started.wait(5)
     choose_effect(app, dlg, "Voix : Mégaphone")
     pump(app, 0.2)
@@ -690,7 +693,7 @@ def test_stop_wins_over_a_pending_relaunch(app, audio, monkeypatch):
     slow = KeyedSlowFx(monkeypatch)
     dlg = open_editor(app)
     choose_effect(app, dlg, "Voix : Radio du char")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     assert slow.started.wait(5)
     choose_effect(app, dlg, "Voix : Mégaphone")
     pump(app, 0.2)  # la relance est prévue…
@@ -717,7 +720,7 @@ def test_failure_with_old_settings_retries_with_the_new_ones(app, audio, monkeyp
     monkeypatch.setattr(fx, "apply_voice_style", style)
     dlg = open_editor(app)
     choose_effect(app, dlg, "Voix : Radio du char")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     assert started.wait(5)
     choose_effect(app, dlg, "Voix : Mégaphone")
     pump(app, 0.2)
@@ -731,7 +734,7 @@ def test_cancel_during_computation_closes_cleanly(app, audio, monkeypatch):
     slow = SlowFx(monkeypatch)
     dlg = open_editor(app)
     choose_effect(app, dlg, "Voix : Radio du char")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     assert slow.started.wait(5)
     widgets.Dialog.auto = lambda d: d.close(True)  # « Fermer sans enregistrer »
     dlg.cancel_button.invoke()
@@ -767,7 +770,7 @@ def test_app_closes_while_the_editor_computes(tmp_path, monkeypatch):
     dlg = a.open_editor(voice(), SR, name="Tir")
     pump(a, 0.2)
     choose_effect(a, dlg, "Voix : Radio du char")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     assert slow.started.wait(5)
     end = time.monotonic() + 60
     while len(a._bg_threads) > 1 and time.monotonic() < end:  # fils de fond du démarrage
@@ -875,7 +878,7 @@ def test_thirty_seconds_do_not_freeze_the_window(app, audio):
     dlg = open_editor(app, long)
     assert time.perf_counter() - t0 < 1.5  # l'ouverture (0,2 s d'attente comprise)
     choose_effect(app, dlg, "Voix : Radio du char")
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     worst, last = 0.0, time.perf_counter()
     end = time.monotonic() + 60
     while dlg.busy and time.monotonic() < end:
@@ -1214,15 +1217,19 @@ def test_cancel_asks_before_dropping_changes(app, audio, change):
         dlg.level_var.set(False)
     assert dlg.changed()
     asked: list[str] = []
+    buttons: list[tuple[str, str]] = []
 
     def stay(question):
         asked.append(question.title())
+        buttons.append((question.cancel_button.cget("text"), question.ok_button.cget("text")))
         question.cancel()
 
     widgets.Dialog.auto = stay
     dlg.cancel_button.invoke()
     pump(app, 0.15)
     assert asked == ["Fermer sans enregistrer ?"] and not dlg.closed
+    # le bouton sûr dit ce qu'il fait (« Continuer » pouvait se lire « continuer à fermer »)
+    assert buttons == [("Revenir à l'éditeur", "Fermer sans enregistrer")]
     dlg.focus_force()
     dlg.update()
     dlg.event_generate("<Escape>")  # Échap pose la même question
@@ -1265,6 +1272,9 @@ def test_fresh_recording_is_never_dropped_without_a_question(app, audio):
     pump(app, 0.15)
     assert [title for title, _ in asked] == ["Fermer sans enregistrer ?"] * 3
     assert all("pas encore dans tes sons" in text for _, text in asked)
+    # le bouton sûr dit ce qu'il fait, et la phrase cite ce même bouton
+    assert all("« Revenir à l'éditeur » puis sur « Enregistrer »" in text for _, text in asked)
+    assert all("Continuer" not in text for _, text in asked)
     assert not dlg.closed and app.engine.library.entries() == []
     widgets.Dialog.auto = answer(asked, "ok")
     dlg.focus_force()
@@ -1467,7 +1477,7 @@ def test_scene_gets_a_random_version_and_another_one(app, audio, monkeypatch):
     choose_effect(app, dlg, "Scène : Coup de canon")
     assert dlg.seed == 3 and dlg.other_button.cget("text") == "Autre version"
     assert not disabled(dlg.other_button)
-    dlg.effect_button.invoke()
+    dlg.play_button.invoke()
     wait_idle(app, dlg)
     assert seeds == [3]
     dlg.other_button.invoke()  # une autre version, écoutée tout de suite
@@ -1676,4 +1686,86 @@ def test_muted_then_volume_up_during_the_computation_plays(app, audio, monkeypat
     wait_idle(app, dlg)
     assert len(audio.previews) == 1 and dlg.status.text != editor.MUTED
     assert float(np.max(np.abs(audio.previews[0][0]))) > 0.1
+    dlg.close()
+
+
+def test_listen_without_the_effect_to_compare(app, audio, fast_fx):
+    """UI-PAGES-SONS-2 : « Écouter » et le bouton du bas faisaient entendre la même chose. Le bouton
+    du bas fait entendre le son d'origine (sans l'effet) pour comparer ; « Écouter » et
+    « Enregistrer » gardent l'effet."""
+    dlg = open_editor(app)
+    dlg.play_button.invoke()  # sans effet : le son d'origine
+    wait_idle(app, dlg)
+    original = audio.previews[-1][0]
+    choose_effect(app, dlg, "Scène : Coup de canon")  # (le faux effet ajoute 0,4 s de bruit)
+    seed = dlg.seed
+    assert not disabled(dlg.effect_button)
+    dlg.effect_button.invoke()
+    wait_idle(app, dlg)
+    assert fast_fx == []  # pas d'effet calculé
+    assert np.allclose(audio.previews[-1][0], original)
+    assert dlg.status.kind == "ok" and "sans l'effet" in dlg.status.text
+    assert "sera enregistré" not in dlg.status.text
+    # les réglages de l'effet sont gardés : même scène, même version, même force
+    assert dlg._effect() == "scene:tir" and dlg.seed == seed and dlg.amount_var.get() == 1.0
+    dlg.play_button.invoke()  # « Écouter » : avec l'effet, ce qui sera enregistré
+    wait_idle(app, dlg)
+    assert len(fast_fx) == 1
+    heard = audio.previews[-1][0]
+    assert len(heard) / SR == pytest.approx(len(original) / SR + 0.4, abs=0.03)
+    assert "sera enregistré" in dlg.status.text
+    dlg.effect_button.invoke()  # on recompare : toujours sans l'effet
+    wait_idle(app, dlg)
+    assert np.allclose(audio.previews[-1][0], original) and len(fast_fx) == 1
+    dlg.save_button.invoke()  # l'enregistrement garde l'effet
+    wait_idle(app, dlg)
+    assert len(fast_fx) == 1  # pas recalculé : c'est ce qu'on a écouté avec « Écouter »
+    saved, _ = sf.read(str(dlg.result), dtype="float32")
+    assert np.allclose(saved, heard, atol=1e-3)
+
+
+def test_listen_without_the_effect_follows_new_settings(app, audio, fast_fx, monkeypatch):
+    """Un réglage change pendant le calcul de l'écoute sans l'effet : elle repart sans l'effet ;
+    changer seulement l'effet ou la force ne la relance pas."""
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Voix : Radio du char")
+    dlg.volume_var.set(0.5)
+    dlg.effect_button.invoke()
+    dlg.volume_var.set(0.8)  # pendant le calcul
+    wait_idle(app, dlg)
+    pump(app, 0.2)
+    wait_idle(app, dlg)
+    assert fast_fx == []  # jamais d'effet pour l'écoute sans l'effet
+    assert "sans l'effet" in dlg.status.text
+    assert dlg._final_cache[0].volume == 0.8 and dlg._final_cache[0].effect == ""
+    count = len(audio.previews)
+    dlg.amount_var.set(0.9)  # la force ne change rien au son d'origine
+    dlg.effect_button.invoke()
+    wait_idle(app, dlg)
+    assert fast_fx == [] and len(audio.previews) == count + 1
+    dlg.close()
+
+
+def test_same_scene_clicked_again_keeps_the_version(app, audio, monkeypatch):
+    """REGR-EDITEUR-BOUTONS-4 : recliquer la même scène dans la liste tirait une autre version (et
+    remettait la force à fond) : le son enregistré n'était plus celui écouté."""
+    draws = iter([2, 4, 5, 1])
+    monkeypatch.setattr(editor.random, "randrange", lambda n: next(draws))
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Scène : Coup de canon")
+    assert dlg.seed == 2 and dlg.amount_var.get() == 1.0
+    dlg.amount_var.set(0.6)
+    for _ in range(3):  # le même effet recliqué : rien ne bouge
+        choose_effect(app, dlg, "Scène : Coup de canon")
+        assert dlg.seed == 2 and dlg.amount_var.get() == pytest.approx(0.6)
+    choose_effect(app, dlg, "Voix : Mégaphone")  # un autre effet : réglé comme d'habitude
+    assert dlg.seed == 0 and dlg.amount_var.get() == 0.5
+    dlg.amount_var.set(0.7)
+    choose_effect(app, dlg, "Voix : Mégaphone")
+    assert dlg.amount_var.get() == pytest.approx(0.7)
+    choose_effect(app, dlg, "Scène : Coup de canon")  # la scène rechoisie : une version au hasard
+    assert dlg.seed == 4 and dlg.amount_var.get() == 1.0
+    choose_effect(app, dlg, "Aucun effet")
+    choose_effect(app, dlg, "Aucun effet")
+    assert dlg.seed == 0
     dlg.close()
