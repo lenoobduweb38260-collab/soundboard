@@ -146,7 +146,10 @@ class _Row:
         self.origin.grid(row=0, column=3, sticky="w")
         self.volume = tk.DoubleVar(master=f, value=1.0)
         self.slider = widgets.Slider(f, self.volume, to=VOLUME_MAX, step=0.05, length=84,
-                                     command=lambda _v: page.volume_moved(self))
+                                     command=lambda _v: page.volume_moved(self),
+                                     tip="Volume de ce son", warn_above=widgets.LOUD_FROM,
+                                     warn_text=widgets.loud_warning,
+                                     on_warn=lambda text: page.app.toast(text, "warn", 6000))
         self.slider.value_label.configure(width=6)
         self.slider.grid(row=0, column=4, sticky="ew", padx=(0, px(4)))
         actions = self.actions = ttk.Frame(f)

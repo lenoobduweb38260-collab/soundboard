@@ -2116,7 +2116,9 @@ def test_key_picker_mouse_space_compact_and_narrow(app):
     pump(app, 0.1)
     assert pad_key.get() == "f2" and compact.button.cget("text") == "F2"
     compact.clear()
-    assert pad_key.get() == "" and compact.button.cget("text") == "Aucune"
+    # (sans touche, le petit bouton invite à cliquer : « Choisir… », pas la valeur « Aucune »)
+    assert pad_key.get() == "" and compact.button.cget("text") == widgets.CHOOSE_KEY
+    assert compact.clear_button.instate(["disabled"])  # rien à enlever
 
     # deux « Changer » de suite : un seul choix de touche en attente à la fois
     toggle._last_capture = fire._last_capture = 0.0

@@ -321,10 +321,10 @@ def test_rename_name_already_taken(tmp_path):
 def test_move(tmp_path):
     root, lib = _tree(tmp_path)
     a = root / "germany" / "reload" / "a.wav"
-    lib.set_volume(a, 1.8)
+    lib.set_volume(a, 1.4)
     moved = lib.move(a, "ussr", "ready")
     assert moved == root / "ussr" / "ready" / "a.wav" and not a.exists()
-    assert lib.entry(moved).volume == 1.8 and lib.entry(moved).nation == "ussr"
+    assert lib.entry(moved).volume == 1.4 and lib.entry(moved).nation == "ussr"
     assert lib.move(moved, "ussr", "ready") == moved  # déjà à cette place
     # la place est prise : nom_2, aucun écrasement
     c = root / "common" / "reload" / "c.wav"
@@ -432,11 +432,11 @@ def test_settings_are_saved_with_posix_relative_keys(tmp_path):
     a = root / "germany" / "reload" / "a.wav"
     lib.set_enabled(a, False)
     assert lib.set_volume(a, 0.25) == 0.25
-    assert lib.set_volume("germany/reload/b.wav", 5) == 2.0  # ramené à 2
+    assert lib.set_volume("germany/reload/b.wav", 5) == 1.5  # ramené à 150 % (comme l'éditeur)
     assert lib.set_volume(root / "common" / "reload" / "c.wav", -1) == 0.0
     raw = json.loads((root / "library.json").read_text(encoding="utf-8"))
     assert raw["sounds"] == {"germany/reload/a.wav": {"enabled": False, "volume": 0.25},
-                             "germany/reload/b.wav": {"volume": 2.0},
+                             "germany/reload/b.wav": {"volume": 1.5},
                              "common/reload/c.wav": {"volume": 0.0}}
     assert not (root / "library.json.tmp").exists()
     again = SoundLibrary(root)  # relu au prochain démarrage
@@ -468,7 +468,7 @@ def test_damaged_library_json_starts_fresh_and_keeps_a_copy(tmp_path):
     lib = SoundLibrary(root)
     assert lib.meta_error is None
     assert [(e.name, e.enabled, e.volume) for e in lib.entries("germany", "reload")] == [
-        ("a", True, 1.0), ("b", True, 2.0)]
+        ("a", True, 1.0), ("b", True, 1.5)]  # ramené à 150 %
     (root / "library.json").write_text("[1, 2]", encoding="utf-8")
     assert SoundLibrary(root).meta_error
 
@@ -480,9 +480,12 @@ def test_load_applies_volume_and_follows_changes(tmp_path):
     assert lib.load(a, 22050, 2) is lib.load(a, 22050, 2)  # gardé en mémoire
     lib.set_volume(a, 0.5)
     assert np.allclose(lib.load(a, 22050, 2), 0.25, atol=1e-3)
-    lib.set_volume(a, 2.0)  # 0,5 × 2 = 1,0 : arrondi en douceur, jamais au-dessus de 1
+    assert lib.set_volume(a, 2.0) == 1.5  # ramené à 150 % (la limite de l'éditeur)
     boosted = lib.load(a, 22050, 2)
-    assert 0.8 < float(boosted.max()) < 1.0 and boosted.dtype == np.float32
+    assert np.allclose(boosted, 0.75, atol=1e-3) and boosted.dtype == np.float32
+    # plus fort que le plafond : arrondi en douceur, jamais au-dessus de 1
+    loud = lib._scaled(np.full((100, 2), 0.9, np.float32), 1.5)
+    assert 0.8 < float(loud.max()) < 1.0
     lib.set_volume(a, 0.0)
     assert not lib.load(a, 22050, 2).any()
     lib.set_volume(a, 1.0)

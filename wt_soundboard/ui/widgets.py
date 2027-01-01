@@ -44,6 +44,9 @@ KEY_LABELS: dict[str, str] = {
     "pause": "Pause Attn",
 }
 
+# le petit sélecteur de touche (compact) sans touche : c'est un bouton, il doit en avoir l'air
+CHOOSE_KEY = "Choisir…"
+
 # touche vue par Tk (repli quand l'écoute globale du clavier ne marche pas) -> nom de touche de l'appli
 _TK_KEYS: dict[str, str] = {
     "Return": "enter", "KP_Enter": "enter", "Escape": "esc", "space": "space", "Tab": "tab",
@@ -683,6 +686,18 @@ class VuMeter(tk.Canvas):
             self.coords(self._hold, 0, 0, 0, 0)
 
 
+# volume d'un son (Mes sons, Boutons) au-dessus de 100 % : le même avertissement que l'éditeur
+LOUD_FROM = 1.0  # (= editor.LOUD_FROM)
+
+
+def loud_warning() -> str:
+    """« Plus fort que tes autres sons… » : le texte de l'éditeur (editor.LOUD), chargé seulement
+    quand il faut le dire (l'éditeur n'est pas chargé au démarrage)."""
+    from wt_soundboard.ui.dialogs.editor import LOUD
+
+    return LOUD
+
+
 def percent(value: float) -> str:
     return f"{float(value) * 100:.0f} %"
 
@@ -697,23 +712,50 @@ class Slider(ttk.Frame):
     ``variable`` : tk.DoubleVar (par exemple ``app.var("sound_volume", tk.DoubleVar)``).
     ``fmt`` : fonction valeur -> texte (``percent`` par défaut, ``seconds`` existe aussi).
     ``step`` : arrondi de la valeur (0.05…). ``command(valeur)`` : appelé quand elle change.
+    ``warn_above`` + ``warn_text`` (texte ou fonction) : au-dessus de cette valeur, la valeur
+    s'écrit en orange et l'infobulle (``tip`` + l'avertissement) prévient ; ``on_warn(texte)``
+    est appelé quand le joueur fait passer le curseur au-dessus (une fois par passage).
     """
 
     def __init__(self, parent: tk.Misc, variable: tk.Variable, *, from_: float = 0.0,
                  to: float = 1.0, fmt: Callable[[float], str] = percent, length: int = 180,
-                 step: float | None = None, command: Callable[[float], None] | None = None):
+                 step: float | None = None, command: Callable[[float], None] | None = None,
+                 warn_above: float | None = None, warn_text: str | Callable[[], str] = "",
+                 on_warn: Callable[[str], None] | None = None, tip: str = ""):
         super().__init__(parent)
         self.variable = variable
         self._fmt, self._step, self._command = fmt, step, command
+        self._warn_above, self._warn_text, self._on_warn = warn_above, warn_text, on_warn
+        self._tip = tip
+        self.loud = False  # la valeur dépasse ``warn_above``
+        # déjà prévenu pour ce passage au-dessus (Tk écrit la variable AVANT d'appeler
+        # ``_moved`` : ``loud`` est déjà vrai quand on y arrive)
+        self._warned = False
         self._busy = False
         self.scale = ttk.Scale(self, from_=from_, to=to, length=px(length), variable=variable,
                                command=self._moved)
         self.scale.pack(side="left", fill="x", expand=True)
         self.value_label = ttk.Label(self, width=7, anchor="e", style="Muted.TLabel")
         self.value_label.pack(side="left", padx=(px(8), 0))
+        if tip or warn_above is not None:
+            for widget in (self.scale, self.value_label):
+                Tooltip(widget, self.tip_text)
         self._trace = variable.trace_add("write", lambda *_: self._show())
         self.bind("<Destroy>", self._on_destroy, add="+")
         self._show()
+
+    def warning(self) -> str:
+        """L'avertissement quand la valeur dépasse ``warn_above`` (vide sinon)."""
+        if not self.loud:
+            return ""
+        text = self._warn_text
+        return str(text() if callable(text) else text)
+
+    def tip_text(self) -> str:
+        warning = self.warning()
+        if warning:
+            return f"{self._tip}\n⚠ {warning}" if self._tip else f"⚠ {warning}"
+        return self._tip
 
     def _on_destroy(self, event: tk.Event) -> None:
         if event.widget is self:
@@ -731,6 +773,12 @@ class Slider(ttk.Frame):
     def _show(self) -> None:
         value = self._value()
         if value is not None and self.winfo_exists():
+            self.loud = self._warn_above is not None and value > self._warn_above + 1e-3
+            if not self.loud:
+                self._warned = False
+            style = "Warn.TLabel" if self.loud else "Muted.TLabel"
+            if str(self.value_label.cget("style")) != style:
+                self.value_label.configure(style=style)
             self.value_label.configure(text=self._fmt(value))
 
     def _moved(self, _raw: str) -> None:
@@ -748,6 +796,11 @@ class Slider(ttk.Frame):
                 finally:
                     self._busy = False
                 value = snapped
+        self._show()
+        if self.loud and not self._warned:
+            self._warned = True
+            if self._on_warn is not None:
+                self._on_warn(self.warning())
         if self._command:
             self._command(value)
 
@@ -1573,8 +1626,9 @@ class KeyPicker(ttk.Frame):
     rien : il annule (sinon « Pause » se retrouverait sur le clic gauche sans le vouloir).
     ``mouse=True`` (touche de tir, touche pour parler) : les boutons de la souris sont acceptés ;
     pour le clic gauche il faut cliquer sur le texte « … clique ici », un clic ailleurs annule.
-    ``compact=True`` : un seul bouton qui porte le nom de la touche, et ✕ (pour les grilles
-    serrées ; le clic gauche ne peut pas y être choisi). ``width`` : place du texte, en lettres.
+    ``compact=True`` : un seul bouton qui porte le nom de la touche (« Choisir… » sans touche),
+    et ✕ (pour les grilles serrées ; le clic gauche ne peut pas y être choisi). Sans touche,
+    ✕ est grisé. ``width`` : place du texte, en lettres.
     ``allow_clear=False`` : pas de ✕, la touche ne peut pas être enlevée (touche de tir).
     ``must_press=True`` (touche pour parler) : refuse une touche que l'appli ne sait pas
     appuyer pour le joueur. ``warn_typing=True`` (raccourci qui joue un son, bouton de
@@ -1666,7 +1720,8 @@ class KeyPicker(ttk.Frame):
         if self.who:
             return self.who
         for key, bound in (getattr(self.app, "_vars", None) or {}).items():
-            if bound is self.variable:
+            # (app._vars range des _Bound : la variable est dans .var)
+            if getattr(bound, "var", None) is self.variable or bound is self.variable:
                 if key in ("fire_key", "ptt_key"):
                     return key
                 if key.startswith("hotkeys."):
@@ -1702,9 +1757,16 @@ class KeyPicker(ttk.Frame):
             name = self.variable.get()
         except tk.TclError:
             name = ""
-        text = self._prompt() if self.listening else key_label(name)
+        if self.listening:
+            text = self._prompt()
+        elif self.compact and not name:
+            text = CHOOSE_KEY  # un bouton, pas une valeur : « Aucune » ne donnait pas envie de cliquer
+        else:
+            text = key_label(name)
         if str(self.value_label.cget("text")) != text:
             self.value_label.configure(text=text)
+        if self.allow_clear:  # rien à enlever : ✕ grisé
+            self.clear_button.state(["!disabled"] if name else ["disabled"])
         if not self.compact:
             style = "Accent.TLabel" if self.listening else "Strong.TLabel"
             if str(self.value_label.cget("style")) != style:
