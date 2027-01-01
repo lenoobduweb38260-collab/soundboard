@@ -52,7 +52,7 @@ from wt_soundboard.ui import pages as pages_pkg
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import (Dialog, StatusDot, ToastHost, Tooltip, VuMeter, confirm,
-                                      frame_extra, install_wheel, key_label, show_message,
+                                      fr, frame_extra, install_wheel, key_label, show_message,
                                       theme_window, work_area)
 
 log = logging.getLogger(__name__)
@@ -134,6 +134,15 @@ INPUTS_CHECK_EVERY = 5.0  # secondes entre deux contrôles de l'écoute du clavi
 CONFIRMED_SOURCES = ("manuel", engine_mod.API_SOURCE, "API du jeu", "raccourci")
 NO_FIRE_KEY_TEXT = ("Aucune touche de tir : rien ne part quand tu tires. Choisis-en une dans "
                     "Réglages, onglet « Déclenchement ».")
+# « Quand l'image de rechargement apparaît » sans modèle d'image actif : plus rien ne part
+NO_SCREEN_TEMPLATE_TITLE = "Aucun son ne partira"
+NO_SCREEN_TEMPLATE_TEXT = ("Tu as choisi de lancer le son quand l'image de rechargement apparaît, "
+                           "mais tu n'as aucun modèle d'image actif. Va dans Réglages, onglet "
+                           "« Détection à l'écran », et choisis « Quand je tire ».")
+# première récupération des voix, encore aucun son : attendre, pas « ajoute des sons »
+SYNCING_TITLE = "Les voix arrivent"
+SYNCING_TEXT = ("Je récupère les voix toutes prêtes (regarde en bas à gauche) : attends quelques "
+                "secondes.")
 CABLE_STILL_MISSING = ("Le faux micro est toujours introuvable. Si tu viens de l'installer, "
                        "redémarre le PC.")
 # erreurs dont le message est déjà une phrase en français à montrer telle quelle
@@ -147,8 +156,20 @@ HOTKEY_LABELS: dict[str, str] = {
     "toggle": "Pause / reprise",
     "next_nation": "Nation suivante",
     "save_capture": "Garder le son du jeu",
-    "stop": "Couper tous les sons",
+    # (la touche Pause du clavier, donnée d'office ici, ne met PAS l'appli en pause : c'est F9)
+    "stop": "Couper tous les sons (pas la pause)",
 }
+# nom court dans les phrases sur les touches en double (« c'est « Couper tous les sons » qui
+# marchera… ») : la précision entre parenthèses ne sert qu'à côté de la touche, dans Réglages
+HOTKEY_SHORT: dict[str, str] = {"stop": "Couper tous les sons"}
+
+
+def screen_reload_ready(cfg: Any) -> bool:
+    """Y a-t-il un modèle d'image de rechargement allumé ? (sans lui, la détection à l'écran ne
+    lance aucun son : seuls les modèles « apparaît » / « disparaît » déclenchent)"""
+    templates = cfg.get("templates", []) if hasattr(cfg, "get") else []
+    return any(isinstance(t, dict) and t.get("kind") in ("appear", "disappear")
+               and t.get("enabled", True) for t in templates or [])
 
 
 # pannes de GitHub dites clairement (le détail technique reste dans le fichier journal)
@@ -1258,19 +1279,37 @@ class App(tk.Tk):
         drapeau cliqué, aucun son ne partirait au tir."""
         if self._closing or self.cfg.get("first_run_done"):
             return
-        self.cfg["first_run_done"] = True
-        self.schedule_save()
         if self.nation_mode() == "manual" or self.known_nation():
+            self._first_run_answered()
             return
-        gfn = confirm(self, FIRST_RUN_TITLE, FIRST_RUN_TEXT, ok_text="GeForce Now",
-                      cancel_text="Sur ce PC")
-        if self._closing:
+        answer = self._ask_where_played()
+        if self._closing or answer is None:
+            # fermée par la croix ou Échap : ce n'est pas une réponse (surtout pas « Sur ce PC »,
+            # faux avec GeForce Now) ; la question revient au prochain lancement
             return
-        if gfn:
+        self._first_run_answered()
+        if answer:
             self.show_page("home")
             self.toast(GFN_HINT_TEXT, "info", 0)
         else:
             self.toast(PC_HINT_TEXT, "info", 6000)
+
+    def _first_run_answered(self) -> None:
+        self.cfg["first_run_done"] = True
+        self.schedule_save()
+
+    def _ask_where_played(self) -> bool | None:
+        """La question du premier lancement : vrai = GeForce Now, faux = sur ce PC, ``None`` =
+        fenêtre fermée sans répondre (croix ou Échap)."""
+        dlg = Dialog(self, FIRST_RUN_TITLE)
+        ttk.Label(dlg.body, text=fr(FIRST_RUN_TEXT), wraplength=px(420),
+                  justify="left").pack(anchor="w")
+        ok = dlg.add_button("GeForce Now", lambda: dlg.close(True), style="Accent.TButton")
+        pc = dlg.add_button("Sur ce PC", lambda: dlg.close(False))
+        dlg.bind("<Return>", lambda _e: dlg.close(True), add="+")
+        dlg.ok_button = ok  # type: ignore[attr-defined]
+        dlg.cancel_button = pc  # type: ignore[attr-defined]
+        return dlg.wait()
 
     # ================================================================ ancienne version
     def take_old_install(self, folder: Path | str | None = None, *,
@@ -1469,11 +1508,17 @@ class App(tk.Tk):
             return ("warn", "Ta voix ne passe pas", NO_MIC_TEXT)
         if not self.cfg["enabled"]:
             return ("pause", "En pause", "Les sons automatiques sont arrêtés. Clique sur Reprendre.")
-        if self.cfg.get("reload_mode", "fire_key") == "fire_key" and \
-                not normalize_key(str(self.cfg.get("fire_key", "") or "")):
+        mode = self.cfg.get("reload_mode", "fire_key")
+        fire = bool(normalize_key(str(self.cfg.get("fire_key", "") or "")))
+        screen = mode in ("screen", "both") and screen_reload_ready(self.cfg)
+        if mode == "screen" and not screen:
+            return ("warn", NO_SCREEN_TEMPLATE_TITLE, NO_SCREEN_TEMPLATE_TEXT)
+        if not fire and not screen:  # (« Les deux » sans modèle : seul le tir compte)
             return ("warn", "Pas de touche de tir", NO_FIRE_KEY_TEXT)
         if not self._has_sound:
             if self._sound_total == 0:
+                if self.syncing:  # les voix toutes prêtes sont en train d'arriver
+                    return ("info", SYNCING_TITLE, SYNCING_TEXT)
                 return ("warn", "Aucun son pour l'instant",
                         "Ajoute des sons dans la page « Mes sons ».")
             if self.engine.nation is None:  # mode Auto, nation pas encore trouvée
@@ -1484,6 +1529,9 @@ class App(tk.Tk):
             return ("warn", "Aucun son pour cette nation",
                     f"Rien pour la nation « {nation_label(self.engine.nation)} ». "
                     "Ajoutes-en dans « Mes sons ».")
+        if mode == "screen":
+            return ("ok", "Prêt", "Tout est en place : un son partira quand l'image de "
+                                  "rechargement apparaîtra à l'écran.")
         return ("ok", "Prêt", "Tout est en place : un son partira quand tu tireras.")
 
     def _missing_parts(self, audio: Any) -> list[str]:
@@ -1649,7 +1697,8 @@ class App(tk.Tk):
 
         hotkeys = self.cfg["hotkeys"] if isinstance(self.cfg["hotkeys"], dict) else {}
         for name, key in hotkeys.items():
-            note(key, f"hotkey:{name}", f"« {self.hotkey_labels.get(name, name)} »")
+            label = HOTKEY_SHORT.get(name) or self.hotkey_labels.get(name, name)
+            note(key, f"hotkey:{name}", f"« {label} »")
         for pad in self.cfg.get("pads", []) or []:
             if isinstance(pad, dict):
                 note(pad.get("key"), f"pad:{pad.get('id')}",

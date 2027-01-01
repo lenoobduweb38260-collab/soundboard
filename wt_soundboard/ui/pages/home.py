@@ -34,9 +34,12 @@ VBCABLE_SHORT = "vb-audio.com/Cable"
 # même que le LISEZ-MOI. Il marche sous Windows 10 et 11. (À faire relire sur un Windows en
 # français : la machine d'essai est en anglais.)
 SOUND_SETTINGS = "clic droit sur le haut-parleur, en bas à droite → Paramètres du son"
-CABLE_HINT = ("Choisis « CABLE Output » comme micro dans War Thunder ou Discord. Avec GeForce "
-              f"Now : {SOUND_SETTINGS} → Entrée, puis vérifie que le micro est allumé dans "
-              "GeForce Now.")
+# (Le menu de War Thunder où choisir le micro n'est vérifié nulle part : pas de chemin dans le
+# jeu tant qu'un joueur ne l'a pas confirmé.)
+CABLE_HINT = ("Choisis « CABLE Output » comme micro dans War Thunder ou Discord (Discord : "
+              "Paramètres → Voix et vidéo → Périphérique d'entrée). Avec GeForce Now : "
+              f"{SOUND_SETTINGS} → Entrée, puis pendant la partie, appuie sur Ctrl+G pour "
+              "vérifier que le micro de GeForce Now est allumé.")
 # Le chat vocal de War Thunder ne marche qu'entre joueurs d'une même escouade (journal officiel
 # du jeu, 2022 ; rien d'autre depuis) : ne jamais dire « tes coéquipiers l'entendent » sans le
 # dire. (Repris par l'Aide.)
@@ -54,6 +57,13 @@ LOG_BUTTON = "Voir le journal"  # bouton des messages qui renvoient au journal d
 RECOUNT_EVERY = 4.0  # secondes entre deux comptages des sons (lecture de dossiers)
 LOG_LINES = 400  # lignes gardées dans le journal affiché
 PACK_BUSY_TEXT = "Je fabrique les bruitages… Ça prend quelques secondes."
+# aucun son, et les voix toutes prêtes sont en train d'arriver (premier lancement)
+SYNCING_TEXT = ("Les voix toutes prêtes arrivent (regarde en bas à gauche) : attends quelques "
+                "secondes. En attendant, tu peux choisir ta nation à l'étape 3.")
+SYNCING_HEADLINE = "Les voix toutes prêtes arrivent : attends quelques secondes."
+# « Quand l'image de rechargement apparaît » sans modèle d'image actif (Réglages, avancé)
+NO_TEMPLATE_TEXT = ("Aucun modèle d'image actif : aucun son ne part. Reviens à « Quand je tire » "
+                    "dans Réglages, onglet « Détection à l'écran ».")
 TEST_TEXT = "▶ Tester un son"
 STOP_TEXT = "⏹ Couper le son"
 SETTINGS_TEXT = "⚙ Réglages du son"
@@ -71,7 +81,11 @@ INSTALL_STEPS: list[str] = [
     "Ouvre ce fichier .zip, puis clique sur « Extraire tout ».",
     "Dans le dossier obtenu, fais un clic droit sur « VBCABLE_Setup_x64 », choisis « Exécuter en "
     "tant qu'administrateur », puis clique sur « Install Driver ».",
-    "Redémarre le PC, puis relance WT Soundboard.",
+    # (après l'installation, Windows peut envoyer tout le son du PC dans VB-Cable : le PC paraît
+    # muet ; l'appli relancée le dit et ouvre les réglages du son, mais c'est au joueur de
+    # rechoisir son casque : pas « un clic »)
+    "Redémarre le PC, puis relance WT Soundboard. Si ton PC n'a plus de son, c'est normal : "
+    "l'appli te montre où remettre ton casque.",
 ]
 
 
@@ -179,9 +193,14 @@ def mic_step(audio: Any, cfg: Any, audio_problem: list[str] | None = None,
                       "(c'est ton réglage).", "", "ok")
 
 
-def sounds_step(counts: Counts, nation: str | None) -> Step:
-    """Étape 2 : y a-t-il un son à jouer pour la nation en cours ?"""
+def sounds_step(counts: Counts, nation: str | None, syncing: bool = False) -> Step:
+    """Étape 2 : y a-t-il un son à jouer pour la nation en cours ?
+
+    ``syncing`` : les voix toutes prêtes sont en train d'arriver (``app.syncing``). Sans aucun
+    son, on dit d'attendre (pas « ajoute des sons » : elles arrivent toutes seules)."""
     name = nation_label(nation) if nation else ""
+    if counts.total == 0 and syncing:
+        return Step("info", SYNCING_TEXT, "", "syncing")
     if counts.total == 0:
         return Step("error", "Tu n'as encore aucun son. Récupère les voix toutes prêtes, "
                              "enregistre la tienne, ou ajoute des bruitages de char.",
@@ -287,6 +306,17 @@ def battle_line(in_battle: bool, reason: str, detect: str = "auto") -> tuple[str
     return "off", f"En bataille : non{why}", "Les sons attendent la bataille."
 
 
+def trigger_works(cfg: Any) -> bool:
+    """Quelque chose peut-il lancer le son de rechargement ? (touche de tir, ou modèle d'image
+    allumé pour la détection à l'écran)"""
+    from wt_soundboard.ui.app import screen_reload_ready
+
+    mode = cfg.get("reload_mode", "fire_key")
+    key = bool(str(cfg.get("fire_key", "") or "").strip())
+    return ((mode in ("fire_key", "both") and key)
+            or (mode in ("screen", "both") and screen_reload_ready(cfg)))
+
+
 def trigger_text(cfg: Any) -> str:
     """Comment un son part, en une phrase (sous le titre de la carte « En jeu »)."""
     hotkeys = cfg.get("hotkeys", {})
@@ -294,7 +324,14 @@ def trigger_text(cfg: Any) -> str:
     key = str(cfg.get("fire_key", "") or "").strip()
     fire = key_label(key)
     mode = cfg.get("reload_mode", "fire_key")
-    if mode == "screen":
+    if mode in ("screen", "both"):
+        from wt_soundboard.ui.app import screen_reload_ready
+
+        if not screen_reload_ready(cfg):  # sans modèle d'image, l'écran ne lance aucun son
+            mode = "fire_key" if mode == "both" else "none"
+    if mode == "none":
+        how = NO_TEMPLATE_TEXT
+    elif mode == "screen":
         how = "Un son part quand l'appli voit le rechargement à l'écran."
     elif mode == "both":
         how = (f"Un son part quand tu tires ({fire}), ou quand l'appli voit le rechargement à "
@@ -396,10 +433,14 @@ def headline(steps: list[Step], paused: bool) -> str:
     """La phrase du haut de la page : ce qu'il reste à faire, ou « tout est prêt »."""
     todos = [(number, step.todo) for number, step in enumerate(steps, 1) if step.todo]
     if not todos:
+        if any(step.mode == "syncing" for step in steps):
+            return SYNCING_HEADLINE
         if paused:
             return ("En pause : aucun son ne part tout seul. Clique sur « ▶ Reprendre », en haut "
                     "à droite.")
-        return "Tout est prêt. Lance une bataille et tire : un son partira dans ton micro."
+        # (le dernier réglage, dans le jeu ou Discord, l'appli ne peut pas le voir : le rappeler)
+        return ("Tout est prêt. Vérifie juste que ton jeu ou Discord a « CABLE Output » comme "
+                "micro, puis tire en bataille.")
     number, todo = todos[0]
     if len(todos) == 1:
         return f"Il reste une chose à faire, à l'étape {number} : {todo}."
@@ -764,11 +805,17 @@ class HomePage(Page):
             str(cfg.get("battle_detect", "auto")), bool(cfg.get("enabled", True)),
             int(engine.stats.get("total", 0)), engine.last_played,
             refusal if isinstance(refusal, tuple) else None, int(time.time() // 60),
-            cfg.get("reload_mode"), cfg.get("fire_key"),
+            cfg.get("reload_mode"), cfg.get("fire_key"), self._screen_ready(),
             tuple(hotkeys.get(name, "") for name in ("play", "toggle", "next_nation")),
             bool(getattr(app, "syncing", False)), bool(str(cfg.get("github_repo", "")).strip()),
             self._counts, self._fx_ok(), self._pack_busy, self._test_busy, self._playing(),
             self._retry_asked, theme.name)
+
+    def _screen_ready(self) -> bool:
+        """Un modèle d'image de rechargement est allumé (sinon l'écran ne lance rien)."""
+        from wt_soundboard.ui.app import screen_reload_ready
+
+        return screen_reload_ready(self.app.cfg)
 
     def refresh(self, force: bool = False, recount: bool = False) -> None:
         """Remet la page d'accord avec l'appli (ne touche aux widgets que si quelque chose change)."""
@@ -792,7 +839,8 @@ class HomePage(Page):
 
         recovering = bool(getattr(app, "audio_recovering", False))
         mic = mic_step(audio, cfg, app.audio_problem, recovering)
-        sounds = sounds_step(counts, nation)
+        syncing = bool(getattr(app, "syncing", False))
+        sounds = sounds_step(counts, nation, syncing)
         where = nation_step(app.nation_mode(), nation, counts, str(hotkeys.get("next_nation", "")),
                             str(getattr(engine, "nation_source", "") or ""),
                             self._cloud())
@@ -838,9 +886,8 @@ class HomePage(Page):
         fx_ok = self._fx_ok()
         self.pack_button.configure(state="disabled" if self._pack_busy or not fx_ok else "normal")
         # pas encore de son : les voix toutes prêtes d'abord (s'il y a une adresse où les prendre)
-        voices = (sounds.mode == "none" and counts.total == 0
+        voices = (sounds.mode in ("none", "syncing") and counts.total == 0
                   and bool(str(cfg.get("github_repo", "")).strip()))
-        syncing = bool(getattr(app, "syncing", False))
         self.voices_button.configure(state="disabled" if syncing else "normal",
                                      text=VOICES_TEXT + "…" if syncing else VOICES_TEXT)
         shown_link, hidden_link = ((self.voices_button, self.sounds_link) if voices
@@ -857,14 +904,15 @@ class HomePage(Page):
             picker.set(self._picker_value())
 
         # --- 4. en jeu
-        blocked = mic.kind == "error" or sounds.mode in ("none", "nation", "unknown")
+        blocked = (mic.kind == "error"
+                   or sounds.mode in ("none", "nation", "unknown", "syncing"))
         kind, text, detail = battle_line(bool(engine.in_battle),
                                          str(getattr(engine, "battle_reason", "")),
                                          str(cfg.get("battle_detect", "auto")))
         self.battle_dot.set(kind, text)
         self.battle_detail.configure(text=detail)
-        self.play_card.set_status("pause" if paused else "off" if blocked else
-                                  "ok" if kind == "ok" else "info")
+        self.play_card.set_status("pause" if paused else "warn" if not trigger_works(cfg) else
+                                  "off" if blocked else "ok" if kind == "ok" else "info")
         self.play_card.set_subtitle("En pause : les sons automatiques sont arrêtés. Le bouton "
                                     "de test marche quand même." if paused else trigger_text(cfg))
         self.last_label.configure(
@@ -885,8 +933,8 @@ class HomePage(Page):
                      "default_cable": self.windows_sound_button}.get(mic.mode, self.retry_button)
         elif sounds.todo:
             first = self.pack_button if fx_ok else self.record_button
-        elif where.todo:
-            first = None  # il faut cliquer sur un drapeau
+        elif where.todo or sounds.mode == "syncing":
+            first = None  # il faut cliquer sur un drapeau, ou attendre les voix
         else:
             first = None if playing else self.test_button
         for button in (self.install_button, self.retry_button, self.settings_button,
@@ -1364,5 +1412,6 @@ class HomePage(Page):
 
 
 __all__ = ["HomePage", "Step", "Counts", "Flow", "VBCABLE_URL", "CABLE_HINT", "SQUAD_ONLY",
-           "mic_step", "sounds_step", "nation_step", "battle_line", "trigger_text", "last_text",
+           "mic_step", "sounds_step", "nation_step", "battle_line", "trigger_works",
+           "trigger_text", "last_text",
            "session_text", "refusal_text", "monitor_reason", "headline", "count_sounds", "plural"]
