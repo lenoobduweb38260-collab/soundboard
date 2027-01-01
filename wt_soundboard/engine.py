@@ -403,10 +403,12 @@ class Engine:
             self.library.root = self.cfg.sounds_path
             self.audio.start()
         finally:
+            # les sons en cours sont perdus : un bouton qui jouait n'est plus « en cours » (sinon
+            # son prochain appui couperait un AUTRE son, lancé depuis, au lieu de le rejouer).
+            # AVANT de rendre la main aux sons en attente : un bouton qui part juste après la
+            # relance reste « en cours » (son rappui l'arrête, il ne le relance pas par-dessus)
+            self._pads_on.clear()
             self._audio_ready.set()
-        # les sons en cours sont perdus : un bouton qui jouait n'est plus « en cours » (sinon son
-        # prochain appui couperait un AUTRE son, lancé depuis, au lieu de le rejouer)
-        self._pads_on.clear()
         self.preload(self.nation)  # le cache vient d'être vidé
         self._no_output_said = False
         if self._dead_outputs:

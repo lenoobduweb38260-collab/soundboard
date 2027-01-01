@@ -1694,6 +1694,38 @@ def test_a_shot_during_a_restart_waits_for_the_sound(tmp_path, monkeypatch):
     audio.stop()
 
 
+def test_a_pad_pressed_during_a_restart_plays_and_stays_stoppable(tmp_path, monkeypatch):
+    """REGR-SON-3 : un bouton appuyé pendant une relance attend la fin de la relance, puis
+    part. Il reste « en cours » : le rappui l'arrête (la relance ne l'oublie pas juste après
+    l'avoir laissé partir, sinon le rappui le relancerait par-dessus)."""
+    sd, audio, eng, now, starts = _auto_engine(tmp_path, monkeypatch, [CABLE_IN, HEADSET])
+    _write_wav(eng.cfg.pads_path / "rire.wav", seconds=3, rate=48000)
+    rire = eng.cfg.add_pad("Rire", "pads/rire.wav", "f14")
+    gate, inside = threading.Event(), threading.Event()
+    _slow_restart(audio, gate, inside)
+    ready = eng._audio_ready
+
+    class SlowReady:  # la relance rend la main, puis traîne un peu : le bouton part entre-temps
+        def __getattr__(self, name):
+            return getattr(ready, name)
+
+        def set(self):
+            ready.set()
+            time.sleep(0.3)
+
+    eng._audio_ready = SlowReady()
+    worker = threading.Thread(target=eng.restart_audio)
+    worker.start()
+    assert inside.wait(5)
+    threading.Timer(0.1, gate.set).start()
+    assert eng.press_pad(rire["id"]) == "played"
+    worker.join(5)
+    assert audio.cable is not None and audio.cable.busy
+    assert eng.pad_playing(rire["id"])
+    assert eng.press_pad(rire["id"]) == "stopped"
+    audio.stop()
+
+
 def test_a_shot_during_a_long_restart_is_not_called_a_breakdown(tmp_path, monkeypatch):
     """REGR-SON-3 : la relance dure plus que ``RESTART_WAIT`` : le tir n'a pas de son, et le
     journal dit que le son redémarrait (pas une panne du faux micro et du casque)."""
