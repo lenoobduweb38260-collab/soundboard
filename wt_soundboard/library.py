@@ -50,7 +50,9 @@ TRASH = ".corbeille"
 META_FILE = "library.json"
 GITHUB_MANIFEST = ".github_sync.json"  # écrit par sync.py
 REFUSED_FILE = ".github_refus.json"  # sons GitHub que le joueur a supprimés (lu par sync.py)
-VOLUME_MAX = 2.0
+# volume d'un son (Mes sons, Boutons) : la même limite que l'éditeur (editor.VOLUME_MAX). Un
+# ancien réglage plus haut (jusqu'à 200 %) est relu à 150 %
+VOLUME_MAX = 1.5
 MAX_SECONDS = 300.0  # au-delà, ce n'est plus un son de soundboard (et ça remplirait la mémoire)
 # un fichier minuscule peut cacher un son énorme une fois ouvert (OGG à 64 pistes, FLAC à 384 kHz…)
 MAX_CHANNELS = 8  # 7.1 au plus
@@ -696,7 +698,7 @@ class SoundLibrary:
             self._set_meta(rel, enabled=bool(enabled))
 
     def set_volume(self, path: Path | str, volume: float) -> float:
-        """Volume du son, ramené entre 0 et 2. Renvoie la valeur gardée."""
+        """Volume du son, ramené entre 0 et VOLUME_MAX (1,5). Renvoie la valeur gardée."""
         if not is_number(volume):
             raise LibraryError("Volume invalide.")
         volume = float(min(VOLUME_MAX, max(0.0, volume)))

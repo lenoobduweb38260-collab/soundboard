@@ -185,7 +185,8 @@ class CapturePage(Page):
     key = "capture"
     title = "Son du jeu"
     icon = "🎧"
-    subtitle = "Garde les répliques que joue ton PC, puis rogne-les et range-les avec tes sons."
+    subtitle = ("Garde les répliques que joue ton PC, puis rogne-les et range-les avec tes sons "
+                "ou sur un bouton.")
 
     # ------------------------------------------------------------------ construction
     def build(self) -> None:
@@ -826,6 +827,8 @@ class CapturePage(Page):
         widgets.Tooltip(listen, "Écouter dans ton casque seulement")
         edit = ttk.Button(box, text="✏ Rogner et ranger", command=lambda p=path: self.edit(p))
         edit.grid(row=row, column=3, padx=px(6))
+        widgets.Tooltip(edit, "Rogner, puis ranger dans tes sons ou sur un bouton "
+                              "(« Sert à : Bouton de soundboard »)")
         trash = ttk.Button(box, text="🗑 Jeter", style="Flat.TButton",
                            command=lambda p=path: self.trash(p))
         trash.grid(row=row, column=4)

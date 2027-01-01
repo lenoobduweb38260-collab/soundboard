@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from wt_soundboard import clips, fx
 from wt_soundboard.config import new_pad
-from wt_soundboard.library import LibraryError
+from wt_soundboard.library import VOLUME_MAX, LibraryError  # (150 % : comme Mes sons et l'éditeur)
 from wt_soundboard.nations import PADS
 from wt_soundboard.ui import theme, widgets
 from wt_soundboard.ui.pages.base import Page
@@ -30,7 +30,6 @@ TILE_MIN = 190  # largeur minimum d'un bouton (pixels logiques) : 4 colonnes dan
 MAX_COLUMNS = 8
 BATCH = 24  # cases fabriquées d'un coup : au-delà, la suite vient par paquets (fenêtre fluide)
 MAX_LABEL = 40  # lettres dans le nom d'un bouton
-VOLUME_MAX = 2.0
 VOLUME_STEP = 0.05
 UNDO_MS = 8000
 AUDIO_EXTS = (".wav", ".mp3", ".ogg", ".flac")
@@ -40,6 +39,12 @@ KEY_TAKEN = "sert maintenant ailleurs"  # (bring_back_pad ; « Tout remettre » 
 # un double-clic (deux clics en moins d'une demi-seconde sur la même case) ne doit pas lancer
 # le son puis l'arrêter aussitôt (un clic sur un bouton qui joue l'arrête) : le 2e est ignoré
 DOUBLE_CLICK = 0.5
+# « Nouveau bouton » → une réplique du son du jeu (même nom que dans Mes sons) ; CAPTURE_USE :
+# le choix « Sert à » de l'éditeur qui en fait un bouton
+CAPTURE_TEXT = "🎧 Depuis le son du jeu"
+CAPTURE_USE = "Bouton de soundboard"
+# après l'ajout d'un bouton : où cliquer pour lui donner une touche
+KEY_HINT = "Pour {it} lancer en jeu, clique sur « " + widgets.CHOOSE_KEY + " » à côté de « Touche »."
 MISSING_BEEP_EVERY = 3.0  # petit son « rien » au casque : pas plus d'une fois toutes les 3 s
 
 
@@ -350,13 +355,17 @@ class PadTile(ttk.Frame):
         ttk.Label(self, text="Volume", style="Small.TLabel").grid(
             row=3, column=0, sticky="w", padx=(0, px(6)), pady=(px(6), 0))
         self.volume_var = tk.DoubleVar(master=self, value=self._clean_volume(pad.get("volume", 1.0)))
-        self.volume = ttk.Scale(self, from_=0.0, to=VOLUME_MAX, variable=self.volume_var,
-                                length=px(60), command=self._volume_moved)
-        self.volume.grid(row=3, column=1, sticky="ew", pady=(px(6), 0))
-        self.volume_label = ttk.Label(self, text="", style="Small.TLabel", width=6, anchor="e")
-        self.volume_label.grid(row=3, column=2, sticky="e", pady=(px(6), 0))
-        widgets.Tooltip(self.volume, "Volume de ce bouton")
-        self._show_volume()
+        # le même curseur que Mes sons et l'éditeur : même limite, « 100 % » au même endroit, et
+        # le même avertissement au-dessus de 100 %
+        self.volume_slider = widgets.Slider(
+            self, self.volume_var, to=VOLUME_MAX, step=VOLUME_STEP, length=60,
+            command=lambda _v: self._volume_moved(""), tip="Volume de ce bouton",
+            warn_above=widgets.LOUD_FROM, warn_text=widgets.loud_warning,
+            on_warn=lambda text: page.app.toast(text, "warn", 6000))
+        self.volume_slider.grid(row=3, column=1, columnspan=2, sticky="ew", pady=(px(6), 0))
+        self.volume = self.volume_slider.scale
+        self.volume_label = self.volume_slider.value_label
+        self.volume_label.configure(width=6)
 
         # les cases d'une même rangée ont la même hauteur : « Modifier / Enlever » restent en bas
         self.rowconfigure(4, weight=1)
@@ -389,13 +398,6 @@ class PadTile(ttk.Frame):
             return f"{name} : clique encore pour l'arrêter"
         return f"{name} : clique pour l'envoyer dans ton micro (rappuie pour l'arrêter)"
 
-    def _show_volume(self) -> None:
-        try:
-            value = float(self.volume_var.get())
-        except (tk.TclError, ValueError):
-            return
-        self.volume_label.configure(text=widgets.percent(value))
-
     def _volume_moved(self, _raw: str) -> None:
         if self._volume_busy:
             return
@@ -410,13 +412,12 @@ class PadTile(ttk.Frame):
                 self.volume_var.set(snapped)
             finally:
                 self._volume_busy = False
-        self._show_volume()
         self.page.volume_changed(self.pad_id, snapped)
 
     def set_volume(self, value: float) -> None:
         """Règle le volume comme si le curseur avait bougé."""
         self.volume_var.set(value)
-        self._volume_moved("")
+        self.volume_slider._moved("")  # (arrondi, avertissement au-dessus de 100 %, puis rangé)
 
     def refresh(self, pad: dict[str, Any], *, missing: bool, note: str) -> None:
         """Remet la case d'accord avec la config."""
@@ -436,7 +437,6 @@ class PadTile(ttk.Frame):
                 self.volume_var.set(volume)
             finally:
                 self._volume_busy = False
-            self._show_volume()
         if note != self.note_text:
             self.note_text = note
             self.note.configure(text=note)
@@ -582,6 +582,7 @@ class PadsPage(Page):
         """Remet la grille d'accord avec la config (boutons, noms, touches, sons manquants)."""
         self._reloads += 1
         pads = self._pads()
+        self._clamp_volumes(pads)
         order = [p["id"] for p in pads]
         if order != self._order:
             self._rebuild(pads)
@@ -592,6 +593,19 @@ class PadsPage(Page):
                 self._refresh_tile(tile, pad, users)
         self._refresh_audio()
         self._layout_sections(bool(pads))
+
+    def _clamp_volumes(self, pads: list[dict[str, Any]]) -> None:
+        """Un ancien réglage au-dessus de 150 % (l'appli montait à 200 %) est ramené à 150 % :
+        le bouton joue ce que montre son curseur."""
+        changed = False
+        for pad in pads:
+            volume = pad.get("volume", 1.0)
+            if isinstance(volume, (int, float)) and not isinstance(volume, bool) \
+                    and volume > VOLUME_MAX:
+                pad["volume"] = VOLUME_MAX
+                changed = True
+        if changed:
+            self.app.schedule_save()
 
     def _rebuild(self, pads: list[dict[str, Any]]) -> None:
         keep = {p["id"] for p in pads}
@@ -842,7 +856,7 @@ class PadsPage(Page):
 
     # ------------------------------------------------------------------ nouveau bouton
     def new_pad(self) -> None:
-        """« Nouveau bouton » : un fichier, ma voix, ou un bruitage fabriqué."""
+        """« Nouveau bouton » : un fichier, ma voix, une réplique du son du jeu, ou un bruitage."""
         app = self.app
         effects = [(str(info.get("label", key)), key) for key, info in fx.EFFECTS.items()]
         fx_ok = bool(effects) and fx.available() and app.fx_ok is not False
@@ -865,15 +879,19 @@ class PadsPage(Page):
         dlg.voice_button = option(  # type: ignore[attr-defined]
             1, "🎙 Enregistrer ma voix", "Tu parles, tu coupes les blancs, c'est rangé.",
             lambda: ("voice", ""))
+        # une réplique entendue en jeu : c'est justement ce qu'on veut sur un bouton (comme le
+        # « Depuis le son du jeu » de Mes sons : ouvre la page Son du jeu)
+        dlg.capture_button = option(  # type: ignore[attr-defined]
+            2, CAPTURE_TEXT, self._capture_help(), lambda: ("capture", ""))
         choice = tk.StringVar(master=dlg, value=effects[0][0] if effects else "")
         by_label = dict(effects)
         dlg.fx_button = ttk.Button(  # type: ignore[attr-defined]
             rows, text="➕ Fabriquer un bruitage", width=22,
             command=lambda: dlg.close(("fx", by_label.get(choice.get(), ""))))
-        dlg.fx_button.grid(row=2, column=0, sticky="ew", pady=px(5))  # type: ignore[attr-defined]
+        dlg.fx_button.grid(row=3, column=0, sticky="ew", pady=px(5))  # type: ignore[attr-defined]
         combo = ttk.Combobox(rows, state="readonly", textvariable=choice, width=26,
                              values=[label for label, _ in effects])
-        combo.grid(row=2, column=1, sticky="w", padx=(px(14), 0))
+        combo.grid(row=3, column=1, sticky="w", padx=(px(14), 0))
         dlg.fx_combo, dlg.fx_var = combo, choice  # type: ignore[attr-defined]
         if not fx_ok:
             dlg.fx_button.state(["disabled"])  # type: ignore[attr-defined]
@@ -881,7 +899,7 @@ class PadsPage(Page):
             ttk.Label(rows, style="Small.TLabel", wraplength=px(440), justify="left",
                       text=widgets.fr("Les bruitages ne marchent pas sur ce PC : il manque un "
                                       "morceau de l'appli. Retélécharge-la.")).grid(
-                row=3, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
+                row=4, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
         dlg.add_button("Annuler", dlg.cancel)
         result = dlg.wait()
         if not isinstance(result, tuple):
@@ -891,8 +909,17 @@ class PadsPage(Page):
             self.add_files()
         elif what == "voice":
             self.record_voice()
+        elif what == "capture":
+            self.app.show_page("capture")
         elif what == "fx" and arg:
             self.make_effect(arg)
+
+    def _capture_help(self) -> str:
+        """La phrase à côté de « Depuis le son du jeu » (avec la touche qui garde une réplique)."""
+        hotkeys = self.app.cfg.get("hotkeys")
+        key = str(hotkeys.get("save_capture") or "") if isinstance(hotkeys, dict) else ""
+        kept = f"Une réplique gardée avec {key_label(key)}" if key else "Une réplique entendue en jeu"
+        return f"{kept} : « Rogner et ranger », puis « Sert à : {CAPTURE_USE} »."
 
     def add_files(self) -> None:
         """Un bouton par fichier choisi (le fichier est copié dans le dossier de l'appli)."""
@@ -920,8 +947,8 @@ class PadsPage(Page):
             if added:
                 self._changed(files=True)
                 what = "1 bouton ajouté" if len(added) == 1 else f"{len(added)} boutons ajoutés"
-                app.toast(f"{what}. Donne-lui une touche si tu veux." if len(added) == 1
-                          else f"{what}. Donne-leur une touche si tu veux.", "ok", 5000)
+                hint = KEY_HINT.format(it="le" if len(added) == 1 else "les")
+                app.toast(f"{what}. {hint}", "ok", 7000)
                 self._see_last()
             if problems:
                 more = f" (et {len(problems) - 1} autre(s) problème(s))" if len(problems) > 1 else ""

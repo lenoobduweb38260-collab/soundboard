@@ -1246,10 +1246,89 @@ def test_volume_slider_is_saved(app):
     tile.set_volume(0.52)
     assert app.cfg.pad(pad["id"])["volume"] == pytest.approx(0.5)  # par pas de 5 %
     assert str(tile.volume_label.cget("text")).replace("\u00a0", " ") == "50 %"
-    tile.set_volume(9.0)
-    assert app.cfg.pad(pad["id"])["volume"] == pytest.approx(2.0)
+    tile.set_volume(9.0)  # UI-PAGES-SONS-1 : 150 % au plus, comme l'éditeur et Mes sons
+    assert app.cfg.pad(pad["id"])["volume"] == pytest.approx(1.5)
     assert wait_for(app, lambda: app._save_job is None, 2.0)
-    assert '"volume": 2.0' in (app.base / "config.json").read_text(encoding="utf-8")
+    assert '"volume": 1.5' in (app.base / "config.json").read_text(encoding="utf-8")
+
+
+def test_pad_volume_is_the_same_slider_as_the_editor(app, toasts):
+    """UI-PAGES-SONS-1 : une seule règle de volume (Boutons, Mes sons, éditeur) : même limite
+    (150 %), donc « 100 % » au même endroit, et le même avertissement au-dessus de 100 %. Un
+    ancien réglage à 200 % est relu (et joué) à 150 %."""
+    from wt_soundboard import library
+    from wt_soundboard.ui.dialogs import editor
+
+    assert pads_mod.VOLUME_MAX == library.VOLUME_MAX == editor.VOLUME_MAX == 1.5
+    assert widgets.LOUD_FROM == editor.LOUD_FROM and widgets.loud_warning() == editor.LOUD
+    old = add_pad(app, "Ancien", volume=2.0)  # réglé à 200 % par une version d'avant
+    pad = add_pad(app, "Rire")
+    page = pads_page(app)
+    tile = page.tiles[pad["id"]]
+    assert float(tile.volume.cget("to")) == pytest.approx(1.5)
+    assert isinstance(tile.volume_slider, widgets.Slider)
+    assert not tile.volume_slider.loud and str(tile.volume_label.cget("style")) != "Warn.TLabel"
+    assert editor.LOUD not in tile.volume_slider.tip_text()
+    tile.set_volume(1.2)
+    assert app.cfg.pad(pad["id"])["volume"] == pytest.approx(1.2)
+    assert tile.volume_slider.loud and str(tile.volume_label.cget("style")) == "Warn.TLabel"
+    assert editor.LOUD in tile.volume_slider.tip_text()
+    assert toasts.texts("warn") == [editor.LOUD]  # dit une fois en passant au-dessus de 100 %
+    tile.set_volume(1.4)
+    assert toasts.texts("warn") == [editor.LOUD]  # pas à chaque cran
+    tile.set_volume(0.8)
+    assert not tile.volume_slider.loud and str(tile.volume_label.cget("style")) != "Warn.TLabel"
+    # l'ancien réglage : le curseur montre 150 % et le bouton joue à 150 % (config rangée)
+    loud = page.tiles[old["id"]]
+    assert str(loud.volume_label.cget("text")).replace("\u00a0", " ") == "150 %"
+    assert loud.volume_slider.loud and app.cfg.pad(old["id"])["volume"] == pytest.approx(1.5)
+    assert wait_for(app, lambda: app._save_job is None, 2.0)
+    assert '"volume": 2.0' not in (app.base / "config.json").read_text(encoding="utf-8")
+
+
+def test_every_key_picker_refuses_ctrl_alt_and_windows(app, cap, toasts, monkeypatch):
+    """REGR-ENTREES-DONNEES-3 : Ctrl, Alt et Windows tenues empêchent les raccourcis de partir
+    (et Ctrl seule = s'accroupir dans Hell Let Loose) : refusées avec la même phrase par TOUS
+    les choix de touche, pas seulement dans Réglages → Raccourcis. Seule la touche pour parler
+    peut en être une."""
+    from wt_soundboard import inputs
+
+    monkeypatch.setattr(widgets, "can_press", lambda _name: True)
+    pad = add_pad(app, "Rire")
+    pads = pads_page(app)
+    pickers = {"Tout couper": (pads.stop_key_picker, "hotkey:stop"),
+               "bouton": (pads.tiles[pad["id"]].key_picker, f"pad:{pad['id']}")}
+    app.show_page("capture")
+    pump(app, 0.2)
+    pickers["Son du jeu"] = (capture_page(app).key_picker, "hotkey:save_capture")
+    app.show_page("artillery")
+    pump(app, 0.2)
+    arty = app.pages["artillery"]
+    pickers["Mesurer sur la carte"] = (arty.map_picker, "hotkey:arty_map")
+    pickers["saisie rapide"] = (arty.quick_picker, "hotkey:arty_quick")
+    app.show_page("settings")
+    pump(app, 0.2)
+    settings = app.pages["settings"]
+    settings.show_tab("keys")
+    pump(app, 0.15)
+    assert settings.key_pickers
+    for name, picker in settings.key_pickers.items():
+        pickers[f"raccourci {name}"] = (picker, f"hotkey:{name}")
+    for where, (picker, owner) in pickers.items():
+        assert picker.owner() == owner, where
+        before = picker.variable.get()
+        for key in ("ctrl_l", "ctrl_r", "alt_l", "alt_r", "cmd", "cmd_l"):
+            toasts.clear()
+            assert picker.choose(key) is False, (where, key)
+            assert picker.variable.get() == before, (where, key)
+            assert toasts.texts("error") == [inputs.MODIFIER_KEY_TEXT], (where, key)
+    assert not any(inputs.is_modifier(k) for k in app.cfg["hotkeys"].values() if k)
+    # la touche pour parler, elle, peut être Ctrl (elle est tenue pour parler, pas un raccourci)
+    settings.show_tab("audio")
+    pump(app, 0.15)
+    toasts.clear()
+    assert settings.ptt_picker.choose("ctrl_l") is True and app.cfg["ptt_key"] == "ctrl_l"
+    assert inputs.MODIFIER_KEY_TEXT not in toasts.texts()
 
 
 def test_stop_all_button(app, toasts, monkeypatch):
@@ -1575,6 +1654,64 @@ def test_new_pad_from_files(app, toasts, tmp_path, monkeypatch):
     assert len(app.cfg["pads"]) == 1
     assert wait_for(app, lambda: app._save_job is None, 2.0)
     assert "cri de guerre" in (app.base / "config.json").read_text(encoding="utf-8")
+
+
+def test_pad_without_key_says_choose(app, toasts, tmp_path, monkeypatch):
+    """UI-PAGES-SONS-8 : un bouton sans touche montre « Choisir… » (un bouton, pas la valeur
+    « Aucune »), ✕ est grisé (rien à enlever), et le message après l'ajout dit où cliquer."""
+    good = clips.save_clip(tmp_path / "ailleurs" / "klaxon.wav", tone(0.5), SR)
+    monkeypatch.setattr(pads_mod, "ask_files", lambda parent, multiple=True: [str(good)])
+    page = pads_page(app)
+    auto_answer(lambda dlg: dlg.file_button.invoke())
+    page.empty_new_button.invoke()
+    idle(app)
+    pad = app.cfg["pads"][0]
+    picker = page.tiles[pad["id"]].key_picker
+    assert str(picker.button.cget("text")) == widgets.CHOOSE_KEY == "Choisir…"
+    assert picker.clear_button.instate(["disabled"])
+    assert toasts.has("1 bouton ajouté. Pour le lancer en jeu, clique sur « Choisir… » à côté "
+                      "de « Touche ».", "ok")
+    assert picker.choose("f14") is True
+    assert str(picker.button.cget("text")) == "F14" and not picker.clear_button.instate(["disabled"])
+    picker.clear_button.invoke()
+    assert app.cfg.pad(pad["id"])["key"] == "" and str(picker.button.cget("text")) == "Choisir…"
+    assert picker.clear_button.instate(["disabled"])
+    # la touche de « Tout couper » enlevée : pareil
+    page.stop_key_picker.clear()
+    assert str(page.stop_key_picker.button.cget("text")) == "Choisir…"
+    assert page.stop_key_picker.clear_button.instate(["disabled"])
+
+
+def test_new_pad_from_the_game_sound(app, toasts):
+    """UI-PAGES-SONS-9 : « Nouveau bouton » propose aussi « Depuis le son du jeu » (comme Mes
+    sons) : la page Son du jeu s'ouvre, et la phrase dit quoi faire ensuite."""
+    from wt_soundboard.ui.dialogs import editor
+    from wt_soundboard.ui.pages import sounds
+
+    page = pads_page(app)
+    seen = {}
+
+    def answer(dlg):
+        seen["button"] = str(dlg.capture_button.cget("text"))
+        seen["text"] = " ".join(str(w.cget("text")) for w in _labels(dlg)).replace("\u00a0", " ")
+        dlg.capture_button.invoke()
+
+    auto_answer(answer)
+    page.empty_new_button.invoke()
+    pump(app, 0.1)
+    assert seen["button"] == pads_mod.CAPTURE_TEXT == sounds.CAPTURE_LONG
+    key = widgets.key_label(app.cfg["hotkeys"]["save_capture"])
+    assert (f"Une réplique gardée avec {key} : « Rogner et ranger », puis « Sert à : "
+            "Bouton de soundboard ».") in seen["text"]
+    assert app.current_page == "capture" and app.cfg["pads"] == []
+    # « Bouton de soundboard » est bien le nom du choix dans l'éditeur
+    assert pads_mod.CAPTURE_USE == "Bouton de soundboard"
+    assert f'"{pads_mod.CAPTURE_USE}"' in Path(editor.__file__).read_text(encoding="utf-8")
+    # la page Son du jeu le dit aussi
+    assert "ou sur un bouton" in capture_mod.CapturePage.subtitle
+    # sans touche pour garder : la phrase ne parle pas d'une touche
+    app.cfg["hotkeys"]["save_capture"] = ""
+    assert page._capture_help().startswith("Une réplique entendue en jeu : ")
 
 
 def test_new_pad_from_voice_and_effect(app, toasts, monkeypatch):

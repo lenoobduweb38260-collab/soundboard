@@ -296,18 +296,46 @@ def test_volume_slider_is_saved_when_it_stops(app, page, monkeypatch):
     calls = []
     real = lib.set_volume
     monkeypatch.setattr(lib, "set_volume", lambda p, v: (calls.append(v), real(p, v))[1])
-    for value in (1.2, 1.4, 1.6):  # le curseur bouge : rien n'est écrit à chaque pas
+    for value in (1.1, 1.2, 1.4):  # le curseur bouge : rien n'est écrit à chaque pas
         row.volume.set(value)
         page.volume_moved(row)
     assert calls == []
-    wait(app, lambda: calls == [1.6], what="le volume rangé une seule fois")
-    assert abs(lib.volume_of(row.entry.path) - 1.6) < 1e-6
+    wait(app, lambda: calls == [1.4], what="le volume rangé une seule fois")
+    assert abs(lib.volume_of(row.entry.path) - 1.4) < 1e-6
     # quitter la page range tout de suite un volume en attente
     monkeypatch.setattr(sounds_mod, "VOLUME_SAVE_MS", 60_000)
     row.volume.set(0.5)
     page.volume_moved(row)
     app.show_page("home")
     assert abs(lib.volume_of(row.entry.path) - 0.5) < 1e-6
+
+
+def test_volume_slider_has_the_editor_limit_and_warning(app, page, monkeypatch):
+    """UI-PAGES-SONS-1 : le curseur d'un son s'arrête à 150 % comme celui de l'éditeur (100 %
+    au même endroit) et, au-dessus de 100 %, prévient comme l'éditeur : « Plus fort que tes
+    autres sons… » (valeur en orange, infobulle, et un message en passant au-dessus)."""
+    from wt_soundboard import library
+    from wt_soundboard.ui.dialogs import editor
+
+    told = []
+    monkeypatch.setattr(app, "toast", lambda text, kind="info", ms=0, **kw: told.append((kind, text)))
+    row = row_named(page, "Obus engagé")
+    slider = row.slider
+    assert sounds_mod.VOLUME_MAX == library.VOLUME_MAX == editor.VOLUME_MAX == 1.5
+    assert float(slider.scale.cget("to")) == pytest.approx(editor.VOLUME_MAX)
+    assert not slider.loud and editor.LOUD not in slider.tip_text()
+    row.volume.set(1.25)
+    slider._moved("")  # comme un glissement du curseur
+    assert slider.loud and str(slider.value_label.cget("style")) == "Warn.TLabel"
+    assert editor.LOUD in slider.tip_text() and told == [("warn", editor.LOUD)]
+    row.volume.set(1.5)
+    slider._moved("")
+    assert told == [("warn", editor.LOUD)]  # une fois par passage au-dessus de 100 %
+    row.volume.set(1.0)
+    slider._moved("")
+    assert not slider.loud and str(slider.value_label.cget("style")) == "Muted.TLabel"
+    # un ancien réglage à 200 % est relu à 150 %
+    assert app.engine.library.set_volume(row.entry.path, 2.0) == 1.5
 
 
 def test_listen_uses_headphones_only_and_toggles(app, page, monkeypatch):
