@@ -1769,3 +1769,79 @@ def test_same_scene_clicked_again_keeps_the_version(app, audio, monkeypatch):
     choose_effect(app, dlg, "Aucun effet")
     assert dlg.seed == 0
     dlg.close()
+
+
+def test_choosing_an_effect_says_how_to_hear_it(app, audio, fast_fx):
+    """Le bouton du bas fait entendre le son SANS l'effet : au choix d'un effet, la ligne de
+    messages dit quel bouton le fait entendre (celui d'en haut, ce qui sera enregistré)."""
+    dlg = open_editor(app)
+    assert dlg.status.text == editor.HINT
+    choose_effect(app, dlg, "Voix : Radio du char")
+    assert dlg.status.kind == "info" and dlg.status.text == editor.EFFECT_CHOSEN
+    assert "« ▶ Écouter »" in editor.EFFECT_CHOSEN and dlg.play_button.cget("text") == "▶ Écouter"
+    choose_effect(app, dlg, "Aucun effet")  # plus d'effet : plus de phrase sur l'effet
+    assert dlg.status.text == editor.HINT
+    dlg.volume_var.set(1.3)  # un avertissement n'est pas effacé par le choix d'un effet
+    pump(app, 0.3)
+    assert dlg.status.text == editor.LOUD
+    choose_effect(app, dlg, "Scène : Coup de canon")
+    assert dlg.status.text == editor.LOUD
+    dlg.close()
+
+
+def test_same_scene_clicked_again_saves_what_was_heard(app, audio, monkeypatch):
+    """REGR-EDITEUR-BOUTONS-4, comme le joueur : écouter une scène, rouvrir la liste et recliquer
+    la même, enregistrer. Le son enregistré est bien celui écouté (même version, même force)."""
+    seeds: list[int] = []
+
+    def scene(x, sr, key, seed=0, intensity=1.0):
+        seeds.append(seed)
+        return np.concatenate([np.full(int(0.2 * sr), 0.1 * (seed + 1) * intensity, np.float32),
+                               np.asarray(x, np.float32)]), int(sr)
+
+    monkeypatch.setattr(fx, "apply_scene", scene)
+    dlg = open_editor(app)
+    dlg.level_var.set(False)  # sans mise au niveau : chaque version a sa propre force
+    choose_effect(app, dlg, "Scène : Coup de canon")
+    dlg.amount_var.set(0.6)
+    dlg.play_button.invoke()
+    wait_idle(app, dlg)
+    assert len(seeds) == 1
+    heard = audio.previews[-1][0]
+    for _ in range(8):  # (avant : une autre version 5 fois sur 6)
+        choose_effect(app, dlg, "Scène : Coup de canon")
+    dlg.save_button.invoke()
+    wait_idle(app, dlg)
+    assert len(seeds) == 1  # rien recalculé : c'est la version écoutée
+    saved, _ = sf.read(str(dlg.result), dtype="float32")
+    assert np.allclose(saved, heard, atol=1e-3)
+
+
+def test_other_version_during_the_listening_without_the_effect(app, audio, monkeypatch, fast_fx):
+    """« Autre version » cliqué pendant le calcul de l'écoute sans l'effet : on voulait entendre la
+    scène, l'écoute repart avec l'effet (et la nouvelle version)."""
+    started, release = threading.Event(), threading.Event()
+    real = editor.apply_effect
+
+    def slow_plain(x, sr, s):
+        if not s.effect and not release.is_set():
+            started.set()
+            release.wait(10)
+        return real(x, sr, s)
+
+    monkeypatch.setattr(editor, "apply_effect", slow_plain)
+    dlg = open_editor(app)
+    choose_effect(app, dlg, "Scène : Coup de canon")
+    seed = dlg.seed
+    dlg.effect_button.invoke()  # sans l'effet…
+    assert started.wait(5) and dlg.busy
+    dlg.other_button.invoke()  # … puis une autre version pendant le calcul
+    assert dlg.seed != seed
+    release.set()
+    wait_idle(app, dlg)
+    pump(app, 0.2)
+    wait_idle(app, dlg)
+    assert fast_fx == [("scene", "tir", 1.0, len(dlg.x))]  # l'effet a été calculé
+    assert len(audio.previews[-1][0]) / SR == pytest.approx(dlg.duration + 0.4, abs=0.03)
+    assert dlg.status.kind == "ok" and "sera enregistré" in dlg.status.text
+    dlg.close()

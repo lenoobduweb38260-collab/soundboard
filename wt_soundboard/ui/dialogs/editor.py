@@ -69,6 +69,9 @@ LOUD = "Plus fort que tes autres sons : tes coéquipiers risquent de te couper."
 MUTED = "Ton son est muet : monte le volume ou garde une autre partie."
 OTHER_VERSION = "Autre version"
 LISTEN_PLAIN = "🎧 Écouter sans l'effet"
+# le bouton qui fait entendre l'effet est en haut : on le dit quand un effet est choisi
+EFFECT_CHOSEN = ("Appuie sur « ▶ Écouter » pour entendre ton son avec cet effet : "
+                 "c'est ce qui sera enregistré.")
 PREPARING = "Je prépare le son… Ça peut prendre quelques secondes."
 MAX_MINUTES = int(library_mod.MAX_SECONDS // 60)
 
@@ -764,6 +767,12 @@ class EditorDialog(Dialog):
         self.seed = random.randrange(SCENE_VERSIONS) if scene else 0
         self.effect_box.selection_clear()
         self._refresh()
+        if self.busy or self.status.kind not in ("info", "ok"):
+            return  # un calcul en cours, un avertissement ou une erreur restent affichés
+        if effect != NO_EFFECT:
+            self.set_status("info", EFFECT_CHOSEN)
+        elif self.status.text == EFFECT_CHOSEN:
+            self.set_status("info", HINT)
 
     def other_version(self) -> None:
         """« Une autre version » : la même scène, une autre de ses versions, et on l'écoute."""
