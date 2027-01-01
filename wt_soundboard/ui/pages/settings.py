@@ -1561,11 +1561,11 @@ class SettingsPage(Page):
 
     def _show_mode_note(self) -> None:
         """Mode « à l'écran » sans modèle de rechargement actif : rien ne partirait."""
+        from wt_soundboard.ui.app import screen_reload_ready  # (même calcul que le bandeau)
+
         cfg = self.app.cfg
         mode = cfg.get("reload_mode", "fire_key")
-        usable = any(isinstance(t, dict) and t.get("kind") in ("appear", "disappear")
-                     and t.get("enabled", True) for t in cfg.get("templates", []) or [])
-        if mode in ("screen", "both") and not usable:
+        if mode in ("screen", "both") and not screen_reload_ready(cfg):
             self.mode_note.set("warn", "Tu n'as pas de modèle d'image actif pour le rechargement : "
                                + ("aucun son ne partira. Crée un modèle, ou reviens à « Quand je "
                                   "tire »." if mode == "screen" else

@@ -1331,6 +1331,26 @@ def test_every_key_picker_refuses_ctrl_alt_and_windows(app, cap, toasts, monkeyp
     assert inputs.MODIFIER_KEY_TEXT not in toasts.texts()
 
 
+def test_pad_stopped_alone_keeps_the_music_tile_lit(app):
+    """Sans « un son à la fois », rappuyer sur un bouton n'arrête que lui (pad_stopped avec
+    all=False) : la case de la musique d'un autre bouton reste allumée. all=True (ou absent,
+    ancien moteur) : tout a été coupé, toutes les cases s'éteignent."""
+    music, rire = add_pad(app, "Musique"), add_pad(app, "Rire")
+    page = pads_page(app)
+    app.cfg["one_at_a_time"] = False
+    page._mark_playing(music["id"], 30.0)
+    page._mark_playing(rire["id"], 30.0)
+    page.on_event("pad_stopped", {"pad": rire["id"], "label": "Rire", "all": False})
+    assert page.tiles[music["id"]].button.playing
+    assert not page.tiles[rire["id"]].button.playing
+    page._mark_playing(rire["id"], 30.0)
+    page.on_event("pad_stopped", {"pad": rire["id"], "label": "Rire", "all": True})
+    assert not page.tiles[music["id"]].button.playing
+    page._mark_playing(music["id"], 30.0)
+    page.on_event("pad_stopped", {"pad": music["id"], "label": "Musique"})
+    assert not page.tiles[music["id"]].button.playing and page._playing == {}
+
+
 def test_stop_all_button(app, toasts, monkeypatch):
     pad = add_pad(app, "Rire")
     page = pads_page(app)
@@ -1702,10 +1722,10 @@ def test_new_pad_from_the_game_sound(app, toasts):
     assert seen["button"] == pads_mod.CAPTURE_TEXT == sounds.CAPTURE_LONG
     key = widgets.key_label(app.cfg["hotkeys"]["save_capture"])
     assert (f"Une réplique gardée avec {key} : « Rogner et ranger », puis « Sert à : "
-            "Bouton de soundboard ».") in seen["text"]
+            "Un bouton (page Boutons) ».") in seen["text"]
     assert app.current_page == "capture" and app.cfg["pads"] == []
-    # « Bouton de soundboard » est bien le nom du choix dans l'éditeur
-    assert pads_mod.CAPTURE_USE == "Bouton de soundboard"
+    # « Un bouton (page Boutons) » est bien le nom du choix dans l'éditeur
+    assert pads_mod.CAPTURE_USE == editor.PAD_LABEL == "Un bouton (page Boutons)"
     assert f'"{pads_mod.CAPTURE_USE}"' in Path(editor.__file__).read_text(encoding="utf-8")
     # la page Son du jeu le dit aussi
     assert "ou sur un bouton" in capture_mod.CapturePage.subtitle

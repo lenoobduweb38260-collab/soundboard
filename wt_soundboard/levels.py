@@ -97,22 +97,31 @@ def lower_old_levels(library: Any, cfg: Any,
         if not needed(cfg):
             return []
         only = _todo(cfg) if cfg.get(FLAG) is True else None  # déjà fait : les nouveaux venus
-        if measure is None:
-            from wt_soundboard import fx
-
-            if not fx.available(load=True):
-                return []  # pas de mesure possible : réessayé au prochain lancement
-            measure = _measure
         lowered: list[Path] = []
         missed = False  # un volume pas enregistré : on réessaiera au prochain lancement
         paths = _candidates(library)
         if only is not None:
             root = Path(library.root)
             paths = [p for p in paths if p.relative_to(root).as_posix() in only]
+        kept: list[Path] = []
         for path in paths[:MAX_FILES]:
             try:
                 if library.source_of(path) == "github" or library.volume_of(path) != 1.0:
                     continue  # voix de GitHub (mise à jour par la synchro) ou volume choisi
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Niveau de %s non réglé : %s", path.name, exc)
+                missed = True
+                continue
+            kept.append(path)
+        if kept and measure is None:  # (rien à mesurer : les effets ne sont pas chargés)
+            from wt_soundboard import fx
+
+            if not fx.available(load=True):
+                return []  # pas de mesure possible : réessayé au prochain lancement
+            measure = _measure
+        for path in kept:
+            try:
+                assert measure is not None
                 level = measure(path)
                 if level is None or abs(level - OLD_LUFS) > TOLERANCE_LU:
                     continue

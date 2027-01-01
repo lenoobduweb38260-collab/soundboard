@@ -101,7 +101,8 @@ Page **Son du jeu** : l'appli peut écouter ce que joue ton PC.
 1. Dans War Thunder : Options → Son, monte les voix d'équipage et baisse le reste.
 2. Allume **Écoute du son du PC**, puis joue.
 3. Quand une réplique te plaît, appuie sur **F6** (ou **● Garder maintenant**) : les dernières
-   secondes sont gardées dans **Tes captures**. **✏ Rogner et ranger** les met avec tes sons.
+   secondes sont gardées dans **Tes captures**. **✏ Rogner et ranger** les met avec tes sons,
+   ou sur un bouton.
    Allume d'abord l'écoute (sinon le premier appui sur **F6** l'allume seulement).
 
 Ça marche aussi avec GeForce Now. Ces enregistrements sont pour ton usage perso : l'appli ne
@@ -116,9 +117,11 @@ L'**éditeur de son** s'ouvre après un enregistrement, une capture ou **✏** s
 - **Effet** : des voix (**Radio du char**, **Mégaphone**, **Chef de char**…) ou des scènes
   (**Coup de canon**, **Film de guerre**, **En pleine bataille**, **Alerte !**), avec **Force** ;
   **Autre version** : la même scène avec d'autres bruits autour de ta voix ;
+- **▶ Écouter** fait entendre ton son avec l'effet ; **Écouter sans l'effet** fait entendre ta
+  voix d'origine, pour comparer ;
 - le **volume** monte jusqu'à 150 % ;
-- **Ranger** : le nom, à quoi il sert (**Rechargement**, **Canon prêt** ou **Bouton de
-  soundboard**) et la nation, puis **Enregistrer**.
+- **Ranger** : le nom, à quoi il sert (**Rechargement**, **Canon prêt** ou **Un bouton (page
+  Boutons)**) et la nation, puis **Enregistrer**.
 
 Tout est calculé par l'appli : aucun son pris ailleurs.
 
@@ -126,8 +129,9 @@ Tout est calculé par l'appli : aucun son pris ailleurs.
 
 Page **Boutons** : des sons libres, lancés d'un clic ou d'une touche (un rire, un cri…). Ils
 partent dans ton micro, même quand l'appli est en pause.
-**➕ Nouveau bouton** : un fichier, ta voix ou un bruitage. Sur chaque bouton : **Touche**,
-**Volume**, **✏ Modifier**, **🗑 Enlever**. Dans **✏ Modifier**, **◀ Avant** / **Après ▶**
+**➕ Nouveau bouton** : un fichier, ta voix, un bruitage ou une réplique du son du jeu
+(**🎧 Depuis le son du jeu**). Sur chaque bouton : **Touche** (clique sur **Choisir…**, puis
+appuie sur la touche), **Volume** (jusqu'à 150 %), **✏ Modifier**, **🗑 Enlever**. Dans **✏ Modifier**, **◀ Avant** / **Après ▶**
 changent la place du bouton.
 Pour arrêter un bouton en jeu, rappuie sur sa touche. La touche **Pause** du clavier (en haut à
 droite, souvent **Pause Attn**) coupe tous les sons d'un coup, comme **⏹ Tout couper**. Elle ne
@@ -218,9 +222,10 @@ tes raccourcis et tes boutons ne partent pas (avec Maj, si).
 
 ## 🛠️ Pour aller plus loin (facultatif)
 
-- **Sons partagés sur GitHub** : **Mes sons** → **Partager mes sons…** ouvre GitHub dans ton
-  navigateur, au bon dossier (il faut y être connecté) ; **⟳ Récupérer les voix** les récupère
-  (c'est aussi fait à chaque démarrage). Un son que tu as modifié n'est jamais écrasé : l'ancienne
+- **Voix toutes prêtes (Internet)** : **⟳ Récupérer les voix** les récupère sur GitHub (c'est
+  aussi fait à chaque lancement, sauf si tu décoches **Récupérer les nouvelles voix à chaque
+  lancement** dans **Réglages**, onglet **Appli**). **Mes sons** → **Partager mes sons…** ouvre
+  GitHub dans ton navigateur, au bon dossier (il faut y être connecté). Un son que tu as modifié n'est jamais écrasé : l'ancienne
   version va dans la corbeille. Une voix que tu mets à la corbeille ne revient pas toute seule :
   pour la ravoir, ouvre **🗑 Corbeille** et clique sur **Remettre** (ou **Tout remettre**).
 - **Détection à l'écran (avancé)** (**Réglages**) : l'appli peut reconnaître l'indicateur de
@@ -236,9 +241,9 @@ les informations que War Thunder donne lui-même sur ce PC.
   touche de tir. Elle ne garde aucune touche et n'écrit nulle part ce que tu tapes.
 - **Touche pour parler** : si tu l'as réglée, l'appli l'appuie elle-même pendant un son.
   C'est la seule chose qu'elle appuie.
-- **Internet** : elle ne parle qu'à GitHub (les sons partagés et les mises à jour) et au jeu,
-  sur ce PC. Tu peux couper les sons partagés et les mises à jour dans **Réglages**, onglet
-  **Appli**. Elle n'envoie rien de toi.
+- **Internet** : elle ne parle qu'à GitHub (les voix toutes prêtes et les mises à jour) et au
+  jeu, sur ce PC. Tu peux couper la récupération des voix et les mises à jour dans **Réglages**,
+  onglet **Appli**. Elle n'envoie rien de toi.
 - **Écran** : si tu lui as appris une image (**Détection à l'écran**), elle regarde ces coins
   de ton écran plusieurs fois par seconde. Sinon, elle ne prend une photo que quand tu le lui
   demandes (**Mesurer sur la carte**, sa touche si tu en as choisi une, **F7**). Les photos restent sur ton PC : elle

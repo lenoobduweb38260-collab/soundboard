@@ -566,7 +566,8 @@ def _copy_content(src: Path, dest: Path) -> None:
             pass
 
 
-def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
+def copy_old_install(old: Path, data: Path, with_settings: bool = True,
+                     copied_sounds: list[str] | None = None) -> int:
     """Copie (jamais déplace) les réglages et les sons d'une ancienne installation.
 
     Rien n'est écrasé dans ``data`` (sauf une copie coupée net d'une reprise ratée, recopiée en
@@ -576,6 +577,8 @@ def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
     de fichiers copiés. Un son déjà mis à la corbeille ici n'est pas recopié. Disque plein :
     OSError tout de suite. Quelques fichiers illisibles : les autres (et les réglages) sont
     copiés, puis ``PartialCopy`` (une OSError). ValueError si le dossier est énorme.
+    ``copied_sounds`` : reçoit les sons copiés (chemin dans le dossier de sons), même en cas
+    de ``PartialCopy`` (bouton « Reprendre mes sons… », qui fusionne les réglages lui-même).
     """
     old, data = Path(old), Path(data)
     data.mkdir(parents=True, exist_ok=True)
@@ -623,6 +626,8 @@ def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
             # sons et les réglages sont quand même repris ; la reprise sera reproposée
             log.warning("Reprise : %s non copié (%s)", src.name, exc)
             missed.append(exc)
+    if copied_sounds is not None:
+        copied_sounds.extend(sounds)
     if with_settings:
         # en dernier : la copie des sons est finie
         copied += _take_old_settings(old, data, sounds)
@@ -843,7 +848,7 @@ _RANGES: dict[str, tuple[float, float]] = {
     "music_duck_db": (-30.0, -3.0),
     "ui_scale": (0.5, 3.0),
 }
-PAD_VOLUME_MAX = 2.0
+PAD_VOLUME_MAX = 1.5  # = library.VOLUME_MAX, editor.VOLUME_MAX (150 %)
 
 TEMPLATE_KINDS = {
     "appear": "Déclencheur : l'image APPARAÎT (ex. indicateur de rechargement)",

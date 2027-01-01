@@ -82,7 +82,9 @@ PROBLEMS: list[tuple[str, str]] = [
     # (la ligne « En bataille » de l'Accueil dit l'état du moment : quand on regarde l'appli,
     # le jeu n'est plus devant et elle dit toujours « non ». Elle ne sert donc pas ici.)
     ("Le son ne part jamais quand je tire.",
-     "Vérifie « Touche de tir » dans Réglages, onglet « Déclenchement ». Puis tire une fois en "
+     "Vérifie « Touche de tir » dans Réglages, onglet « Déclenchement ». Dans l'onglet "
+     "« Détection à l'écran (avancé) », « Quand lancer le son de rechargement ? » doit être sur "
+     "« Quand je tire » (sauf si tu as fait un modèle d'image). Puis tire une fois en "
      "bataille et reviens sur l'Accueil : si la carte « 4. En jeu » dit « Dernier tir entendu… "
      "pas de son », la raison est écrite juste après. Sinon, décoche « Jouer seulement en "
      "bataille » (même onglet) et tire au hangar : si le son part, c'est la détection de la "
@@ -328,8 +330,8 @@ class HelpPage(Page):
         self._bullets(card, [
             "« ➕ Nouveau bouton » : choisis un fichier, enregistre ta voix, fabrique un "
             "bruitage ou prends une réplique du son du jeu (« Depuis le son du jeu »).",
-            "Sur chaque bouton : « Touche » pour le lancer en jeu, « Volume », « ✏ Modifier » et "
-            "« Enlever ».",
+            "Sur chaque bouton : « Touche » pour le lancer en jeu (clique sur « Choisir… », puis "
+            "appuie sur la touche), « Volume », « ✏ Modifier » et « Enlever ».",
             "Dans « ✏ Modifier », « ◀ Avant » et « Après ▶ » changent la place du bouton.",
         ], top=8)
         self._stop_text = self._text(card, "", top=6)  # rempli par _refresh_keys (la touche)

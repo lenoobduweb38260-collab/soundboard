@@ -532,7 +532,9 @@ def test_flags_and_status_dots_look_like_before(ref):
         diff = gap(flags.flag_array(nation, 42, 28), f"flag_{nation}")
         assert diff.mean() < 0.8 and diff.max() <= 40, (nation, diff.mean(), diff.max())
     assert gap(flags.flag_array("france", 42, 28), "flag_france")[3:-3, 3:-3].max() == 0  # hors du bord
-    for kind in ("ok", "warn", "off"):
+    # (« off » n'est plus l'anneau vide d'OpenCV mais un petit rond gris plein, depuis la 2.3.0 :
+    # tests/test_ui_flags.py le vérifie)
+    for kind in ("ok", "warn"):
         diff = gap(flags._status(kind, 18), f"status_{kind}")  # noqa: SLF001
         assert diff.mean() < 0.8 and diff.max() <= 40, (kind, diff.mean(), diff.max())
 

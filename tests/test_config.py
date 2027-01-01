@@ -175,7 +175,7 @@ def test_pads_are_validated_on_load(tmp_path):
     assert [p["label"] for p in pads] == ["Klaxon", "Sans fichier", "Sans id", "Doublon", "Touche bizarre"]
     assert pads[0] == {"id": "a1", "label": "Klaxon", "file": "pads/klaxon.wav", "key": "f1", "volume": 0.5}
     assert pads[1]["file"] == "" and pads[1]["key"] == "" and pads[1]["volume"] == 1.0
-    assert pads[2]["id"] and pads[2]["volume"] == 2.0
+    assert pads[2]["id"] and pads[2]["volume"] == 1.5
     assert pads[3]["id"] not in ("", "a1") and pads[3]["volume"] == 1.0
     assert pads[4]["key"] == "" and pads[4]["volume"] == 1.0
     assert len({p["id"] for p in pads}) == len(pads)
@@ -187,7 +187,7 @@ def test_pad_helpers_and_atomic_save(tmp_path):
     cfg = Config(tmp_path / "config.json")
     cfg.ensure_sound_folders()
     pad = cfg.add_pad("Rire", "pads/rire.wav", "F2", 3)
-    assert pad["key"] == "f2" and pad["volume"] == 2.0 and cfg.pad(pad["id"]) is pad
+    assert pad["key"] == "f2" and pad["volume"] == 1.5 and cfg.pad(pad["id"]) is pad
     assert new_pad()["id"] != new_pad()["id"]
     other = cfg.add_pad("Ailleurs", str(tmp_path / "ailleurs.wav"))
     assert cfg.pad_file(cfg.pads_path / "x.wav") == "pads/x.wav"

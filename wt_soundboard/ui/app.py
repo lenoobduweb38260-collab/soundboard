@@ -173,6 +173,15 @@ def screen_reload_ready(cfg: Any) -> bool:
 
 
 # pannes de GitHub dites clairement (le détail technique reste dans le fichier journal)
+# sons faits par la 2.1.0 remis au niveau commun (levels.py), une fois, peu après le lancement
+OLD_LEVELS_DELAY_MS = 2500
+OLD_LEVELS_ONE = ("1 son de l'ancienne version est passé à 79 % dans « Mes sons » : il a "
+                  "maintenant le même volume que tes autres sons.")
+OLD_LEVELS_MANY = ("{count} sons de l'ancienne version sont passés à 79 % dans « Mes sons » : "
+                   "ils ont maintenant le même volume que tes autres sons.")
+# synchro : voix supprimées que le joueur a remises lui-même à leur place (sync.py)
+PUT_BACK_ONE = "Tu as remis une voix à sa place toi-même : je la garde."
+PUT_BACK_MANY = "Tu as remis {count} voix à leur place toi-même : je les garde."
 GITHUB_BUSY_TEXT = "GitHub reçoit trop de demandes pour l'instant. Réessaie dans une heure."
 GITHUB_REFUSED_TEXT = "GitHub refuse de répondre pour l'instant. Réessaie plus tard."
 GITHUB_MISSING_TEXT = ("Je ne trouve pas le projet GitHub « {repo} ». Vérifie l'adresse dans "
@@ -675,6 +684,31 @@ class App(tk.Tk):
             self.after(1500, lambda: self.check_updates(manual=False))
         if self.network and self.cfg.get("auto_sync", False):
             self.after(600, lambda: self.sync_sounds(quiet=True))
+        self.after(OLD_LEVELS_DELAY_MS, self.lower_old_levels)
+
+    def lower_old_levels(self) -> None:
+        """Une fois après la mise à jour (levels.py) : les sons faits par la 2.1.0, plus forts
+        de 2 dB que les autres, passent à 79 % dans « Mes sons ». En fond, après la synchro
+        (qui range les voix de GitHub) ; aucun fichier n'est réécrit."""
+        from wt_soundboard import levels
+
+        if self._closing or not levels.needed(self.cfg):
+            return
+        if self.syncing:  # la synchro range encore les voix : on attend qu'elle ait fini
+            self.after(OLD_LEVELS_DELAY_MS, self.lower_old_levels)
+            return
+        library, cfg = self.engine.library, self.cfg
+
+        def done(lowered: Any) -> None:
+            if self._closing:
+                return
+            self.schedule_save()
+            count = len(lowered or [])
+            if count:
+                self.refresh_library()
+                self.log(OLD_LEVELS_ONE if count == 1 else OLD_LEVELS_MANY.format(count=count))
+
+        self.run_bg(lambda: levels.lower_old_levels(library, cfg), done, lambda _exc: None)
 
     # ================================================================ mise en page
     def _build_layout(self) -> None:
@@ -1363,6 +1397,8 @@ class App(tk.Tk):
         self.save_now()
         base = Path(self.base)
 
+        sounds: list[str] = []  # sons copiés cette fois-ci (à remettre au niveau commun)
+
         def done(count: int) -> None:
             if self._closing:
                 return
@@ -1371,6 +1407,7 @@ class App(tk.Tk):
             except (OSError, ValueError) as exc:
                 failed(exc)
                 return
+            self._note_old_sounds(sounds)
             config_mod.leave_moved_note(folder, base)
             self.refresh_library()
             self.log(f"Ancienne version reprise : {folder}")
@@ -1383,6 +1420,7 @@ class App(tk.Tk):
             if isinstance(exc, config_mod.PartialCopy):  # quelques sons seulement : les
                 try:  # réglages sont quand même repris
                     self._merge_old_settings(folder)
+                    self._note_old_sounds(sounds)
                 except (OSError, ValueError) as again:
                     log.warning("Réglages de l'ancienne version non repris : %s", again)
             self.cfg["old_install_dir"] = str(folder)
@@ -1392,8 +1430,23 @@ class App(tk.Tk):
             show_message(self, "Ancienne version",
                          OLD_INSTALL_FAILED_TEXT.format(folder=folder), kind="warn")
 
-        self.run_bg(lambda: config_mod.copy_old_install(folder, base, with_settings=False),
+        self.run_bg(lambda: config_mod.copy_old_install(folder, base, with_settings=False,
+                                                        copied_sounds=sounds),
                     done, failed, busy_text="Reprise de l'ancienne version…")
+
+    def _note_old_sounds(self, sounds: list[str]) -> None:
+        """Sons de l'ancienne version copiés par le bouton « Reprendre mes sons… » alors que
+        les anciens sons ont déjà été remis au niveau commun : ceux-là seuls seront mesurés au
+        prochain lancement (levels.py ; un son remis à 100 % par le joueur n'est pas rebaissé).
+        Une première reprise remet déjà tout à mesurer (config.merge_old_settings)."""
+        from wt_soundboard import levels
+
+        if not sounds or self.cfg.get(levels.FLAG) is not True:
+            return
+        todo = self.cfg.get(levels.TODO)
+        todo = [t for t in todo if isinstance(t, str)] if isinstance(todo, list) else []
+        self.cfg[levels.TODO] = sorted(set(todo) | set(sounds))
+        self.schedule_save()
 
     def _merge_old_settings(self, folder: Path) -> int:
         """Réglages de l'ancienne version ``folder`` repris dans ceux de l'appli (fil principal :
@@ -2142,6 +2195,10 @@ class App(tk.Tk):
                     self.log(text)
                 if not quiet:
                     self.toast(text, "ok")
+                put_back = int(stats.get("put_back", 0) or 0)
+                if put_back:  # (le texte d'attente peut avoir sauté : dit au journal)
+                    self.log(PUT_BACK_ONE if put_back == 1 else
+                             PUT_BACK_MANY.format(count=put_back))
                 trashed = int(stats.get("trashed", 0) or 0)
                 if trashed:  # un son du joueur a été mis de côté : il faut le lui dire, toujours
                     moved = ("GitHub a remplacé ou retiré un son que tu avais fait ou modifié : ta "

@@ -3757,3 +3757,63 @@ def test_bigger_interface_is_capped_to_the_screen(app, monkeypatch):
         assert theme.scale == pytest.approx(base * 1.5)
     finally:
         theme.apply(app, "dark", app._ui_scale)
+
+
+# ---------------------------------------------------------------- branchements de la 2.3.0
+def test_old_levels_are_lowered_once_after_the_start(app, monkeypatch):
+    """REGR-EDITEUR-BOUTONS-7 : levels.lower_old_levels est lancé en fond après le démarrage
+    (pas pendant la synchro), la config est enregistrée et le journal le dit."""
+    from wt_soundboard import levels
+
+    calls: list[object] = []
+
+    def lower(library, cfg):
+        assert threading.current_thread() is not threading.main_thread()
+        calls.append(library)
+        cfg[levels.FLAG] = True
+        return [Path("a.wav"), Path("b.wav")]
+
+    monkeypatch.setattr(levels, "lower_old_levels", lower)
+    app.cfg[levels.FLAG] = False
+    app.syncing = True  # synchro en cours : on attend
+    app.lower_old_levels()
+    pump(app, 0.1)
+    assert calls == []
+    app.syncing = False
+    app.lower_old_levels()
+    assert wait_for(app, lambda: calls)
+    assert calls == [app.engine.library]
+    text = app_mod.OLD_LEVELS_MANY.format(count=2)
+    assert wait_for(app, lambda: any(t == text for _, t in app.activity))
+    app.lower_old_levels()  # déjà fait : rien
+    pump(app, 0.1)
+    assert len(calls) == 1
+
+
+def test_old_sounds_taken_later_are_noted_to_be_measured(app):
+    """Bouton « Reprendre mes sons… » refait après la remise au niveau commun : seuls les sons
+    copiés cette fois-ci seront mesurés (un son remis à 100 % par le joueur n'est pas rebaissé)."""
+    from wt_soundboard import levels
+
+    app.cfg[levels.FLAG] = False
+    app._note_old_sounds(["germany/reload/a.wav"])
+    assert app.cfg.get(levels.TODO) == []  # pas encore fait : tout sera mesuré de toute façon
+    app.cfg[levels.FLAG] = True
+    app.cfg[levels.TODO] = ["france/ready/b.wav"]
+    app._note_old_sounds(["germany/reload/a.wav"])
+    assert app.cfg[levels.TODO] == ["france/ready/b.wav", "germany/reload/a.wav"]
+    assert levels.needed(app.cfg)
+
+
+def test_voice_put_back_by_hand_is_said_in_the_log(app, monkeypatch):
+    """REGR-ENTREES-DONNEES-4 : la synchro garde une voix remise à sa place par le joueur ;
+    le journal le dit (le texte d'attente peut sauter)."""
+    from wt_soundboard import sync
+
+    monkeypatch.setattr(sync, "sync_sounds", lambda *a, **k: {
+        "downloaded": 0, "removed": 0, "kept": 3, "trashed": 0, "failed": 0, "refused": 0,
+        "put_back": 1})
+    app.cfg["github_repo"] = "exemple/sons"
+    app.sync_sounds(quiet=True)
+    assert wait_for(app, lambda: not app.syncing)
+    assert any(t == app_mod.PUT_BACK_ONE for _, t in app.activity)

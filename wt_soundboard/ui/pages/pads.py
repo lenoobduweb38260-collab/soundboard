@@ -42,7 +42,7 @@ DOUBLE_CLICK = 0.5
 # « Nouveau bouton » → une réplique du son du jeu (même nom que dans Mes sons) ; CAPTURE_USE :
 # le choix « Sert à » de l'éditeur qui en fait un bouton
 CAPTURE_TEXT = "🎧 Depuis le son du jeu"
-CAPTURE_USE = "Bouton de soundboard"
+CAPTURE_USE = "Un bouton (page Boutons)"  # = editor.PAD_LABEL
 # après l'ajout d'un bouton : où cliquer pour lui donner une touche
 KEY_HINT = "Pour {it} lancer en jeu, clique sur « " + widgets.CHOOSE_KEY + " » à côté de « Touche »."
 MISSING_BEEP_EVERY = 3.0  # petit son « rien » au casque : pas plus d'une fois toutes les 3 s
@@ -827,6 +827,20 @@ class PadsPage(Page):
         for tile in self.tiles.values():
             tile.button.set_state(playing=False)
 
+    def _pad_stopped(self, payload: Any) -> None:
+        """Rappui sur un bouton qui jouait. Sans « un son à la fois », le moteur n'a coupé que
+        ce bouton (``all`` faux) : seule sa case s'éteint, la musique d'un autre bouton continue
+        et sa case reste allumée. Sinon (ou sans ``all``), tout a été coupé."""
+        info = payload if isinstance(payload, dict) else {}
+        pad_id = info.get("pad")
+        if info.get("all") is False and isinstance(pad_id, str):
+            self._playing.pop(pad_id, None)
+            tile = self.tiles.get(pad_id)
+            if tile is not None:
+                tile.button.set_state(playing=False)
+            return
+        self._clear_playing()
+
     def _mark_playing(self, pad_id: Any, duration: Any) -> None:
         tile = self.tiles.get(pad_id) if isinstance(pad_id, str) else None
         if tile is None:
@@ -1429,7 +1443,7 @@ class PadsPage(Page):
         elif kind == "hotkey" and payload == "stop":
             self._clear_playing()  # « couper tous les sons » au clavier
         elif kind == "pad_stopped":
-            self._clear_playing()  # rappui sur la touche d'un bouton qui jouait : tout s'arrête
+            self._pad_stopped(payload)
         elif kind == "pad_missing":
             self._say_missing(payload)
         elif kind in ("library", "audio", "audio_problem"):
