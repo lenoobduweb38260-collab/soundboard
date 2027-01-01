@@ -922,8 +922,18 @@ def test_reset_keys(app, page):
     assert app.key_conflicts() == []
     # Pause déjà prise (ici par la touche pour parler) : « Couper tous les sons » reste vide
     app.var("ptt_key").set("pause")
+    app.toasts.clear()
     reset.invoke()
     assert app.cfg["hotkeys"]["stop"] == "" and app.key_conflicts() == []
+    assert has_toast(app, "sauf Pause Attn : c'est ta touche pour parler.", "warn")
+    # Pause prise par un bouton : on le dit, au lieu d'annoncer « Touches d'origine remises. »
+    app.var("ptt_key").set("")
+    app.cfg["pads"] = [{**config_mod.new_pad("Rire"), "key": "pause"}]
+    app.toasts.clear()
+    reset.invoke()
+    assert app.cfg["hotkeys"]["stop"] == "" and app.key_conflicts() == []
+    assert has_toast(app, "Pause Attn sert déjà (le bouton « Rire ») : « Tout couper » reste "
+                          "sans touche.", "warn")
 
 
 # ---------------------------------------------------------------- Appli

@@ -1203,15 +1203,25 @@ class SettingsPage(Page):
             hotkeys[name] = key
         # « Couper tous les sons » : Pause, comme au premier lancement (engine._give_stop_key),
         # si rien d'autre ne s'en sert. Sans ça, la touche disparaissait pour toujours.
-        if not hotkeys.get("stop") and not app.key_users(engine_mod.STOP_KEY):
-            hotkeys["stop"] = engine_mod.STOP_KEY
+        busy = ""  # Pause déjà prise par un bouton, le tir… : on le dit (la question l'annonçait)
+        if not hotkeys.get("stop"):
+            users = app.key_users(engine_mod.STOP_KEY)
+            if not users:
+                hotkeys["stop"] = engine_mod.STOP_KEY
+            elif any(who == "ptt_key" for who, _ in users):
+                skipped.append(key_label(engine_mod.STOP_KEY))
+            else:
+                busy = (f" {key_label(engine_mod.STOP_KEY)} sert déjà ({users[0][1]}) : "
+                        "« Tout couper » reste sans touche.")
         app.schedule_save()
         app.sync_vars()
         app.rebind_inputs()
         self._refresh_keys()
         if skipped:
             app.toast("Touches d'origine remises, sauf " + ", ".join(skipped)
-                      + " : c'est ta touche pour parler.", "warn", 6000)
+                      + " : c'est ta touche pour parler." + busy, "warn", 6000)
+        elif busy:
+            app.toast("Touches d'origine remises." + busy, "warn", 6000)
         else:
             app.toast("Touches d'origine remises.", "ok")
 

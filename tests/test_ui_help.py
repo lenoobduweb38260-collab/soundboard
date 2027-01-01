@@ -94,10 +94,36 @@ def test_summary_leads_to_the_ban_question(app, page):
     card = page.sections["risk"]
     assert page.scroller.position() > 0.5
     assert top - 2 <= card.winfo_rooty() < bottom
-    # le sommaire tient sur une ligne dans la fenêtre de départ
+
+
+def _summary_is_whole(app, page) -> int:
+    """Aucun lien du sommaire n'est coupé ni ne dépasse ; rend le nombre de lignes."""
+    right = page.body.winfo_rootx() + page.body.winfo_width()
     links = list(page.section_links.values())
-    assert len({link.winfo_rooty() for link in links}) == 1
-    assert links[-1].winfo_rootx() + links[-1].winfo_width() <= page.winfo_rootx() + page.winfo_width()
+    for link in links:
+        assert link.winfo_ismapped(), link.cget("text")
+        assert link.winfo_width() >= link.winfo_reqwidth(), link.cget("text")  # pas rogné
+        assert link.winfo_rootx() + link.winfo_width() <= right, link.cget("text")
+    return len({link.winfo_rooty() for link in links})
+
+
+def test_summary_links_are_never_cut(app, page):
+    """En « pack » côte à côte, le 5e lien était rogné (« Risque de bannis… ») dans la fenêtre
+    de départ, et coupé de moitié dans la plus petite : il passe maintenant à la ligne."""
+    page.scroller.scroll_to_top()
+    pump(app, 0.2)
+    _summary_is_whole(app, page)
+    app.geometry("700x640+0+0")  # plus étroit que la fenêtre la plus petite permise
+    pump(app, 0.4)
+    assert _summary_is_whole(app, page) >= 2
+    height = page._jump.winfo_height()
+    assert height >= 2 * page.section_links["risk"].winfo_reqheight()
+    # et « Comment ça marche ? » commence bien sous le sommaire, sans le recouvrir
+    below = page._jump.winfo_rooty() + height
+    assert all(card.winfo_rooty() >= below for card in page.sections.values())
+    app.geometry("1400x713+0+0")  # plus large : de nouveau une seule ligne
+    pump(app, 0.4)
+    assert _summary_is_whole(app, page) == 1
 
 
 # ---------------------------------------------------------------- les touches
@@ -126,7 +152,7 @@ def test_pause_key_is_not_the_app_pause(app, page):
     assert paused.endswith("Pour mettre l'appli en pause, c'est F9.")
     assert help_mod.stop_text({"stop": "pause", "toggle": "f4"}).endswith(
         "Pour mettre l'appli en pause, c'est F4.")
-    assert "bouton « Pause » en haut de l'appli" in help_mod.stop_text(
+    assert "bouton « Pause » en haut à droite de l'appli" in help_mod.stop_text(
         {"stop": "pause", "toggle": ""})
     assert "pause, c'est" not in help_mod.stop_text({"stop": "f11", "toggle": "f9"})
     assert app.cfg["hotkeys"]["stop"] == "pause"  # donnée au premier lancement

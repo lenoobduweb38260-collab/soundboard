@@ -142,7 +142,7 @@ def _pause_is(hotkeys: Any) -> str:
     key = key.strip() if isinstance(key, str) else ""
     if key and key.lower() != "pause":
         return f"Pour mettre l'appli en pause, c'est {key_label(key)}."
-    return "Pour mettre l'appli en pause, c'est le bouton « Pause » en haut de l'appli."
+    return "Pour mettre l'appli en pause, c'est le bouton « Pause » en haut à droite de l'appli."
 
 
 def stop_text(hotkeys: Any) -> str:
@@ -233,15 +233,21 @@ class HelpPage(Page):
         self.sections: dict[str, Any] = {}  # clé -> carte (pour show_section)
 
         # sommaire : la page est longue, les pannes sont tout en bas
-        jump = ttk.Frame(self.body)
+        # (placé à la main, sur plusieurs lignes si la fenêtre est étroite : en « pack » côte à
+        # côte, le dernier lien était coupé, « Risque de bannis… », dans la fenêtre de départ)
+        jump = self._jump = ttk.Frame(self.body)
         jump.pack(fill="x", pady=(0, px(10)))
-        ttk.Label(jump, text="Aller à :", style="Muted.TLabel").pack(side="left")
+        self._jump_items: list[Any] = [ttk.Label(jump, text="Aller à :", style="Muted.TLabel")]
+        self._jump_places: list[tuple[int, int]] = []
         self.section_links: dict[str, ttk.Button] = {}
         for key, text in SECTIONS:
             button = ttk.Button(jump, text=text, style="Link.TButton",
                                 command=lambda key=key: self.show_section(key))
-            button.pack(side="left", padx=(px(10), 0))
+            self._jump_items.append(button)
             self.section_links[key] = button
+        for widget in (jump, *self._jump_items):
+            widget.bind("<Configure>", lambda _e: self._flow_jump(), add="+")
+        self._flow_jump()
 
         card = self.card("Comment ça marche ?")
         self._text(card, "Quand tu tires, ton char recharge. À ce moment-là, l'appli joue un son "
@@ -431,6 +437,38 @@ class HelpPage(Page):
             row.pack(fill="x", pady=(px(6) if i else px(top), 0))
             ttk.Label(row, text="•", style="Muted.TLabel", width=2).pack(side="left", anchor="n")
             WrapLabel(row, text=text).pack(side="left", fill="x", expand=True)
+
+    def _flow_jump(self) -> None:
+        """Range les liens du sommaire en lignes : un lien qui ne tient plus passe à la ligne
+        (sous le premier lien), jamais coupé."""
+        width = self._jump.winfo_width()
+        gap = px(10)
+        first = self._jump_items[0].winfo_reqwidth() + gap  # début des lignes suivantes
+        lines: list[list[tuple[Any, int]]] = [[]]  # [[(widget, x)]]
+        x = 0
+        for i, item in enumerate(self._jump_items):
+            w = item.winfo_reqwidth()
+            if i > 1 and width > 1 and x + gap + w > width:
+                lines.append([])
+                x = first if first + w <= width else 0
+            elif i:
+                x += gap
+            lines[-1].append((item, x))
+            x += w
+        places: list[tuple[int, int]] = []
+        y = 0
+        for n, line in enumerate(lines):
+            y += px(2) if n else 0
+            height = max(item.winfo_reqheight() for item, _ in line)
+            # centrés dans la ligne, comme « Aller à : » à côté des liens avant
+            places += [(x, y + (height - item.winfo_reqheight()) // 2) for item, x in line]
+            y += height
+        if places == self._jump_places:
+            return
+        self._jump_places = places
+        for item, (x, top) in zip(self._jump_items, places):
+            item.place(x=x, y=top)
+        self._jump.configure(height=y)
 
     def _link(self, card: Any, text: str, page: str) -> None:
         ttk.Button(card.body, text=text + "  →", style="Link.TButton",
