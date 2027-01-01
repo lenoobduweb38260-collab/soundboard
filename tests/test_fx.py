@@ -921,3 +921,61 @@ def test_same_samples_as_original(voice):
             assert a.shape == b.shape, (scene, seed)
             worst = max(worst, float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))))
     assert worst == 0.0
+
+
+def test_sounds_made_by_the_old_version_are_set_to_79_percent_once(tmp_path):
+    """REGR-EDITEUR-BOUTONS-7 : les sons faits par la 2.1.0 (éditeur, pack : -16 LUFS) restaient
+    2 dB plus forts que les voix livrées et les nouveaux sons (-18). Une seule fois, sans
+    réécrire les fichiers : leur volume passe à 79 % ; ni les voix de GitHub, ni un volume
+    choisi par le joueur, ni un son déjà au bon niveau, ni les boutons ne sont touchés."""
+    import json
+
+    import soundfile as sf
+
+    from wt_soundboard import config as config_mod
+    from wt_soundboard import levels, sync
+    from wt_soundboard.library import GITHUB_MANIFEST, SoundLibrary
+
+    root = tmp_path / "sounds"
+    voice = synth_voice()
+
+    def put(rel: str, lufs: float) -> Path:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(path), fx.normalize(voice, SR, lufs), fx.SR, subtype="PCM_16")
+        return path
+
+    old_pack = put("common/reload/Rechargement mécanique 1.wav", -16.0)
+    old_edit = put("germany/ready/ma voix.wav", -16.0)
+    new_edit = put("germany/reload/nouvelle.wav", -18.0)
+    chosen = put("germany/reload/choisi.wav", -16.0)
+    pad = put("pads/klaxon.wav", -16.0)
+    github = put("usa/reload/voix_1.wav", -16.0)
+    (root / GITHUB_MANIFEST).write_text(json.dumps(
+        {"usa/reload/voix_1.wav": sync.git_blob_sha(github.read_bytes())}), "utf-8")
+    lib = SoundLibrary(root)
+    lib.set_volume(chosen, 1.3)
+    cfg = config_mod.Config(tmp_path / "config.json")
+    assert cfg[levels.FLAG] is False
+    before = {p: p.read_bytes() for p in (old_pack, old_edit, new_edit, pad, github)}
+    lowered = levels.lower_old_levels(lib, cfg)
+    assert sorted(lowered) == sorted([old_pack, old_edit])
+    assert lib.volume_of(old_pack) == lib.volume_of(old_edit) == levels.OLD_LEVEL_VOLUME
+    assert lib.volume_of(new_edit) == lib.volume_of(github) == lib.volume_of(pad) == 1.0
+    assert lib.volume_of(chosen) == 1.3
+    assert all(p.read_bytes() == data for p, data in before.items())  # aucun fichier réécrit
+    assert cfg[levels.FLAG] is True
+    cfg.save()
+    assert config_mod.Config(tmp_path / "config.json")[levels.FLAG] is True
+    lib.set_volume(old_pack, 1.0)  # le joueur le remet à 100 % : plus jamais rebaissé
+    assert levels.lower_old_levels(lib, cfg) == [] and lib.volume_of(old_pack) == 1.0
+    # un son de la 2.1.0 arrivé plus tard (reprise incomplète refaite) : lui seul est mesuré
+    late = put("germany/ready/arrivé tard.wav", -16.0)
+    cfg[levels.TODO] = ["germany/ready/arrivé tard.wav"]
+    assert levels.needed(cfg)
+    assert levels.lower_old_levels(lib, cfg) == [late]
+    assert lib.volume_of(old_pack) == 1.0  # remis à 100 % par le joueur : pas rebaissé
+    assert cfg[levels.TODO] == [] and not levels.needed(cfg)
+    # pas de mesure possible (son illisible) : rien ne casse
+    cfg[levels.FLAG] = False
+    assert levels.lower_old_levels(lib, cfg, measure=lambda p: None) == []

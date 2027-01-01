@@ -27,6 +27,7 @@ from wt_soundboard.library import (
     _FORBIDDEN,
     _WINDOWS_RESERVED,
     AUDIO_EXTS,
+    REFUSED_FILE,
     TRASH,
     LibraryError,
     _read_manifest_file,
@@ -240,7 +241,9 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
       d'un son à toi mis à la corbeille le suivent, et le son de GitHub arrive neuf.
     Résumé : ``downloaded``, ``unchanged``, ``removed``, ``total``, ``kept`` (tes versions
     gardées), ``trashed`` (fichiers à toi mis à la corbeille), ``failed`` (sons de GitHub
-    laissés de côté cette fois-ci) et ``refused`` (sons que tu as supprimés, pas remis).
+    laissés de côté cette fois-ci), ``refused`` (sons que tu as supprimés, pas remis) et
+    ``put_back`` (voix supprimées que tu as remises toi-même à leur place : gardées, plus
+    refusées).
     """
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -259,7 +262,7 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
         progress(f"Ignoré (deux sons du dépôt portent le même nom) : {_where(rel)}")
     files = {mine: safe[rel] for mine, rel in remote_of.items()}
     stats = {"downloaded": 0, "unchanged": 0, "removed": 0, "total": len(files),
-             "kept": 0, "trashed": 0, "failed": 0, "refused": 0}
+             "kept": 0, "trashed": 0, "failed": 0, "refused": 0, "put_back": 0}
     manifest = dict(files)
 
     def not_done(rel: str) -> None:
@@ -279,6 +282,19 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
     deleted = read_deleted(dest)  # (pas celles que le joueur a renommées ou rangées ailleurs)
     todo: list[str] = []
     for rel, sha in files.items():
+        old_sha = previous.get(rel)
+        if rel in refused and rel in deleted and _put_back_by_hand(dest, rel, {refused[rel], sha}):
+            # le joueur a remis lui-même la voix à sa place (copiée depuis la corbeille) : on la
+            # garde, elle n'est plus refusée, et la synchro s'en occupe de nouveau
+            try:
+                update_refused(dest, drop=[rel])
+            except LibraryError as exc:
+                log.warning("Synchro : liste des sons refusés non enregistrée (%s)", exc)
+            log.info("Synchro : %s remise à sa place par le joueur : gardée", rel)
+            progress(f"Voix remise à sa place par toi : je la garde ({_where(rel)})")
+            stats["put_back"] += 1
+            old_sha = old_sha or refused[rel]  # (une version plus récente sur GitHub la remplace)
+            del refused[rel]
         if rel in refused:  # supprimé par le joueur : jamais remis
             stats["refused"] += 1
             not_done(rel)
@@ -286,7 +302,7 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
                 _trash_returned(dest, rel, {refused[rel], sha}, library)
             continue
         try:
-            state = _state(dest / rel, sha, previous.get(rel))
+            state = _state(dest / rel, sha, old_sha)
         except OSError as exc:  # un seul fichier impossible ne bloque pas les autres
             failed(rel, exc)
             continue
@@ -373,6 +389,29 @@ def sync_sounds(repo: str, dest: Path, branch: str = "",
     _refuse_trashed_meanwhile(dest, arrived, files)
     _write_manifest(manifest_path, manifest)
     return stats
+
+
+def _put_back_by_hand(dest: Path, rel: str, github: set[str]) -> bool:
+    """Vrai si la voix refusée ``rel``, de retour à sa place à l'identique d'une version de
+    GitHub, y a été remise par le joueur lui-même (copiée ou déplacée depuis la corbeille avec
+    l'Explorateur). Une copie garde la date du fichier : la même que celle de la corbeille ; un
+    déplacement aussi : plus ancienne que le refus. Une ancienne version de l'appli qui la
+    retélécharge, elle, écrit un fichier daté du moment. Ne lève jamais."""
+    local = dest / rel
+    try:
+        have = _local_sha(local)
+        if have is None or have not in github:
+            return False
+        when = local.stat().st_mtime_ns
+        folder = (dest / TRASH / rel).parent
+        pattern = glob.escape(local.stem) + "*" + glob.escape(local.suffix)
+        twins = [p for p in folder.glob(pattern) if _local_sha(p) == have] if folder.is_dir() else []
+        if twins:  # copiée depuis la corbeille : exactement la même date
+            return any(p.stat().st_mtime_ns == when for p in twins)
+        # déplacée depuis la corbeille : écrite (téléchargée) avant le refus
+        return when < (dest / REFUSED_FILE).stat().st_mtime_ns - 2_000_000_000
+    except OSError:
+        return False
 
 
 def _trash_returned(dest: Path, rel: str, github: set[str], library: Any = None) -> bool:

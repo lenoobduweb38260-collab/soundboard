@@ -21,7 +21,6 @@ import json
 import logging
 import os
 import re
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -145,10 +144,10 @@ class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _tls_lock = threading.Lock()
-_tls: ssl.SSLContext | None = None
+_tls: Any = None
 
 
-def tls_context() -> ssl.SSLContext:
+def tls_context() -> Any:
     """La connexion sécurisée (contexte TLS) de toute l'appli, préparée une seule fois.
 
     La préparer lit tous les certificats de Windows (0,1 à 0,16 s de calcul qui bloque les
@@ -156,10 +155,20 @@ def tls_context() -> ssl.SSLContext:
     L'appli l'appelle donc AVANT d'ouvrir le son (``prepare_network``), puis toutes les
     connexions (synchro des voix, mise à jour) la réutilisent. Les certificats sont vérifiés
     comme d'habitude. Ne pas la modifier après coup : elle est partagée entre les fils.
+
+    ``None`` si l'exe n'a plus de quoi faire une connexion sûre (ssl qui ne se charge pas, DLL
+    mise en quarantaine par un antivirus) : l'appli s'ouvre quand même, et une connexion donne
+    alors « unknown url type: https », que ``broken_https`` reconnaît (message BROKEN_HTTPS).
+    ``ssl`` n'est donc importé qu'ici, jamais en haut du fichier.
     """
     global _tls
     with _tls_lock:
         if _tls is None:
+            try:
+                import ssl
+            except ImportError as exc:
+                log.warning("Connexion sûre impossible (ssl ne se charge pas) : %s", exc)
+                return None
             context = ssl.create_default_context()
             try:
                 context.set_alpn_protocols(["http/1.1"])  # comme urllib le fait de lui-même
@@ -185,9 +194,13 @@ def _open_url(url: str, timeout: float, accept: str = "*/*") -> Any:
     if not url.lower().startswith("https://"):
         raise ValueError("adresse refusée (pas en https)")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
-    # un HTTPSHandler donné : sinon build_opener en refait un, avec un contexte TLS neuf
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls_context()),
-                                         _HttpsOnlyRedirect())
+    # un HTTPSHandler donné : sinon build_opener en refait un, avec un contexte TLS neuf.
+    # Sans ssl, urllib n'a pas de HTTPSHandler : l'ouverture donne « unknown url type: https ».
+    context = tls_context()
+    handlers: list[Any] = [_HttpsOnlyRedirect()]
+    if context is not None:
+        handlers.insert(0, urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
     return opener.open(req, timeout=timeout)
 
 

@@ -711,7 +711,7 @@ def test_github_sync(tmp_path):
     calls.clear()
     stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
     assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2, "kept": 0,
-                     "trashed": 0, "failed": 0, "refused": 0}
+                     "trashed": 0, "failed": 0, "refused": 0, "put_back": 0}
     assert not any("raw.githubusercontent" in c for c in calls)
 
     # un son modifié et un supprimé sur GitHub ; un son perso local est conservé
@@ -757,6 +757,43 @@ def test_voice_brought_back_by_an_old_version_goes_back_to_the_trash(tmp_path):
     lib.rename(renamed, "voix_2")
     remote.sync(dest)
     assert b.exists()
+
+
+def test_voice_put_back_by_hand_from_the_trash_is_kept(tmp_path):
+    """REGR-ENTREES-DONNEES-4 : le joueur regrette une voix supprimée et la remet lui-même à sa
+    place avec l'Explorateur (copiée ou déplacée depuis .corbeille) : la synchro suivante la
+    garde, ne la refuse plus, et le dit ; une version plus récente de GitHub la met à jour."""
+    import shutil
+    import time
+
+    dest = tmp_path / "sounds"
+    voice = _wav(value=0.2)
+    remote = Remote({"usa/reload/voix_1.wav": voice, "usa/reload/voix_2.wav": _wav(value=0.3)})
+    remote.sync(dest)
+    lib = SoundLibrary(dest)
+    a = dest / "usa" / "reload" / "voix_1.wav"
+    trashed = lib.remove(a)
+    shutil.copy2(trashed, a)  # copiée à la main : l'Explorateur garde la date du fichier
+    said: list[str] = []
+    stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, progress=said.append)
+    assert a.read_bytes() == voice and stats["put_back"] == 1 and stats["refused"] == 0
+    assert "usa/reload/voix_1.wav" not in library_mod.read_refused(dest)
+    assert any("remise à sa place par toi" in m for m in said)
+    assert remote.sync(dest)["unchanged"] == 2  # de nouveau une voix de GitHub comme les autres
+    # déplacée (pas copiée) depuis la corbeille : plus ancienne que le refus, gardée aussi
+    b = dest / "usa" / "reload" / "voix_2.wav"
+    old = time.time() - 3600
+    os.utime(b, (old, old))
+    moved = lib.remove(b)
+    moved.rename(b)
+    stats = remote.sync(dest)
+    assert b.exists() and stats["put_back"] == 1
+    # remise à la main, puis GitHub en a une version plus récente : simple mise à jour
+    trashed = lib.remove(a)
+    shutil.copy2(trashed, a)
+    remote.files["usa/reload/voix_1.wav"] = newer = _wav(value=0.4)
+    stats = remote.sync(dest)
+    assert a.read_bytes() == newer and stats["put_back"] == 1 and stats["trashed"] == 0
 
 
 def test_damaged_refused_list_does_not_bring_deleted_voices_back(tmp_path):
@@ -831,3 +868,47 @@ def test_network_reuses_one_secure_connection_prepared_in_advance(monkeypatch):
     assert handlers and all(h._context is updater.tls_context() for h in handlers)
     assert len(made) == 1  # aucune connexion sécurisée refaite en route
     assert updater.tls_context().verify_mode == ssl.CERT_REQUIRED  # certificats vérifiés
+
+
+_NO_SSL_SCRIPT = r'''
+import importlib.abc, sys
+class Block(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name == "_ssl":  # comme « DLL load failed while importing _ssl »
+            raise ImportError("DLL load failed while importing _ssl (simulé)")
+sys.meta_path.insert(0, Block())
+from wt_soundboard.ui import app  # l'appli doit s'ouvrir quand même
+from wt_soundboard import sync, updater
+assert updater.tls_context() is None and updater.prepare_network() is True
+try:
+    updater._open_url("https://api.github.com/", 5)
+except Exception as exc:
+    print("MAJ:" + updater.network_problem(exc))
+assert updater.check() is None
+print("CHECK:" + updater.last_error)
+try:
+    sync._get("https://api.github.com/", 5)
+except Exception as exc:
+    print("SYNC:" + app.github_error_text(exc))
+'''
+
+
+def test_app_still_opens_when_ssl_does_not_load(tmp_path):
+    """REGR-ENTREES-DONNEES-1 : un antivirus qui met la DLL de ssl de l'exe en quarantaine
+    empêchait l'appli de s'ouvrir (« import ssl » en haut de updater.py). Elle s'ouvre, et ce
+    qui se télécharge dit simplement que l'appli est abîmée (BROKEN_HTTPS)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from wt_soundboard import updater
+
+    root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1")
+    done = subprocess.run([sys.executable, "-c", _NO_SSL_SCRIPT], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-3000:]
+    lines = dict(line.split(":", 1) for line in done.stdout.splitlines() if ":" in line)
+    assert lines.get("MAJ") == updater.BROKEN_HTTPS
+    assert lines.get("CHECK") == updater.BROKEN_HTTPS
+    assert lines.get("SYNC") == updater.BROKEN_HTTPS
