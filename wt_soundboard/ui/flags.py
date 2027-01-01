@@ -240,7 +240,8 @@ def flag_array(nation: str, w: int = 48, h: int = 32, dim: bool = False) -> np.n
 
 
 def _status(kind: str, size: int) -> np.ndarray:
-    """Pastille d'état en BGRA : rond vert coché, rond rouge barré, triangle orange…"""
+    """Pastille d'état en BGRA : rond vert coché, rond rouge barré, triangle orange, petit
+    rond gris plein pour « éteint »…"""
     from wt_soundboard.ui import theme
 
     n = size * SS
@@ -260,7 +261,9 @@ def _status(kind: str, size: int) -> np.ndarray:
         draw.line(img, (round(c), round(n * 0.36)), (round(c), round(n * 0.62)), dark, t)
         draw.disc(img, (round(c), round(n * 0.77)), max(1, round(t * 0.6)), dark)
     elif kind == "off":
-        draw.ring(alpha, (round(c), round(c)), round(n * 0.36), 255, t)
+        # petit rond plein gris : un anneau vide ressemblait à un bouton rond à cliquer
+        # (« ○ Effet radio coupé. » juste à côté de vrais choix « Clair », « Les deux »)
+        draw.disc(alpha, (round(c), round(c)), round(n * 0.22), 255)
     else:
         draw.disc(alpha, (round(c), round(c)), round(n * 0.46), 255)
         if kind == "ok":
