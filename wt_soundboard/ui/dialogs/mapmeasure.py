@@ -48,6 +48,9 @@ STEP_SCALE = ("Étape 1 sur 3 : l'échelle",
               "coin de case à un autre. Relâche au bout. Plus ton trait est long, plus c'est "
               "juste : prends plusieurs cases si tu peux, et dis combien juste en dessous.")
 SQUARES_LABEL = "Ton trait couvre combien de cases ?"
+# (après le trait : le nombre retenu, gardé de la dernière fois, peut ne plus être le bon)
+SQUARES_KEPT = ("Ton trait = {cases} ({metres}). Si ce n'est pas ça, change le nombre juste "
+                "au-dessus.")
 STEP_GUN = ("Étape 2 sur 3 : ta pièce",
             "Clique à l'endroit où se trouve ta pièce (le rond bleu se pose là).")
 STEP_TARGET = ("Étape 3 sur 3 : la cible",
@@ -218,6 +221,11 @@ def saved_squares(value: Any) -> int:
     except (TypeError, KeyError, ValueError, IndexError, OverflowError):
         return 1
     return squares if 1 <= squares <= MAX_SQUARES else 1
+
+
+def squares_text(squares: int) -> str:
+    """« 1 case », « 3 cases »."""
+    return f"{squares}\u00a0case" + ("s" if squares > 1 else "")
 
 
 def recent_gun_pos(value: Any, size: tuple[int, int], gun_key: str,
@@ -399,6 +407,8 @@ class MapMeasure(tk.Toplevel):
                                        command=self._squares_changed)
         self.squares_box.pack(side="left", padx=(px(8), 0))
         self.squares_row.pack(fill="x", pady=(px(6), 0))
+        self.squares_note = ttk.Label(inner, text="", style="Strong.TLabel", wraplength=width,
+                                      justify="left")
         self.result_label = ttk.Label(inner, text="", style="Title.TLabel")
         self.result_detail = ttk.Label(inner, text="", wraplength=width, justify="left")
         self.error_label = ttk.Label(inner, text="", style="Error.TLabel", wraplength=width,
@@ -447,6 +457,13 @@ class MapMeasure(tk.Toplevel):
                 self.squares_row.pack(fill="x", pady=(px(6), 0), after=self.help_label)
         elif self.squares_row.winfo_manager():
             self.squares_row.pack_forget()
+        if mode != "scale" and self._scale_length is not None:
+            self.squares_note.configure(text=widgets.fr(SQUARES_KEPT.format(
+                cases=squares_text(self.squares),
+                metres=format_metres(self.squares * artillery.GRID_SQUARE_M))))
+            self.squares_note.pack(fill="x", pady=(px(4), 0), after=self.squares_row)
+        else:
+            self.squares_note.pack_forget()
         self.gun_button.state(["!disabled"] if mode == "target" else ["disabled"])
         self.scale_button.state(["disabled"] if mode == "scale" else ["!disabled"])
         if self.m_per_px:
@@ -698,11 +715,9 @@ class MapMeasure(tk.Toplevel):
             if self._start is not None and self._end is not None:
                 self._line(self._start, self._end, LINE)
                 length = math.hypot(self._end[0] - self._start[0], self._end[1] - self._start[1])
-                if length >= 1:
-                    squares = self.squares
-                    cases = f" ({squares} cases)" if squares > 1 else ""
-                    metres = format_metres(squares * artillery.GRID_SQUARE_M)
-                    self._label(self._end, f"{length:.0f} pixels = {metres}{cases}", LINE)
+                if length >= 1:  # le nombre de cases d'abord, même pour une seule
+                    metres = format_metres(self.squares * artillery.GRID_SQUARE_M)
+                    self._label(self._end, f"{squares_text(self.squares)} = {metres}", LINE)
             return
         if self.gun_pos is not None:
             point = self.target
@@ -770,5 +785,5 @@ class MapMeasure(tk.Toplevel):
 
 
 __all__ = ["MapMeasure", "grab_screen", "prepare", "checked", "is_blank", "BlankPhoto", "photo_size",
-           "valid_scale", "valid_gun_pos", "recent_gun_pos", "saved_squares", "format_metres",
+           "valid_scale", "valid_gun_pos", "recent_gun_pos", "saved_squares", "squares_text", "format_metres",
            "CAPTURE_FAILED", "BLANK_PHOTO"]
