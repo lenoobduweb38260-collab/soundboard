@@ -313,6 +313,17 @@ def test_sounds_step_counts_for_the_current_nation():
     assert step.text.startswith("Ton son est rangé dans une nation") and "ils" not in step.text
     # aucun son : les voix toutes prêtes sont proposées en premier
     assert "Récupère les voix toutes prêtes" in home.sounds_step(counts(), None).text
+    # elles sont en train d'arriver : attendre, pas « ajoute des sons »
+    step = home.sounds_step(counts(), None, syncing=True)
+    assert (step.kind, step.todo, step.mode) == ("info", "", "syncing")
+    assert step.text == home.SYNCING_TEXT + home.SYNCING_FLAG_HINT and "aucun son" not in step.text
+    assert "en bas à gauche" in step.text and "drapeau" in step.text
+    # le drapeau, seulement avec GeForce Now (sur ce PC, « Auto » trouve la nation tout seul)
+    assert "GeForce Now" in home.SYNCING_FLAG_HINT
+    # nation déjà connue : rien à cliquer en attendant
+    assert home.sounds_step(counts(), "france", syncing=True).text == home.SYNCING_TEXT
+    # des sons déjà là : la récupération ne change rien à la phrase
+    assert home.sounds_step(counts(own=1, ready=1, total=1), "france", syncing=True).kind == "ok"
 
 
 def test_nation_battle_and_headline_texts():
@@ -346,6 +357,11 @@ def test_nation_battle_and_headline_texts():
 
     ok = home.Step("ok", "")
     assert home.headline([ok, ok, ok], False).startswith("Tout est prêt.")
+    # tout est vert : le dernier réglage (le micro du jeu ou de Discord) est rappelé
+    assert "« CABLE Output » comme micro" in home.headline([ok, ok, ok], False)
+    syncing = home.Step("info", "", "", "syncing")
+    assert home.headline([ok, syncing, ok], False) == home.SYNCING_HEADLINE
+    assert "ajoute des sons" not in home.SYNCING_HEADLINE
     assert home.headline([ok, ok, ok], True).startswith("En pause")
     todo = home.Step("error", "", "installe le faux micro")
     assert home.headline([todo, ok, ok], False) == (
@@ -411,16 +427,42 @@ def test_session_and_trigger_texts():
            "hotkeys": {"play": "f8", "toggle": "f9"}}
     assert home.trigger_text(cfg) == (
         "Un son part tout seul quand tu tires (Clic gauche). F8 : jouer un son · F9 : pause.")
-    assert "à l'écran" in home.trigger_text({"reload_mode": "screen", "hotkeys": {}})
+    image = {"templates": [{"kind": "appear", "enabled": True}]}  # un modèle d'image allumé
+    assert home.trigger_text({"reload_mode": "screen", "hotkeys": {}, **image}) == (
+        "Un son part quand l'appli voit le rechargement à l'écran.")
     assert home.trigger_text({"fire_key": "space", "hotkeys": None}).endswith(")."), "sans raccourci"
     # sans touche de tir, rien ne part quand il tire : ne plus promettre « quand tu tires (Aucune) »
     for empty in ("", None):
         text = home.trigger_text({"fire_key": empty, "reload_mode": "fire_key", "hotkeys": {}})
         assert text.startswith("Aucune touche de tir : aucun son ne part quand tu tires.")
         assert "Aucune)" not in text and "Déclenchement" in text
-        text = home.trigger_text({"fire_key": empty, "reload_mode": "both", "hotkeys": {}})
+        text = home.trigger_text({"fire_key": empty, "reload_mode": "both", "hotkeys": {},
+                                  **image})
         assert text.startswith("Un son part quand l'appli voit le rechargement à l'écran")
         assert "quand tu tires" not in text
+        # « Les deux », sans modèle d'image ni touche de tir : rien ne part
+        text = home.trigger_text({"fire_key": empty, "reload_mode": "both", "hotkeys": {}})
+        assert text.startswith("Aucune touche de tir : aucun son ne part")
+        assert not home.trigger_works({"fire_key": empty, "reload_mode": "both"})
+    assert home.trigger_works({"fire_key": "", "reload_mode": "both", **image})
+
+
+def test_screen_mode_without_image_says_no_sound_will_go():
+    """« Quand l'image de rechargement apparaît » sans modèle d'image actif : aucun son ne part,
+    et la carte « En jeu » le dit (plus « Un son part quand l'appli voit le rechargement »)."""
+    for templates in ([], [{"kind": "appear", "enabled": False}], [{"kind": "capture"}], None):
+        cfg = {"fire_key": "mouse_left", "reload_mode": "screen", "hotkeys": {},
+               "templates": templates}
+        assert home.trigger_text(cfg) == home.NO_TEMPLATE_TEXT
+        assert not home.trigger_works(cfg)
+        assert "Quand je tire" in home.NO_TEMPLATE_TEXT
+        assert "Détection à l'écran" in home.NO_TEMPLATE_TEXT
+    # « Les deux » sans modèle : seul le tir compte, c'est ce qui est dit
+    cfg = {"fire_key": "mouse_left", "reload_mode": "both", "hotkeys": {}, "templates": []}
+    assert home.trigger_text(cfg) == "Un son part tout seul quand tu tires (Clic gauche)."
+    assert home.trigger_works(cfg)
+    cfg["templates"] = [{"kind": "disappear"}]  # (allumé par défaut)
+    assert "ou quand l'appli voit le rechargement" in home.trigger_text(cfg)
 
 
 def test_vbcable_address_is_the_one_of_the_old_interface():
@@ -441,10 +483,12 @@ def test_first_launch_says_what_is_missing(app, page, monkeypatch):
     assert "pas installé" in text_of(page.mic_text)
     # avec GeForce Now : le geste exact dans Windows, pas seulement « dans le son de Windows »
     # (dans la fenêtre d'installation et dans l'Aide ; ici le faux micro n'est pas encore là)
+    # (où dans Discord, et comment vérifier le micro de GeForce Now : Ctrl+G, comme le LISEZ-MOI)
     assert home.CABLE_HINT == (
-        "Choisis « CABLE Output » comme micro dans War Thunder ou Discord. Avec GeForce Now : "
-        "clic droit sur le haut-parleur, en bas à droite → Paramètres du son → Entrée, puis "
-        "vérifie que le micro est allumé dans GeForce Now.")
+        "Choisis « CABLE Output » comme micro dans War Thunder ou Discord (Discord : Paramètres "
+        "→ Voix et vidéo → Périphérique d'entrée). Avec GeForce Now : clic droit sur le "
+        "haut-parleur, en bas à droite → Paramètres du son → Entrée, puis pendant la partie, "
+        "appuie sur Ctrl+G pour vérifier que le micro de GeForce Now est allumé.")
     assert not page.cable_link.winfo_manager()
     assert "aucun son" in text_of(page.sounds_text)
     # le bouton à cliquer en premier est le seul en couleur
@@ -553,7 +597,10 @@ def test_install_button_explains_and_opens_the_download_page(app, page, monkeypa
     texts = " ".join(text_of(w) for row in dlg.body.winfo_children()
                      for w in ([row] if row.winfo_class() == "TLabel" else row.winfo_children()))
     for word in ("VB-Cable", "gratuit", "Extraire tout", "administrateur", "Redémarre le PC",
-                 "CABLE Output", "GeForce Now", "Paramètres du son → Entrée"):
+                 "CABLE Output", "GeForce Now", "Paramètres du son → Entrée", "Ctrl+G",
+                 "Voix et vidéo",
+                 # après le redémarrage, le PC peut paraître muet : prévenu avant
+                 "Si ton PC n'a plus de son, c'est normal", "où remettre ton casque"):
         assert word in texts, word
     page.install_button.invoke()  # un deuxième clic ne rouvre pas une deuxième fenêtre
     assert page._install_dialog is dlg
@@ -1176,6 +1223,64 @@ def test_geforce_now_seen_asks_for_the_flag(app, page, monkeypatch):
     assert "étape 3 : choisis ton drapeau" in text_of(page.subtitle_label)
 
 
+def test_voices_arriving_say_wait_not_add_sounds(app, page, monkeypatch):
+    """Premier lancement : les voix toutes prêtes arrivent toutes seules. Pendant ce temps, pas
+    de « Tu n'as encore aucun son… ajoute des sons » en rouge, ni de bouton en couleur dans la
+    carte 2 ; le bandeau ne dit pas non plus « Ajoute des sons »."""
+    soundcard(app, monkeypatch)
+    app.cfg["github_repo"] = "copain/sons"
+    monkeypatch.setattr(app, "syncing", True, raising=False)
+    page.refresh(force=True, recount=True)
+    pump(app, 0.1)
+    step = page.steps["sounds"]
+    assert (step.kind, step.mode, step.todo) == ("info", "syncing", "")
+    assert page.sounds_card._status == "info"
+    assert text_of(page.sounds_text).startswith(home.SYNCING_TEXT)
+    assert text_of(page.subtitle_label) == home.SYNCING_HEADLINE
+    assert "ajoute des sons" not in text_of(page.subtitle_label)
+    # le bouton « Récupérer les voix… » reste visible, grisé ; rien n'est en couleur
+    assert shown(page.voices_button) and str(page.voices_button.cget("state")) == "disabled"
+    for button in (page.pack_button, page.record_button, page.test_button):
+        assert str(button.cget("style")) == "TButton", text_of(button)
+    assert app.status()[:2] == ("info", app_mod.SYNCING_TITLE)
+    assert "attends quelques secondes" in app.status()[2]
+    # fini sans rien récupérer : la carte redit ce qu'il faut faire
+    monkeypatch.setattr(app, "syncing", False, raising=False)
+    page.refresh(force=True, recount=True)
+    pump(app, 0.1)
+    assert page.steps["sounds"].mode == "none" and "aucun son" in text_of(page.sounds_text)
+    assert app.status()[:2] == ("warn", "Aucun son pour l'instant")
+
+
+def test_screen_mode_without_image_is_not_ready(app, page, monkeypatch):
+    """« Quand l'image de rechargement apparaît » sans modèle d'image : plus aucun son ne part.
+    Le bandeau ne dit plus « Prêt » et la carte « En jeu » le dit en orange."""
+    soundcard(app, monkeypatch)
+    add_sound(app, "france", name="Chargez")
+    app.set_nation("france")
+    pump(app, 0.2)
+    assert app.status()[:2] == ("ok", "Prêt")
+    app.cfg["templates"] = []
+    app.cfg["reload_mode"] = "screen"
+    page.refresh(force=True)
+    pump(app, 0.1)
+    kind, text, detail = app.status()
+    assert (kind, text) == ("warn", app_mod.NO_SCREEN_TEMPLATE_TITLE)
+    assert "Quand je tire" in detail and "Détection à l'écran" in detail
+    assert text_of(page.play_card.subtitle_label).startswith(home.NO_TEMPLATE_TEXT)
+    assert page.play_card._status == "warn"
+    # un modèle d'image allumé : prêt, et la promesse parle de l'image (pas du tir)
+    app.cfg["templates"] = [{"kind": "appear", "enabled": True}]
+    page.refresh(force=True)
+    pump(app, 0.1)
+    kind, text, detail = app.status()
+    assert (kind, text) == ("ok", "Prêt") and "image de rechargement" in detail
+    assert "tireras" not in detail
+    assert page.play_card._status != "warn"
+    app.cfg["templates"] = []
+    app.cfg["reload_mode"] = "fire_key"
+
+
 def test_fetch_voices_button_when_there_is_no_sound(app, page, monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(app, "sync_sounds", lambda *a, **k: calls.append("sync"))
@@ -1346,7 +1451,9 @@ def test_help_texts_answer_the_known_problems(app):
     lost = answers["J'ai perdu mes sons après la mise à jour."]
     assert help_mod.TAKE_OLD_BUTTON in lost and "Rien n'est effacé" in lost
     assert help_mod.CHORD_TIP in readme and help_mod.TAKE_OLD_BUTTON in readme
-    assert help_mod.STOP_KEY_NAME == app_mod.HOTKEY_LABELS["stop"]  # (le nom dans Réglages)
+    # (le nom dans Réglages, qui ajoute « (pas la pause) » à côté de la touche)
+    assert help_mod.STOP_KEY_NAME == app_mod.HOTKEY_SHORT["stop"]
+    assert app_mod.HOTKEY_LABELS["stop"].startswith(help_mod.STOP_KEY_NAME)
     assert "Ce que l'appli fait sur ton PC" in blob
     assert "en avion, mets-la en pause (F9)" in blob
     # la touche de pause dite dans la réponse GeForce Now est celle que le joueur a réglée

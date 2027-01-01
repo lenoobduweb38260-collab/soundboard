@@ -211,8 +211,19 @@ def test_status_band_never_says_ready_when_something_is_missing(app, monkeypatch
     app.cfg["fire_key"] = ""
     kind, text, detail = app.status()
     assert (kind, text) == ("warn", "Pas de touche de tir") and "Déclenchement" in detail
-    app.cfg["reload_mode"] = "both"  # la détection à l'écran déclenche encore
+    app.cfg["reload_mode"] = "both"  # sans modèle d'image, l'écran ne lance rien non plus
+    assert app.status()[:2] == ("warn", "Pas de touche de tir")
+    app.cfg["templates"] = [{"kind": "appear", "enabled": True}]
+    kind, text, detail = app.status()  # la détection à l'écran déclenche encore
+    assert (kind, text) == ("ok", "Prêt")
+    assert "image de rechargement" in detail and "tireras" not in detail  # (pas de touche de tir)
+    # « Quand l'image apparaît » : il faut un modèle d'image allumé, sinon rien ne part
+    app.cfg["reload_mode"] = "screen"
     assert app.status()[:2] == ("ok", "Prêt")
+    app.cfg["templates"] = [{"kind": "appear", "enabled": False}]
+    kind, text, detail = app.status()
+    assert (kind, text) == ("warn", "Aucun son ne partira") and "Quand je tire" in detail
+    app.cfg["templates"] = []
     app.cfg["reload_mode"], app.cfg["fire_key"] = "fire_key", "mouse_left"
     # seul le casque manque : le titre parle du casque, pas de la voix
     monkeypatch.setattr(app.engine.audio, "part_problems", [audio_mod.MONITOR_MISSING_TEXT],
@@ -439,6 +450,31 @@ def test_first_run_asks_geforce_now_once(app, monkeypatch):
     app.set_nation("france")
     app.ask_first_run()
     assert len(asked) == 1 and app.cfg["first_run_done"] is True
+
+
+def test_first_run_question_closed_without_answer_asks_again(app):
+    """Fermer « Bienvenue » par la croix ou Échap n'est pas « Sur ce PC » : pas de « l'appli
+    trouvera ta nation toute seule » (faux avec GeForce Now), et la question revient."""
+    asked: list = []
+
+    def close(dialog) -> None:
+        asked.append((dialog.title(), str(dialog.ok_button.cget("text")),
+                      str(dialog.cancel_button.cget("text"))))
+        dialog.cancel()  # (la croix et Échap font la même chose)
+
+    auto_answer(close)
+    app.ask_first_run()
+    assert asked == [(app_mod.FIRST_RUN_TITLE, "GeForce Now", "Sur ce PC")]
+    assert app.cfg["first_run_done"] is False
+    texts = [t.text for t in app.toasts.toasts]
+    assert app_mod.PC_HINT_TEXT not in texts and app_mod.GFN_HINT_TEXT not in texts
+    # au lancement suivant (ici : un nouvel appel), elle revient ; « Sur ce PC » répond
+    auto_answer(lambda dialog: (asked.append(dialog), dialog.cancel_button.invoke()))
+    app.ask_first_run()
+    assert len(asked) == 2 and app.cfg["first_run_done"] is True
+    assert any(t.text == app_mod.PC_HINT_TEXT for t in app.toasts.toasts)
+    app.ask_first_run()
+    assert len(asked) == 2
 
 
 def test_main_asks_the_first_run_question_for_the_player_only(tmp_path, monkeypatch):

@@ -54,13 +54,19 @@ L'appli te prévient quand une nouvelle version existe (page **Réglages**, ongl
 L'appli envoie ta voix et les sons dans un « faux micro » : **VB-Cable** (gratuit).
 
 1. Sur la page **Accueil**, clique sur **Installer VB-Cable** et suis les étapes.
-2. **Redémarre le PC.**
-3. Dans **War Thunder** (Options → Voix) ou **Discord**, choisis **`CABLE Output`** comme micro.
+2. **Redémarre le PC**, puis relance WT Soundboard. Si ton PC n'a plus de son, c'est normal :
+   l'appli te montre où remettre ton casque.
+3. Dans **War Thunder** ou **Discord**, choisis **`CABLE Output`** comme micro (Discord :
+   **Paramètres** → **Voix et vidéo** → **Périphérique d'entrée**).
    Avec **GeForce Now** : clic droit sur le haut-parleur en bas à droite de Windows →
    **Paramètres du son** → **Entrée** → **`CABLE Output`**. Puis vérifie que le micro est
    allumé dans GeForce Now : pendant la partie, appuie sur **Ctrl+G** pour ouvrir son menu.
 
-En haut de la fenêtre, l'appli dit **✅ Prêt** quand tout est en place.
+En haut de la fenêtre, l'appli dit **✅ Prêt** quand tout est en place. Elle ne peut pas voir le
+micro choisi dans le jeu ou Discord : vérifie bien que c'est **`CABLE Output`**.
+
+Au tout premier lancement, l'appli te demande si tu joues avec **GeForce Now** ou avec le jeu
+installé sur ce PC. Si tu fermes la question sans répondre, elle revient au lancement suivant.
 
 ## 🚀 2. Premiers pas
 
@@ -68,6 +74,9 @@ En haut de la fenêtre, l'appli dit **✅ Prêt** quand tout est en place.
   ta nation, en jeu). **▶ Tester un son** fait un essai tout de suite.
 - **Ta nation** : laisse **Auto** si le jeu est installé sur le PC. Avec GeForce Now, clique sur
   ton drapeau (ou **F10** en jeu pour passer à la nation suivante).
+- Les voix toutes prêtes arrivent toutes seules au premier lancement (il faut Internet) :
+  attends quelques secondes (c'est écrit en bas à gauche). Sinon, clique sur
+  **⟳ Récupérer les voix** sur l'Accueil. Tu peux aussi enregistrer ta voix.
 - Pas encore de son ? **➕ Ajouter des bruitages** fabrique des bruits de culasse et de canon pour
   toutes les nations.
 - Lance une bataille et tire : le son part juste après le tir.
@@ -121,9 +130,10 @@ partent dans ton micro, même quand l'appli est en pause.
 **Volume**, **✏ Modifier**, **🗑 Enlever**. Dans **✏ Modifier**, **◀ Avant** / **Après ▶**
 changent la place du bouton.
 Pour arrêter un bouton en jeu, rappuie sur sa touche. La touche **Pause** du clavier (en haut à
-droite, souvent **Pause Attn**) coupe tous les sons d'un coup, comme **⏹ Tout couper**. Tu peux
-la changer sur la page **Boutons**, à côté de **⏹ Tout couper**. Pas de touche Pause sur ton
-clavier (souvent sur un portable) ? Choisis-en une autre.
+droite, souvent **Pause Attn**) coupe tous les sons d'un coup, comme **⏹ Tout couper**. Elle ne
+met pas l'appli en pause : pour ça, c'est **F9**. Tu peux la changer sur la page **Boutons**, à
+côté de **⏹ Tout couper**. Pas de touche Pause sur ton clavier (souvent sur un portable) ?
+Choisis-en une autre.
 
 ## 🎙 7. Ma voix : radio et musique
 
@@ -193,7 +203,7 @@ tes raccourcis et tes boutons ne partent pas (avec Maj, si).
 |---|---|
 | Mes coéquipiers n'entendent pas les sons | Dans War Thunder, seuls les joueurs de ton escouade t'entendent (et tes amis sur Discord). Sans escouade, personne n'entend ton micro dans le jeu. Dans le jeu ou Discord, le micro doit être **`CABLE Output`**. En haut de l'appli : **✅ Prêt** ? S'il dit « Le faux micro n'est pas le bon », remets **Automatique** dans **Réglages** → **Audio** → **Faux micro**. |
 | Mes coéquipiers n'entendent plus ma voix | **Réglages** → **Audio** : allume **Envoyer ma voix dans le faux micro** et vérifie **Ton micro**. |
-| Le son ne part jamais quand je tire | Sur l'Accueil, « En bataille : non » alors que tu joues ? Décoche **Jouer seulement en bataille** (**Réglages** → **Déclenchement**). Vérifie aussi **Touche de tir**. Si rien ne marche pendant que tu joues, ton jeu est peut-être lancé en administrateur : voir plus bas. |
+| Le son ne part jamais quand je tire | Sur l'Accueil, « En bataille : non » alors que tu joues ? Décoche **Jouer seulement en bataille** (**Réglages** → **Déclenchement**). Vérifie aussi **Touche de tir**. Dans **Réglages**, onglet **Détection à l'écran**, « Quand lancer le son de rechargement ? » doit être **Quand je tire** (sauf si tu as un modèle d'image de rechargement). Si rien ne marche pendant que tu joues, ton jeu est peut-être lancé en administrateur : voir plus bas. |
 | Trop de sons | **Réglages** → **Déclenchement** : augmente **Temps minimum entre deux sons**, ou baisse **Chance de jouer**. Au départ, un son part à chaque tir. Trop de sons peut agacer ton escouade : tu peux être signalé, rendu muet, ou exclu d'un serveur Hell Let Loose. |
 | Je parle en push-to-talk | **Réglages** → **Audio** → **Touche pour parler** : l'appli l'appuie pendant le son. |
 | « Le son s'est arrêté » | Un casque ou un micro a été débranché : rebranche-le, puis **⟳ Relancer le son**. |
