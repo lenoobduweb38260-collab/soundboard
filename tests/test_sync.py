@@ -650,7 +650,7 @@ def test_settings_follow_a_personal_sound_into_the_trash(tmp_path):
     lib = SoundLibrary(dest)
     mine = lib.add_array(np.full(2205, 0.4, np.float32), 22050, "usa", "reload", "tir")
     lib.set_enabled(mine, False)
-    lib.set_volume(mine, 1.7)
+    lib.set_volume(mine, 1.4)  # (150 % au plus)
     remote = Remote({"usa/reload/tir.wav": _wav(value=0.1), "usa/reload/b.wav": _wav(value=0.2)})
     stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, library=lib)
     assert stats["trashed"] == 1
@@ -659,7 +659,7 @@ def test_settings_follow_a_personal_sound_into_the_trash(tmp_path):
         assert entry.source == "github" and entry.enabled and entry.volume == 1.0  # arrive neuf
     back = lib.restore(lib.trash()[0])
     assert back.name == "tir_2.wav"
-    assert not lib.is_enabled(back) and lib.volume_of(back) == 1.7  # le mien retrouve ses réglages
+    assert not lib.is_enabled(back) and lib.volume_of(back) == 1.4  # le mien retrouve ses réglages
     # un son GitHub désactivé puis retouché : la nouvelle version reste désactivée
     b = dest / "usa" / "reload" / "b.wav"
     lib.set_enabled(b, False)
