@@ -636,11 +636,16 @@ def test_volumes_and_switches(app, page, monkeypatch):
     page.monitor_switch.invoke()  # « M'entendre dans le casque » décoché
     assert app.cfg["monitor_enabled"] is False
     assert page.monitor_slider.scale.instate(["disabled"])
-    assert "est décoché" in page.device_dots["monitor_device"].text
+    # un interrupteur s'allume ou s'éteint : jamais « coché / décoché » (il n'y a pas de case)
+    assert page.device_dots["monitor_device"].text == ("Éteint : allume « M'entendre dans le "
+                                                       "casque », plus bas.")
     assert wait_for(app, lambda: restarts == [1], 2.0)
     app._emit("audio", None)
     page.mic_switch.invoke()  # « Envoyer ma voix dans le faux micro » décoché
     assert app.cfg["mic_passthrough"] is False and page.mic_slider.scale.instate(["disabled"])
+    app._emit("audio", None)
+    assert wait_for(app, lambda: "allume « Envoyer ma voix dans le faux micro »"
+                    in page.device_dots["mic_device"].text, 2.0)
     assert wait_for(app, lambda: restarts == [1, 1], 2.0)
     app._emit("audio", None)
     assert restarts == [1, 1]
@@ -888,13 +893,23 @@ def test_reset_keys(app, page):
     page.key_pickers["play"].choose("k")
     page.key_pickers["stop"].choose("l")
     reset = next(w for w in page._keys_card.actions.winfo_children())
-    auto_answer(lambda dlg: dlg.cancel())
+    asked: list[str] = []
+
+    def cancel(dlg) -> None:
+        asked.append(all_text(dlg))
+        dlg.cancel()
+
+    auto_answer(cancel)
     reset.invoke()
     assert app.cfg["hotkeys"]["play"] == "k"  # annulé : rien ne bouge
+    assert "Pause pour tout couper" in asked[0]  # la question dit que Pause revient
     auto_answer(lambda dlg: dlg.close(True))
     reset.invoke()
     for name, key in config_mod.DEFAULTS["hotkeys"].items():
-        assert app.cfg["hotkeys"][name] == key, name
+        if name == "stop":  # Pause, comme au premier lancement (avant : vidée pour toujours)
+            assert app.cfg["hotkeys"][name] == engine_mod.STOP_KEY
+        else:
+            assert app.cfg["hotkeys"][name] == key, name
     assert page.key_pickers["play"].value_label.cget("text") == "F8"
     assert has_toast(app, "Touches d'origine remises.", "ok")
     # la touche pour parler n'est jamais reprise par un raccourci
@@ -905,6 +920,20 @@ def test_reset_keys(app, page):
     assert app.cfg["hotkeys"]["toggle"] == "" and app.cfg["hotkeys"]["play"] == "f8"
     assert has_toast(app, "sauf F9", "warn")
     assert app.key_conflicts() == []
+    # Pause déjà prise (ici par la touche pour parler) : « Couper tous les sons » reste vide
+    app.var("ptt_key").set("pause")
+    app.toasts.clear()
+    reset.invoke()
+    assert app.cfg["hotkeys"]["stop"] == "" and app.key_conflicts() == []
+    assert has_toast(app, "sauf Pause Attn : c'est ta touche pour parler.", "warn")
+    # Pause prise par un bouton : on le dit, au lieu d'annoncer « Touches d'origine remises. »
+    app.var("ptt_key").set("")
+    app.cfg["pads"] = [{**config_mod.new_pad("Rire"), "key": "pause"}]
+    app.toasts.clear()
+    reset.invoke()
+    assert app.cfg["hotkeys"]["stop"] == "" and app.key_conflicts() == []
+    assert has_toast(app, "Pause Attn sert déjà (le bouton « Rire ») : « Tout couper » reste "
+                          "sans touche.", "warn")
 
 
 # ---------------------------------------------------------------- Appli
@@ -1063,6 +1092,12 @@ def test_github_address_and_sync_button(app, page, monkeypatch):
     box = app.var("auto_sync", tk.BooleanVar)
     box.set(False)
     assert app.cfg["auto_sync"] is False
+    # le même bouton que sur l'Accueil : c'est d'ici que viennent les voix toutes prêtes
+    from wt_soundboard.ui.pages import home
+    assert page.sync_button.cget("text") == home.VOICES_TEXT == "⟳ Récupérer les voix"
+    shown = all_text(frame)
+    assert "Voix toutes prêtes" in shown and "nouvelles voix à chaque lancement" in shown
+    assert "Tu n'en as pas besoin" not in shown
 
 
 # ---------------------------------------------------------------- Détection à l'écran

@@ -22,7 +22,7 @@ from wt_soundboard.nations import NATIONS, nation_label
 from wt_soundboard.ui import widgets
 from wt_soundboard.ui.pages.base import Page
 from wt_soundboard.ui.pages.help import TAKE_OLD_BUTTON
-from wt_soundboard.ui.pages.home import monitor_reason
+from wt_soundboard.ui.pages.home import VOICES_TEXT, monitor_reason
 from wt_soundboard.ui.theme import px
 from wt_soundboard.ui.widgets import WrapLabel, key_label
 
@@ -124,7 +124,7 @@ STOPPED_TEXT = "Arrêté (débranché ?). Clique sur « Relancer le son »."
 
 
 def monitor_missing_reason(audio: Any, chosen: str = "") -> str:
-    """Pourquoi le casque n'est pas utilisé alors que « M'entendre dans le casque » est coché.
+    """Pourquoi le casque n'est pas utilisé alors que « M'entendre dans le casque » est allumé.
 
     ``chosen`` : le casque choisi dans la liste (vide = « Automatique »). La sortie de Windows
     n'explique un casque absent qu'en « Automatique » : c'est alors elle que l'appli prend."""
@@ -616,7 +616,7 @@ class SettingsPage(Page):
         card = self.card("Ta voix", parent=tab)
         form = Form(card.body)
         form.pack(fill="x")
-        cell = form.wide("À laisser coché : sinon tes coéquipiers entendent les sons, mais plus "
+        cell = form.wide("À laisser allumé : sinon tes coéquipiers entendent les sons, mais plus "
                          "ta voix.")
         self.mic_switch = ttk.Checkbutton(
             cell, text="Envoyer ma voix dans le faux micro", style="Switch.TCheckbutton",
@@ -763,7 +763,8 @@ class SettingsPage(Page):
                 dots["output_device"].set("error", "Introuvable. Installe le faux micro (VB-Cable) "
                                                    "depuis la page Accueil.")
             if not monitor_on:
-                dots["monitor_device"].set("off", "Éteint : « M'entendre dans le casque » est décoché.")
+                dots["monitor_device"].set("off", "Éteint : allume « M'entendre dans le casque », "
+                                                  "plus bas.")
             elif error:
                 dots["monitor_device"].set("off", "Pas utilisé pour l'instant.")
             elif monitor_name and "monitor" in stopped:
@@ -773,8 +774,8 @@ class SettingsPage(Page):
             else:  # la vraie raison : sortie de Windows = faux micro, casque qui ne s'ouvre pas…
                 dots["monitor_device"].set("warn", no_monitor)
             if not mic_on:
-                dots["mic_device"].set("off", "Éteint : « Envoyer ma voix dans le faux micro » "
-                                              "est décoché.")
+                dots["mic_device"].set("off", "Éteint : allume « Envoyer ma voix dans le faux "
+                                              "micro », plus bas.")
             elif error:
                 dots["mic_device"].set("off", "Pas utilisé pour l'instant.")
             elif "mic" in stopped:  # le micro ne donne plus rien : ta voix ne passe plus
@@ -1188,7 +1189,8 @@ class SettingsPage(Page):
         """Remet les raccourcis de l'appli comme au premier lancement."""
         app = self.app
         if not widgets.confirm(self, "Raccourcis", "Remettre les touches d'origine ? (F6, F7, F8, "
-                                                   "F9, F10)", ok_text="Remettre"):
+                                                   "F9, F10, et Pause pour tout couper)",
+                               ok_text="Remettre"):
             return
         hotkeys = app.cfg["hotkeys"]
         skipped: list[str] = []
@@ -1199,13 +1201,27 @@ class SettingsPage(Page):
                 skipped.append(key_label(key))  # jamais sur la touche pour parler
                 continue
             hotkeys[name] = key
+        # « Couper tous les sons » : Pause, comme au premier lancement (engine._give_stop_key),
+        # si rien d'autre ne s'en sert. Sans ça, la touche disparaissait pour toujours.
+        busy = ""  # Pause déjà prise par un bouton, le tir… : on le dit (la question l'annonçait)
+        if not hotkeys.get("stop"):
+            users = app.key_users(engine_mod.STOP_KEY)
+            if not users:
+                hotkeys["stop"] = engine_mod.STOP_KEY
+            elif any(who == "ptt_key" for who, _ in users):
+                skipped.append(key_label(engine_mod.STOP_KEY))
+            else:
+                busy = (f" {key_label(engine_mod.STOP_KEY)} sert déjà ({users[0][1]}) : "
+                        "« Tout couper » reste sans touche.")
         app.schedule_save()
         app.sync_vars()
         app.rebind_inputs()
         self._refresh_keys()
         if skipped:
             app.toast("Touches d'origine remises, sauf " + ", ".join(skipped)
-                      + " : c'est ta touche pour parler.", "warn", 6000)
+                      + " : c'est ta touche pour parler." + busy, "warn", 6000)
+        elif busy:
+            app.toast("Touches d'origine remises." + busy, "warn", 6000)
         else:
             app.toast("Touches d'origine remises.", "ok")
 
@@ -1269,10 +1285,11 @@ class SettingsPage(Page):
         widgets.Tooltip(self.take_old_button, "Copie les sons et les réglages d'une ancienne "
                                               "version (rien n'est effacé là-bas).")
 
-        card = self.card("Sons partagés sur GitHub (avancé)", parent=tab,
-                         subtitle="L'appli peut récupérer des sons rangés sur Internet, dans un "
-                                  "projet GitHub. Tu n'en as pas besoin pour tes propres sons.")
-        ttk.Checkbutton(card.body, text="Récupérer les nouveaux sons à chaque lancement",
+        # les voix toutes prêtes de l'Accueil viennent d'ici : même nom de bouton partout
+        card = self.card("Voix toutes prêtes (Internet)", parent=tab,
+                         subtitle="L'appli récupère les voix toutes prêtes sur GitHub. Tes "
+                                  "propres sons n'en dépendent pas.")
+        ttk.Checkbutton(card.body, text="Récupérer les nouvelles voix à chaque lancement",
                         variable=app.var("auto_sync", tk.BooleanVar)).pack(anchor="w")
         form = Form(card.body)
         form.pack(fill="x", pady=(px(12), 0))
@@ -1283,7 +1300,7 @@ class SettingsPage(Page):
         self.repo_entry.pack(fill="x")
         self.repo_entry.bind("<FocusOut>", lambda _e: self._repo_typed(), add="+")
         self.repo_entry.bind("<Return>", lambda _e: self._repo_typed(), add="+")
-        self.sync_button = ttk.Button(card.body, text="🔄 Récupérer les sons maintenant",
+        self.sync_button = ttk.Button(card.body, text=VOICES_TEXT,
                                       command=self.sync_now)
         self.sync_button.pack(anchor="w", pady=(px(12), 0))
 
@@ -1400,17 +1417,17 @@ class SettingsPage(Page):
         self._set_cfg("github_repo", text)
 
     def sync_now(self) -> None:
-        """Bouton « Récupérer maintenant »."""
+        """Bouton « ⟳ Récupérer les voix »."""
         self._repo_typed()
         app = self.app
         if app.syncing:
-            app.toast("Je suis déjà en train de regarder les sons sur GitHub.", "info")
+            app.toast("Je suis déjà en train de récupérer les voix.", "info")
             return
         try:
             app.sync_sounds()
         except Exception:  # noqa: BLE001
             log.exception("Synchro GitHub impossible")
-            app.toast("Impossible de récupérer les sons pour l'instant.", "error", 6000)
+            app.toast("Impossible de récupérer les voix pour l'instant.", "error", 6000)
 
     # ================================================================ onglet Détection à l'écran
     def _build_screen(self, tab: ttk.Frame) -> None:
