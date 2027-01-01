@@ -628,6 +628,7 @@ def test_second_try_merges_settings_without_losing_new_ones(tmp_path):
     cfg["theme"] = "dark"  # (comme au départ)
     cfg["output_device"] = "CABLE Input"  # choisi dans la nouvelle version
     cfg.add_pad("Nouveau", "pads/n.wav")
+    cfg["old_levels_done"] = True  # sons de cette version déjà mesurés
     cfg.save()
     config_mod.copy_old_install(old, data)
     got = Config(data / "config.json")
@@ -636,6 +637,7 @@ def test_second_try_merges_settings_without_losing_new_ones(tmp_path):
     assert got["output_device"] == "CABLE Input"  # changé ici : gardé
     assert got["hotkeys"]["play"] == "f2" and got["first_run_done"] is True
     assert [p["label"] for p in got["pads"]] == ["Klaxon", "Nouveau"]
+    assert got["old_levels_done"] is False  # des sons de la 2.1.0 à remesurer (levels.py)
     assert config_mod.copy_old_install(old, data) == 0  # rien de plus la fois d'après
 
 

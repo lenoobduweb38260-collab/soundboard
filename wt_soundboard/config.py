@@ -360,7 +360,7 @@ def _read_raw(path: Path) -> dict[str, Any] | None:
 # réglages que l'appli pose seule : ils ne disent rien de ce que le joueur a choisi
 _AUTO_KEYS = ("config_version", "first_run_done", "default_pack_done", "last_nation",
               "old_install_dir", "old_install_done", "old_install_refused", "old_install_ids",
-              "old_settings_taken")
+              "old_settings_taken", "old_levels_done")
 
 
 def _player_choices(raw: dict[str, Any]) -> dict[str, Any]:
@@ -522,6 +522,8 @@ def merge_old_settings(old: dict[str, Any], current: dict[str, Any]) -> dict[str
             merged[key] = items + [i for i in here if id(i) not in placed]
     merged["old_install_ids"] = sorted(taken_ids | _old_ids(old))
     merged["old_settings_taken"] = True
+    if not again:  # des sons de la 2.1.0 arrivent peut-être : à remesurer (levels.py)
+        merged["old_levels_done"] = False
     versions = [v for v in (old.get("config_version"), current.get("config_version"))
                 if isinstance(v, int) and not isinstance(v, bool)]
     if versions and len(versions) == 2:
@@ -785,6 +787,8 @@ DEFAULTS: dict[str, Any] = {
     "old_exe_kept": [],  # anciens WTSoundboard*.exe que le joueur a voulu garder (plus demandé)
     "check_updates": True,
     "default_pack_done": False,
+    # sons du joueur faits par la 2.1.0 (-16 LUFS) mis à 79 % une fois (levels.lower_old_levels)
+    "old_levels_done": False,
     # petits sons dans le casque (jamais dans le micro) pour F9 pause / F10 nation en jeu
     "hotkey_beeps": True,
     # --- raccourcis ---
