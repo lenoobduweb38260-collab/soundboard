@@ -1529,7 +1529,7 @@ class App(tk.Tk):
             return ("warn", "Aucun son pour cette nation",
                     f"Rien pour la nation « {nation_label(self.engine.nation)} ». "
                     "Ajoutes-en dans « Mes sons ».")
-        if mode == "screen":
+        if mode == "screen" or not fire:  # (« Les deux » sans touche de tir : l'image seule)
             return ("ok", "Prêt", "Tout est en place : un son partira quand l'image de "
                                   "rechargement apparaîtra à l'écran.")
         return ("ok", "Prêt", "Tout est en place : un son partira quand tu tireras.")

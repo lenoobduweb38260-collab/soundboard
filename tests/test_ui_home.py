@@ -316,8 +316,12 @@ def test_sounds_step_counts_for_the_current_nation():
     # elles sont en train d'arriver : attendre, pas « ajoute des sons »
     step = home.sounds_step(counts(), None, syncing=True)
     assert (step.kind, step.todo, step.mode) == ("info", "", "syncing")
-    assert step.text == home.SYNCING_TEXT and "aucun son" not in step.text
-    assert "en bas à gauche" in step.text and "nation" in step.text
+    assert step.text == home.SYNCING_TEXT + home.SYNCING_FLAG_HINT and "aucun son" not in step.text
+    assert "en bas à gauche" in step.text and "drapeau" in step.text
+    # le drapeau, seulement avec GeForce Now (sur ce PC, « Auto » trouve la nation tout seul)
+    assert "GeForce Now" in home.SYNCING_FLAG_HINT
+    # nation déjà connue : rien à cliquer en attendant
+    assert home.sounds_step(counts(), "france", syncing=True).text == home.SYNCING_TEXT
     # des sons déjà là : la récupération ne change rien à la phrase
     assert home.sounds_step(counts(own=1, ready=1, total=1), "france", syncing=True).kind == "ok"
 
@@ -1231,7 +1235,7 @@ def test_voices_arriving_say_wait_not_add_sounds(app, page, monkeypatch):
     step = page.steps["sounds"]
     assert (step.kind, step.mode, step.todo) == ("info", "syncing", "")
     assert page.sounds_card._status == "info"
-    assert text_of(page.sounds_text) == home.SYNCING_TEXT
+    assert text_of(page.sounds_text).startswith(home.SYNCING_TEXT)
     assert text_of(page.subtitle_label) == home.SYNCING_HEADLINE
     assert "ajoute des sons" not in text_of(page.subtitle_label)
     # le bouton « Récupérer les voix… » reste visible, grisé ; rien n'est en couleur

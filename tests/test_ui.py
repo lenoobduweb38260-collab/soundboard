@@ -214,7 +214,9 @@ def test_status_band_never_says_ready_when_something_is_missing(app, monkeypatch
     app.cfg["reload_mode"] = "both"  # sans modèle d'image, l'écran ne lance rien non plus
     assert app.status()[:2] == ("warn", "Pas de touche de tir")
     app.cfg["templates"] = [{"kind": "appear", "enabled": True}]
-    assert app.status()[:2] == ("ok", "Prêt")  # la détection à l'écran déclenche encore
+    kind, text, detail = app.status()  # la détection à l'écran déclenche encore
+    assert (kind, text) == ("ok", "Prêt")
+    assert "image de rechargement" in detail and "tireras" not in detail  # (pas de touche de tir)
     # « Quand l'image apparaît » : il faut un modèle d'image allumé, sinon rien ne part
     app.cfg["reload_mode"] = "screen"
     assert app.status()[:2] == ("ok", "Prêt")

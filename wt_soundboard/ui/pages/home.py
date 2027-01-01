@@ -59,7 +59,10 @@ LOG_LINES = 400  # lignes gardées dans le journal affiché
 PACK_BUSY_TEXT = "Je fabrique les bruitages… Ça prend quelques secondes."
 # aucun son, et les voix toutes prêtes sont en train d'arriver (premier lancement)
 SYNCING_TEXT = ("Les voix toutes prêtes arrivent (regarde en bas à gauche) : attends quelques "
-                "secondes. En attendant, tu peux choisir ta nation à l'étape 3.")
+                "secondes.")
+# (nation pas encore connue) : seulement avec GeForce Now. Sur ce PC, cliquer un drapeau ferait
+# perdre la nation trouvée toute seule (« Auto »)
+SYNCING_FLAG_HINT = " Avec GeForce Now, clique en attendant sur ton drapeau, à l'étape 3."
 SYNCING_HEADLINE = "Les voix toutes prêtes arrivent : attends quelques secondes."
 # « Quand l'image de rechargement apparaît » sans modèle d'image actif (Réglages, avancé)
 NO_TEMPLATE_TEXT = ("Aucun modèle d'image actif : aucun son ne part. Reviens à « Quand je tire » "
@@ -200,7 +203,7 @@ def sounds_step(counts: Counts, nation: str | None, syncing: bool = False) -> St
     son, on dit d'attendre (pas « ajoute des sons » : elles arrivent toutes seules)."""
     name = nation_label(nation) if nation else ""
     if counts.total == 0 and syncing:
-        return Step("info", SYNCING_TEXT, "", "syncing")
+        return Step("info", SYNCING_TEXT + ("" if nation else SYNCING_FLAG_HINT), "", "syncing")
     if counts.total == 0:
         return Step("error", "Tu n'as encore aucun son. Récupère les voix toutes prêtes, "
                              "enregistre la tienne, ou ajoute des bruitages de char.",
