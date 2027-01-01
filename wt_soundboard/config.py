@@ -360,7 +360,7 @@ def _read_raw(path: Path) -> dict[str, Any] | None:
 # réglages que l'appli pose seule : ils ne disent rien de ce que le joueur a choisi
 _AUTO_KEYS = ("config_version", "first_run_done", "default_pack_done", "last_nation",
               "old_install_dir", "old_install_done", "old_install_refused", "old_install_ids",
-              "old_settings_taken", "old_levels_done")
+              "old_settings_taken", "old_levels_done", "old_levels_todo")
 
 
 def _player_choices(raw: dict[str, Any]) -> dict[str, Any]:
@@ -587,7 +587,7 @@ def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
             folders.append(sounds_dir)
     except (OSError, ValueError, AttributeError):
         pass
-    files: list[tuple[Path, Path, Path | None]] = []
+    files: list[tuple[Path, Path, Path | None, str]] = []
     for name in folders:
         src = old / name
         if not src.is_dir():
@@ -597,12 +597,14 @@ def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
         for path in src.rglob("*"):
             if path.is_file() and not path.name.endswith(".part"):
                 files.append((path, data / path.relative_to(old),
-                              trash / path.relative_to(src) if trash is not None else None))
+                              trash / path.relative_to(src) if trash is not None else None,
+                              path.relative_to(src).as_posix() if trash is not None else ""))
                 if len(files) > OLD_INSTALL_MAX_FILES:
                     raise ValueError("trop de fichiers dans l'ancien dossier")
     copied = 0
+    sounds: list[str] = []  # sons copiés cette fois-ci (chemin dans le dossier de sons)
     missed: list[OSError] = []
-    for src, dest, trashed in files:
+    for src, dest, trashed, sound in files:
         try:
             if dest.exists() and not _truncated_copy(src, dest):
                 continue
@@ -612,6 +614,8 @@ def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
             dest.parent.mkdir(parents=True, exist_ok=True)
             _copy_content(src, dest)
             copied += 1
+            if sound:
+                sounds.append(sound)
         except OSError as exc:
             if _disk_full(exc):
                 raise  # inutile d'essayer les autres : rien ne passera
@@ -621,7 +625,7 @@ def copy_old_install(old: Path, data: Path, with_settings: bool = True) -> int:
             missed.append(exc)
     if with_settings:
         # en dernier : la copie des sons est finie
-        copied += _take_old_settings(old, data)
+        copied += _take_old_settings(old, data, sounds)
     if missed:
         raise PartialCopy(missed[0].errno, f"{len(missed)} fichier(s) non copié(s) : {missed[0]}",
                           copied=copied)
@@ -672,9 +676,11 @@ def _in_trash(src: Path, trashed: Path, old_trashed: Path) -> bool:
     return False
 
 
-def _take_old_settings(old: Path, data: Path) -> int:
+def _take_old_settings(old: Path, data: Path, sounds: list[str] | None = None) -> int:
     """Réglages de l'ancienne installation : ``config.json`` copié s'il n'y en a pas encore ;
-    sinon fusionné (``merge_old_settings``). Rend 1 si quelque chose a été écrit."""
+    sinon fusionné (``merge_old_settings``). Rend 1 si quelque chose a été écrit.
+    ``sounds`` : sons copiés cette fois-ci ; si les anciens sons ont déjà été remis au niveau
+    commun (reprise incomplète refaite), ceux-là seuls restent à mesurer (levels.py)."""
     target = data / "config.json"
     if not target.exists():
         raw = (old / "config.json").read_bytes()
@@ -693,6 +699,10 @@ def _take_old_settings(old: Path, data: Path) -> int:
     if before is None or now is None:
         return 0  # l'un des deux est abîmé : on ne mélange rien
     merged = merge_old_settings(before, now)
+    if sounds and merged.get("old_levels_done") is True:
+        todo = merged.get("old_levels_todo")
+        todo = [t for t in todo if isinstance(t, str)] if isinstance(todo, list) else []
+        merged["old_levels_todo"] = sorted(set(todo) | set(sounds))
     if merged != now:
         write_safely(target, json.dumps(merged, indent=2, ensure_ascii=False).encode("utf-8"))
         return 1
@@ -789,6 +799,7 @@ DEFAULTS: dict[str, Any] = {
     "default_pack_done": False,
     # sons du joueur faits par la 2.1.0 (-16 LUFS) mis à 79 % une fois (levels.lower_old_levels)
     "old_levels_done": False,
+    "old_levels_todo": [],  # sons repris plus tard (reprise incomplète refaite) : à mesurer aussi
     # petits sons dans le casque (jamais dans le micro) pour F9 pause / F10 nation en jeu
     "hotkey_beeps": True,
     # --- raccourcis ---

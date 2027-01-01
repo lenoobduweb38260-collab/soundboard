@@ -969,6 +969,13 @@ def test_sounds_made_by_the_old_version_are_set_to_79_percent_once(tmp_path):
     assert config_mod.Config(tmp_path / "config.json")[levels.FLAG] is True
     lib.set_volume(old_pack, 1.0)  # le joueur le remet à 100 % : plus jamais rebaissé
     assert levels.lower_old_levels(lib, cfg) == [] and lib.volume_of(old_pack) == 1.0
+    # un son de la 2.1.0 arrivé plus tard (reprise incomplète refaite) : lui seul est mesuré
+    late = put("germany/ready/arrivé tard.wav", -16.0)
+    cfg[levels.TODO] = ["germany/ready/arrivé tard.wav"]
+    assert levels.needed(cfg)
+    assert levels.lower_old_levels(lib, cfg) == [late]
+    assert lib.volume_of(old_pack) == 1.0  # remis à 100 % par le joueur : pas rebaissé
+    assert cfg[levels.TODO] == [] and not levels.needed(cfg)
     # pas de mesure possible (son illisible) : rien ne casse
     cfg[levels.FLAG] = False
     assert levels.lower_old_levels(lib, cfg, measure=lambda p: None) == []

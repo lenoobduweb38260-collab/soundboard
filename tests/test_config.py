@@ -837,8 +837,10 @@ def test_second_try_after_a_partial_copy_keeps_the_buttons_changed_meanwhile(tmp
             cfg["cooldown"] = DEFAULTS["cooldown"]  # remis comme au départ
             cfg["hotkeys"]["play"] = DEFAULTS["hotkeys"]["play"]
             cfg.add_pad("Nouveau", "pads/n.wav")
+            cfg["old_levels_done"] = True  # sons repris déjà remis au niveau commun (levels.py)
             cfg.save()
     got = Config(data / "config.json")
+    assert got["old_levels_todo"] == []
     assert [(p["label"], p["key"], p["volume"]) for p in got["pads"]] == [
         ("Klaxon fort", "num7", 0.4), ("Nouveau", "", 1.0)]
     assert got["cooldown"] == DEFAULTS["cooldown"]
@@ -846,7 +848,11 @@ def test_second_try_after_a_partial_copy_keeps_the_buttons_changed_meanwhile(tmp
     monkeypatch.setattr(config_mod, "_copy_content", real)
     config_mod.copy_old_install(old, data)  # le fichier se lit enfin : il arrive, rien d'autre
     assert (data / "sounds" / "germany" / "reload" / "lointain.wav").read_bytes() == b"RIFF-LOIN"
-    assert Config(data / "config.json")["pads"] == got["pads"]
+    last = Config(data / "config.json")
+    assert last["pads"] == got["pads"]
+    # le son arrivé enfin sera mesuré à son tour, lui seul (les autres l'ont déjà été)
+    assert last["old_levels_done"] is True
+    assert last["old_levels_todo"] == ["germany/reload/lointain.wav"]
 
 
 def test_second_take_by_hand_adds_only_buttons_never_taken(tmp_path):
