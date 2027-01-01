@@ -711,7 +711,7 @@ def test_github_sync(tmp_path):
     calls.clear()
     stats = sync.sync_sounds("me/sb", dest, fetch=fake_fetch)
     assert stats == {"downloaded": 0, "unchanged": 2, "removed": 0, "total": 2, "kept": 0,
-                     "trashed": 0, "failed": 0, "refused": 0}
+                     "trashed": 0, "failed": 0, "refused": 0, "put_back": 0}
     assert not any("raw.githubusercontent" in c for c in calls)
 
     # un son modifié et un supprimé sur GitHub ; un son perso local est conservé
@@ -757,6 +757,43 @@ def test_voice_brought_back_by_an_old_version_goes_back_to_the_trash(tmp_path):
     lib.rename(renamed, "voix_2")
     remote.sync(dest)
     assert b.exists()
+
+
+def test_voice_put_back_by_hand_from_the_trash_is_kept(tmp_path):
+    """REGR-ENTREES-DONNEES-4 : le joueur regrette une voix supprimée et la remet lui-même à sa
+    place avec l'Explorateur (copiée ou déplacée depuis .corbeille) : la synchro suivante la
+    garde, ne la refuse plus, et le dit ; une version plus récente de GitHub la met à jour."""
+    import shutil
+    import time
+
+    dest = tmp_path / "sounds"
+    voice = _wav(value=0.2)
+    remote = Remote({"usa/reload/voix_1.wav": voice, "usa/reload/voix_2.wav": _wav(value=0.3)})
+    remote.sync(dest)
+    lib = SoundLibrary(dest)
+    a = dest / "usa" / "reload" / "voix_1.wav"
+    trashed = lib.remove(a)
+    shutil.copy2(trashed, a)  # copiée à la main : l'Explorateur garde la date du fichier
+    said: list[str] = []
+    stats = sync.sync_sounds("me/sb", dest, fetch=remote.fetch, progress=said.append)
+    assert a.read_bytes() == voice and stats["put_back"] == 1 and stats["refused"] == 0
+    assert "usa/reload/voix_1.wav" not in library_mod.read_refused(dest)
+    assert any("remise à sa place par toi" in m for m in said)
+    assert remote.sync(dest)["unchanged"] == 2  # de nouveau une voix de GitHub comme les autres
+    # déplacée (pas copiée) depuis la corbeille : plus ancienne que le refus, gardée aussi
+    b = dest / "usa" / "reload" / "voix_2.wav"
+    old = time.time() - 3600
+    os.utime(b, (old, old))
+    moved = lib.remove(b)
+    moved.rename(b)
+    stats = remote.sync(dest)
+    assert b.exists() and stats["put_back"] == 1
+    # remise à la main, puis GitHub en a une version plus récente : simple mise à jour
+    trashed = lib.remove(a)
+    shutil.copy2(trashed, a)
+    remote.files["usa/reload/voix_1.wav"] = newer = _wav(value=0.4)
+    stats = remote.sync(dest)
+    assert a.read_bytes() == newer and stats["put_back"] == 1 and stats["trashed"] == 0
 
 
 def test_damaged_refused_list_does_not_bring_deleted_voices_back(tmp_path):
