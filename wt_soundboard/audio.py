@@ -634,7 +634,8 @@ class OutputMixer:
         self.volume = volume
         self.mic = mic
         self.mic_volume = mic_volume
-        self._voices: list[list] = []  # [données, position, volume, heure limite]
+        # [données, position, volume, heure limite, fondu ([reste, durée] si coupé), étiquette]
+        self._voices: list[list] = []
         self._lock = threading.Lock()
         self.clock = time.monotonic  # remplaçable dans les tests
         self._callback_error = ""
@@ -729,14 +730,17 @@ class OutputMixer:
                 self._voices = [v for v in self._voices if now < v[3]]
             return any(len(v) < 5 or v[4] is None for v in self._voices)
 
-    def play(self, data: np.ndarray, volume: float = 1.0) -> float:
-        """Ajoute un son au mixage. Renvoie sa durée (0 si le flux ne tourne plus)."""
+    def play(self, data: np.ndarray, volume: float = 1.0, tag: Any = None) -> float:
+        """Ajoute un son au mixage. Renvoie sa durée (0 si le flux ne tourne plus).
+
+        ``tag`` (l'id d'un bouton…) permet de couper ce son seul (``stop_tag``)."""
         if (data.ndim != 2 or data.shape[1] not in (1, self.channels) or not len(data)
                 or not self.alive):
             return 0.0
         duration = len(data) / self.samplerate
         with self._lock:
-            self._voices.append([data, 0, volume, self.clock() + duration + VOICE_GRACE])
+            self._voices.append([data, 0, volume, self.clock() + duration + VOICE_GRACE, None,
+                                 tag])
         return duration
 
     @property
@@ -747,13 +751,28 @@ class OutputMixer:
     def stop_all(self) -> None:
         """Coupe tous les sons. Si le flux tourne, ils finissent par un fondu de quelques
         millisecondes (``STOP_FADE``) : couper net fait un clic dans le micro des coéquipiers."""
+        self._fade_out(lambda voice: True)
+
+    def stop_tag(self, tag: Any) -> bool:
+        """Coupe seulement les sons lancés avec cette étiquette (même fondu que ``stop_all``) ;
+        les autres continuent. Vrai si un son en cours a été coupé."""
+        if tag is None:
+            return False
+        return self._fade_out(lambda voice: len(voice) > 5 and voice[5] == tag)
+
+    def _fade_out(self, chosen: Callable[[list], bool]) -> bool:
+        """Coupe les sons choisis : en fondu si le flux tourne, tout de suite sinon."""
         with self._lock:
+            hit = [v for v in self._voices if chosen(v) and (len(v) < 5 or v[4] is None)]
             if not self._callback_runs():
-                self._voices.clear()
-                return
+                self._voices = [v for v in self._voices if not chosen(v)]
+                return bool(hit)
             n = max(1, int(self.samplerate * STOP_FADE))
-            self._voices = [v if len(v) > 4 and v[4] is not None else v[:4] + [[n, n]]
-                            for v in self._voices]
+            for voice in hit:
+                if len(voice) < 5:
+                    voice.append(None)
+                voice[4] = [n, n]
+            return bool(hit)
 
     def mix(self, frames: int) -> np.ndarray:
         out = np.zeros((frames, self.channels), dtype=np.float32)
@@ -1316,8 +1335,9 @@ class AudioEngine:
         return np.ascontiguousarray(resample(data, int(round(float(sr))), mixer.samplerate))
 
     def play_file(self, path: Path | None, *, volume: float = 1.0, to_mic: bool = True,
-                  to_monitor: bool = True) -> float:
-        """Joue un fichier (ou un bip si None). Renvoie la durée en secondes."""
+                  to_monitor: bool = True, tag: Any = None) -> float:
+        """Joue un fichier (ou un bip si None). Renvoie la durée en secondes. ``tag`` : voir
+        ``stop_tag``."""
         duration = 0.0
         volume = self._volume(volume)
         for mixer in self._targets(to_mic, to_monitor):
@@ -1325,11 +1345,11 @@ class AudioEngine:
                 data = beep(mixer.samplerate, mixer.channels)
             else:
                 data = self.library.load(path, mixer.samplerate, mixer.channels)
-            duration = max(duration, mixer.play(data, volume))
+            duration = max(duration, mixer.play(data, volume, tag))
         return duration
 
     def play_array(self, x: Any, sr: int, *, to_mic: bool = True, to_monitor: bool = True,
-                   volume: float = 1.0) -> float:
+                   volume: float = 1.0, tag: Any = None) -> float:
         """Joue un son donné en tableau. Renvoie sa durée (0 si rien n'a pu être joué).
 
         Lève ``LibraryError`` si ``x`` n'est pas un son ou si ``sr`` n'est pas une fréquence.
@@ -1339,7 +1359,7 @@ class AudioEngine:
         for mixer in self._targets(to_mic, to_monitor):
             data = self._prepare(x, sr, mixer)
             if len(data):
-                duration = max(duration, mixer.play(data, volume))
+                duration = max(duration, mixer.play(data, volume, tag))
         return duration
 
     # ------------------------------------------------------------ aperçu (casque seulement)
@@ -1455,6 +1475,15 @@ class AudioEngine:
                 mixer.stop_all()
         if preview:
             self.stop_preview()
+
+    def stop_tag(self, tag: Any) -> bool:
+        """Coupe seulement les sons lancés avec ``tag`` (un bouton), dans le faux micro et le
+        casque ; les autres sons continuent. Vrai si un son a été coupé."""
+        stopped = False
+        for mixer in (self.cable, self.monitor):
+            if mixer:
+                stopped = mixer.stop_tag(tag) or stopped
+        return stopped
 
     # ------------------------------------------------------------ vumètres
     def levels(self) -> dict[str, float]:
