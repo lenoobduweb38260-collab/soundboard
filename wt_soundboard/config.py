@@ -192,8 +192,9 @@ def app_dir(*, frozen: bool | None = None, program: Path | None = None,
                                             or str(Path.home() / "AppData" / "Local"))
     profile = Path(root) / DATA_FOLDER
     if (here / "config.json").is_file():
-        # sauf si ce dossier a déjà été repris dans le profil : le joueur a posé l'exe « à la
-        # place de l'ancien » (LISEZ-MOI), ses sons et réglages à jour sont dans le profil
+        # sauf si le profil a déjà noté ce dossier (repris, ou reprise refusée ou incomplète) :
+        # le joueur a posé l'exe « à la place de l'ancien » (LISEZ-MOI), ses sons et réglages à
+        # jour sont dans le profil
         if _moved_to(profile, here):
             return profile
         return here
@@ -201,12 +202,16 @@ def app_dir(*, frozen: bool | None = None, program: Path | None = None,
 
 
 def _moved_to(profile: Path, here: Path) -> bool:
-    """Vrai si ``profile`` a déjà repris pour de bon l'ancienne installation ``here``."""
+    """Vrai si ``profile`` a déjà noté l'ancienne installation ``here`` (reprise réussie,
+    incomplète ou refusée) : c'est là que cette version range ce que le joueur a fait depuis."""
     try:
         if Path(profile).resolve() == Path(here).resolve():
             return False
         status, folder = old_install_status(profile, check_folder=False)
-        return status == "done" and folder is not None and folder.resolve() == Path(here).resolve()
+        # (réponse « Non », ou reprise incomplète : le joueur a quand même utilisé cette version
+        # là-bas ; une reprise à refaire copiera de l'ancien dossier vers le profil)
+        return (status in ("done", "retry", "refused") and folder is not None
+                and folder.resolve() == Path(here).resolve())
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -354,7 +359,8 @@ def _read_raw(path: Path) -> dict[str, Any] | None:
 
 # réglages que l'appli pose seule : ils ne disent rien de ce que le joueur a choisi
 _AUTO_KEYS = ("config_version", "first_run_done", "default_pack_done", "last_nation",
-              "old_install_dir", "old_install_done", "old_install_refused")
+              "old_install_dir", "old_install_done", "old_install_refused", "old_install_ids",
+              "old_settings_taken")
 
 
 def _player_choices(raw: dict[str, Any]) -> dict[str, Any]:
@@ -442,11 +448,34 @@ def leave_moved_note(old: Path, data: Path) -> bool:
         return False
 
 
+def _old_ids(raw: dict[str, Any]) -> set[str]:
+    """Numéros (``id``) des boutons et des modèles d'un config.json."""
+    return {item["id"] for key in ("pads", "templates")
+            for item in (raw.get(key) if isinstance(raw.get(key), list) else [])
+            if isinstance(item, dict) and isinstance(item.get("id"), str)}
+
+
+def _already_taken(old: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Vrai si les réglages de l'ancienne version ont déjà été repris ici une fois (noté par
+    ``old_settings_taken`` ; réglages écrits avant cette note : un de ses boutons ou modèles est
+    déjà là)."""
+    if current.get("old_settings_taken") is True:
+        return True
+    return bool(_old_ids(old) & _old_ids(current))
+
+
 def merge_old_settings(old: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
     """Réglages d'une ancienne installation repris PAR-DESSUS ceux de cette version, sans perdre
-    ce que le joueur a déjà changé ici : un réglage resté comme au départ prend la valeur de
-    l'ancienne version ; un réglage changé ici est gardé. Boutons et modèles : ceux des deux.
+    ce que le joueur a déjà changé ici.
+
+    Première reprise : un réglage resté comme au départ prend la valeur de l'ancienne version ;
+    un réglage changé ici est gardé. Boutons et modèles : ceux des deux.
+    Reprise refaite (déjà reprise une fois : reprise incomplète reproposée, ou bouton des
+    Réglages) : tout ce qui est ici est gardé tel quel, même remis comme au départ ; un bouton
+    déjà repris puis changé ou supprimé ici ne revient pas. Seuls s'ajoutent les boutons et
+    modèles jamais repris (``old_install_ids`` : ceux déjà repris).
     """
+    again = _already_taken(old, current)
     merged = dict(old)
     for key, value in current.items():
         if key in ("pads", "templates", "hotkeys", "config_version"):
@@ -455,25 +484,44 @@ def merge_old_settings(old: dict[str, Any], current: dict[str, Any]) -> dict[str
             merged[key] = old.get(key) is True or value is True
         elif key == "last_nation":
             merged[key] = value or old.get(key, "")
-        elif key not in DEFAULTS or key in _AUTO_KEYS or value != DEFAULTS[key]:
+        elif again or key not in DEFAULTS or key in _AUTO_KEYS or value != DEFAULTS[key]:
             merged[key] = value
     hotkeys = dict(old.get("hotkeys") or {}) if isinstance(old.get("hotkeys"), dict) else {}
     mine = current.get("hotkeys") if isinstance(current.get("hotkeys"), dict) else {}
     for name, key in mine.items():
         # (un raccourci resté comme au départ et inconnu de l'ancienne version n'est pas noté :
         # Config le remet, sauf s'il vole une touche choisie là-bas)
-        if key != DEFAULTS["hotkeys"].get(name):
+        if again or key != DEFAULTS["hotkeys"].get(name):
             hotkeys[name] = key
     if "hotkeys" in old or "hotkeys" in current:
         merged["hotkeys"] = hotkeys
+    taken = current.get("old_install_ids") if isinstance(current.get("old_install_ids"), list) else []
+    taken_ids = {i for i in taken if isinstance(i, str)}
     for key in ("pads", "templates"):
         if key not in old and key not in current:
             continue
         before = [i for i in old.get(key) or [] if isinstance(i, dict)] \
             if isinstance(old.get(key), list) else []
-        seen = {i.get("id") for i in before}
-        merged[key] = before + [i for i in (current.get(key) if isinstance(current.get(key), list)
-                                            else []) if isinstance(i, dict) and i.get("id") not in seen]
+        here = [i for i in current.get(key) or [] if isinstance(i, dict)] \
+            if isinstance(current.get(key), list) else []
+        by_id = {i.get("id"): i for i in here if i.get("id") is not None}
+        items: list[dict[str, Any]] = []  # les boutons de là-bas jamais repris, à leur place
+        placed: set[int] = set()
+        for item in before:
+            if item.get("id") in taken_ids or (again and not isinstance(item.get("id"), str)):
+                # déjà repris une fois : changé ou supprimé ici, c'est le choix du joueur (un
+                # bouton sans numéro en a reçu un ici : on ne peut pas le reconnaître)
+                continue
+            item = by_id.get(item.get("id"), item)  # le même bouton des deux côtés : celui d'ici
+            if id(item) not in placed:
+                placed.add(id(item))
+                items.append(item)
+        if again:  # reprise refaite : ceux d'ici dans leur ordre, les nouveaux venus à la suite
+            merged[key] = here + [i for i in items if i.get("id") not in by_id]
+        else:
+            merged[key] = items + [i for i in here if id(i) not in placed]
+    merged["old_install_ids"] = sorted(taken_ids | _old_ids(old))
+    merged["old_settings_taken"] = True
     versions = [v for v in (old.get("config_version"), current.get("config_version"))
                 if isinstance(v, int) and not isinstance(v, bool)]
     if versions and len(versions) == 2:
@@ -627,7 +675,17 @@ def _take_old_settings(old: Path, data: Path) -> int:
     sinon fusionné (``merge_old_settings``). Rend 1 si quelque chose a été écrit."""
     target = data / "config.json"
     if not target.exists():
-        _write_synced_replace(target, (old / "config.json").read_bytes())
+        raw = (old / "config.json").read_bytes()
+        try:
+            loaded = json.loads(raw.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            loaded = None
+        if isinstance(loaded, dict):
+            # noté : une reprise refaite plus tard gardera ce que le joueur change ici
+            loaded["old_install_ids"] = sorted(_old_ids(loaded))
+            loaded["old_settings_taken"] = True
+            raw = json.dumps(loaded, indent=2, ensure_ascii=False).encode("utf-8")
+        _write_synced_replace(target, raw)
         return 1
     before, now = _read_raw(old / "config.json"), _read_raw(target)
     if before is None or now is None:
@@ -720,6 +778,10 @@ DEFAULTS: dict[str, Any] = {
     # --- reprise de l'ancienne version (ajouts groupés) ---
     "old_install_done": False,  # sons et réglages de old_install_dir bien copiés
     "old_install_refused": False,  # le joueur a répondu « Non » (le bouton des Réglages reste)
+    # boutons et modèles déjà repris de l'ancienne version (changés ou supprimés ici : ils ne
+    # reviennent pas à une reprise refaite) ; ses réglages ont déjà été repris une fois
+    "old_install_ids": [],
+    "old_settings_taken": False,
     "old_exe_kept": [],  # anciens WTSoundboard*.exe que le joueur a voulu garder (plus demandé)
     "check_updates": True,
     "default_pack_done": False,

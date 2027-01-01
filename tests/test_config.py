@@ -683,12 +683,16 @@ def test_exe_put_back_in_the_old_folder_uses_the_data_already_taken(tmp_path):
     (profile / "config.json").write_text(json.dumps({"old_install_dir": str(old),
                                                      "old_install_done": True}), "utf-8")
     assert config_mod.app_dir(frozen=True, program=old, local=str(local)) == profile
-    # reprise refusée ou ratée : l'ancien dossier reste le bon
+    # REGR-ENTREES-DONNEES-5 : reprise refusée (« Non ») ou incomplète : le joueur a quand même
+    # joué avec cette version, tout ce qu'il a fait depuis est dans le profil
     for keys in ({"old_install_done": False, "old_install_refused": True},
                  {"old_install_done": False}):
         (profile / "config.json").write_text(json.dumps({"old_install_dir": str(old), **keys}),
                                              "utf-8")
-        assert config_mod.app_dir(frozen=True, program=old, local=str(local)) == old
+        assert config_mod.app_dir(frozen=True, program=old, local=str(local)) == profile
+    # le profil n'a jamais noté cet ancien dossier : l'ancien dossier reste le bon
+    (profile / "config.json").write_text(json.dumps({"cooldown": 7.0}), "utf-8")
+    assert config_mod.app_dir(frozen=True, program=old, local=str(local)) == old
     # un autre ancien dossier : pas concerné
     other = _old_install(tmp_path / "Bureau" / "WTSoundboard")
     (profile / "config.json").write_text(json.dumps({"old_install_dir": str(old),
@@ -789,3 +793,78 @@ def test_second_try_does_not_give_a_new_shortcut_a_key_taken_in_the_old_version(
         assert got["ptt_key"] == "f6" and got["hotkeys"]["play"] == "f2"
         assert got["hotkeys"]["save_capture"] == ""  # f6 est déjà la touche pour parler
         assert got["hotkeys"]["toggle"] == DEFAULTS["hotkeys"]["toggle"]
+
+
+def _old_with_pads(old: Path) -> None:
+    (old / "sounds" / "pads").mkdir(parents=True)
+    for name in ("klaxon", "sirene"):
+        (old / "sounds" / "pads" / f"{name}.wav").write_bytes(b"RIFF" + name.encode())
+    (old / "config.json").write_text(json.dumps({
+        "config_version": 2, "cooldown": 7.0, "hotkeys": {"play": "f5"}, "pads": [
+            {"id": "p1", "label": "Klaxon", "file": "pads/klaxon.wav", "key": "num1", "volume": 1.0},
+            {"id": "p2", "label": "Sirène", "file": "pads/sirene.wav", "key": "num2",
+             "volume": 1.0}]}), "utf-8")
+
+
+def test_second_try_after_a_partial_copy_keeps_the_buttons_changed_meanwhile(tmp_path, monkeypatch):
+    """REGR-ENTREES-DONNEES-2 : un son de l'ancien dossier ne se lit pas (OneDrive) : la reprise
+    est reproposée à chaque lancement. Entre-temps, le joueur change un bouton, en supprime un,
+    remet un réglage et un raccourci comme au départ : la reprise refaite n'y touche pas."""
+    old = _old_install(tmp_path / "OneDrive" / "Bureau" / "WTSoundboard")
+    _old_with_pads(old)
+    (old / "sounds" / "germany" / "reload" / "lointain.wav").write_bytes(b"RIFF-LOIN")
+    data = tmp_path / "profil"
+    real = config_mod._copy_content
+
+    def unreadable(src, dest):
+        if src.name == "lointain.wav":
+            raise PermissionError(13, "fichier seulement en ligne")
+        return real(src, dest)
+
+    monkeypatch.setattr(config_mod, "_copy_content", unreadable)
+    for _ in range(2):  # deux lancements de suite
+        with pytest.raises(config_mod.PartialCopy):
+            config_mod.copy_old_install(old, data)
+        config_mod.note_old_install(data, old, "retry")
+        cfg = Config(data / "config.json")
+        if _ == 0:
+            assert [p["label"] for p in cfg["pads"]] == ["Klaxon", "Sirène"]
+            assert cfg["cooldown"] == 7.0 and cfg["hotkeys"]["play"] == "f5"
+            cfg["pads"][0].update(label="Klaxon fort", key="num7", volume=0.4)
+            assert cfg.remove_pad("p2")
+            cfg["cooldown"] = DEFAULTS["cooldown"]  # remis comme au départ
+            cfg["hotkeys"]["play"] = DEFAULTS["hotkeys"]["play"]
+            cfg.add_pad("Nouveau", "pads/n.wav")
+            cfg.save()
+    got = Config(data / "config.json")
+    assert [(p["label"], p["key"], p["volume"]) for p in got["pads"]] == [
+        ("Klaxon fort", "num7", 0.4), ("Nouveau", "", 1.0)]
+    assert got["cooldown"] == DEFAULTS["cooldown"]
+    assert got["hotkeys"]["play"] == DEFAULTS["hotkeys"]["play"]
+    monkeypatch.setattr(config_mod, "_copy_content", real)
+    config_mod.copy_old_install(old, data)  # le fichier se lit enfin : il arrive, rien d'autre
+    assert (data / "sounds" / "germany" / "reload" / "lointain.wav").read_bytes() == b"RIFF-LOIN"
+    assert Config(data / "config.json")["pads"] == got["pads"]
+
+
+def test_second_take_by_hand_adds_only_buttons_never_taken(tmp_path):
+    """Bouton « Reprendre mes sons de l'ancienne version… » après une reprise réussie : les
+    boutons déjà repris (changés ou supprimés ici) restent comme le joueur les a laissés ; un
+    bouton ajouté là-bas depuis arrive."""
+    old = _old_install(tmp_path / "ancien")
+    _old_with_pads(old)
+    data = tmp_path / "profil"
+    config_mod.copy_old_install(old, data)
+    cfg = Config(data / "config.json")
+    cfg["pads"] = [dict(cfg["pads"][0], key="f12")]  # Sirène supprimée, Klaxon changé
+    cfg["hotkeys"]["play"] = "f8"
+    cfg.save()
+    raw = json.loads((old / "config.json").read_text("utf-8"))
+    raw["pads"].append({"id": "p3", "label": "Cloche", "file": "pads/klaxon.wav"})
+    (old / "config.json").write_text(json.dumps(raw), "utf-8")
+    now = json.loads((data / "config.json").read_text("utf-8"))
+    merged = config_mod.merge_old_settings(raw, now)
+    assert [(p["label"], p.get("key")) for p in merged["pads"]] == [("Klaxon", "f12"),
+                                                                    ("Cloche", None)]
+    assert merged["hotkeys"]["play"] == "f8"
+    assert set(merged["old_install_ids"]) == {"p1", "p2", "p3"}
