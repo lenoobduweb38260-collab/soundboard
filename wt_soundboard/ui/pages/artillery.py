@@ -45,6 +45,10 @@ OLD_MAP_KEY = "f4"  # touche mise d'office par les versions 2.0.0 à 2.1.0
 OLD_F4_DONE = "arty_map_f4_dropped"
 OLD_F4_LOG = ("Artillerie : F4 n'ouvre plus « Mesurer sur la carte » d'office. "
               "Choisis ta touche dans la page Artillerie si tu t'en sers.")
+# (message court montré une fois au lancement : personne ne lit le journal d'activité)
+OLD_F4_TOAST = ("Artillerie : F4 n'ouvre plus « Mesurer sur la carte ». Si tu t'en servais, "
+                "choisis ta touche dans la page Artillerie.")
+OLD_F4_TOAST_MS = 8000
 MAP_HONEST = "L'appli ne lit pas le ping toute seule : tu cliques dessus."
 GRID_COARSE = ("Sans sous-case, ça peut être faux de 150 m ou plus. Ajoute la sous-case "
                "(par exemple E5-7) ou mesure sur la carte.")
@@ -382,6 +386,8 @@ class ArtilleryPage(Page):
         if isinstance(hotkeys, dict) and str(hotkeys.get("arty_map", "")).lower() == OLD_MAP_KEY:
             hotkeys["arty_map"] = ""
             self.app.log(OLD_F4_LOG)
+            # (après le premier affichage : le message arrive quand la fenêtre est là)
+            self.after_idle(lambda: self.app.toast(OLD_F4_TOAST, "warn", OLD_F4_TOAST_MS))
 
     # ================================================================ valeurs
     @staticmethod

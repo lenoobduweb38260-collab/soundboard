@@ -646,9 +646,7 @@ def test_scale_line_over_several_squares(app, page, fake_grab):
     assert measure.squares == 4
     measure.press(100, 300)
     measure.drag(300, 302)
-    labels = [measure.canvas.itemcget(i, "text") for i in measure.canvas.find_withtag("draw")
-              if measure.canvas.type(i) == "text"]
-    assert any("800" in t and "4 cases" in t for t in labels)
+    assert "4 cases = 800 m" in _trait_labels(measure)
     measure.release(100 + 4 * SIDE, 303)
     scale = app.cfg["arty_scale"]
     assert scale["m_per_px"] == pytest.approx(200 / SIDE) and scale["squares"] == 4
@@ -667,6 +665,58 @@ def test_scale_line_over_several_squares(app, page, fake_grab):
     pump(app, 0.1)
     measure = open_measure(app, page)  # le nombre de cases est gardé pour la prochaine fois
     assert measure.squares == 3 and measure.mode == "target" and not shown(measure.squares_row)
+    measure.close()
+
+
+def _trait_labels(measure) -> list[str]:
+    return [text_of_text(measure.canvas.itemcget(i, "text"))
+            for i in measure.canvas.find_withtag("draw") if measure.canvas.type(i) == "text"]
+
+
+def text_of_text(text: str) -> str:
+    return str(text).replace("\u00a0", " ").replace("\u202f", " ")
+
+
+def test_trait_label_says_the_squares_first_even_for_one(app, page, fake_grab):
+    measure = open_measure(app, page)
+    measure.press(100, 300)
+    measure.drag(100 + SIDE, 301)
+    assert "1 case = 200 m" in _trait_labels(measure)
+    measure.squares_var.set("3")
+    measure._squares_changed()
+    assert "3 cases = 600 m" in _trait_labels(measure)
+    measure.close()
+
+
+def test_redo_scale_says_the_kept_squares_after_the_trait(app, page, fake_grab):
+    """Le nombre de cases reste celui de la dernière fois (3) : après un trait sur UNE case,
+    le panneau dit clairement « 3 cases (600 m) » et on peut le corriger avant la mesure."""
+    app.cfg["arty_scale"] = {"screen": list(SCREEN), "m_per_px": 200 / SIDE, "squares": 3}
+    page.on_show()
+    measure = open_measure(app, page, button=page.rescale_button)
+    assert measure.mode == "scale" and measure.squares_var.get() == "3"
+    assert not shown(measure.squares_note)  # rien avant le trait
+    draw_scale(measure, SIDE)  # le joueur trace une seule case
+    assert measure.mode == "gun"
+    assert shown(measure.squares_row) and shown(measure.squares_note)
+    note = text_of(measure.squares_note)
+    assert "3 cases (600 m)" in note and "change le nombre" in note
+    # la phrase est juste sous la boîte du nombre de cases
+    packed = measure.squares_row.master.pack_slaves()
+    assert packed.index(measure.squares_note) == packed.index(measure.squares_row) + 1
+    # il corrige : 1 case ; la phrase suit, et la mesure est juste
+    measure.squares_var.set("1")
+    measure._squares_changed()
+    assert "1 case (200 m)" in text_of(measure.squares_note)
+    assert app.cfg["arty_scale"]["squares"] == 1
+    measure.press(100, 300)
+    measure.release(100, 300)
+    assert measure.mode == "target" and shown(measure.squares_note)
+    measure.press(100 + 2 * SIDE, 300)
+    measure.release(100 + 2 * SIDE, 300)
+    assert app.cfg["arty_distance"] == 400
+    measure.redo_scale()
+    assert not shown(measure.squares_note)  # de nouveau avant le trait
     measure.close()
 
 
@@ -1612,5 +1662,10 @@ def test_old_default_f4_is_dropped_once(tmp_path, already_done, expected):
         assert a.cfg["hotkeys"]["arty_map"] == expected
         assert a.cfg[page_mod.OLD_F4_DONE] is True
         assert a.key_users("f4") == ([] if expected == "" else a.key_users("f4"))
+        # dit une fois en clair (pas seulement dans le journal d'activité)
+        said = [t.text for t in a.toasts.toasts if t.text == page_mod.OLD_F4_TOAST]
+        assert len(said) == (1 if expected == "" else 0)
+        if said:
+            assert [t.kind for t in a.toasts.toasts if t.text == page_mod.OLD_F4_TOAST] == ["warn"]
     finally:
         _close(a)
